@@ -1,0 +1,447 @@
+-- The memory of a program with one page of 2 MiB: page tables in three levels that let it write
+-- there and nowhere else. The kernel's own memory is in them too, for the kernel only.
+use Ring3.Entries.{
+  Same, accessed_same, dirty_same, nothing_there, same_bit, same_frame, same_upper, shifted, through,
+  through_frame, through_small, upper_is,
+}
+use Ring3.Space.{number, or_true, under}
+use Ring3.Stays.{Boards, Holds, Kept, Settings, World}
+use Ring3.Tables.{Below, Tables}
+use Ring3.Walking.{if_either, upper_field}
+use X86.Base.Address.{Contents, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, Nat, Option, addNat, divNat, eqNat, false, modNat, mulNat, none, refl, some, true, !◌,
+  if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel, PageLevel-shift}
+use X86.Machine.PageEntry.PageLevel.{pd, pdpt, pml4, pt}
+use X86.Machine.Walk
+use X86.Machine.Walk.{PageEntry-follow}
+use X86.Proofs.Basics.{by_cases, eq_of_beq}
+use X86.State.Control.{Cr4-linearBits}
+use X86.State.Mode.{Regs-mutesBreakpoints, Regs-paging, Regs-runsPlainly}
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{ring3}
+use X86.State.Virt
+use X86.Std.BitVec
+use std.Bool.{false≢true}
+use std.Logic.{inl, inr}
+use std.Path.{ap, sym, ◌∙◌}
+
+use X86.Std.Nat
+use native.Nat.{mod-eq_of_lt}
+
+-- The levels of its tables.
+unfoldable pub Three : PageLevel → Type 0
+Three pd = Unit {0}
+Three pdpt = Unit {0}
+Three pml4 = Unit {0}
+Three _ = ⊥
+
+-- It has one table at each level.
+pub record Window : Type 1 where
+  -- The page that holds the table.
+  pub spot : PageLevel → Nat
+  -- The entry of the table that leads to the next one, and in the last one, to the program's page.
+  pub way : PageLevel → Nat
+  -- The program's page, by number.
+  pub page : Nat
+  -- All other entries: large pages for the kernel, or nothing.
+  pub kernel : PageLevel → Nat → PageEntry
+  pub guarded : (level : PageLevel) (i : Nat)
+      → PageEntry.present (kernel level i) ≡ true
+      → (PageEntry.user (kernel level i) ≡ false) × (PageEntry.large (kernel level i) ≡ true)
+  -- Where the kernel's memory has its physical addresses, and its large pages have it so.
+  pub home : Nat → Type 0
+  pub low : {la : Nat} → home la → la < 2 ^ 47
+  pub flat : (level : PageLevel) (i : Nat) {la : Nat}
+      → home la
+      → la / 2 ^ PageLevel-shift level ≡ number way level * 512 + i
+      → PageEntry.present (kernel level i) ≡ true
+      → PageEntry.pageBase (kernel level i) level + la % 2 ^ PageLevel-shift level ≡ la
+  -- So does the program's page.
+  pub flat_page : {la : Nat} → home la → la / 2 ^ 21 ≡ number way pd * 512 + way pd → page * 2 ^ 21 + la % 2 ^ 21 ≡ la
+  -- Memory of the kernel that doesn't change while the program runs. It isn't the program's, and
+  -- holds no tables.
+  pub fixed : PAddr → Type 0
+  pub image : Contents
+  pub safe : {a : PAddr} → fixed a → a / 2 ^ 21 ≡ page → ⊥
+  pub loose : {a : Nat} (level : PageLevel) → fixed a → a / 4096 ≡ spot level → ⊥
+  pub near : (level : PageLevel) → spot level < 2 ^ 40
+  pub page_near : page < 2 ^ 31
+  -- The program isn't given its own tables.
+  pub clear : (level : PageLevel) → spot level / 512 ≡ page → ⊥
+
+-- Leads to the page of 2 MiB `p`, where user code may write.
+unfoldable pub big : Nat → PageEntry
+big p = Bits.ofNat 64 (p * 2 ^ 21 + 0x87)
+
+big_value : (p : Nat) → p < 2 ^ 31 → Bits.toNat (big p) ≡ p * 2 ^ 21 + 0x87
+unfolding big
+big_value p small = BitVec.toNat_ofNat 64 _ ∙ mod-eq_of_lt omega
+
+big_bit : (p k : Nat) → p < 2 ^ 31 → Nat.min k 64 ≡ k → (p * 2 ^ 21 + 0x87) / 2 ^ k % 2 ≡ 1 → Bits.bit (big p) k ≡ true
+unfolding Bits.bit BitVec.getLsbD
+big_bit p k small low odd =
+    ap (λ x. x % 2 == 1) (shifted (big p) k low ∙ ap (λ x. x / 2 ^ k) (big_value p small)) ∙ ap (λ x. x == 1) odd
+
+big_present : (p : Nat) → p < 2 ^ 31 → PageEntry.present (big p) ≡ true
+big_present p small = big_bit p 0 small refl omega
+
+big_writable : (p : Nat) → p < 2 ^ 31 → PageEntry.writable (big p) ≡ true
+big_writable p small = big_bit p 1 small refl omega
+
+big_user : (p : Nat) → p < 2 ^ 31 → PageEntry.user (big p) ≡ true
+big_user p small = big_bit p 2 small refl omega
+
+big_large : (p : Nat) → p < 2 ^ 31 → PageEntry.large (big p) ≡ true
+big_large p small = big_bit p 7 small refl omega
+
+big_base : (p : Nat) → p < 2 ^ 31 → PageEntry.pageBase (big p) pd ≡ p * 2 ^ 21
+unfolding PageEntry.pageBase PageEntry.frame PageLevel-shift
+big_base p small = ap (λ x. x * 2 ^ 21) (upper_is (big p) 21 31 refl ∙ ap (λ x. x / 2 ^ 21 % 2 ^ 31) (big_value p small) ∙ omega)
+
+-- What the kernel puts into the tables.
+unfoldable pub want : Window → PageLevel → Nat → PageEntry
+want s pd i = if i == s.way pd then big s.page else s.kernel pd i
+want s level i = if i == s.way level then through (s.spot (under level)) else s.kernel level i
+
+-- What the kernel gives the program besides: these tables, paging in four levels and ring 3.
+pub record Starts (s : Window) (given : Kept) : Type 0 where
+  pub user : given.system.cpl ≡ ring3
+  pub paged : given.system.cr0.pg ≡ true
+  pub four : given.system.cr4.la57 ≡ false
+  pub root : Bits.toNat given.system.cr3.frame ≡ s.spot pml4
+  pub host : Virt.inGuest given.system.virt ≡ false
+  pub gif : given.system.virt.gif ≡ true
+  pub settings : Settings given
+  pub boards : Boards given s.home s.fixed s.image
+
+unfoldable pub Mine : Window → PAddr → Type 0
+Mine s a = a / 2 ^ 21 ≡ s.page
+
+pub whole_page : {s : Window} (a b : PAddr) → a / 4096 ≡ b / 4096 → Mine s a → Mine s b
+unfolding Mine
+whole_page a b same mine = omega
+
+-- The program with its page, as `Together` takes it.
+unfoldable pub world : {s : Window} {given : Kept} → Starts s given → World
+unfolding Mine
+world {s} {given} starts = record {
+  own = Mine s;
+  whole = whole_page {s = s};
+  given = given;
+  home = s.home;
+  low = s.low;
+  fixed = s.fixed;
+  image = s.image;
+  safe = λ fixed mine. s.safe fixed mine;
+  user = starts.user;
+  settings = starts.settings;
+  boards = starts.boards;
+}
+
+module _ (s : Window) where
+  -- The entry `i` of the table at `level` is at `a`.
+  unfoldable pub At : PageLevel → Nat → PAddr → Type 0
+  At level i a = Three level × i < 512 × (a ≡ s.spot level * 4096 + 8 * i)
+
+  -- Where entries are, and which they may be, whatever the processor marked in them.
+  unfoldable pub Slot : PAddr → Type 0
+  Slot a = (level : PageLevel) × (i : Nat) × At level i a
+
+  unfoldable pub Entry : PAddr → PageEntry → Type 0
+  Entry a e = (level : PageLevel) (i : Nat) → At level i a → Same e (want s level i)
+
+  unfoldable pub Lies : PageLevel → Nat → Bool → PAddr → Type 0
+  Lies level tag _ base = Three level × (base ≡ s.spot level * 4096) × (tag ≡ number s.way level)
+
+  -- A page that an entry leads to has the kernel's addresses where they belong.
+  abbrev Flat : PageLevel → Nat → PageEntry → Type 0
+  Flat level tag e =
+      (la : Nat)
+      → s.home la
+      → la / 2 ^ PageLevel-shift level ≡ tag
+      → PageEntry.pageBase e level + la % 2 ^ PageLevel-shift level ≡ la
+
+  -- What an entry that is present may do, for addresses with the upper bits `tag`.
+  unfoldable Fine : PageLevel → Nat → PageEntry → Type 0
+  Fine pd tag e =
+      ((PageEntry.user e ≡ false) × (PageEntry.large e ≡ true) × Flat pd tag e)
+      ⊎ ((PageEntry.large e ≡ true)
+          × ((k : Nat) → k < 2 ^ 21 → Mine s (PageEntry.pageBase e pd + k))
+          × Flat pd tag e)
+  Fine level tag e =
+      ((PageEntry.user e ≡ false) × (PageEntry.large e ≡ true) × Flat level tag e)
+      ⊎ ((PageEntry.large e ≡ false)
+          × (PageEntry.frame e 12 ≡ s.spot (under level) * 4096)
+          × (tag ≡ number s.way (under level)))
+
+  upper_fine : (e : PageEntry) (level : PageLevel) (i tag : Nat)
+      → tag ≡ number s.way level * 512 + i
+      → number s.way (under level) ≡ number s.way level * 512 + s.way level
+      → ((w : PageEntry) → Same e w → PageEntry.pageBase e level ≡ PageEntry.pageBase w level)
+      → Same e (if i == s.way level then through (s.spot (under level)) else s.kernel level i)
+      → PageEntry.present e ≡ true
+      → ((PageEntry.user e ≡ false) × (PageEntry.large e ≡ true) × Flat level tag e)
+        ⊎ ((PageEntry.large e ≡ false)
+            × (PageEntry.frame e 12 ≡ s.spot (under level) * 4096)
+            × (tag ≡ number s.way (under level)))
+  unfolding PageEntry.frame
+  upper_fine e level i tag is_tag next based same there =
+      by_cases (i == s.way level)
+        (λ down.
+          let same = rw down at same in
+          inr
+            (same_bit 7 refl refl same
+                ∙ through_small (s.spot (under level)) (s.near (under level)),
+              ap (λ x. x * 4096)
+                (same_frame same ∙ through_frame (s.spot (under level)) (s.near (under level))),
+              is_tag ∙ ap (λ x. number s.way level * 512 + x) (eq_of_beq i _ down) ∙ sym next))
+        λ other.
+          let same = rw other at same in
+          let present = sym (same_bit 0 refl refl same) ∙ there in
+          let (user, large) = s.guarded level i present in
+          inl (same_bit 2 refl refl same ∙ user, same_bit 7 refl refl same ∙ large,
+            λ la home for_it.
+              ap (λ b. b + la % 2 ^ PageLevel-shift level) (based _ same)
+              ∙ s.flat level i home (for_it ∙ is_tag) present)
+
+  based_at : {e w : PageEntry} (level : PageLevel)
+      → Three level
+      → Same e w
+      → PageEntry.pageBase e level ≡ PageEntry.pageBase w level
+  unfolding PageEntry.pageBase PageEntry.frame PageLevel-shift Three
+  based_at pt h same = absurd h
+  based_at pd h same = ap (λ x. x * 2 ^ 21) (same_upper 21 31 refl refl same)
+  based_at pdpt h same = ap (λ x. x * 2 ^ 30) (same_upper 30 22 refl refl same)
+  based_at pml4 h same = ap (λ x. x * 2 ^ 39) (same_upper 39 13 refl refl same)
+  based_at PageLevel.pml5 h same = absurd h
+  based_at PageLevel.paePdpt h same = absurd h
+  based_at PageLevel.pt32 h same = absurd h
+  based_at PageLevel.pd32 h same = absurd h
+
+  leads :
+      (level : PageLevel) (tag : Nat) {open_ : Bool} {e : PageEntry} (cpu : CpuModel) (r : Paging)
+      → Three level
+      → (PageEntry.present e ≡ true → Fine level tag e)
+      → Below (Mine s) s.home Lies tag open_ e (PageEntry-follow e cpu r level)
+  unfolding Below Lies PageEntry-follow PageEntry.PageLevel-below Three Fine under
+      Walk.PageEntry-page Walk.PhysFrame-typed Walk.PageEntry-isLarge PageEntry.PageLevel-is32
+      PageEntry.pageBase PageEntry.PageLevel-shift
+  leads pt tag cpu r four fine = absurd four
+  leads pd tag {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) s.home Lies tag open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) s.home Lies tag open_ e}
+            (Walk.PageEntry-hasReservedBit e cpu r pd) (λ _. tt)
+            λ _. elim (fine grind_qf) [
+              | inl (user, large, flat) ↦
+                  rw (large, or_true r.cr4.pse) (λ open_ k small. absurd grind_qf, flat)
+              | inr (large, mine, flat) ↦
+                  rw (large, or_true r.cr4.pse) (λ open_ k small. mine k small, flat)
+            ]
+  leads pdpt tag {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) s.home Lies tag open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) s.home Lies tag open_ e}
+            (Walk.PageEntry-hasReservedBit e cpu r pdpt) (λ _. tt)
+            λ _. elim (fine grind_qf) [
+              | inl (user, large, flat) ↦
+                  rw (large, or_true r.cr4.pse) (λ open_ k small. absurd grind_qf, flat)
+              | inr (small, next, for_it) ↦ rw small (tt, next, for_it)
+            ]
+  leads pml4 tag {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) s.home Lies tag open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) s.home Lies tag open_ e}
+            (Walk.PageEntry-hasReservedBit e cpu r pml4) (λ _. tt)
+            λ _. elim (fine grind_qf) [
+              | inl (user, large, flat) ↦
+                  rw (large, or_true r.cr4.pse) (λ open_ k small. absurd grind_qf, flat)
+              | inr (small, next, for_it) ↦ rw small (tt, next, for_it)
+            ]
+  leads PageLevel.pml5 tag cpu r four fine = absurd four
+  leads PageLevel.paePdpt tag cpu r four fine = absurd four
+  leads PageLevel.pt32 tag cpu r four fine = absurd four
+  leads PageLevel.pd32 tag cpu r four fine = absurd four
+
+  page_fine : (e : PageEntry) (i tag : Nat)
+      → tag ≡ number s.way pd * 512 + i
+      → (i == s.way pd) ≡ true
+      → Same e (big s.page)
+      → Fine pd tag e
+  unfolding Fine Mine Three PageLevel-shift
+  page_fine e i tag is_tag down same =
+      let base : PageEntry.pageBase e pd ≡ s.page * 2 ^ 21 = based_at pd tt same ∙ big_base s.page s.page_near in
+      inr (same_bit 7 refl refl same ∙ big_large s.page s.page_near,
+        λ k small. omega (base, small),
+        λ la home for_it.
+          ap (λ b. b + la % 2 ^ 21) base
+          ∙ s.flat_page home (for_it ∙ is_tag ∙ ap (λ x. number s.way pd * 512 + x) (eq_of_beq i _ down)))
+
+  fits_level : {e : PageEntry} (level : PageLevel) (i tag : Nat)
+      → Three level
+      → i < 512
+      → tag ≡ number s.way level * 512 + i
+      → Same e (want s level i)
+      → PageEntry.present e ≡ true
+      → Fine level tag e
+  unfolding want Fine Three number under PageEntry.pageBase PageLevel-shift
+  fits_level {e} pt i tag three small is_tag same there = absurd three
+  fits_level {e} pd i tag three small is_tag same there =
+      by_cases (i == s.way pd)
+        (λ down. page_fine e i tag is_tag down (rw down at same))
+        λ other.
+          let same = rw other at same in
+          let present = sym (same_bit 0 refl refl same) ∙ there in
+          let (user, large) = s.guarded pd i present in
+          inl (same_bit 2 refl refl same ∙ user, same_bit 7 refl refl same ∙ large,
+            λ la home for_it.
+              ap (λ b. b + la % 2 ^ 21) (based_at pd tt same)
+              ∙ s.flat pd i home (for_it ∙ is_tag) present)
+  fits_level {e} pdpt i tag three small is_tag same there =
+      upper_fine e pdpt i tag is_tag refl (λ w same. based_at pdpt tt same) same there
+  fits_level {e} pml4 i tag three small is_tag same there =
+      upper_fine e pml4 i tag is_tag omega (λ w same. based_at pml4 tt same) same there
+  fits_level PageLevel.pml5 i tag three small is_tag same there = absurd three
+  fits_level PageLevel.paePdpt i tag three small is_tag same there = absurd three
+  fits_level PageLevel.pt32 i tag three small is_tag same there = absurd three
+  fits_level PageLevel.pd32 i tag three small is_tag same there = absurd three
+
+  pub accessed_too : {a : PAddr} {e : PageEntry} → Entry a e → Entry a (PageEntry.setAccessed e)
+  unfolding Entry Same
+  accessed_too {e} known level i at_ = accessed_same e ∙ known level i at_
+
+  pub dirty_too : {a : PAddr} {e : PageEntry} → Entry a e → Entry a (PageEntry.setDirty e)
+  unfolding Entry Same
+  dirty_too {e} known level i at_ = dirty_same e ∙ known level i at_
+
+  at_entry : {level : PageLevel} {tag : Nat} {open_ : Bool} {base : PAddr} {i : Nat}
+      → Lies level tag open_ base
+      → i < 512
+      → At level i (base + 8 * i)
+  unfolding Lies At
+  at_entry {i} (four, same, _) small = (four, small, ap (λ b. b + 8 * i) same)
+
+  -- The upper bits of an address, one level down.
+  split_tag : {r : Regs} (level : PageLevel) (la : Bits 64)
+      → Three level
+      → r.efer.lma ≡ true
+      → r.cr4.la57 ≡ false
+      → Walk.tagOf (Regs-paging r) la (PageLevel-shift level)
+        ≡ Walk.tagOf (Regs-paging r) la (PageLevel-shift level + 9) * 512
+          + Bits.field la (PageLevel-shift level) 9
+  unfolding Three Walk.tagOf PageLevel-shift Cr4-linearBits
+  split_tag pt la h long four = absurd h
+  split_tag pd la h long four =
+      rw (long, four)
+        (omega (upper_field la 21 27 refl, upper_field la 30 18 refl, upper_field la 21 9 refl))
+  split_tag pdpt la h long four =
+      rw (long, four)
+        (omega (upper_field la 30 18 refl, upper_field la 39 9 refl, upper_field la 30 9 refl))
+  split_tag pml4 la h long four =
+      rw (long, four)
+        (omega (upper_field la 39 9 refl, upper_field la 48 0 refl, upper_field la 39 9 refl))
+  split_tag PageLevel.pml5 la h long four = absurd h
+  split_tag PageLevel.paePdpt la h long four = absurd h
+  split_tag PageLevel.pt32 la h long four = absurd h
+  split_tag PageLevel.pd32 la h long four = absurd h
+
+  pub leads_on :
+      {level : PageLevel} {tag : Nat} {open_ : Bool} {base : PAddr} {e : PageEntry} (cpu : CpuModel)
+      (r : Regs) (la : Bits 64)
+      → r.efer.lma ≡ true
+      → r.cr4.la57 ≡ false
+      → tag ≡ Walk.tagOf (Regs-paging r) la (PageLevel-shift level + 9)
+      → Lies level tag open_ base
+      → Entry (base + 8 * Bits.field la (PageLevel-shift level) 9) e
+      → Below
+          (Mine s)
+          s.home Lies
+          (Walk.tagOf (Regs-paging r) la (PageLevel-shift level))
+          open_ e
+          (PageEntry-follow e cpu (Regs-paging r) level)
+  unfolding Lies Entry Bits.field
+  leads_on {level} {tag} {open_} {e = e} cpu r la long four same there known =
+      let small = BitVec.toNat_lt (Bits.slice la (PageLevel-shift level) 9) in
+      leads level _ cpu (Regs-paging r) there.0 (
+        fits_level level _ _ there.0 small
+          (split_tag {r = r} level la there.0 long four
+            ∙ ap (λ t. t * 512 + Bits.field la (PageLevel-shift level) 9) (sym same ∙ there.2))
+          (known level _ (at_entry {level = level} {tag = tag} {open_ = open_} there small)))
+
+  pub slot_there : {level : PageLevel} {tag : Nat} {open_ : Bool} {base : PAddr} {i : Nat}
+      → Lies level tag open_ base
+      → i < 512
+      → Slot (base + 8 * i)
+  unfolding Slot
+  slot_there {level} {tag} {open_} {i = i} there small =
+      (level, i, at_entry {level = level} {tag = tag} {open_ = open_} there small)
+
+  pub slot_aligned : {a : PAddr} → Slot a → a % 8 ≡ 0
+  unfolding Slot At
+  slot_aligned (level, i, (four, small, same)) = omega
+
+  -- Entries are in the pages of the tables.
+  pub slot_page :
+      {a k : Nat} → Slot a → k < 8 → (level : PageLevel) × ((a + k) / 4096 ≡ s.spot level)
+  unfolding Slot At
+  slot_page (level, i, (four, small, same)) inside = (level, omega)
+
+  pub slot_clear : {a k : Nat} → Slot a → k < 8 → Mine s (a + k) → ⊥
+  unfolding Mine
+  slot_clear slot inside mine =
+      let (level, same) = slot_page slot inside in s.clear level (omega (same, mine))
+
+  pub slot_loose : {a k : Nat} → Slot a → k < 8 → s.fixed (a + k) → ⊥
+  slot_loose slot inside fixed =
+      let (level, same) = slot_page slot inside in s.loose level fixed same
+
+  module _ {given : Kept} (starts : Starts s given) where
+    pub top : (r : Regs)
+        → Holds (world starts) r
+        → Lies (Walk.topLevel (Regs-paging r)) 0 true (Walk.topTable (Regs-paging r))
+    unfolding Holds world Lies number Walk.topTable Walk.topLevel Three
+    top r holds =
+        let long = ap (λ k. k.system.efer.lma) holds ∙ starts.settings.long in
+        let four = ap (λ k. k.system.cr4.la57) holds ∙ starts.four in
+        rw (long, four) (tt,
+            ap (λ x. x * 4096) (ap (λ k. Bits.toNat k.system.cr3.frame) holds ∙ starts.root), refl)
+
+    pub plainly : (r : Regs) → Holds (world starts) r → Regs-runsPlainly r ≡ true
+    unfolding Holds world Regs-runsPlainly Regs-mutesBreakpoints BitVec.toNat BitVec.ofNat
+    plainly r holds =
+        let host = ap (λ k. Virt.inGuest k.system.virt) holds ∙ starts.host in
+        let gif = ap (λ k. k.system.virt.gif) holds ∙ starts.gif in
+        let user = ap (λ k. k.system.cpl) holds ∙ starts.user in
+        rw (host, gif, user) (ap (λ x. x && true) (or_true _))
+
+    -- These are tables as `Tables` asks for them.
+    unfoldable pub tables : Tables (world starts)
+    unfolding world Mine Holds
+    tables = record {
+      slot = Slot;
+      entry = Entry;
+      table = Lies;
+      accessed = accessed_too;
+      dirty = dirty_too;
+      root = top;
+      follow = λ {level} {tag} {open_} cpu r la holds same there known.
+          leads_on {level = level} {tag = tag} {open_ = open_} cpu r la
+            (ap (λ k. k.system.efer.lma) holds ∙ starts.settings.long)
+            (ap (λ k. k.system.cr4.la57) holds ∙ starts.four) same there known;
+      within = slot_there;
+      aligned = slot_aligned;
+      apart = slot_clear;
+      loose = slot_loose;
+      paged = starts.paged;
+      long = starts.settings.long;
+      host = starts.host;
+      plain = plainly;
+    }

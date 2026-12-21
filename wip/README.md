@@ -15,7 +15,9 @@ Proved here so far, on the model of one processor:
 - `spec/src/Stub/Staying.antt`: the meeting points with `ring3/`. The state that `enter` ends in
   has the settings that the ring 3 proof asks for, and any state in which ring 3 keeps the kernel's
   registers still traps to the kernel.
-- `ring3/src`: what a process in ring 3 can do to the machine.
+- `ring3/src`: what a process in ring 3 can do to the machine. `Window.antt` is new: page tables
+  in three levels that give a program one page of 2 MiB, as popcorn's do, meet what that proof
+  asks of tables.
 
 Still to do: carry the ring 3 proof's memory over to this one's, join the result with the kernel's
 theorem, and adapt the modules of
