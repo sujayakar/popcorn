@@ -1,0 +1,221 @@
+-- A few instructions that antt evaluates at once, and what that says of the processor. `fixed` is where
+-- memory stays as it is.
+
+from Microkernel.Boots use needed
+from Microkernel.Stub.Evaluate use Claims, Hold, Mem, both, evaluated, for_bits, holds, claim, lefts, rights, run
+from Microkernel.Stub.Good use Ends, Good, Later, goes_map, hold_bits, hold_both, hold_claim, is_later, later_join, later_map, plus
+from Microkernel.Stub.Keeps use Unchanged, same
+from Microkernel.Stub.Known use image, is_window
+from Microkernel.Stub.Same use Supports, fast_isa, is_fast
+from Microkernel.Stub.States use calm, calm_apic, given, host, plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from X86.Base.Address use PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel, Vendor
+from X86.Config.Feature use Feature, eqFeature
+from X86.Init use DecidableEq, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Prog
+from X86.Proofs.Basics use eq_of_beq
+use X86.Proofs.Unfold
+from X86.State.Apic use Apic, idle
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-runsPlainly
+from X86.State.Regs use Gpr, Regs
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The processor
+
+pub record Runs (c : CpuModel) : Type 0 where
+  pub supports : Supports c
+  pub has_features : (feature : Feature) → feature ∈ needed → c.features feature ≡ true
+
+known_feature : (x f : Feature) (rest : Bool) (g : Feature → Bool)
+    → g x ≡ true
+    → cond rest true (g f) ≡ g f
+    → cond ((f == x) || rest) true (g f) ≡ g f
+known_feature x f rest g has others = go (f == x) refl
+  where
+    go : (b : Bool) → (f == x) ≡ b → cond (b || rest) true (g f) ≡ g f
+    go true e = sym (ap g (eq_of_beq f x e) ∙ has)
+    go false e = others
+
+known_features : (fs : List Feature) (g : Feature → Bool)
+    → ((f : Feature) → f ∈ fs → g f ≡ true)
+    → (f : Feature) → cond (List.contains fs f) true (g f) ≡ g f
+known_features [] g all f = refl
+known_features (x ∷ fs) g all f =
+    known_feature x f (List.contains fs f) g (all x ◌∈◌.head)
+      (known_features fs g (λ f m. all f (◌∈◌.tail m)) f)
+
+pub is_host : (c : CpuModel) → Runs c → host c.vendor c ≡ c
+is_host c runs =
+    λ i. record c { features = λ f. known_features needed c.features runs.has_features f i }
+
+given_same : (feature f : Feature) (g : Feature → Bool)
+    → cond (List.contains [ feature ] f) (g feature) (g f) ≡ g f
+given_same feature f g = go (f == feature) refl
+  where
+    go : (b : Bool) → (f == feature) ≡ b → cond (b || false) (g feature) (g f) ≡ g f
+    go true e = ap g (sym (eq_of_beq f feature e))
+    go false e = refl
+
+pub given_own : (feature : Feature) (cpu : CpuModel) → given feature (cpu.features feature) cpu ≡ cpu
+given_own feature cpu = λ i. record cpu { features = λ f. given_same feature f cpu.features i }
+
+pub either : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → P x → P y → P (cond b x y)
+either P true x y p q = p
+either P false x y p q = q
+
+pub is_plain : (r : Regs) → calm r ≡ r → Regs-runsPlainly r ≡ true
+unfolding X86.Proofs.Unfold.all
+is_plain r e =
+    subst (λ x. Regs-runsPlainly x ≡ true) e
+      (either (λ x. Regs-runsPlainly x ≡ true) r.cr0.pg _ _ refl refl)
+
+-- ## The kernel's own code
+
+same_byte : (a : PAddr) (b c : Bool) (x n o : Bits 8)
+    → (b ≡ false → c ≡ true → n ≡ o)
+    → cond b o (cond c x o) ≡ o
+    → cond b n (cond c x n) ≡ n
+same_byte a true c x n o h e = refl
+same_byte a false false x n o h e = refl
+same_byte a false true x n o h e = e ∙ sym (h refl refl)
+
+-- The kernel's own code is there, at least.
+abbrev pub Holds-code : (PAddr → Bool) → Type 0
+Holds-code fixed = (a : PAddr) → (leb 0x10_0020 a && ltb a 0x10_0e00) ≡ true → fixed a ≡ true
+
+-- ## The pieces
+
+-- `n` instructions from registers of the form `start`, where `on` settles what the processor has.
+-- `last` gives what holds then.
+pub record Piece : Type 0 where
+  pub n : ℕ
+  pub start : List Bool → Regs → Regs
+  pub on : List Bool → CpuModel → CpuModel
+  pub last : (r : Regs) (m : Mem) (a : Apic) → Regs → Mem → Claims
+
+mod _ (fixed : PAddr → Bool) where
+  pub keeps_image : Holds-code fixed → (m m' : Mem) → Unchanged fixed m m' → image m ≡ m → image m' ≡ m'
+  keeps_image code_is_fixed m m' u e = λ i a.
+      same_byte a _ _ _ (m' a) (m a) (λ _ h. u a (code_is_fixed a h)) (ap (λ m. m a) e) i
+
+  pub changes : (m m' m'' : Mem) → Unchanged fixed m m' → Unchanged fixed m' m'' → Unchanged fixed m m''
+  changes m m' m'' f g a h = g a h ∙ f a h
+
+  mod _ (p : Piece) (cpu : CpuModel) (r : Regs) (m : Mem) (a : Apic) (o : ℕ → ℕ) where
+    abbrev pub piece : Vendor → List Bool → Claims
+    piece v bits =
+        let r = p.start bits r in
+        run calm plain calm_apic fixed a (fast_isa (host v (p.on bits cpu))) (p.last r m a) p.n o r (image m)
+
+    abbrev pub pieces : ℕ → Claims
+    pieces k = for_bits k λ bits. both (piece Vendor.intel bits) (piece Vendor.amd bits)
+
+  abbrev pub Evaluates : (k : ℕ) → Piece → Type 0
+  Evaluates k p =
+      (cpu : CpuModel) (r : Regs) (m : Mem) (a : Apic) (o : ℕ → ℕ)
+      → lefts (pieces p cpu r m a o k) ≡ rights (pieces p cpu r m a o k)
+
+  mod _ (c : CpuModel) (runs : Runs c) where
+    abbrev pub isa : Regs → Prog Regs
+    isa r = x86Isa c r EntryPoint.instruction
+
+    abbrev pub After : (Q : Ends) (n : ℕ) → Regs → Mem → Type 0
+    After = Later calm plain calm_apic fixed isa
+
+    pub after_map : {P Q : Ends}
+        → ((x : Regs) (m : Mem) → P x m → Q x m)
+        → (n : ℕ) (r : Regs) (m : Mem) → After P n r m
+        → After Q n r m
+    after_map {P} {Q} = later_map calm plain calm_apic fixed isa P Q
+
+    -- Memory outside the window stays as it is.
+    pub kept : (Q : Ends) (n : ℕ) (r : Regs) (m : Mem)
+        → After Q n r m
+        → After (λ x m'. Q x m' × Unchanged fixed m m') n r m
+    kept Q zero r m h = (h, λ a _. refl)
+    kept Q (suc n) r m (e, h) = (e,
+        goes_map calm plain calm_apic fixed _ _ _ _ (λ _ _ _ never. never.0)
+          (λ x _ m' (h, u). (h.0,
+            later_map calm plain calm_apic fixed isa _ _
+              (λ x m'' (q, u'). (q, changes m m' m'' u u')) n x m' (kept Q n x m' h.1)))
+          (isa r) r m
+          (same fixed calm plain calm_apic _ _ m r (isa r) h))
+
+    pub after : Holds-code fixed → (P Q : Ends) (n k : ℕ) (r : Regs) (m : Mem)
+        → After P n r m
+        → image m ≡ m
+        → ((x : Regs) (m' : Mem) → P x m' → Unchanged fixed m m' → image m' ≡ m'
+          → After (λ y m''. Unchanged fixed m m'' → Q y m'') k x m')
+        → After Q (plus n k) r m
+    after holds_code P Q n k r m h code next = later_join calm plain calm_apic fixed isa Q n k r m (
+        later_map calm plain calm_apic fixed isa _ _
+          (λ x m' (p, u).
+            later_map calm plain calm_apic fixed isa _ _
+              (λ y m'' (q, u'). q (changes m m' m'' u u')) k x m'
+              (kept _ k x m' (next x m' p u (keeps_image holds_code m m' u code)))) n r m
+          (kept P n r m h))
+
+    pub runs_on : (last : Apic → Regs → Mem → Claims) (n : ℕ) (r : Regs) (m : Mem)
+        → image m ≡ m
+        → ((a : Apic) (o : ℕ → ℕ)
+          → Hold (run calm plain calm_apic fixed a (fast_isa (host c.vendor c)) (last a) n o r (image m)))
+        → After (λ x m. (a : Apic) → Hold (last a x m)) n r m
+    runs_on last n r m code h =
+        is_later calm plain calm_apic fixed isa (fast_isa c)
+          (λ r e. is_fast c r runs.supports (is_plain r e)) last n r m
+          (subst (λ m. (a : Apic) (o : ℕ → ℕ) → Hold (run calm plain calm_apic fixed a (fast_isa c) (last a) n o r m)) code
+            (subst (λ c. (a : Apic) (o : ℕ → ℕ) → Hold (run calm plain calm_apic fixed a (fast_isa c) (last a) n o r (image m)))
+              (is_host c runs) h))
+
+    pub stage : (p : Piece) (bits : List Bool)
+        → Evaluates (length bits) p
+        → (r : Regs) (m : Mem)
+        → p.start bits r ≡ r
+        → p.on bits c ≡ c
+        → image m ≡ m
+        → After (λ x m'. (a : Apic) → Hold (p.last r m a x m')) p.n r m
+    stage p bits works r m starts same_cpu code =
+        runs_on (p.last r m) p.n r m code λ a o.
+          subst (λ r. Hold (run calm plain calm_apic fixed a (fast_isa (host c.vendor c)) (p.last r m a) p.n o r (image m)))
+            starts
+            (subst (λ c'. Hold (run calm plain calm_apic fixed a (fast_isa (host c.vendor c')) (p.last (p.start bits r) m a) p.n o (p.start bits r) (image m)))
+              same_cpu
+              (of_vendor a o c.vendor (hold_both _ _ (hold_bits (λ bits. both (piece p c r m a o Vendor.intel bits) (piece p c r m a o Vendor.amd bits)) bits
+                (evaluated _ (works c r m a o))))))
+      where
+        of_vendor : (a : Apic) (o : ℕ → ℕ) (v : Vendor)
+            → Hold (piece p c r m a o Vendor.intel bits) × Hold (piece p c r m a o Vendor.amd bits)
+            → Hold (piece p c r m a o v bits)
+        of_vendor a o Vendor.intel h = h.0
+        of_vendor a o Vendor.amd h = h.1
+
+-- ## Reading claims
+
+pub fits : (x y : Regs) (claims : Apic → Claims)
+    → ((a : Apic) → Hold (claim (x, a) (y, a) (claims a)))
+    → (x ≡ y) × ((a : Apic) → Hold (claims a))
+fits x y claims h = (ap (λ p. p.0) (hold_claim _ _ _ (h idle)).0, λ a. (hold_claim _ _ _ (h a)).1)
+
+pub set_same : {κ α : Type 0} ⦃eq : DecidableEq κ⦄ (t : Table κ α) (k : κ) (v : α)
+    → ((x y : κ) → (x == y) ≡ true → x ≡ y)
+    → Table.get t k ≡ v
+    → Table.set t k v ≡ t
+unfolding Table.set Table.get
+set_same t k v sound e = Table.ext _ _ λ j. go j (j == k) refl
+  where
+    go : (j : _) (b : Bool) → (j == k) ≡ b → cond b v (Table.get t j) ≡ Table.get t j
+    go j true h = sym e ∙ ap (Table.get t) (sym (sound j k h))
+    go j false h = refl

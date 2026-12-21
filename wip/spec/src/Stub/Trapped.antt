@@ -1,0 +1,314 @@
+-- Whatever makes a process in ring 3 trap, the processor arrives at the handler for it with the
+-- registers that `arrived` gives, and has written only in the window.
+
+use Microkernel.Stub.Arrives
+from Microkernel.Stub.Arrives use Lands, catches, claims, everywhere, fixed, in_user, lands, retrying
+from Microkernel.Stub.Arrive use arrived, trapping
+from Microkernel.Stub.Entries use exception_follows, interrupt_follows, on_exception, on_interrupt, run_refines
+from Microkernel.Stub.Evaluate use Claims, claim, Hold, Mem, evaluated, for_bits, lefts, rights
+from Microkernel.Stub.Good use Ends, Goes, Good, hold_bits, hold_both, hold_claim, goes_map, is_good
+from Microkernel.Stub.Keeps use Unchanged
+from Microkernel.Stub.Known use image
+from Microkernel.Stub.Refines use Refines
+from Microkernel.Stub.States use calm, calm_apic, host, plain
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel, Vendor
+from X86.Init use Option, ◌#◌, if◌then◌else◌
+from X86.Isa use EntryPoint-run, x86Isa
+use X86.Delivery.UserDelivery
+from X86.Machine.Accept use Accepted
+from X86.State.Interrupt use Interrupt, Regs-notifiedBy
+from X86.Sem.Sem use ◌>>=◌
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+use X86.Delivery.Yield
+use X86.Delivery.Delivery
+from X86.Base.Size use Size32Up
+from X86.State.Mode use Regs-runsPlainly
+from X86.State.Translation use Access, AccessKind, PageFaultCause, Privilege
+use X86.Proofs.Unfold
+use X86.Std.Option
+from X86.Machine.Prog use Prog, Stop
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>◌
+from X86.State.Apic use Apic, idle
+from X86.State.Interrupt use DebugCause, ErrorCode, Exception, Exception-vector
+from X86.State.Regs use ExceptionClass, Gpr, Regs
+from X86.State.Segment use CodeSize, SegmentKind
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- ## From the evaluation
+
+of_kind : (f : Vendor → SegmentKind → Claims)
+    → ((b c d : Bool) → Hold (everywhere b c d f))
+    → (v : Vendor) (kind : SegmentKind) → Hold (f v kind)
+of_kind f h v kind = go v kind
+  where
+    side : (b c d : Bool) (v : Vendor) → Hold (Microkernel.Stub.Arrives.kinds b c d (f v))
+    side b c d Vendor.intel = (hold_both _ _ (h b c d)).0
+    side b c d Vendor.amd = (hold_both _ _ (h b c d)).1
+
+    go : (v : Vendor) (kind : SegmentKind) → Hold (f v kind)
+    go v SegmentKind.unusable = (hold_both _ _ (side false false false v)).0
+    go v (SegmentKind.dataSegment false c d) = (hold_both _ _ (hold_both _ _ (hold_both _ _ (side false c d v)).1).0).0
+    go v (SegmentKind.dataSegment true c d) = (hold_both _ _ (hold_both _ _ (hold_both _ _ (side false c d v)).1).0).1
+    go v (SegmentKind.codeSegment CodeSize.code64 b c) =
+        (hold_both _ _ (hold_both _ _ (hold_both _ _ (hold_both _ _ (side b c false v)).1).1).0).0
+    go v (SegmentKind.codeSegment CodeSize.code32 b c) =
+        (hold_both _ _ (hold_both _ _ (hold_both _ _ (hold_both _ _ (side b c false v)).1).1).0).1
+    go v (SegmentKind.codeSegment CodeSize.code16 b c) =
+        (hold_both _ _ (hold_both _ _ (hold_both _ _ (hold_both _ _ (side b c false v)).1).1).1).0
+    go v (SegmentKind.codeSegment CodeSize.reserved b c) =
+        (hold_both _ _ (hold_both _ _ (hold_both _ _ (hold_both _ _ (side b c false v)).1).1).1).1
+
+pub data IsProtection : Exception → Type 0 where
+  protection : (code : ErrorCode) → IsProtection (Exception.generalProtection code)
+
+-- How the delivery ends. `may` says whether it faults itself.
+abbrev pub Landed : (may : Bool) (entry stack : ℕ) (u : Regs) (m : Mem) → Ends
+Landed may entry stack u m x m' =
+    (may ≡ false) × (x ≡ arrived entry u x) × (Table.get x.gpr Gpr.rsp ≡ stack # 64) × Unchanged fixed m m'
+
+abbrev pub Caught : (may : Bool) (u : Regs) (m : Mem) → Exception → Ends
+Caught may u m e x m' = (may ≡ true) × IsProtection e × (x ≡ retrying u x) × Unchanged fixed m m'
+
+mod _ (s : Sem Unit) (vector : Bits 8) (may : Bool) (stack : ℕ) (all : Lands s vector may stack)
+    (v : Vendor) (cpu : CpuModel) (kind : SegmentKind) (steps begun : Bool) (r : Regs) (m : Mem) where
+  abbrev u : Regs
+  u = in_user kind steps begun r
+
+  abbrev entry : ℕ
+  entry = 0x100820 + 16 * toNat vector
+
+  holds_all : (a : Apic) (o : ℕ → ℕ) → Hold (claims s vector may (host v cpu) u m a o stack)
+  holds_all a o =
+      hold_bits (λ bits. claims s vector may (host v cpu) (in_user kind (Microkernel.Stub.Evaluate.at bits 0) (Microkernel.Stub.Evaluate.at bits 1) r) m a o stack)
+        [ steps, begun ]
+        (of_kind
+          (λ v kind. for_bits 2 λ bits.
+            claims s vector may (host v cpu) (in_user kind (Microkernel.Stub.Evaluate.at bits 0) (Microkernel.Stub.Evaluate.at bits 1) r) m a o stack)
+          (λ b c d. evaluated _ (all cpu r m a o b c d)) v kind)
+
+  caught_as : (x : Regs) (m : Mem) (may : Bool) (e : Exception) → Hold (catches may u idle e (λ i. i) x m)
+      → (may ≡ true) × IsProtection e × (x ≡ retrying u x)
+  caught_as x m false e h = absurd h
+  caught_as x m true (Exception.generalProtection code) h =
+      (refl, IsProtection.protection code, sym (ap (λ p. p.0) (hold_claim (retrying u x, idle) (x, idle) Microkernel.Stub.Evaluate.holds h).0))
+  caught_as x m true Exception.divideError h = absurd h
+  caught_as x m true (Exception.debug _) h = absurd h
+  caught_as x m true Exception.boundRange h = absurd h
+  caught_as x m true Exception.invalidOpcode h = absurd h
+  caught_as x m true Exception.deviceNotAvailable h = absurd h
+  caught_as x m true (Exception.xfd _) h = absurd h
+  caught_as x m true Exception.doubleFault h = absurd h
+  caught_as x m true (Exception.invalidTss _) h = absurd h
+  caught_as x m true (Exception.segmentNotPresent _) h = absurd h
+  caught_as x m true (Exception.stackFault _) h = absurd h
+  caught_as x m true (Exception.pageFault _ _ _) h = absurd h
+  caught_as x m true Exception.x87Error h = absurd h
+  caught_as x m true (Exception.alignmentCheck _) h = absurd h
+  caught_as x m true Exception.simdError h = absurd h
+  caught_as x m true Exception.virtualization h = absurd h
+  caught_as x m true (Exception.controlProtection _) h = absurd h
+
+  landed : (x : Regs) (m : Mem) → Hold (lands entry stack u idle (λ i. i) x m) → (x ≡ arrived entry u x) × (Table.get x.gpr Gpr.rsp ≡ stack # 64)
+  landed x m h =
+      let there : Regs × Apic = (record u { rip = stack # 64 }, idle) in
+      let here : Regs × Apic = (record u { rip = Table.get x.gpr Gpr.rsp }, idle) in
+      let (first, more) =
+          hold_claim (arrived entry u x, idle) (x, idle) (claim there here Microkernel.Stub.Evaluate.holds) h in
+      let (second, _) = hold_claim there here Microkernel.Stub.Evaluate.holds more in
+      (sym (ap (λ p. p.0) first), sym (ap (λ p. p.0.rip) second))
+
+  landed_as : (x : Regs) (m : Mem) (may : Bool)
+      → Hold (cond may none (lands entry stack u idle (λ i. i) x m))
+      → (may ≡ false) × (x ≡ arrived entry u x) × (Table.get x.gpr Gpr.rsp ≡ stack # 64)
+  landed_as x m true h = absurd h
+  landed_as x m false h = let (e, g) = landed x m h in (refl, e, g)
+
+  pub from_lands : Good calm plain calm_apic fixed (Caught may u (image m)) (Landed may entry stack u (image m)) u (image m)
+        (X86.Sem.Sem.run s (host v cpu) u)
+  from_lands =
+      goes_map calm plain calm_apic fixed _ _ _ _
+        (λ e x m' (h, same). (h.0, h.1, h.2, same))
+        (λ x _ m' (h, same). (h.0, (h.1.0, h.1.1, h.1.2, same)))
+        (X86.Sem.Sem.run s (host v cpu) u) u (image m)
+        (Microkernel.Stub.Keeps.same fixed calm plain calm_apic _ _ (image m) u (X86.Sem.Sem.run s (host v cpu) u)
+          (is_good calm plain calm_apic fixed (λ a. catches may u a) (λ a o x m. cond may none (lands entry stack u a o x m))
+            (λ e x m. (may ≡ true) × IsProtection e × (x ≡ retrying u x))
+            (λ x m. (may ≡ false) × (x ≡ arrived entry u x) × (Table.get x.gpr Gpr.rsp ≡ stack # 64))
+            (λ e x m h. caught_as x m may e (h idle λ i. i))
+            (λ x m _ h. landed_as x m may (h idle λ i. i))
+            (X86.Sem.Sem.run s (host v cpu) u) u (image m) holds_all))
+
+-- ## For each exception
+
+abbrev pub has_code : Exception → Bool
+has_code Exception.doubleFault = true
+has_code (Exception.invalidTss _) = true
+has_code (Exception.segmentNotPresent _) = true
+has_code (Exception.stackFault _) = true
+has_code (Exception.generalProtection _) = true
+has_code (Exception.pageFault _ _ _) = true
+has_code (Exception.alignmentCheck _) = true
+has_code (Exception.controlProtection _) = true
+has_code (Exception.debug _) = true
+has_code _ = false
+
+-- Where the frame ends up
+abbrev pub stack_of : Exception → ℕ
+stack_of e = cond (has_code e) 0x43fffd0 0x43fffd8
+
+-- There is no gate for a debug exception.
+abbrev pub may_fault : Exception → Bool
+may_fault (Exception.debug _) = true
+may_fault _ = false
+
+abbrev Covered : Exception → Type 0
+Covered e = Lands (on_exception e) (Exception-vector e) (may_fault e) (stack_of e)
+
+page_fault : (la : Bits 64) (kind : AccessKind) (who : Privilege) (width : Size32Up) (cause : PageFaultCause)
+    → Covered (Exception.pageFault la (record { kind = kind; privilege = who; width = width }) cause)
+page_fault la kind Privilege.user width PageFaultCause.notPresent = Arrives.l_pf_user_notPresent la kind width
+page_fault la kind Privilege.user width PageFaultCause.reservedBit = Arrives.l_pf_user_reservedBit la kind width
+page_fault la kind Privilege.user width PageFaultCause.permissions = Arrives.l_pf_user_permissions la kind width
+page_fault la kind Privilege.user width PageFaultCause.protectionKey = Arrives.l_pf_user_protectionKey la kind width
+page_fault la kind Privilege.user width PageFaultCause.notEnclave = Arrives.l_pf_user_notEnclave la kind width
+page_fault la kind Privilege.user width (PageFaultCause.nested f) = Arrives.l_pf_user_nested la kind width f
+page_fault la kind Privilege.implicit width PageFaultCause.notPresent = Arrives.l_pf_implicit_notPresent la kind width
+page_fault la kind Privilege.implicit width PageFaultCause.reservedBit = Arrives.l_pf_implicit_reservedBit la kind width
+page_fault la kind Privilege.implicit width PageFaultCause.permissions = Arrives.l_pf_implicit_permissions la kind width
+page_fault la kind Privilege.implicit width PageFaultCause.protectionKey = Arrives.l_pf_implicit_protectionKey la kind width
+page_fault la kind Privilege.implicit width PageFaultCause.notEnclave = Arrives.l_pf_implicit_notEnclave la kind width
+page_fault la kind Privilege.implicit width (PageFaultCause.nested f) = Arrives.l_pf_implicit_nested la kind width f
+page_fault la kind (Privilege.supervisor ac) width PageFaultCause.notPresent = Arrives.l_pf_supervisor_notPresent la ac kind width
+page_fault la kind (Privilege.supervisor ac) width PageFaultCause.reservedBit = Arrives.l_pf_supervisor_reservedBit la ac kind width
+page_fault la kind (Privilege.supervisor ac) width PageFaultCause.permissions = Arrives.l_pf_supervisor_permissions la ac kind width
+page_fault la kind (Privilege.supervisor ac) width PageFaultCause.protectionKey = Arrives.l_pf_supervisor_protectionKey la ac kind width
+page_fault la kind (Privilege.supervisor ac) width PageFaultCause.notEnclave = Arrives.l_pf_supervisor_notEnclave la ac kind width
+page_fault la kind (Privilege.supervisor ac) width (PageFaultCause.nested f) = Arrives.l_pf_supervisor_nested la ac kind width f
+
+covered : (e : Exception) → Covered e
+covered Exception.divideError = Arrives.l_de
+covered Exception.boundRange = Arrives.l_br
+covered Exception.invalidOpcode = Arrives.l_ud
+covered Exception.deviceNotAvailable = Arrives.l_nm
+covered (Exception.xfd x) = Arrives.l_xfd x
+covered Exception.doubleFault = Arrives.l_df
+covered (Exception.invalidTss x) = Arrives.l_ts x
+covered (Exception.segmentNotPresent x) = Arrives.l_np x
+covered (Exception.stackFault x) = Arrives.l_ss x
+covered (Exception.generalProtection x) = Arrives.l_gp x
+covered Exception.x87Error = Arrives.l_mf
+covered (Exception.alignmentCheck x) = Arrives.l_ac x
+covered Exception.simdError = Arrives.l_xm
+covered Exception.virtualization = Arrives.l_ve
+covered (Exception.controlProtection x) = Arrives.l_cp x
+covered (Exception.pageFault la acc cause) = page_fault la acc.kind acc.privilege acc.width cause
+covered (Exception.debug DebugCause.singleStep) = Arrives.l_db_singleStep
+covered (Exception.debug DebugCause.memory) = Arrives.l_db_memory
+covered (Exception.debug DebugCause.registerAccess) = Arrives.l_db_registerAccess
+covered (Exception.debug DebugCause.taskSwitch) = Arrives.l_db_taskSwitch
+covered (Exception.debug DebugCause.int1) = Arrives.l_db_int1
+covered (Exception.debug (DebugCause.code hits)) = Arrives.l_db_code hits
+
+-- ## The processor's own step
+
+-- What the delivery needs to know of the registers in ring 3.
+pub record Traps-from (r : Regs) : Type 0 where
+  pub is_set : trapping r ≡ r
+  pub not_during : Option.getD r.delivering ExceptionClass.benign ≡ ExceptionClass.benign
+
+abbrev begun : Regs → Bool
+begun r = elim r.delivering [ some _ ↦ true | none ↦ false ]
+
+as_user : (r : Regs) → Traps-from r → in_user r.cs.kind r.systemFlags.tf (begun r) r ≡ r
+as_user r from_ = (λ i. record (trapping r) { hidden.delivering = go r.delivering from_.not_during i }) ∙ from_.is_set
+  where
+    go : (d : Option ExceptionClass) → Option.getD d ExceptionClass.benign ≡ ExceptionClass.benign
+        → cond (elim d [ some _ ↦ true | none ↦ false ]) (some ExceptionClass.benign) none ≡ d
+    go none h = refl
+    go (some x) h = ap some (sym h)
+
+plainly : (kind : SegmentKind) (steps begun : Bool) (r : Regs) → Regs-runsPlainly (in_user kind steps begun r) ≡ true
+unfolding X86.Proofs.Unfold.all
+plainly kind steps begun r = refl
+
+mod _ (v : Vendor) (cpu : CpuModel) (kind : SegmentKind) (steps begun : Bool) (r : Regs) (m : Mem) where
+  step_exception : (e : Exception)
+      → let u = in_user kind steps begun r in
+        Good calm plain calm_apic fixed (Caught (may_fault e) u (image m))
+          (Landed (may_fault e) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) u (image m)) u (image m)
+          (x86Isa (host v cpu) u (EntryPoint.exception e))
+  unfolding x86Isa X86.Isa.isaWithin Sem.run Prog.bind Sem.◌>>=◌ Sem.pure
+      X86.Sem.PageRoot.dropFaulted X86.Isa.EntryPoint-run Yield.yieldToInit
+  step_exception e =
+      rw (plainly kind steps begun r)
+        (run_refines calm plain fixed (host v cpu) (in_user kind steps begun r) (do X86.Delivery.Yield.yieldToInit e; X86.Delivery.Delivery.afterRaise e)
+          (do X86.Sem.Sem.pure tt; on_exception e)
+          (exception_follows {calm = calm} {plain = plain} {fixed = fixed} e)
+          (Caught (may_fault e) (in_user kind steps begun r) (image m)) _ (in_user kind steps begun r) (image m)
+          (from_lands (on_exception e) (Exception-vector e) (may_fault e) (stack_of e) (covered e) v cpu kind steps begun r m))
+
+-- **Whatever fault a process causes, the kernel starts at its handler with its own registers, and
+-- nothing outside the window has changed.**
+pub trapped : (v : Vendor) (cpu : CpuModel) (r : Regs) (m : Mem) (e : Exception)
+    → Traps-from r
+    → image m ≡ m
+    → Good calm plain calm_apic fixed (Caught (may_fault e) r m)
+        (Landed (may_fault e) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) r m) r m
+        (x86Isa (host v cpu) r (EntryPoint.exception e))
+trapped v cpu r m e from_ stub =
+    subst
+      (λ m. Good calm plain calm_apic fixed (Caught (may_fault e) r m)
+        (Landed (may_fault e) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) r m) r m
+        (x86Isa (host v cpu) r (EntryPoint.exception e)))
+      stub
+      (subst
+        (λ r. Good calm plain calm_apic fixed (Caught (may_fault e) r (image m))
+          (Landed (may_fault e) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) r (image m)) r (image m)
+          (x86Isa (host v cpu) r (EntryPoint.exception e)))
+        (as_user r from_) (step_exception v cpu r.cs.kind r.systemFlags.tf (begun r) r m e))
+
+-- The timer's interrupt does the same, at any time.
+mod _ (v : Vendor) (cpu : CpuModel) (kind : SegmentKind) (steps begun : Bool) (r : Regs) (m : Mem) where
+  step_timer : (stopped : Option Stop)
+      → let u = in_user kind steps begun r in
+        Good calm plain calm_apic fixed (Caught false u (image m))
+          (Landed false 0x100a20 0x43fffd8 u (image m)) u (image m)
+          (x86Isa (host v cpu) u (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped))
+  unfolding x86Isa X86.Isa.isaWithin EntryPoint-run X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  step_timer stopped =
+      rw (plainly kind steps begun r)
+        (run_refines calm plain fixed (host v cpu) (in_user kind steps begun r)
+          (do
+            X86.Delivery.Delivery.afterHiddenExit
+            if Regs-notifiedBy (← X86.Sem.Sem.regs) (Interrupt.external (32 # 8)) then X86.Delivery.UserDelivery.notify stopped
+              else X86.Delivery.Delivery.run (Interrupt.external (32 # 8)))
+          (on_interrupt stopped (Interrupt.external (32 # 8)))
+          (interrupt_follows {calm = calm} {plain = plain} {fixed = fixed} stopped (Interrupt.external (32 # 8)))
+          (Caught false (in_user kind steps begun r) (image m)) _ (in_user kind steps begun r) (image m)
+          (from_lands (on_interrupt stopped (Interrupt.external (32 # 8))) (32 # 8) false 0x43fffd8 (Arrives.l_timer stopped)
+            v cpu kind steps begun r m))
+
+pub timed : (v : Vendor) (cpu : CpuModel) (r : Regs) (m : Mem) (stopped : Option Stop)
+    → Traps-from r
+    → image m ≡ m
+    → Good calm plain calm_apic fixed (Caught false r m) (Landed false 0x100a20 0x43fffd8 r m) r m
+        (x86Isa (host v cpu) r (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped))
+timed v cpu r m stopped from_ stub =
+    subst
+      (λ m. Good calm plain calm_apic fixed (Caught false r m) (Landed false 0x100a20 0x43fffd8 r m) r m
+        (x86Isa (host v cpu) r (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped)))
+      stub
+      (subst
+        (λ r. Good calm plain calm_apic fixed (Caught false r (image m))
+          (Landed false 0x100a20 0x43fffd8 r (image m)) r (image m)
+          (x86Isa (host v cpu) r (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped)))
+        (as_user r from_) (step_timer v cpu r.cs.kind r.systemFlags.tf (begun r) r m stopped))

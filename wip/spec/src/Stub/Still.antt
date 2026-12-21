@@ -1,0 +1,181 @@
+-- Memory that nothing writes: what it shows, and that it stays so.
+
+from Microkernel.Stub.Translates use Shows, is_still
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use Bytes, Contents, Contents-holds, Loc, PAddr
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use DecidableEq, modNat, subNat, !◌, ◌%◌, ◌-◌, ◌==◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, Fence, MemEvent, Memory, Prefetched, Prefetched-bytes, eqAgent
+from X86.Proofs.Basics use
+    by_cases, eq_of_beq, get_set_other, get_set_same, mem_of_filter, split_ne_nil
+from X86.Proofs.Bytes use Kept, codeView_free, empty_drained, fetch_fresh, seenBy_drained
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Faithful : Contents → Prefetched → Type 0
+Faithful contents copy =
+    (y : PAddr × X86.Base.Bits.Byte) → y ∈ Prefetched-bytes copy → y.1 ≡ Table.get contents y.0
+
+from_map : {A B : Type 0} (f : A → B) (P : B → Type 0)
+    → ((x : A) → P (f x))
+    → (xs : List A) (y : B) → y ∈ List.map f xs
+    → P y
+from_map f P all [] y m = elim m [ ]
+from_map f P all (x ∷ xs) y ◌∈◌.head = all x
+from_map f P all (x ∷ xs) y (◌∈◌.tail m) = from_map f P all xs y m
+
+prefetched : {contents : Contents} {copy : Prefetched}
+    → copy.val ≡ Table.get contents copy.addr
+    → ((y : PAddr × X86.Base.Bits.Byte) → y ∈ copy.below → y.1 ≡ Table.get contents y.0)
+    → Faithful contents copy
+unfolding Prefetched-bytes
+prefetched first others y ◌∈◌.head = first
+prefetched first others y (◌∈◌.tail m) = others y m
+
+prepend : {contents : Contents} (copies : List Prefetched)
+    → ((copy : Prefetched) → copy ∈ copies → Faithful contents copy)
+    → (new : Prefetched) → Faithful contents new
+    → (copy : Prefetched) → copy ∈ new ∷ copies
+    → Faithful contents copy
+prepend copies all new f copy ◌∈◌.head = f
+prepend copies all new f copy (◌∈◌.tail m) = all copy m
+
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ where
+  pub record IsStill (contents : Contents) (m : Memory π) : Type 0 where
+    pub same : m.contents ≡ contents
+    pub nothing_waits : (a : Agent π) → Table.get m.buffer a ≡ []
+    -- What was fetched early is still right.
+    pub copies :
+        (a : Agent π) (copy : Prefetched) → copy ∈ Table.get m.prefetched a → Faithful contents copy
+
+  mod _ {contents : Contents} {m : Memory π} (still : IsStill contents m) where
+    pub view_is : (a : Agent π) → Memory.view m a ≡ contents
+    view_is a = seenBy_drained m a (empty_drained m a (still.nothing_waits a)) ∙ still.same
+
+    unqueued : (a : Agent π) (x : PAddr) → X86.Proofs.Bytes.Unqueued m a x
+    unqueued a x e held = elim (subst (e ∈◌) (still.nothing_waits a) held) [ ]
+
+    replaced : (a : Agent π) (copies : List Prefetched)
+        → ((copy : Prefetched) → copy ∈ copies → Faithful contents copy)
+        → IsStill contents (Memory.setPrefetched m a copies)
+    unfolding Memory.setPrefetched
+    replaced a copies all = record {
+      same = still.same;
+      nothing_waits = still.nothing_waits;
+      copies = λ b copy held.
+          by_cases (b == a)
+            (λ e.
+              let e = eq_of_beq b a e in
+              all copy (
+                subst (copy ∈◌) (get_set_same m.prefetched a copies)
+                  (subst (λ b. copy ∈ Table.get (Table.set m.prefetched a copies) b) e held)))
+            λ e.
+              still.copies b copy (subst (copy ∈◌) (get_set_other m.prefetched a b copies e) held);
+    }
+
+    shown : (a : Agent π) (bytes : Bytes)
+        → Contents-holds (Memory.view m a) bytes ≡ true
+        → Contents-holds contents bytes ≡ true
+    shown a bytes h = subst (λ x. Contents-holds x bytes ≡ true) (view_is a) h
+
+    in_memory : (bytes : Bytes)
+        → Contents-holds m.contents bytes ≡ true
+        → Contents-holds contents bytes ≡ true
+    in_memory bytes h = subst (λ x. Contents-holds x bytes ≡ true) still.same h
+
+    fetches :
+        {p : Profile} {a : Agent π} {loc : Loc} {b : Option (List X86.Base.Bits.Byte)}
+        {m' : Memory π}
+        → Memory.Serve p m a (MemEvent.fetch loc b) m'
+        → (b ≡ some (List.map (Table.get contents) loc)) × Kept m a m'
+    fetches {a} {loc} {b} served =
+        let (e, kept) =
+          fetch_fresh m a served
+            (λ copy held y inside _.
+              still.copies a copy held y inside ∙ ap (λ x. Table.get x y.0) (sym (view_is a)))
+            λ x _. unqueued a x in
+        (subst (λ x. b ≡ some (List.map (Table.get x) loc)) (view_is a) e, kept)
+
+    pub shows : {p : Profile} {a : Agent π} {e : MemEvent} {m' : Memory π}
+        → Memory.Serve p m a e m'
+        → Shows contents e
+    shows {a} (Memory.Serve.load bytes _ current) = shown a bytes current
+    shows (Memory.Serve.store _ _) = tt
+    shows (Memory.Serve.rmw _ _ _ _) = tt
+    shows (Memory.Serve.buffered _) = tt
+    shows (Memory.Serve.lfence _) = tt
+    shows (Memory.Serve.drain _) = tt
+    shows Memory.Serve.discardPrefetch = tt
+    shows Memory.Serve.discardRewritten = tt
+    shows {p} (Memory.Serve.fetch loc) = (fetches {p = p} (Memory.Serve.fetch loc)).0
+    shows {p} (Memory.Serve.fetchEarly newer x older bytes held fresh first) =
+        (fetches {p = p} (Memory.Serve.fetchEarly newer x older bytes held fresh first)).0
+    shows {p} (Memory.Serve.fetchKeeping loc allowed) =
+        (fetches {p = p} (Memory.Serve.fetchKeeping loc allowed)).0
+    shows {p} (Memory.Serve.fetchPatched loc allowed kept) =
+        (fetches {p = p} (Memory.Serve.fetchPatched loc allowed kept)).0
+    shows {p} (Memory.Serve.fetchRewritten loc allowed kept) =
+        (fetches {p = p} (Memory.Serve.fetchRewritten loc allowed kept)).0
+    shows {p} (Memory.Serve.fetchUnsettled loc allowed kept) =
+        (fetches {p = p} (Memory.Serve.fetchUnsettled loc allowed kept)).0
+    shows (Memory.Serve.prefetch _) = tt
+    shows {a} (Memory.Serve.walkRead bytes current) = shown a bytes current
+    shows (Memory.Serve.walkReadPastBuffer bytes _ current) = in_memory bytes current
+    shows (Memory.Serve.walkUpdate changes _ current) = in_memory _ current
+
+    after_fetch :
+        {p : Profile} {a : Agent π} {loc : Loc} {b : Option (List X86.Base.Bits.Byte)}
+        {m' : Memory π}
+        → Memory.Serve p m a (MemEvent.fetch loc b) m'
+        → IsStill contents m'
+    after_fetch {a} served =
+        let (kept, from, e) = (fetches served).1 in
+        subst (IsStill contents) (sym e)
+          (replaced a kept λ copy held. still.copies a copy (from copy held))
+
+    current_at : (a : Agent π) (x : PAddr) → Table.get (Memory.view m a) x ≡ Table.get contents x
+    current_at a x = ap (λ c. Table.get c x) (view_is a)
+
+    pub remains : {p : Profile} {a : Agent π} {e : MemEvent} {m' : Memory π}
+        → Memory.Serve p m a e m'
+        → is_still e ≡ true
+        → IsStill contents m'
+    unfolding Memory.addPrefetched
+    remains (Memory.Serve.load _ _ _) h = still
+    remains (Memory.Serve.store _ _) h = absurd (false≢true h)
+    remains (Memory.Serve.rmw _ _ _ _) h = absurd (false≢true h)
+    remains (Memory.Serve.buffered _) h = absurd (false≢true h)
+    remains (Memory.Serve.lfence _) h = still
+    remains (Memory.Serve.drain _) h = still
+    remains {a} Memory.Serve.discardPrefetch h = replaced a [] λ copy held. elim held [ ]
+    remains {a} Memory.Serve.discardRewritten h =
+        replaced a _ λ copy held. still.copies a copy (mem_of_filter _ _ held)
+    remains {p} (Memory.Serve.fetch loc) h = after_fetch {p = p} (Memory.Serve.fetch loc)
+    remains {p} (Memory.Serve.fetchEarly newer x older bytes held fresh first) h =
+        after_fetch {p = p} (Memory.Serve.fetchEarly newer x older bytes held fresh first)
+    remains (Memory.Serve.fetchKeeping _ _) h = still
+    remains (Memory.Serve.fetchPatched _ _ _) h = still
+    remains (Memory.Serve.fetchRewritten _ _ _) h = still
+    remains (Memory.Serve.fetchUnsettled _ _ _) h = still
+    remains {a} (Memory.Serve.prefetch x) h = replaced a _ (
+        prepend (Table.get m.prefetched a) (still.copies a) _ (
+          prefetched (codeView_free m a x (unqueued a x) ∙ current_at a x) (
+            from_map (λ k. (x - 1 - k, Table.get (Memory.view m a) (x - 1 - k)))
+              (λ y. y.1 ≡ Table.get contents y.0) (λ k. current_at a (x - 1 - k))
+              (List.range (x % 8)))))
+    remains (Memory.Serve.walkRead _ _) h = still
+    remains (Memory.Serve.walkReadPastBuffer _ _ _) h = still
+    remains (Memory.Serve.walkUpdate _ _ _) h = absurd (false≢true h)
+
+    pub nothing_leaves : {p : Profile} {a : Agent π} {m' : Memory π} → Memory.Internal p m a m' → ⊥
+    nothing_leaves {a} (Memory.Internal.propagate older e newer held _) =
+        split_ne_nil older e newer (sym (still.nothing_waits a) ∙ held)
+    nothing_leaves {a} (Memory.Internal.repeatStore older e newer held _ _ _) =
+        split_ne_nil older e newer (sym (still.nothing_waits a) ∙ held)

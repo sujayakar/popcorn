@@ -1,0 +1,211 @@
+-- Replacing part of a computation by one that does all it may do. The processor's own steps have many
+-- orders, and most of them come to the same.
+
+from Microkernel.Stub.Evaluate use
+    Claims, Hold, Mem, Side, all_of, both, claim, each, is_harmless, is_low, is_ordinary, none_of, overlay, saves, shown, still, tree
+from Microkernel.Stub.Good use Catch, Ends, Goes, Next, Rest, goes_map
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from X86.Machine.Memory use Fence
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌
+from X86.Base.Address use Loc-place, PAddr
+from X86.Proofs.Basics use by_cases
+from X86.State.Apic use Apic
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.Init use if◌then◌else◌
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from X86.State.Translation use Translation
+from X86.Base.Bits use toNat
+from std.List use map
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- `if`, but by name
+unfoldable pub branch : {A : Type 0} (b : Bool) (s t : Sem A) → Sem A
+branch b s t = if b then s else t
+
+mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr → Bool) where
+  abbrev goes : {A : Type 0} (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) → Prog A
+      → Type 0
+  goes = Goes calm plain calm_apic fixed
+
+  -- ## In sequence
+
+  mod _ {A B : Type 0} (E : Exception → Ends) (K : B → Ends) (k : A → Prog B) where
+    pub same_bind : (p : Prog A) (r : Regs) (m : Mem)
+        → goes E K r m (Prog.bind p k) ≡ goes E (λ x r m. goes E K r m (k x)) r m p
+    unfolding X86.Machine.Prog.bind
+    same_bind (Prog.ret x) r m = refl
+    same_bind (Prog.exit (Exit.raise e)) r m = refl
+    same_bind (Prog.exit (Exit.stop _)) r m = refl
+    same_bind (Prog.exit Exit.resume) r m = refl
+    same_bind (Prog.exit (Exit.stuck _)) r m = refl
+    same_bind (Prog.ask (Req.any bound) q) r m = λ i. (n : ℕ) → (ltb bound 64 ≡ true → n ≤ bound) → same_bind (q n) r m i
+    same_bind (Prog.ask (Req.choice d) q) r m = λ i. (b : Bool) → same_bind (q b) r m i
+    same_bind (Prog.ask (Req.translate la acc) q) r m = λ i. ((is_ordinary acc && is_low la) ≡ true) × same_bind (q (Translation.ok (toNat la))) r m i
+    same_bind (Prog.ask (Req.fetch loc) q) r m = λ i. (all_of fixed loc ≡ true) × same_bind (q (some (map m loc))) r m i
+    same_bind (Prog.ask (Req.load loc) q) r m = same_bind (q (shown m loc)) r m
+    same_bind (Prog.ask (Req.store kind bytes) q) r m = λ i. (none_of fixed bytes ≡ true) × same_bind (q tt) r (overlay bytes m) i
+    same_bind (Prog.ask (Req.rmw who loc f) q) r m = λ i.
+        (none_of fixed (Loc-place loc (f (shown m loc))) ≡ true)
+        × same_bind (q (shown m loc)) r (overlay (Loc-place loc (f (shown m loc))) m) i
+    same_bind (Prog.ask (Req.persist g) q) r m = λ i. Next calm plain calm_apic fixed r (g r) × same_bind (q tt) (g r) m i
+    same_bind (Prog.ask (Req.changeTlb v) q) r m = λ i. (is_harmless v ≡ true) × same_bind (q tt) r m i
+    same_bind (Prog.ask (Req.fence (Fence.buffered _)) q) r m = refl
+    same_bind (Prog.ask (Req.fence Fence.lfence) q) r m = same_bind (q tt) r m
+    same_bind (Prog.ask (Req.fence Fence.drain) q) r m = same_bind (q tt) r m
+    same_bind (Prog.ask (Req.fence Fence.discardPrefetch) q) r m = same_bind (q tt) r m
+    same_bind (Prog.ask (Req.fence Fence.discardRewritten) q) r m = same_bind (q tt) r m
+    same_bind (Prog.ask (Req.writeApic g) q) r m = λ i. (
+          (a : Apic)
+          → record (calm_apic (g (calm_apic a))) { timerPending = (calm_apic a).timerPending }
+            ≡ g (calm_apic a))
+        × same_bind (q tt) r m i
+    same_bind (Prog.ask (Req.translatePhysical _ _) q) r m = refl
+    same_bind (Prog.ask Req.readApic q) r m = λ i. (a : Apic) → same_bind (q (calm_apic a)) r m i
+    same_bind (Prog.ask (Req.platform _) q) r m = refl
+    same_bind (Prog.ask (Req.virt _) q) r m = refl
+
+  -- An attempt returns the exception instead of ending with it.
+  mod _ {A : Type 0} (E : Exception → Ends) (K : Exception ⊎ A → Ends) where
+    pub same_attempt : (p : Prog A) (r : Regs) (m : Mem)
+        → goes E K r m (Prog.attempt p) ≡ goes (λ e. K (inl e)) (λ x. K (inr x)) r m p
+    unfolding X86.Machine.Prog.attempt
+    same_attempt (Prog.ret x) r m = refl
+    same_attempt (Prog.exit (Exit.raise e)) r m = refl
+    same_attempt (Prog.exit (Exit.stop _)) r m = refl
+    same_attempt (Prog.exit Exit.resume) r m = refl
+    same_attempt (Prog.exit (Exit.stuck _)) r m = refl
+    same_attempt (Prog.ask (Req.any bound) q) r m = λ i. (n : ℕ) → (ltb bound 64 ≡ true → n ≤ bound) → same_attempt (q n) r m i
+    same_attempt (Prog.ask (Req.choice d) q) r m = λ i. (b : Bool) → same_attempt (q b) r m i
+    same_attempt (Prog.ask (Req.translate la acc) q) r m = λ i. ((is_ordinary acc && is_low la) ≡ true) × same_attempt (q (Translation.ok (toNat la))) r m i
+    same_attempt (Prog.ask (Req.fetch loc) q) r m = λ i. (all_of fixed loc ≡ true) × same_attempt (q (some (map m loc))) r m i
+    same_attempt (Prog.ask (Req.load loc) q) r m = same_attempt (q (shown m loc)) r m
+    same_attempt (Prog.ask (Req.store kind bytes) q) r m = λ i. (none_of fixed bytes ≡ true) × same_attempt (q tt) r (overlay bytes m) i
+    same_attempt (Prog.ask (Req.rmw who loc f) q) r m = λ i.
+        (none_of fixed (Loc-place loc (f (shown m loc))) ≡ true)
+        × same_attempt (q (shown m loc)) r (overlay (Loc-place loc (f (shown m loc))) m) i
+    same_attempt (Prog.ask (Req.persist g) q) r m = λ i. Next calm plain calm_apic fixed r (g r) × same_attempt (q tt) (g r) m i
+    same_attempt (Prog.ask (Req.changeTlb v) q) r m = λ i. (is_harmless v ≡ true) × same_attempt (q tt) r m i
+    same_attempt (Prog.ask (Req.fence (Fence.buffered _)) q) r m = refl
+    same_attempt (Prog.ask (Req.fence Fence.lfence) q) r m = same_attempt (q tt) r m
+    same_attempt (Prog.ask (Req.fence Fence.drain) q) r m = same_attempt (q tt) r m
+    same_attempt (Prog.ask (Req.fence Fence.discardPrefetch) q) r m = same_attempt (q tt) r m
+    same_attempt (Prog.ask (Req.fence Fence.discardRewritten) q) r m = same_attempt (q tt) r m
+    same_attempt (Prog.ask (Req.writeApic g) q) r m = λ i. (
+          (a : Apic)
+          → record (calm_apic (g (calm_apic a))) { timerPending = (calm_apic a).timerPending }
+            ≡ g (calm_apic a))
+        × same_attempt (q tt) r m i
+    same_attempt (Prog.ask (Req.translatePhysical _ _) q) r m = refl
+    same_attempt (Prog.ask Req.readApic q) r m = λ i. (a : Apic) → same_attempt (q (calm_apic a)) r m i
+    same_attempt (Prog.ask (Req.platform _) q) r m = refl
+    same_attempt (Prog.ask (Req.virt _) q) r m = refl
+
+  -- ## `p` does nothing that `q` doesn't
+
+  abbrev pub Refines : {A : Type 0} (p q : Prog A) → Type 1
+  Refines {A} p q = (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) → goes E K r m q → goes E K r m p
+
+  pub bind_refines : {A B : Type 0} (p q : Prog A) (k l : A → Prog B)
+      → Refines p q
+      → ((x : A) → Refines (k x) (l x))
+      → Refines (Prog.bind p k) (Prog.bind q l)
+  bind_refines p q k l first rest E K r m h =
+      subst (λ T. T) (sym (same_bind E K k p r m))
+        (first E _ r m
+          (goes_map calm plain calm_apic fixed E E _ _ (λ _ _ _ h. h) (λ x r m. rest x E K r m) q r m
+            (subst (λ T. T) (same_bind E K l q r m) h)))
+
+  pub attempt_refines : {A : Type 0} (p q : Prog A) → Refines p q
+      → Refines (Prog.attempt p) (Prog.attempt q)
+  attempt_refines p q first E K r m h =
+      subst (λ T. T) (sym (same_attempt E K p r m))
+        (first (λ e. K (inl e)) (λ x. K (inr x)) r m (subst (λ T. T) (same_attempt E K q r m) h))
+
+  -- The same of two parts of an instruction.
+  pub record Follows (env : Env) {A : Type 0} (s t : Sem A) : Type 1 where
+    pub anywhere : (r : Regs) → Refines (s env r) (t env r)
+
+-- ## Replacing a part of an instruction
+
+mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr → Bool} {env : Env} where
+  abbrev follows : {A : Type 0} (s t : Sem A) → Type 1
+  follows = Follows calm plain calm_apic fixed env
+
+  abbrev refines : {A : Type 0} (p q : Prog A) → Type 1
+  refines = Refines calm plain calm_apic fixed
+
+  pub follows_same : {A : Type 0} {s : Sem A} → follows s s
+  follows_same = record { anywhere = λ r E K rs m h. h }
+
+  pub follows_bind : {A B : Type 0} {s t : Sem A} {k l : A → Sem B}
+      → follows s t
+      → ((x : A) → follows (k x) (l x))
+      → follows (Sem.◌>>=◌ s k) (Sem.◌>>=◌ t l)
+  unfolding X86.Sem.Sem.◌>>=◌
+  follows_bind {s = s} {t = t} first rest = record {
+    anywhere = λ r. bind_refines calm plain calm_apic fixed (s env r) (t env r) _ _ (first.anywhere r) λ x. (rest x.0).anywhere x.1;
+  }
+
+  pub follows_then : {A B : Type 0} {s : Sem A} {k l : A → Sem B}
+      → ((x : A) → follows (k x) (l x))
+      → follows (Sem.◌>>=◌ s k) (Sem.◌>>=◌ s l)
+  follows_then rest = follows_bind follows_same rest
+
+  pub follows_branch : {A : Type 0} {b : Bool} {s t s' t' : Sem A}
+      → follows s t
+      → follows s' t'
+      → follows (branch b s s') (branch b t t')
+  unfolding branch
+  follows_branch {b = true} yes_ no_ = yes_
+  follows_branch {b = false} yes_ no_ = no_
+
+  follows_detach : {A : Type 0} {s t : Sem A}
+      → follows s t
+      → {B : Type 0} {k l : Prog A → Sem B}
+      → ((p q : Prog A) → refines p q → follows (k p) (l q))
+      → follows (Sem.◌>>=◌ (Sem.detach s) k) (Sem.◌>>=◌ (Sem.detach t) l)
+  unfolding X86.Sem.Sem.◌>>=◌ X86.Sem.Sem.detach X86.Machine.Prog.bind
+  follows_detach {s = s} {t = t} first rest = record {
+    anywhere = λ r.
+      (rest (Prog.bind (s env r) λ x. Prog.ret x.0) (Prog.bind (t env r) λ x. Prog.ret x.0)
+          (bind_refines calm plain calm_apic fixed (s env r) (t env r) (λ x. Prog.ret x.0) (λ x. Prog.ret x.0) (first.anywhere r)
+            λ x E K r m h. h)).anywhere
+        r;
+  }
+
+  follows_lift : {A : Type 0} {p q : Prog A} → refines p q → follows (Sem.lift p) (Sem.lift q)
+  unfolding X86.Sem.Sem.lift
+  follows_lift {p = p} {q = q} first =
+      record { anywhere = λ r. bind_refines calm plain calm_apic fixed p q _ _ first λ x E K r m h. h }
+
+  pub follows_attempt : {A : Type 0} {s t : Sem A}
+      → follows s t
+      → follows (Sem.attempt s) (Sem.attempt t)
+  unfolding X86.Sem.Sem.attempt
+  follows_attempt first = follows_detach first λ p q h. follows_lift (attempt_refines calm plain calm_apic fixed p q h)
+
+  pub follows_onFault : {A : Type 0} {s t : Sem A} {k l : Exception → Sem A}
+      → follows s t
+      → ((e : Exception) → follows (k e) (l e))
+      → follows (Sem.onFault s k) (Sem.onFault t l)
+  unfolding X86.Sem.Sem.onFault
+  follows_onFault {A} {k = k} {l = l} first rest =
+      follows_bind (follows_attempt (follows_bind first λ x. follows_same)) either_way
+    where
+      after : (Exception → Sem A) → Exception ⊎ (A × Regs) → Sem A
+      after k x = elim x [
+        | inl e ↦ k e
+        | inr x ↦ do Sem.modifyRegs λ _. x.1; Sem.pure x.0
+      ]
+
+      either_way : (x : Exception ⊎ (A × Regs)) → follows (after k x) (after l x)
+      either_way (inl e) = rest e
+      either_way (inr y) = follows_same

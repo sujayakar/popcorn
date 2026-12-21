@@ -1,0 +1,98 @@
+-- A change to 64-bit code, without a look at the registers that the narrower code used.
+
+from Microkernel.Stub.Deliver use Turn
+from Microkernel.Stub.Good use Goes
+from Microkernel.Stub.Refines use Follows, branch, follows_bind, follows_branch, follows_same, follows_then
+from Prim.Native.Nat use suc, zero, ℕ
+from X86.Base.Address use PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Choice use Choice
+from X86.Config.Choice.Choice use upperRspDropped, upperRspFree
+from X86.Config.Quirk.Quirk use narrowEntryClearsRsp
+from X86.Init use ◌#◌, ◌>>>◌, ◌!=◌, eqBits
+use X86.Machine.Prog
+from X86.Sem.SegmentLoad use noteFarTransfer, setCode, widenFrom
+from X86.Sem.Sem use Env, Sem, maybe, modifyRegs, pure, quirk, regs, shows, unlessShown, when, whenShown, ◌>>=◌, ◌>>◌
+from X86.Sem.Stack use clearUpperRsp, stackBits
+from X86.State.Apic use Apic
+from X86.State.Mode use Regs-in64BitMode
+from X86.State.Regs use Gpr, Regs
+use X86.State.Segment
+from X86.State.Segment use CodeSize, Segment, eqCodeSize
+use X86.State.Virt
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+
+from X86.Init use if◌then◌else◌, ◌==◌, eqNat
+
+abbrev select : Turn
+select cs cpl = do
+  old ← regs
+  noteFarTransfer
+  modifyRegs λ r. record r { cs = record cs { selector.rpl = cpl }; cpl = cpl }
+  now ← regs
+  branch (not (Regs-in64BitMode old) && Regs-in64BitMode now) (maybe clearUpperRsp) (pure tt)
+
+abbrev pub loose_turn : Turn
+loose_turn cs cpl = do old ← regs; select cs cpl; widenFrom old
+
+mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr → Bool} {env : Env} where
+  abbrev follows : {A : Type 0} (s t : Sem A) → Type 1
+  follows = Follows calm plain calm_apic fixed env
+
+  pub not_done : (m : Sem Unit) → follows (pure tt) (maybe m)
+  unfolding maybe pure when X86.Sem.Sem.anyBool X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌
+      X86.Machine.Prog.bind X86.Machine.Prog.anyBool Prog.anyUpTo Prog.request
+  not_done m = record { anywhere = λ r E K saved mem h. h 0 (λ _. omega) }
+
+  pub done : (m : Sem Unit) → follows m (maybe m)
+  unfolding maybe pure when X86.Sem.Sem.anyBool X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌
+      X86.Machine.Prog.bind X86.Machine.Prog.anyBool Prog.anyUpTo Prog.request
+  done m = record { anywhere = λ r E K saved mem h. h 1 (λ _. omega) }
+
+  -- Its answer isn't in question here.
+  any_choice : {A : Type 0} (d : Choice) {k : Bool → Sem A} {t : Sem A}
+      → ((b : Bool) → follows (k b) t)
+      → follows (◌>>=◌ (shows d) k) t
+  unfolding X86.Sem.Sem.shows X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌ X86.Machine.Prog.bind X86.Machine.Prog.shows X86.Machine.Prog.request
+  any_choice d h = record { anywhere = λ r E K saved mem goes b. (h b).anywhere r E K saved mem goes }
+
+  any_chip : {A : Type 0} {k : Bool → Sem A} {t : Sem A}
+      → ((b : Bool) → follows (k b) t)
+      → follows (◌>>=◌ (quirk narrowEntryClearsRsp) k) t
+  unfolding quirk X86.Sem.Sem.cpu X86.Sem.Sem.pure X86.Sem.Sem.◌>>=◌ X86.Machine.Prog.bind
+  any_chip h = record { anywhere = λ r E K saved mem goes. (h _).anywhere r E K saved mem goes }
+
+  pub if_wanted : (b : Bool) {m t : Sem Unit} → follows m t → follows (pure tt) t → follows (when b m) t
+  unfolding when
+  if_wanted true yes_ no_ = yes_
+  if_wanted false yes_ no_ = no_
+
+  either : {A : Type 0} (b : Bool) {s s' t : Sem A} → follows s t → follows s' t → follows (if b then s else s') t
+  either true yes_ no_ = yes_
+  either false yes_ no_ = no_
+
+  after : (a b c : Bool) {m t : Sem Unit}
+      → follows m t → follows (pure tt) t → follows (when (not a && b && c) m) (branch (not a && b) t (pure tt))
+  unfolding branch when
+  after true b c first last = follows_same
+  after false false c first last = follows_same
+  after false true true first last = first
+  after false true false first last = last
+
+  pub turns : (cs : Segment) (cpl : Bits 2) → follows (setCode cs cpl) (loose_turn cs cpl)
+  unfolding setCode X86.Sem.SegmentLoad.selectCode whenShown unlessShown
+  turns cs cpl = follows_then λ old. follows_bind (chosen old) λ _. follows_same
+    where
+      cleared : (old : Regs) → follows (if Virt.inGuest old.virt then maybe clearUpperRsp else clearUpperRsp) (maybe clearUpperRsp)
+      cleared old = either (Virt.inGuest old.virt) follows_same (done clearUpperRsp)
+
+      chosen : (old : Regs) → follows (X86.Sem.SegmentLoad.selectCode cs cpl) (select cs cpl)
+      chosen old =
+          follows_then λ old. follows_then λ _. follows_then λ _. follows_then λ now.
+            after (Regs-in64BitMode old) (Regs-in64BitMode now) (Table.get old.gpr Gpr.rsp >>> 32 != 0 # 64)
+              (any_chip λ narrow.
+                either ((Segment.codeSize old.cs == CodeSize.code32 && stackBits old == 32) || narrow)
+                  (any_choice upperRspFree λ b. if_wanted (not b) (cleared old) (not_done clearUpperRsp))
+                  (any_choice upperRspDropped λ b. if_wanted b (done clearUpperRsp) (not_done clearUpperRsp)))
+              (not_done clearUpperRsp)

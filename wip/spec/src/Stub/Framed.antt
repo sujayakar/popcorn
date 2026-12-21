@@ -1,0 +1,156 @@
+-- Parts of an instruction that only read. However they are put together, the result is the same.
+
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Reads use Both, Fine, Finds, Reads, reads_attempt, reads_bind, reads_pair
+from X86.Config.Choice use Choice
+from X86.Config.Choice.Choice use accessesReorder
+from X86.Init use if◌then◌else◌
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Sem.BusLock use inTurnLocking, keepLocks, parLocking, withLock
+from X86.Sem.Order use faultsInOrder, inTurn, inTurnUnder
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, attempt, modifyRegs, onFault, pure, par, parUnder, regs, shows, ◌>>=◌, ◌>>◌
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from std.Bool use Bool, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (finds : Finds) (env : Env) (r : Regs) where
+  -- The part returns `x` and leaves the registers as they are.
+  abbrev pub Is : {A : Type 0} → Sem A → A → Type 0
+  Is s x = Reads finds (◌≡ (x, r)) (s env r)
+
+  -- Its tree, without the registers
+  abbrev bare : {A : Type 0} → Sem A → Prog A
+  bare s = Prog.bind (s env r) λ x. Prog.ret x.0
+
+  is_bare : {A : Type 0} (s : Sem A) (x : A) → Is s x → Reads finds (◌≡ x) (bare s)
+  is_bare s x h = reads_bind finds (◌≡ (x, r)) (◌≡ x) _ (λ y e. ap (λ p. p.0) e) (s env r) h
+
+  with_regs : {A : Type 0} (P : A → Type 0) (x : A) → ((y : A) → P y → y ≡ x) → (p : Prog A)
+      → Reads finds P p
+      → Reads finds {A = A × Regs} (◌≡ (x, r)) (Prog.bind p λ y. Prog.ret (y, r))
+  with_regs P x same p h =
+      reads_bind finds P (◌≡ (x, r)) (λ y. Prog.ret (y, r)) (λ y q. ap (λ y. (y, r)) (same y q)) p h
+
+  pub is_bind : {A B : Type 0} (s : Sem A) (k : A → Sem B) (x : A) (y : B)
+      → Is s x
+      → Is (k x) y
+      → Is (◌>>=◌ s k) y
+  unfolding ◌>>=◌
+  is_bind s k x y h more =
+      reads_bind finds (◌≡ (x, r)) (◌≡ (y, r)) (λ x. k x.0 env x.1)
+        (λ z e. subst (λ z. Reads finds (◌≡ (y, r)) (k z.0 env z.1)) (sym e) more) (s env r) h
+
+  pub is_if : {A : Type 0} (b : Bool) (s t : Sem A) (x : A)
+      → Is s x
+      → Is t x
+      → Is (if b then s else t) x
+  is_if true s t x h h' = h
+  is_if false s t x h h' = h'
+
+  pub is_shown : {A : Type 0} (d : Choice) (k : Bool → Sem A) (x : A)
+      → ((b : Bool) → Is (k b) x)
+      → Is (◌>>=◌ (shows d) k) x
+  unfolding ◌>>=◌ shows X86.Sem.Sem.lift Prog.bind Prog.shows Prog.request
+  is_shown d k x h = h
+
+  pub is_pair : {A B : Type 0} (d : Choice) (s : Sem A) (t : Sem B) (x : A) (y : B)
+      → Is s x
+      → Is t y
+      → Is (parUnder d s t) (x, y)
+  unfolding parUnder X86.Sem.Sem.detach ◌>>=◌ X86.Sem.Sem.lift Prog.bind
+  is_pair d s t x y h h' =
+      with_regs (Both finds (◌≡ x) (◌≡ y)) (x, y) (λ z e i. (e.0 i, e.1 i)) _
+        (reads_pair finds (◌≡ x) (◌≡ y) d (bare s) (bare t) (is_bare s x h) (is_bare t y h'))
+
+  pub is_attempt : {A : Type 0} (s : Sem A) (x : A) → Is s x → Is (attempt s) (inr x)
+  unfolding attempt X86.Sem.Sem.detach ◌>>=◌ X86.Sem.Sem.lift Prog.bind
+  is_attempt {A} s x h =
+      with_regs _ (inr x) fine _ (reads_attempt finds (◌≡ x) (bare s) (is_bare s x h))
+    where
+      fine : (z : Exception ⊎ A) → Fine finds (◌≡ x) z → z ≡ inr x
+      fine (inl _) never = absurd never
+      fine (inr y) e = ap inr e
+
+  pub is_pure : {A : Type 0} (x : A) → Is (pure x) x
+  unfolding pure
+  is_pure x = refl
+
+  with_them : {A : Type 0} (x : A) → Is {A = A × Regs} (do pure (x, (← regs))) (x, r)
+  unfolding regs ◌>>=◌ pure Prog.bind
+  with_them x = refl
+
+  is_back : {A : Type 0} (x : A) → Is (do modifyRegs λ _. r; pure x) x
+  unfolding modifyRegs ◌>>=◌ pure Prog.bind
+  is_back x = refl
+
+  pub is_onFault : {A : Type 0} (s : Sem A) (handler : Exception → Sem A) (x : A)
+      → Is s x
+      → Is (onFault s handler) x
+  unfolding onFault
+  is_onFault {A} s handler x h =
+      is_bind (attempt _) _ (inr (x, r)) x
+        (is_attempt _ (x, r) (is_bind s (λ x. do pure (x, (← regs))) x (x, r) h (with_them x)))
+        (is_back x)
+
+  pub is_turn : {A B : Type 0} (order d : Choice) (s : Sem A) (t : Sem B) (x : A) (y : B)
+      → Is s x
+      → Is t y
+      → Is (inTurnUnder order d s t) (x, y)
+  unfolding inTurnUnder
+  is_turn order d s t x y h h' =
+      is_shown d _ (x, y) λ b. is_if b _ _ (x, y) (is_pair order s t x y h h')
+        (is_bind (parUnder order s (attempt t)) _ (x, inr y) (x, y)
+          (is_pair order s (attempt t) x (inr y) h (is_attempt t y h')) (is_pure (x, y)))
+
+  pub is_ordered : {A : Type 0} (loose ordered : Sem A) (x : A)
+      → Is loose x
+      → Is ordered x
+      → Is (faultsInOrder loose ordered) x
+  unfolding faultsInOrder
+  is_ordered loose ordered x h h' =
+      is_shown _ _ x λ b. is_if b _ _ x (is_onFault loose _ x h) h'
+
+  -- No bus lock has been noted
+  mod _ (unlocked : r.busLockDue ≡ false) (still_unlocked : record r { busLockDue = false } ≡ r) where
+    noted : {A : Type 0} (x : A) → Is {A = A × Bool} (do pure (x, (← regs).busLockDue)) (x, false)
+    unfolding regs ◌>>=◌ pure Prog.bind
+    noted x = λ i. ((x, unlocked i), r)
+
+    is_withLock : {A : Type 0} (s : Sem A) (x : A) → Is s x → Is (withLock s) (x, false)
+    unfolding withLock
+    is_withLock s x h = is_bind s (λ x. do pure (x, (← regs).busLockDue)) x (x, false) h (noted x)
+
+    abbrev keeps : (A B : Type 0) → (A × Bool) × (B × Bool) → Sem (A × B)
+    keeps A B z = do
+      modifyRegs λ r. record r { busLockDue = z.0.1 || z.1.1 }
+      pure (z.0.0, z.1.0)
+
+    keeps_none : {A B : Type 0} (x : A) (y : B) → Is (keeps A B ((x, false), (y, false))) (x, y)
+    unfolding modifyRegs ◌>>=◌ pure Prog.bind
+    keeps_none x y = λ i. ((x, y), still_unlocked i)
+
+    is_kept : {A B : Type 0} (s : Sem ((A × Bool) × (B × Bool))) (x : A) (y : B)
+        → Is s ((x, false), (y, false))
+        → Is (keepLocks s) (x, y)
+    unfolding keepLocks
+    is_kept {A} {B} s x y h = is_bind s (keeps A B) ((x, false), (y, false)) (x, y) h (keeps_none x y)
+
+    pub is_locking : {A B : Type 0} (s : Sem A) (t : Sem B) (x : A) (y : B)
+        → Is s x
+        → Is t y
+        → Is (parLocking s t) (x, y)
+    unfolding parLocking par
+    is_locking s t x y h h' =
+        is_kept _ x y (is_pair _ (withLock s) (withLock t) _ _ (is_withLock s x h) (is_withLock t y h'))
+
+    pub is_turn_locking : {A B : Type 0} (d : Choice) (s : Sem A) (t : Sem B) (x : A) (y : B)
+        → Is s x
+        → Is t y
+        → Is (inTurnLocking d s t) (x, y)
+    unfolding inTurnLocking inTurn
+    is_turn_locking d s t x y h h' =
+        is_kept _ x y (is_turn _ d (withLock s) (withLock t) _ _ (is_withLock s x h) (is_withLock t y h'))

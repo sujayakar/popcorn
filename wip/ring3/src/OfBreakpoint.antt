@@ -1,0 +1,257 @@
+-- What user code may do with X86.Sem.Breakpoint.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfReadWrite
+use Ring3.Stays.{Holds, World, kept}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Nat, [], addBits, eqBits, eqNat, false, subBits, !◌, ◌!=◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌,
+  ◌≡◌,
+}
+use X86.Proofs.Basics.{by_cases}
+use X86.Sem.Breakpoint
+use X86.Sem.Breakpoint.{ActiveBreakpoints, Breakpoint}
+use X86.Sem.Sem.{Sem}
+use X86.State.Debug
+use X86.State.Debug.{
+  BreakpointKind, Debug, Dr7, Dr7-enabled, Dr7-kind, PendingBreakpoint, PendingBreakpoint-hits,
+  eqBreakpointKind, eqPendingBreakpoint,
+}
+use X86.State.Interrupt.{DebugCause}
+use X86.State.Interrupt.DebugCause.{int1, registerAccess, taskSwitch}
+use X86.State.Mode.{Regs-trapDue, Regs-trapPending}
+use X86.State.Regs.{Regs, eqInterruptShadow}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.Std.BitVec
+use std.Bool.{false≢true}
+use std.Path.{ap, refl, sym, ◌∙◌}
+
+module _ {world : World} where
+  no_breakpoints : (r : Regs) → Holds world r → r.debug.dr7.enables ≡ 0 # 8
+  unfolding Holds
+  no_breakpoints r holds =
+      ap (λ k. k.system.debug.dr7.enables) holds ∙ world.settings.no_breakpoints
+
+  none_pending : (r : Regs) → Holds world r → Regs-trapPending r ≡ false
+  unfolding Holds Regs-trapPending
+  none_pending r holds =
+      let nothing = ap (λ k. k.due) holds ∙ world.settings.nothing_due in
+      let no_lock = ap (λ k. k.lock_due) holds ∙ world.settings.no_lock_due in
+      λ i. nothing i != PendingBreakpoint.no || no_lock i
+
+  no_flags : Bits.ofFlags 4 [ (0, false), (1, false), (2, false), (3, false) ] ≡ 0 # 4
+  unfolding Bits.ofFlags Bits.setBit Bits.splice Bits.ofBool Bits.slice Bits.zext BitVec.toNat
+      BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌ BitVec.◌<<<◌ BitVec.◌^^^◌
+  no_flags = refl
+
+  -- Nothing is due, so dropping what is due changes nothing.
+  pub undue :
+      (s : Regs) → Holds world s → Holds world (record s { breakpointDue = PendingBreakpoint.no })
+  unfolding Holds
+  undue s holds =
+      ap (λ due. record (kept s) { due = due })
+        (sym (ap (λ k. k.due) holds ∙ world.settings.nothing_due))
+      ∙ holds
+
+  pub cleared : (r s : Regs)
+      → Holds world r
+      → Holds world s
+      → Holds world (Breakpoint.resetDue (Regs-trapPending r) s)
+  unfolding Holds Breakpoint.resetDue
+  cleared r s at_r at_s =
+      let none_left = sym (ap (λ k. k.due) at_s ∙ world.settings.nothing_due) in
+      let unlocked = sym (ap (λ k. k.lock_due) at_s ∙ world.settings.no_lock_due) in
+      rw (none_pending r at_r)
+        ((λ i. record (kept s) { due = none_left i; lock_due = unlocked i }) ∙ at_s)
+
+  none_enabled : (d : Dr7) → d.enables ≡ 0 # 8 → Dr7-enabled d ≡ 0 # 4
+  unfolding Dr7-enabled Dr7-kind Bits.lane Bits.slice Bits.zext BitVec.toNat BitVec.setWidth
+      BitVec.ofNat BitVec.◌>>>◌
+  none_enabled d clear = rw clear no_flags
+
+  none_due : (r : Regs) → Holds world r → Regs-trapDue r ≡ false
+  unfolding Holds Regs-trapDue BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat PendingBreakpoint-hits
+  none_due r holds =
+      let nothing = ap (λ k. k.due) holds ∙ world.settings.nothing_due in
+      let no_lock = ap (λ k. k.lock_due) holds ∙ world.settings.no_lock_due in
+      rw nothing (rw no_lock (rw (none_enabled r.debug.dr7 (no_breakpoints r holds)) refl))
+
+  watches_nothing : (d : Debug) (w : BreakpointKind)
+      → d.dr7.enables ≡ 0 # 8
+      → (BreakpointKind.off == w) ≡ false
+      → X86.State.Debug.watching d w ≡ []
+  unfolding X86.State.Debug.watching Dr7-kind Bits.lane Bits.slice Bits.zext BitVec.toNat
+      BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
+  watches_nothing d w clear on = rw clear (rw on refl)
+
+  never : {b : Bool} {m : Sem Unit} {p : Unit → Type 0}
+      → b ≡ false
+      → p tt
+      → Safe world (X86.Sem.Sem.when b m) p
+  never off h = Acts.when_ok (λ on. absurd (false≢true (sym off ∙ on))) h
+
+  shows_none : {d : Choice} {b : Bool} {p : Bool → Type 0}
+      → b ≡ false
+      → p false
+      → Safe world (X86.Sem.Sem.showsIf d b) p
+  unfolding X86.Sem.Sem.showsIf
+  shows_none off h = Acts.if_ok (λ on. absurd (false≢true (sym off ∙ on))) λ _. Acts.pure_ok h
+
+  -- No breakpoint is enabled, so none is compared.
+  pub comparedSlots_ok : {p : Debug → Type 0}
+      → ((x : Debug) → x.dr7.enables ≡ 0 # 8 → p x)
+      → Safe world Breakpoint.comparedSlots p
+  unfolding Breakpoint.comparedSlots BitVec.toNat BitVec.ofNat
+  comparedSlots_ok {p} h = Acts.then_ok (
+      Acts.regs_ok λ r holds.
+        let clear = no_breakpoints r holds in
+        Acts.then_ok (shows_none (λ i. clear i != 0 # 8) (Acts.pure_ok (h r.debug clear))))
+
+  pub breakpoints_ok : {w : BreakpointKind} {p : List Breakpoint → Type 0}
+      → (BreakpointKind.off == w) ≡ false
+      → p []
+      → Safe world (Breakpoint.breakpoints w) p
+  unfolding Breakpoint.breakpoints
+  breakpoints_ok {w} {p} on h = Acts.then_ok (
+      Acts.cpu_ok λ c. Acts.then_ok (
+        comparedSlots_ok λ d clear. Acts.then_ok (
+          Acts.regs_ok λ r _. Acts.then_ok (
+            Acts.regs_ok λ r' _.
+              Acts.then_ok
+                (Acts.quirkIf_ok λ split. Acts.pure_ok (rw (watches_nothing d w clear on) h))))))
+
+  pub activeBreakpoints_ok : {p : ActiveBreakpoints → Type 0}
+      → p (record { stores = []; loads = []; ports = [] })
+      → Safe world Breakpoint.activeBreakpoints p
+  unfolding Breakpoint.activeBreakpoints
+  activeBreakpoints_ok h = Acts.then_ok (
+      Acts.regs_ok λ r _.
+        Acts.then_ok (breakpoints_ok refl (Acts.then_ok (breakpoints_ok refl (Acts.pure_ok h)))))
+
+  pub dropUndefined_ok : {hits : Bits 4} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.dropUndefined hits) p
+  unfolding Breakpoint.dropUndefined
+  dropUndefined_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  none_hit : (addresses : List (Bits 64)) → (Breakpoint.hitsAt [] addresses != 0 # 4) ≡ false
+  unfolding Breakpoint.hitsAt Bits.ofFlags BitVec.toNat BitVec.ofNat
+  none_hit addresses = refl
+
+  pub watchAsRead_ok :
+      {la : Bits 64} {p : Unit → Type 0} → p tt → Safe world (Breakpoint.watchAsRead la) p
+  unfolding Breakpoint.watchAsRead
+  watchAsRead_ok h = Acts.then_ok (activeBreakpoints_ok (never (none_hit _) h))
+
+  pub rangeHits_ok : {la : Bits 64} {bytes : Nat} {kind : AccessKind} {p : Bits 4 → Type 0}
+      → p (0 # 4)
+      → Safe world (Breakpoint.rangeHits la bytes kind) p
+  unfolding Breakpoint.rangeHits Breakpoint.hitsAt BitVec.ofNat Bits.ofFlags
+  rangeHits_ok {kind} {p} h = Acts.then_ok (activeBreakpoints_ok (Acts.then_ok (
+        Acts.regs_ok λ r _. Acts.then_ok (
+          Acts.regs_ok
+            λ r' _. Acts.pure_ok (by_cases (kind == AccessKind.write) (λ e. rw e h) λ e. rw e h)))))
+
+  zero_misses : (0 # 4 != 0 # 4) ≡ false
+  unfolding BitVec.toNat BitVec.ofNat
+  zero_misses = refl
+
+  pub watchRange_ok :
+      {watched : Sem Bool} {la : Bits 64} {bytes : Nat} {kind : AccessKind} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Breakpoint.watchRange watched la bytes kind) p
+  unfolding Breakpoint.watchRange
+  watchRange_ok h = Acts.then_ok (rangeHits_ok (never zero_misses h))
+
+  pub watchingAccesses_ok : {doubt : Choice} {m : Sem Unit} {p : Unit → Type 0}
+      → Safe world m p
+      → Safe world (Breakpoint.watchingAccesses doubt m) p
+  unfolding Breakpoint.watchingAccesses
+  watchingAccesses_ok safe = Acts.then_ok (activeBreakpoints_ok safe)
+
+  pub memoryBreakpoint_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.memoryBreakpoint p
+  unfolding Breakpoint.memoryBreakpoint
+  memoryBreakpoint_ok h = Acts.then_ok (Acts.regs_ok λ r holds. never (none_pending r holds) h)
+
+  pub dropHeldHits_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.dropHeldHits p
+  unfolding Breakpoint.dropHeldHits
+  dropHeldHits_ok h =
+      Acts.then_ok (Acts.regs_ok λ r holds. never (ap (◌&& ! r.busLockDue) (none_due r holds)) h)
+
+  pub dropHeldCauses_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.dropHeldCauses p
+  unfolding Breakpoint.dropHeldCauses
+  dropHeldCauses_ok h = Acts.then_ok (Acts.regs_ok λ r holds. never (none_due r holds) h)
+
+  pub codeHits_ok : {p : Bits 4 → Type 0} → ((x : Bits 4) → p x) → Safe world Breakpoint.codeHits p
+  unfolding Breakpoint.codeHits
+  codeHits_ok h =
+      Acts.then_ok (Acts.regs_ok λ r _. Acts.then_ok (breakpoints_ok refl (dropUndefined_ok h)))
+
+  pub codeBreakpoint_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.codeBreakpoint p
+  unfolding Breakpoint.codeBreakpoint
+  codeBreakpoint_ok h = search (OfReadWrite.rules, codeHits_ok) depth 40 fits 6000
+
+  pub checkBreakpoints_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.checkBreakpoints p
+  unfolding Breakpoint.checkBreakpoints
+  checkBreakpoints_ok h =
+      search (OfReadWrite.rules, memoryBreakpoint_ok, codeBreakpoint_ok) depth 40 fits 6000
+
+  pub DebugCause-reportsCode_ok : {r : Regs} {x1 : DebugCause} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (Breakpoint.DebugCause-reportsCode r x1) p
+  unfolding Breakpoint.DebugCause-reportsCode
+  DebugCause-reportsCode_ok {r = r} {x1 = registerAccess} h =
+      search OfReadWrite.rules depth 40 fits 6000
+  DebugCause-reportsCode_ok {r = r} {x1 = cause} h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub DebugCause-heldHits_ok : {r : Regs} {cause : DebugCause} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.DebugCause-heldHits r cause) p
+  unfolding Breakpoint.DebugCause-heldHits
+  DebugCause-heldHits_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub DebugCause-mayKeep_ok : {x1 : DebugCause} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (Breakpoint.DebugCause-mayKeep x1) p
+  unfolding Breakpoint.DebugCause-mayKeep
+  DebugCause-mayKeep_ok {x1 = int1} h = search OfReadWrite.rules depth 40 fits 6000
+  DebugCause-mayKeep_ok {x1 = _} h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub DebugCause-setsBusLockBit_ok : {x1 : DebugCause} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (Breakpoint.DebugCause-setsBusLockBit x1) p
+  unfolding Breakpoint.DebugCause-setsBusLockBit
+  DebugCause-setsBusLockBit_ok {x1 = taskSwitch} h = search OfReadWrite.rules depth 40 fits 6000
+  DebugCause-setsBusLockBit_ok {x1 = _} h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub currentHits_ok : {r : Regs} {cause : DebugCause} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.currentHits r cause) p
+  unfolding Breakpoint.currentHits
+  currentHits_ok h =
+      search (OfReadWrite.rules, codeHits_ok, DebugCause-reportsCode_ok, DebugCause-heldHits_ok)
+        depth 40 fits 6000
+
+  pub reportedHits_ok : {r : Regs} {cause : DebugCause} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.reportedHits r cause) p
+  unfolding Breakpoint.reportedHits
+  reportedHits_ok h = search (OfReadWrite.rules, currentHits_ok) depth 40 fits 6000
+
+  pub singleStepTrap_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.singleStepTrap p
+  unfolding Breakpoint.singleStepTrap
+  singleStepTrap_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub ruleset rules = (OfReadWrite.rules, comparedSlots_ok, breakpoints_ok, activeBreakpoints_ok,
+      dropUndefined_ok, watchAsRead_ok, rangeHits_ok, watchRange_ok, watchingAccesses_ok,
+      memoryBreakpoint_ok, dropHeldHits_ok, dropHeldCauses_ok, codeHits_ok, codeBreakpoint_ok,
+      checkBreakpoints_ok, DebugCause-reportsCode_ok, DebugCause-heldHits_ok, DebugCause-mayKeep_ok,
+      DebugCause-setsBusLockBit_ok, currentHits_ok, reportedHits_ok, singleStepTrap_ok)
+
+  pub ruleset own = (comparedSlots_ok, breakpoints_ok, activeBreakpoints_ok, dropUndefined_ok,
+      watchAsRead_ok, rangeHits_ok, watchRange_ok, watchingAccesses_ok, memoryBreakpoint_ok,
+      dropHeldHits_ok, dropHeldCauses_ok, codeHits_ok, codeBreakpoint_ok, checkBreakpoints_ok,
+      DebugCause-reportsCode_ok, DebugCause-heldHits_ok, DebugCause-mayKeep_ok,
+      DebugCause-setsBusLockBit_ok, currentHits_ok, reportedHits_ok, singleStepTrap_ok)

@@ -1,0 +1,116 @@
+-- An interrupt controller that can't interrupt code which has interrupts off.
+
+from Microkernel.Stub.States use calm_apic
+from Prim.Native.Nat use ℕ
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use !◌
+from X86.Machine.ApicRules use
+    Apic-admit, Apic-admitTimer, Apic-preemptionStep, Apic-receive, Apic-timerSignal,
+    Apic-timerStep, Countdown-expires, Countdown-step
+from X86.Machine.Timers use Apic-pulse
+from X86.Proofs.Basics use and_left, and_right
+from X86.State.Apic use Apic, ApicSignal, Countdown, TimerKind, legalVector
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+use X86.Std.Option
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- NMI and INIT ignore the interrupt flag. The timer could cause an NMI only through an error.
+pub record IsSilent (a : Apic) : Type 0 where
+  pub no_nmi : a.nmiPending ≡ false
+  pub no_init : a.initPending ≡ false
+  pub timer : (v : Bits 8) → a.timerPending ≡ some v → legalVector v ≡ true
+
+admits : (a : Apic) (o : Option (Bits 8))
+    → a.nmiPending ≡ false
+    → a.initPending ≡ false
+    → a.timerPending ≡ o
+    → ((v : Bits 8) → o ≡ some v → legalVector v ≡ true)
+    → IsSilent (Apic-admitTimer (record a { timerPending = o }))
+unfolding Apic-admitTimer Apic-admit X86.Machine.ApicRules.Apic-request
+admits a none nmi init e legal = record { no_nmi = nmi; no_init = init; timer = λ v e. absurd cc }
+admits a (some v) nmi init e legal =
+    rw (legal v refl) (record { no_nmi = nmi; no_init = init; timer = λ v e. absurd cc })
+
+pub timer_arrives : (a : Apic) → IsSilent a → IsSilent (Apic-receive a ApicSignal.timer)
+unfolding Apic-receive
+timer_arrives a silent = admits a a.timerPending silent.no_nmi silent.no_init refl silent.timer
+
+mod _ (a : Apic) (now : ℕ) where
+  due : Bool
+  due = Countdown-expires now a.timer.countdown && ! a.timer.masked && legalVector a.timer.vector
+
+  is_legal : (b : Bool) → due ≡ b → b ≡ true → legalVector a.timer.vector ≡ true
+  unfolding due
+  is_legal b e h = and_right (Countdown-expires now a.timer.countdown && ! a.timer.masked) _ (e ∙ h)
+
+  pub timer_steps : IsSilent a → IsSilent (Apic-timerStep a now)
+  unfolding Apic-timerStep Apic-timerSignal due
+  timer_steps silent = pick due refl
+    where
+      b : Apic
+      b = record a { timer.countdown = Countdown-step a.timer.countdown now }
+
+      pick : (fires : Bool)
+          → due ≡ fires
+          → IsSilent (
+              cond
+                (Option.isSome (cond fires (some ApicSignal.timer) none))
+                (record (Apic-admitTimer b) { timerPending = some a.timer.vector })
+                b)
+      pick false e = record {
+        no_nmi = silent.no_nmi;
+        no_init = silent.no_init;
+        timer = silent.timer;
+      }
+      pick true e =
+          let admitted = admits b a.timerPending silent.no_nmi silent.no_init refl silent.timer in
+          record {
+            no_nmi = admitted.no_nmi;
+            no_init = admitted.no_init;
+            timer = λ v same.
+                subst (λ v. legalVector v ≡ true) (ap (λ o. Option.getD o a.timer.vector) same)
+                  (is_legal true e refl);
+          }
+
+  only_timer : (x : ApicSignal) → x ∈ List.ofOption (Apic-timerSignal a now) → x ≡ ApicSignal.timer
+  unfolding Apic-timerSignal due
+  only_timer x m = pick due x m
+    where
+      pick : (b : Bool) (x : ApicSignal)
+          → x ∈ List.ofOption (cond b (some ApicSignal.timer) none)
+          → x ≡ ApicSignal.timer
+      pick true x ◌∈◌.head = refl
+      pick true x (◌∈◌.tail m) = elim m [ ]
+      pick false x m = elim m [ ]
+
+pub pulses : (a : Apic) (r : Regs) (time : ℕ) (which : TimerKind)
+    → IsSilent a
+    → IsSilent (Apic-pulse a r time which).0
+      × ((x : ApicSignal) → x ∈ List.ofOption (Apic-pulse a r time which).1 → x ≡ ApicSignal.timer)
+unfolding Apic-pulse Apic-preemptionStep
+pulses a r time TimerKind.apic silent = (timer_steps a _ silent, only_timer a _)
+pulses a r time TimerKind.preemption silent =
+    (record { no_nmi = silent.no_nmi; no_init = silent.no_init; timer = silent.timer },
+      λ x m. elim m [ ])
+
+pub written : (f : Apic → Apic) (a : Apic)
+    → IsSilent a
+    → record (calm_apic (f (calm_apic a))) { timerPending = (calm_apic a).timerPending }
+      ≡ f (calm_apic a)
+    → IsSilent (f a)
+written f a silent e =
+    let same : calm_apic a ≡ a =
+      λ i. record a { nmiPending = sym silent.no_nmi i; initPending = sym silent.no_init i } in
+    let e : record (calm_apic (f a)) { timerPending = a.timerPending } ≡ f a =
+      subst (λ x. record (calm_apic (f x)) { timerPending = x.timerPending } ≡ f x) same e in
+    record {
+      no_nmi = ap (λ a. a.nmiPending) (sym e);
+      no_init = ap (λ a. a.initPending) (sym e);
+      timer = λ v h. silent.timer v (ap (λ a. a.timerPending) e ∙ h);
+    }

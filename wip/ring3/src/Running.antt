@@ -1,0 +1,436 @@
+-- A processor that runs user code: whichever of its steps it takes, it does no harm.
+use Ring3.Acts.{Safe}
+use Ring3.Ahead.{Ahead, Held, after_ok, noted, oldest_ok, popped, pushed, seen_ok}
+use Ring3.Caching.{dirtied, filled, translated}
+use Ring3.Fixed.{each_range}
+use Ring3.Stays.{Allowed, Answers, As-Is, Each, Holds, Stays, World, bind_ok, weaker}
+use Ring3.Steps
+use Ring3.Tables.{Fits, Harmless, Marks, MemEvent-Fits, MemEvent-Harmless, Tables}
+use Ring3.Walking.{AllGood}
+use X86.Base.Address.{ByteUpdate, Bytes-loc, PAddr, newBytes}
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, List, Option, [], eqBits, false, none, refl, some, true, !◌, if◌then◌else◌, ◌&&◌, ◌==◌,
+  ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.Isa.{EntryPoint-run, isaWithin, x86Isa}
+use X86.Machine.Memory.{MemEvent, RmwKind}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.Processor
+use X86.Machine.Processor.{
+  EntryPoint, Processor, ProcessorEvent, ProcessorEvent-ofTranslation, Status,
+}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.Machine.Step.{Processor-Answer, Processor-Step}
+use X86.Machine.Tlb
+use X86.Proofs.Basics.{mem_append_mono, mem_of_filter}
+use X86.Proofs.Bytes.{Loc-newBytes_change, Loc-place_loc}
+use X86.Sem.Sem
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{ring0, ring3}
+use X86.State.Translation.{Access, Lookup, TlbOp, Translation}
+use X86.State.Virt
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.List.{◌∈◌}
+use X86.Std.Option
+use std.Bool.{false≢true}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+module _ {w : World} (tables : Tables w) where
+  -- Begun by the kernel, or by the processor on its behalf: the delivery of an exception, an
+  -- interrupt, INIT or a startup signal.
+  unfoldable pub Leaves : EntryPoint → Type 0
+  Leaves EntryPoint.instruction = ⊥
+  Leaves (EntryPoint.exception _) = Unit {0}
+  Leaves (EntryPoint.accepted _ _) = Unit {0}
+
+  -- What a processor has left to do does no harm, and keeps the kernel's registers.
+  unfoldable pub Goes : Status → Type 0
+  Goes Status.ready = Unit {0}
+  Goes (Status.stopped _) = Unit {0}
+  Goes (Status.running _ rest) = Stays w rest λ r. Holds w r
+
+  -- A processor that runs the program.
+  pub record InUser (c : Processor) : Type 0 where
+    pub regs : Holds w c.regs
+    pub walks : AllGood tables c.mmu.tlb
+    pub ahead : Held {w = w} c.readAhead
+    pub goes : Goes c.status
+
+  -- One that has just left it for the kernel, with its registers as they were.
+  pub record Left (isa : Processor.Isa) (cpu : CpuModel) (c : Processor) : Type 0 where
+    pub regs : Holds w c.regs
+    pub walks : AllGood tables c.mmu.tlb
+    pub entry : EntryPoint
+    pub leaves : Leaves entry
+    pub begins : c.status ≡ Status.running entry (isa cpu c.regs entry)
+
+  module _ {r : Regs} (holds : Holds w r) {m : Mmu} (all : AllGood tables m.tlb) where
+    outside : Virt.inGuest r.virt ≡ false
+    unfolding Holds
+    outside = ap (λ k. Virt.inGuest k.system.virt) holds ∙ tables.host
+
+    never : Virt.inGuest r.virt ≡ true → ⊥
+    never inside = false≢true (sym outside ∙ inside)
+
+    mmu_translated :
+        {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {la : Bits 64} {acc : Access}
+        {m' : Mmu} {e : Option MemEvent} {a : Translation}
+        → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
+        → Fits tables (ProcessorEvent-ofTranslation e)
+        → Answers w (Req.translate la acc) a
+          × AllGood tables m'.tlb
+          × Harmless tables (ProcessorEvent-ofTranslation e)
+    unfolding X86.State.Translation.Lookup-linear?
+    mmu_translated (Mmu.Translate.host answer _) fits =
+        translated tables {r = r} holds all answer fits
+    mmu_translated (Mmu.Translate.guest _ inside) fits =
+        absurd (false≢true (sym (ap (λ b. b || false) outside) ∙ inside))
+
+    mmu_filled : {p : Profile} {cpu : CpuModel} {m' : Mmu} {e : MemEvent}
+        → Mmu.Fill p cpu (Regs-paging r) m e m'
+        → MemEvent-Fits tables e
+        → AllGood tables m'.tlb × MemEvent-Harmless tables e
+    mmu_filled (Mmu.Fill.host fill _) fits = filled tables {r = r} holds all fill fits
+    mmu_filled (Mmu.Fill.guest _ inside) fits = absurd (never inside)
+
+    mmu_dirtied :
+        {p : Profile} {cpu : CpuModel} {x : Lookup} {nested : Bool} {m' : Mmu} {e : MemEvent}
+        → Mmu.SetDirty p cpu (Regs-paging r) m x nested e m'
+        → MemEvent-Fits tables e
+        → AllGood tables m'.tlb × MemEvent-Harmless tables e
+    mmu_dirtied (Mmu.SetDirty.host marked _) fits = dirtied tables {r = r} holds all marked fits
+    mmu_dirtied (Mmu.SetDirty.guest _ inside) fits = absurd (never inside)
+
+    evicted : {m' : Mmu} → Mmu.Evict m m' → AllGood tables m'.tlb
+    evicted (Mmu.Evict.host before after x found) =
+        λ y inside. all y (subst (y ∈◌) (sym found) (mem_append_mono before ◌∈◌.tail inside))
+    evicted (Mmu.Evict.linear k found) = all
+    evicted (Mmu.Evict.nested k found) = all
+
+    -- The marks of a page walk aren't in fixed memory.
+    clear : {changes : List ByteUpdate}
+        → Marks tables changes
+        → Each (λ a. w.fixed a → ⊥) (Bytes-loc (newBytes changes))
+    clear marks =
+        rw (marks.bytes, Loc-newBytes_change (List.range' marks.at_ 8) marks.from_ marks.to,
+            Loc-place_loc (List.range' marks.at_ 8) marks.to)
+          (each_range marks.at_ 8 λ k small. tables.loose marks.place small)
+
+    noted_too : {x : ReadAhead} (e : MemEvent)
+        → MemEvent-Harmless tables e
+        → Ahead {w = w} x
+        → Ahead {w = w} (ReadAhead.note x e)
+    unfolding ReadAhead.note MemEvent-Harmless
+    noted_too (MemEvent.walkUpdate changes) harmless good = noted changes good (clear harmless)
+    noted_too (MemEvent.load _) harmless good = good
+    noted_too (MemEvent.store _ _) harmless good = good
+    noted_too (MemEvent.rmw _ _) harmless good = good
+    noted_too (MemEvent.fence _) harmless good = good
+    noted_too (MemEvent.fetch _ _) harmless good = good
+    noted_too (MemEvent.prefetch _) harmless good = good
+    noted_too (MemEvent.walkRead _ _) harmless good = good
+
+    settled : AllGood tables (Mmu.change (Regs-paging r) m TlbOp.dropFailedWalks).tlb
+    unfolding Mmu.change Mmu.Tlb-changeHost Tlb.change Paging.space
+    settled = rw outside λ x inside. all x (mem_of_filter _ m.tlb inside)
+
+    read_ahead :
+        {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {la : Bits 64} {acc : Access}
+        {old : Option ReadAhead} {m' : Mmu} {e : MemEvent} {x : ReadAhead}
+        → ReadAhead.Step p cpu isRam (Regs-paging r) la acc m old e m' x
+        → Held {w = w} old
+        → MemEvent-Fits tables e
+        → AllGood tables m'.tlb × MemEvent-Harmless tables e × Held {w = w} (some x)
+    unfolding MemEvent-Harmless Tlb.read ReadAhead.Bytes-read Held MemEvent-Fits
+    read_ahead {old} (ReadAhead.Step.watch a level e next) held fits = (all, tt, seen_ok old held)
+    read_ahead (ReadAhead.Step.fill x e m' watching fill) held fits =
+        let (walks, harmless) = mmu_filled fill fits in
+        (walks, harmless, noted_too e harmless (subst (Held {w = w}) watching held))
+    read_ahead (ReadAhead.Step.dirty x e m' watching marked) held fits =
+        let (walks, harmless) = mmu_dirtied marked fits in
+        (walks, harmless, noted_too e harmless (subst (Held {w = w}) watching held))
+    read_ahead (ReadAhead.Step.read x o la a values missed code watching target inPage) held fits =
+        (all, loads code, pushed (subst (Held {w = w}) watching held) (loaded code fits))
+      where
+        loads : (code : Bool)
+            → MemEvent-Harmless tables (ReadAhead.Bytes-read (ReadAhead.Bytes-from a values) code)
+        loads true = tt
+        loads false = tt
+
+        loaded : (code : Bool)
+            → MemEvent-Fits tables (ReadAhead.Bytes-read (ReadAhead.Bytes-from a values) code)
+            → code ≡ false
+            → Each (As-Is w) (ReadAhead.Bytes-from a values)
+        loaded true fits data_ = absurd cc
+        loaded false fits data_ = fits
+
+  answered :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c c' : Processor} {q : Req}
+      {a : Req-Ans q} {e : ProcessorEvent}
+      → Processor-Answer p cpu isRam c q a e c'
+      → Holds w c.regs
+      → AllGood tables c.mmu.tlb
+      → Allowed w q
+      → Fits tables e
+      → Answers w q a × Holds w c'.regs × AllGood tables c'.mmu.tlb × Harmless tables e
+  unfolding Answers Allowed Harmless MemEvent-Harmless Fits MemEvent-Fits Each Processor.changeTlb
+  answered (Processor-Answer.any within) holds all may fits = (tt, holds, all, tt)
+  answered (Processor-Answer.choice ok) holds all may fits = (tt, holds, all, tt)
+  answered (Processor-Answer.translate answer) holds all may fits =
+      let (fine, later, harmless) = mmu_translated holds all answer fits in
+      (fine, holds, later, harmless)
+  answered (Processor-Answer.translatePhysical _) holds all may fits = absurd may
+  answered Processor-Answer.fetch holds all may fits = (tt, holds, all, tt)
+  answered Processor-Answer.load holds all may fits = (fits, holds, all, tt)
+  answered Processor-Answer.store holds all may fits = (tt, holds, all, may)
+  answered (Processor-Answer.rmw {loc} {f} {old}) holds all may fits =
+      (tt, holds, all, rw (Loc-newBytes_change loc old (f old), Loc-place_loc loc (f old)) may)
+  answered Processor-Answer.fence holds all may fits = (tt, holds, all, tt)
+  answered {c} Processor-Answer.persist holds all may fits = (tt, may c.regs holds, all, tt)
+  answered {c} (Processor-Answer.changeTlb {v}) holds all may fits =
+      (tt, holds, rw may (settled {r = c.regs} holds {m = c.mmu} all), tt)
+  answered Processor-Answer.readApic holds all may fits = (tt, holds, all, tt)
+  answered Processor-Answer.writeApic holds all may fits = absurd may
+  answered (Processor-Answer.platform {q}) holds all may fits = (tt, holds, all, may)
+  answered Processor-Answer.virt holds all may fits = (tt, holds, all, tt)
+
+  was_some : {A B : Type 0} {f : A → B} {y : B} (o : Option A)
+      → Option.map f o ≡ some y
+      → (x : A) × (o ≡ some x) × (f x ≡ y)
+  was_some none h = absurd cc
+  was_some (some x) h = (x, refl, cc)
+
+  held_after : {q : Req} {r : Regs} {marks : Bool} (o : Option ReadAhead)
+      → Held {w = w} o
+      → Allowed w q
+      → Held {w = w} (Option.bind o λ x. ReadAhead.after x (Regs-paging r) marks q)
+  unfolding Held
+  held_after none held may = tt
+  held_after {q} (some x) held may = after_ok q held may
+
+  held_if :
+      (b : Bool) (o : Option ReadAhead) → Held {w = w} o → Held {w = w} (if b then o else none)
+  unfolding Held
+  held_if true o held = held
+  held_if false o held = tt
+
+  -- Only loads and fetches are answered with bytes read earlier.
+  early_ok : (x : ReadAhead) (q : Req) {a : Req-Ans q} {e : MemEvent}
+      → Ahead {w = w} x
+      → ReadAhead.answer x q ≡ some (a, e)
+      → Answers w q a × MemEvent-Harmless tables e
+  unfolding Answers MemEvent-Harmless ReadAhead.answer
+  early_ok x (Req.fetch loc) good answer =
+      let (bytes, found, same) = was_some _ answer in
+      (tt, subst (MemEvent-Harmless tables) (ap (λ y. y.1) same) tt)
+  early_ok x (Req.load loc) good answer =
+      let (bytes, found, same) = was_some _ answer in
+      (subst (Answers w (Req.load loc)) (ap (λ y. y.0) same) (oldest_ok good found),
+        subst (MemEvent-Harmless tables) (ap (λ y. y.1) same) tt)
+  early_ok x (Req.any _) good answer = absurd cc
+  early_ok x (Req.choice _) good answer = absurd cc
+  early_ok x (Req.translate _ _) good answer = absurd cc
+  early_ok x (Req.translatePhysical _ _) good answer = absurd cc
+  early_ok x (Req.store _ _) good answer = absurd cc
+  early_ok x (Req.rmw _ _ _) good answer = absurd cc
+  early_ok x (Req.fence _) good answer = absurd cc
+  early_ok x (Req.persist _) good answer = absurd cc
+  early_ok x (Req.changeTlb _) good answer = absurd cc
+  early_ok x Req.readApic good answer = absurd cc
+  early_ok x (Req.writeApic _) good answer = absurd cc
+  early_ok x (Req.platform _) good answer = absurd cc
+  early_ok x (Req.virt _) good answer = absurd cc
+
+  no_leases : (c : Processor) → Holds w c.regs → Processor.leases c ≡ []
+  unfolding Processor.leases Holds BitVec.toNat BitVec.ofNat
+  no_leases c holds = go c.status
+    where
+      inside : Virt.inGuest c.regs.virt ≡ false
+      inside = ap (λ k. Virt.inGuest k.system.virt) holds ∙ tables.host
+
+      outer : c.regs.cpl ≡ ring3
+      outer = ap (λ k. k.system.cpl) holds ∙ w.user
+
+      go : (s : Status)
+          → elim s [
+            | Status.running _ _ ↦ []
+            | _ ↦
+                if Virt.inGuest c.regs.virt || (c.regs.cpl == ring0 && ! Virt.isBare c.regs.virt)
+                then c.regs.virt.leases
+                else []
+          ]
+            ≡ []
+      go (Status.running _ _) = refl
+      go Status.ready = rw (inside, outer) refl
+      go (Status.stopped _) = rw (inside, outer) refl
+
+  none_used : {A : Type 0} {x : A} → none ≡ some x → ⊥
+  none_used h = absurd cc
+
+  no_lease : (c : Processor)
+      → Holds w c.regs
+      → (e : MemEvent) {c' : Processor} → Processor.useLease c e ≡ some c'
+      → ⊥
+  unfolding Processor.useLease
+  no_lease c holds (MemEvent.load bytes) used = none_used (rw (no_leases c holds) at used)
+  no_lease c holds (MemEvent.rmw RmwKind.implicit [ y ]) used =
+      none_used (rw (no_leases c holds) at used)
+  no_lease c holds (MemEvent.rmw RmwKind.implicit []) used = absurd cc
+  no_lease c holds (MemEvent.rmw RmwKind.implicit (_ ∷ _ ∷ _)) used = absurd cc
+  no_lease c holds (MemEvent.rmw RmwKind.lock _) used = absurd cc
+  no_lease c holds (MemEvent.store _ _) used = absurd cc
+  no_lease c holds (MemEvent.fence _) used = absurd cc
+  no_lease c holds (MemEvent.fetch _ _) used = absurd cc
+  no_lease c holds (MemEvent.prefetch _) used = absurd cc
+  no_lease c holds (MemEvent.walkRead _ _) used = absurd cc
+  no_lease c holds (MemEvent.walkUpdate _) used = absurd cc
+
+  begins : {cpu : CpuModel} {r : Regs}
+      → Holds w r
+      → Stays w (x86Isa cpu r EntryPoint.instruction) λ r. Holds w r
+  unfolding isaWithin x86Isa EntryPoint-run Sem.run Safe Stays
+  begins {cpu} {r} holds = rw (tables.plain r holds) (
+      bind_ok _ (
+        weaker {p = λ x. Holds w x.1 × Unit {0}} _ (λ x good. good.0)
+          (Steps.cycle_ok {p = λ _. Unit {0}} tt (record { cpu = cpu; start = r }) r holds holds)))
+
+  -- What a step of the processor comes to: only an exception or an interrupt leaves the program.
+  unfoldable pub Next : CpuModel → ProcessorEvent → Processor → Type 0
+  Next cpu (ProcessorEvent.raise _) c = Left x86Isa cpu c
+  Next cpu (ProcessorEvent.interrupt _) c = Left x86Isa cpu c
+  Next cpu _ c = InUser c
+
+  translating : {cpu : CpuModel} {c : Processor} (e : Option MemEvent)
+      → InUser c
+      → Next cpu (ProcessorEvent-ofTranslation e) c
+  unfolding Next ProcessorEvent-ofTranslation
+  translating none user = user
+  translating (some _) user = user
+
+  -- The answer to a request never leaves the program.
+  goes_on :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c c' d : Processor} {q : Req}
+      {a : Req-Ans q} {e : ProcessorEvent}
+      → Processor-Answer p cpu isRam c q a e c'
+      → InUser d
+      → Next cpu e d
+  unfolding Next
+  goes_on (Processor-Answer.translate {e} _) user = translating e user
+  goes_on (Processor-Answer.translatePhysical {e} _) user = translating e user
+  goes_on (Processor-Answer.any _) user = user
+  goes_on (Processor-Answer.choice _) user = user
+  goes_on Processor-Answer.fetch user = user
+  goes_on Processor-Answer.load user = user
+  goes_on Processor-Answer.store user = user
+  goes_on Processor-Answer.rmw user = user
+  goes_on Processor-Answer.fence user = user
+  goes_on Processor-Answer.persist user = user
+  goes_on Processor-Answer.changeTlb user = user
+  goes_on Processor-Answer.readApic user = user
+  goes_on Processor-Answer.writeApic user = user
+  goes_on Processor-Answer.platform user = user
+  goes_on Processor-Answer.virt user = user
+
+  -- **Whatever a processor that runs user code does next, it writes only to the program's pages,
+  -- but for flags in the page tables, and keeps the kernel's registers.**
+  pub step_ok :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor} {e : ProcessorEvent}
+      {c' : Processor}
+      → InUser c
+      → Processor-Step x86Isa p cpu isRam c e c'
+      → Fits tables e
+      → Next cpu e c' × Harmless tables e
+  unfolding Next Goes Stays Harmless MemEvent-Harmless Fits Leaves Processor.enter Held
+  step_ok {c} user (Processor-Step.start ready) fits =
+      (record {
+        regs = user.regs;
+        walks = user.walks;
+        ahead = user.ahead;
+        goes = begins {r = c.regs} user.regs;
+      },
+        tt)
+  step_ok {c} user (Processor-Step.answer asking answer) fits =
+      let (may, rest) = subst Goes asking user.goes in
+      let (fine, regs, walks, harmless) = answered answer user.regs user.walks may fits in
+      (goes_on answer (record {
+        regs = regs;
+        walks = walks;
+        ahead = held_after {r = c.regs} c.readAhead user.ahead may;
+        goes = rest _ fine;
+      }),
+        harmless)
+  step_ok {c} user (Processor-Step.answerEarly {q} {a} {e} {x} asking found answer) fits =
+      let (may, rest) = subst Goes asking user.goes in
+      let good = subst (Held {w = w}) found user.ahead in
+      let (fine, harmless) = early_ok x q good answer in
+      (record { regs = user.regs; walks = user.walks; ahead = popped good; goes = rest a fine },
+        harmless)
+  step_ok {c} user (Processor-Step.commit finished) fits =
+      (record {
+        regs = subst Goes finished user.goes;
+        walks = user.walks;
+        ahead = user.ahead;
+        goes = tt;
+      },
+        tt)
+  step_ok {c} user (Processor-Step.stop stopping) fits =
+      (record { regs = user.regs; walks = user.walks; ahead = user.ahead; goes = tt }, tt)
+  step_ok {c} user (Processor-Step.resume resuming) fits =
+      (record { regs = user.regs; walks = user.walks; ahead = tt; goes = tt }, tt)
+  step_ok {c} user (Processor-Step.wake waiting) fits =
+      (record { regs = user.regs; walks = user.walks; ahead = user.ahead; goes = tt }, tt)
+  step_ok {c} user (Processor-Step.raise {e} raised) fits =
+      (record {
+        regs = user.regs;
+        walks = user.walks;
+        entry = EntryPoint.exception e;
+        leaves = tt;
+        begins = refl;
+      },
+        tt)
+  step_ok {c} user (Processor-Step.interrupt {e} admitted accepted) fits =
+      (record {
+        regs = user.regs;
+        walks = user.walks;
+        entry = EntryPoint.accepted e (Processor.Status-stop? c.status);
+        leaves = tt;
+        begins = refl;
+      },
+        tt)
+  step_ok {c} user Processor-Step.receive fits =
+      (record { regs = user.regs; walks = user.walks; ahead = user.ahead; goes = user.goes }, tt)
+  step_ok {c} user (Processor-Step.lose allowed early) fits = (user, tt)
+  step_ok {c} user (Processor-Step.walk fill) fits =
+      let (walks, harmless) = mmu_filled user.regs user.walks fill fits in
+      (record { regs = user.regs; walks = walks; ahead = user.ahead; goes = user.goes }, harmless)
+  step_ok {c} user (Processor-Step.setDirty {nested} asking marked lookup) fits =
+      let (walks, harmless) = mmu_dirtied user.regs user.walks marked fits in
+      (record {
+        regs = user.regs;
+        walks = walks;
+        ahead = held_if nested c.readAhead user.ahead;
+        goes = user.goes;
+      },
+        harmless)
+  step_ok {c} user (Processor-Step.readAhead allowed asking step) fits =
+      let (walks, harmless, ahead) = read_ahead user.regs user.walks step user.ahead fits in
+      (record { regs = user.regs; walks = walks; ahead = ahead; goes = user.goes }, harmless)
+  step_ok {c} user (Processor-Step.evict gone) fits =
+      (record {
+        regs = user.regs;
+        walks = evicted user.regs user.walks gone;
+        ahead = user.ahead;
+        goes = user.goes;
+      },
+        tt)
+  step_ok {c} user (Processor-Step.prefetch allowed code) fits = (user, tt)
+  step_ok {c} user (Processor-Step.lease {e} used) fits = absurd (no_lease c user.regs e used)

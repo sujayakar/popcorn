@@ -1,0 +1,573 @@
+-- Whatever walks a processor holds, they lead user code only to the program's own pages.
+use Ring3.Stays.{Answers, Holds, World}
+use Ring3.Tables.{Below, Tables}
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqNat, false, modNat, mulNat, none, refl, some, subNat, true,
+  !◌, if◌then◌else◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel, PageLevel-below, PageLevel-shift}
+use X86.Machine.PageEntry.PageLevel.{pd, pdpt, pml4, pml5, pt}
+use X86.Machine.Request.{Req}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{PageEntry-follow, PhysFrame, Walk, WalkResult}
+use X86.Proofs.Basics.{and_right, by_cases, eq_of_beq, mem_of_filter}
+use X86.State.Control.{Cr4-linearBits}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation as Translations
+use X86.State.Translation.{Access, Access-stores, AccessKind, Privilege, Translation}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.List.{◌∈◌}
+use X86.Std.Nat
+use X86.Std.Option
+use native.Nat.{div-le_self, mod-eq_of_lt}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- The levels of the tables for 64-bit addresses.
+unfoldable pub Long : PageLevel → Type 0
+Long pt = Unit {0}
+Long pd = Unit {0}
+Long pdpt = Unit {0}
+Long pml4 = Unit {0}
+Long pml5 = Unit {0}
+Long _ = ⊥
+
+pub if_either : {A : Type 0} {P : A → Type 0} {x y : A} (b : Bool)
+    → (b ≡ true → P x)
+    → (b ≡ false → P y)
+    → P (if b then x else y)
+if_either true f g = f refl
+if_either false f g = g refl
+
+-- ## One entry
+
+-- What an entry of a table at `from_` comes to.
+unfoldable Sane : (from_ : PageLevel) → PageLevel × WalkResult → Type 0
+Sane from_ (level, WalkResult.page page) = Long level × (page.base % 4096 ≡ 0) × (level ≡ from_)
+Sane from_ (level, _) = Long level
+
+whole_pages : (x : Nat) → x * 4096 % 4096 ≡ 0
+whole_pages x = omega
+
+base_aligned :
+    (e : PageEntry) (level : PageLevel) → Long level → PageEntry.pageBase e level % 4096 ≡ 0
+unfolding PageEntry.pageBase PageEntry.frame PageEntry.PageLevel-shift Long
+base_aligned e pt h = omega
+base_aligned e pd h = omega
+base_aligned e pdpt h = omega
+base_aligned e pml4 h = omega
+base_aligned e pml5 h = omega
+base_aligned e PageLevel.paePdpt h = absurd h
+base_aligned e PageLevel.pt32 h = absurd h
+base_aligned e PageLevel.pd32 h = absurd h
+
+sane_level : {from_ level : PageLevel} {reserved : Bool}
+    → Long level
+    → Sane from_ (level, WalkResult.failed reserved)
+unfolding Sane
+sane_level h = h
+
+sane_table : {from_ level : PageLevel} {next : PhysFrame}
+    → Long level
+    → Sane from_ (level, WalkResult.table next)
+unfolding Sane
+sane_table h = h
+
+sane_page : {level : PageLevel} {e : PageEntry} {r : Paging}
+    → Long level
+    → Sane level (level, WalkResult.page (Walk.PageEntry-page e r level))
+unfolding Sane Walk.PageEntry-page Walk.PhysFrame-typed
+sane_page {level} {e} h = (h, base_aligned e level h, refl)
+
+if_sane : {from_ : PageLevel} {b : Bool} {x y : PageLevel × WalkResult}
+    → Sane from_ x
+    → Sane from_ y
+    → Sane from_ (if b then x else y)
+if_sane {b = true} h g = h
+if_sane {b = false} h g = g
+
+follow_sane : (e : PageEntry) (cpu : CpuModel) (r : Paging) (level : PageLevel)
+    → Long level
+    → Sane level (PageEntry-follow e cpu r level)
+unfolding PageEntry-follow PageLevel-below Long
+follow_sane e cpu r pt h = if_sane {b = ! PageEntry.present e} (sane_level {level = pt} h) (
+    if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pt} (sane_level {level = pt} h)
+      (sane_page {level = pt} {e = e} {r = r} h))
+follow_sane e cpu r pd h =
+    by_cases (Walk.PageEntry-isLarge e r pd)
+      (λ large. rw large (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pd} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pd} (sane_level {level = pd} h)
+            (sane_page {level = pd} {e = e} {r = r} h))))
+      λ small. rw small (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pd} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pd} (sane_level {level = pd} h)
+            (sane_table {level = pt} tt)))
+follow_sane e cpu r pdpt h =
+    by_cases (Walk.PageEntry-isLarge e r pdpt)
+      (λ large. rw large (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pdpt} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pdpt} (sane_level {level = pdpt} h)
+            (sane_page {level = pdpt} {e = e} {r = r} h))))
+      λ small. rw small (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pdpt} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pdpt} (sane_level {level = pdpt} h)
+            (sane_table {level = pd} tt)))
+follow_sane e cpu r pml4 h =
+    by_cases (Walk.PageEntry-isLarge e r pml4)
+      (λ large. rw large (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pml4} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pml4} (sane_level {level = pml4} h)
+            (sane_page {level = pml4} {e = e} {r = r} h))))
+      λ small. rw small (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pml4} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pml4} (sane_level {level = pml4} h)
+            (sane_table {level = pdpt} tt)))
+follow_sane e cpu r pml5 h =
+    by_cases (Walk.PageEntry-isLarge e r pml5)
+      (λ large. rw large (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pml5} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pml5} (sane_level {level = pml5} h)
+            (sane_page {level = pml5} {e = e} {r = r} h))))
+      λ small. rw small (
+        if_sane {b = ! PageEntry.present e} (sane_level {level = pml5} h) (
+          if_sane {b = Walk.PageEntry-hasReservedBit e cpu r pml5} (sane_level {level = pml5} h)
+            (sane_table {level = pml4} tt)))
+follow_sane e cpu r PageLevel.paePdpt h = absurd h
+follow_sane e cpu r PageLevel.pt32 h = absurd h
+follow_sane e cpu r PageLevel.pd32 h = absurd h
+
+-- ## Walks
+
+module _ {w : World} (tables : Tables w) where
+  unfoldable pub Leads : Walk → WalkResult → Type 0
+  Leads x (WalkResult.table next) =
+      tables.table x.level x.tag (x.permissions.user && x.permissions.writable) next.base
+  Leads x (WalkResult.page page) =
+      (page.base % 4096 ≡ 0)
+      × (x.permissions.user ≡ true
+          → (x.permissions.writable || x.permissions.writableAbove) ≡ true
+          → (k : Nat) → k < 2 ^ PageLevel-shift x.level
+          → w.own (page.base + k))
+      × ((la : Nat)
+          → w.home la
+          → la / 2 ^ PageLevel-shift x.level ≡ x.tag
+          → page.base + la % 2 ^ PageLevel-shift x.level ≡ la)
+  Leads x (WalkResult.failed _) = Unit {0}
+
+  -- A walk that the processor may hold: it leads user code to nothing that isn't the program's.
+  unfoldable pub Good : Walk → Type 0
+  Good x = Long x.level × Leads x x.result
+
+  -- The rights of a walk after one more entry.
+  met : Walk.Permissions → PageEntry → Walk.Permissions
+  met g e = record {
+    writable = g.writable && PageEntry.writable e;
+    user = g.user && PageEntry.user e;
+    executable = g.executable && ! PageEntry.noExecute e;
+    accessed = g.accessed && PageEntry.accessed e;
+    writableAbove = g.writable;
+  }
+
+  meet_is : (g : Walk.Permissions) (e : PageEntry) (level : PageLevel)
+      → Long level
+      → Walk.Permissions-meet g e level ≡ met g e
+  unfolding Walk.Permissions-meet met Long
+  meet_is g e pt h = refl
+  meet_is g e pd h = refl
+  meet_is g e pdpt h = refl
+  meet_is g e pml4 h = refl
+  meet_is g e pml5 h = refl
+  meet_is g e PageLevel.paePdpt h = absurd h
+  meet_is g e PageLevel.pt32 h = absurd h
+  meet_is g e PageLevel.pd32 h = absurd h
+
+  trim_is : (e : PageEntry) (level : PageLevel) → Long level → PageEntry.trim e level ≡ e
+  unfolding PageEntry.trim PageEntry.PageLevel-is32 Long
+  trim_is e pt h = refl
+  trim_is e pd h = refl
+  trim_is e pdpt h = refl
+  trim_is e pml4 h = refl
+  trim_is e pml5 h = refl
+  trim_is e PageLevel.paePdpt h = absurd h
+  trim_is e PageLevel.pt32 h = absurd h
+  trim_is e PageLevel.pd32 h = absurd h
+
+  both : (u v x y : Bool) → ((u && v) && (x && y)) ≡ ((u && x) && (v && y))
+  both u v x y = grind_qf
+
+  opens : (u v x y : Bool) → (u && x) ≡ true → ((v && y) || v) ≡ true → ((u && v) && x) ≡ true
+  opens u v x y = grind_qf
+
+  -- A walk that has read one more entry.
+  joined :
+      (x : PageLevel × WalkResult) {from_ : PageLevel} {g : Walk.Permissions} {e : PageEntry}
+      {pcid : Bits 12} {tag : Nat} {failures : List Walk.PagePart}
+      → Sane from_ x
+      → Below w.own w.home tables.table tag (g.user && g.writable) e x
+      → Good (record {
+        pcid = pcid;
+        tag = tag;
+        permissions = met g e;
+        level = x.0;
+        result = x.1;
+        dropped = [];
+        stale = false;
+        failures = failures;
+      })
+  unfolding Good Leads Sane Below met
+  joined (l, WalkResult.failed _) sane below = (sane, tt)
+  joined (l, WalkResult.table next) {g} {e} {tag = tag} sane below =
+      (sane, subst (λ b. tables.table l tag b next.base) (both g.user g.writable _ _) below)
+  joined (l, WalkResult.page page) {g} {e} sane below =
+      (sane.0, (sane.1, λ user stores. below.0 (opens g.user g.writable _ _ user stores), below.1))
+
+  entry_at : (level : PageLevel)
+      → Long level
+      → PageEntry.PageLevel-entryBytes level ≡ 8 × (PageEntry.PageLevel-indexBits level ≡ 9)
+  unfolding PageEntry.PageLevel-entryBytes PageEntry.PageLevel-indexBits PageEntry.PageLevel-is32
+      Long
+  entry_at pt h = (refl, refl)
+  entry_at pd h = (refl, refl)
+  entry_at pdpt h = (refl, refl)
+  entry_at pml4 h = (refl, refl)
+  entry_at pml5 h = (refl, refl)
+  entry_at PageLevel.paePdpt h = absurd h
+  entry_at PageLevel.pt32 h = absurd h
+  entry_at PageLevel.pd32 h = absurd h
+
+  -- The bytes of the entry that it reads next.
+  pub entry_is : (x : Walk) (next : PhysFrame) (la : Bits 64)
+      → Good x
+      → Walk.entry x next la ≡ List.range' (Walk.entryAddress x next la) 8
+  unfolding Good Walk.entry
+  entry_is x next la good = rw (entry_at x.level good.0).0 refl
+
+  pub level_of : (x : Walk) → Good x → Long x.level
+  unfolding Good
+  level_of x h = h.0
+
+  table_of : (x : Walk) {next : PhysFrame}
+      → Good x
+      → x.result ≡ WalkResult.table next
+      → tables.table x.level x.tag (x.permissions.user && x.permissions.writable) next.base
+  unfolding Good Leads
+  table_of x good reached = subst (Leads x) reached good.1
+
+  index_below : (la : Bits 64) (low : Nat) → Bits.field la low 9 < 512
+  unfolding Bits.field
+  index_below la low = BitVec.toNat_lt (Bits.slice la low 9)
+
+  known_at : (x : Walk) (la : Bits 64) (e : PageEntry) {next : PhysFrame}
+      → Good x
+      → tables.entry (Walk.entryAddress x next la) e
+      → tables.entry (next.base + 8 * Bits.field la (PageLevel-shift x.level) 9) e
+  unfolding Walk.entryAddress
+  known_at x la e {next} good known =
+      rw ((entry_at x.level (level_of x good)).0, (entry_at x.level (level_of x good)).1) at known
+
+  pub slot_of : (x : Walk) {next : PhysFrame} (la : Bits 64)
+      → Good x
+      → x.result ≡ WalkResult.table next
+      → tables.slot (Walk.entryAddress x next la)
+  unfolding Walk.entryAddress
+  slot_of x la good reached =
+      rw ((entry_at x.level (level_of x good)).0, (entry_at x.level (level_of x good)).1)
+        (tables.within (table_of x good reached) (index_below la _))
+
+  -- The addresses that a walk to a table is for.
+  tag_of : {r : Regs} (x : Walk) (la : Bits 64) {next : PhysFrame}
+      → Good x
+      → x.result ≡ WalkResult.table next
+      → Walk.covers x (Regs-paging r) la ≡ true
+      → x.tag ≡ Walk.tagOf (Regs-paging r) la (PageLevel-shift x.level + 9)
+  unfolding Walk.covers Walk.shift
+  tag_of {r} x la good reached covers =
+      let covers = rw (reached, (entry_at x.level (level_of x good)).1) at covers in
+      eq_of_beq _ _ (and_right _ _ covers)
+
+  pub next_good :
+      {r : Regs} (x : Walk) (cpu : CpuModel) (la : Bits 64) (e : PageEntry) {next : PhysFrame}
+      → Holds w r
+      → Walk.covers x (Regs-paging r) la ≡ true
+      → Good x
+      → x.result ≡ WalkResult.table next
+      → tables.entry (Walk.entryAddress x next la) e
+      → Good (Walk.next x cpu (Regs-paging r) la e)
+  unfolding Walk.next
+  next_good {r} x cpu la e {next} holds covers good reached known =
+      let long = level_of x good in
+      rw (trim_is e x.level long, meet_is x.permissions e x.level long)
+        (joined (PageEntry-follow e cpu (Regs-paging r) x.level)
+          (follow_sane e cpu (Regs-paging r) x.level long)
+          (tables.follow cpu r la holds (tag_of {r = r} x la good reached covers)
+            (table_of x good reached) (known_at x la e good known)))
+
+  pub page_of : (x : Walk) {page : Walk.Page}
+      → Good x
+      → x.result ≡ WalkResult.page page
+      → Leads x (WalkResult.page page)
+  unfolding Good
+  page_of x good reached = subst (Leads x) reached good.1
+
+  -- What an address and a walk to a page for it share.
+  pub page_tag : {r : Regs} (x : Walk) (la : Bits 64) {page : Walk.Page}
+      → x.result ≡ WalkResult.page page
+      → Walk.covers x (Regs-paging r) la ≡ true
+      → x.tag ≡ Walk.tagOf (Regs-paging r) la (PageLevel-shift x.level)
+  unfolding Walk.covers Walk.shift
+  page_tag {r} x la reached covers =
+      let covers = rw reached at covers in eq_of_beq _ _ (and_right _ _ covers)
+
+  top_long : {r : Regs} → r.efer.lma ≡ true → Long (Walk.topLevel (Regs-paging r))
+  unfolding Walk.topLevel Long
+  top_long {r} on = rw on (if_either {P = Long} {x = pml5} {y = pml4} r.cr4.la57 (λ _. tt) λ _. tt)
+
+  pub is_long : {r : Regs} → Holds w r → r.efer.lma ≡ true
+  unfolding Holds
+  is_long holds = ap (λ k. k.system.efer.lma) holds ∙ tables.long
+
+  -- The walk that has read nothing yet.
+  root_good : {r : Regs} → Holds w r → Good (Walk.root (Regs-paging r))
+  unfolding Good Leads Walk.root Walk.PhysFrame-typed Walk.topTable
+  root_good {r} holds = (top_long {r = r} (is_long {r = r} holds), tables.root r holds)
+
+  abbrev pub AllGood : Tlb → Type 0
+  AllGood t = (x : Walk) → x ∈ t → Good x
+
+  pub with_one : {y : Walk} {t : Tlb} → Good y → AllGood t → AllGood (y ∷ t)
+  with_one good all x ◌∈◌.head = good
+  with_one good all x (◌∈◌.tail m) = all x m
+
+  passed_here : {x y : Walk} (f : Walk → Bool) (rest : List Walk)
+      → f y ≡ true
+      → (x ∈ rest → f x ≡ true)
+      → x ∈ (y ∷ rest)
+      → f x ≡ true
+  passed_here f rest so later ◌∈◌.head = so
+  passed_here f rest so later (◌∈◌.tail m) = later m
+
+  passed : {x : Walk} (f : Walk → Bool) (all : List Walk) → x ∈ List.filter f all → f x ≡ true
+  passed f [] m = elim m [ ]
+  passed f (y ∷ all) m =
+      by_cases (f y) (λ yes. passed_here f (List.filter f all) yes (passed f all) (rw yes at m))
+        λ no. passed f all (rw no at m)
+
+  -- Only walks for an address are looked up for it.
+  pub held_covers : {r : Regs} {x : Walk} {t : Tlb} (la : Bits 64)
+      → x ∈ Tlb.lookup t (Regs-paging r) la
+      → Walk.covers x (Regs-paging r) la ≡ true
+  unfolding Tlb.lookup
+  held_covers {r} {x} {t} la m = go r.cr0.pg m
+    where
+      go : (on : Bool)
+          → x ∈ (
+              if on
+              then List.filter
+                  (λ x. Walk.covers x (Regs-paging r) la)
+                  (Walk.root (Regs-paging r) ∷ t)
+              else [])
+          → Walk.covers x (Regs-paging r) la ≡ true
+      go true m = passed (λ x. Walk.covers x (Regs-paging r) la) (Walk.root (Regs-paging r) ∷ t) m
+      go false m = elim m [ ]
+
+  same_level : {level : PageLevel} (x : PageLevel × WalkResult) {page : Walk.Page}
+      → Sane level x
+      → x.1 ≡ WalkResult.page page
+      → x.0 ≡ level
+  unfolding Sane
+  same_level (l, WalkResult.page _) sane h = sane.2
+  same_level (l, WalkResult.table _) sane h = absurd cc
+  same_level (l, WalkResult.failed _) sane h = absurd cc
+
+  -- A page of the walk after one more entry is for the same address.
+  pub next_covers :
+      {r : Regs} (x : Walk) (cpu : CpuModel) (la : Bits 64) (e : PageEntry) {page : Walk.Page}
+      → (Walk.next x cpu (Regs-paging r) la e).result ≡ WalkResult.page page
+      → Good x
+      → (Walk.next x cpu (Regs-paging r) la e).tag
+        ≡ Walk.tagOf
+            (Regs-paging r)
+            la
+            (PageLevel-shift (Walk.next x cpu (Regs-paging r) la e).level)
+  unfolding Walk.next
+  next_covers {r} x cpu la e reached good =
+      let long = level_of x good in
+      let reached = rw (trim_is e x.level long) at reached in
+      rw (trim_is e x.level long) (
+        ap (λ l. Walk.tagOf (Regs-paging r) la (PageLevel-shift l))
+          (sym (same_level _ (follow_sane e cpu (Regs-paging r) x.level long) reached)))
+
+  among : {x : Walk} (f : Walk → Bool) (on : Bool) (all : List Walk)
+      → x ∈ (if on then List.filter f all else [])
+      → x ∈ all
+  among f true all m = mem_of_filter f all m
+  among f false all m = elim m [ ]
+
+  pub held_good : {r : Regs} {x : Walk} {t : Tlb} (la : Bits 64)
+      → Holds w r
+      → AllGood t
+      → x ∈ Tlb.lookup t (Regs-paging r) la
+      → Good x
+  unfolding Tlb.lookup
+  held_good {r} {x} {t} la holds all m =
+      with_one (root_good {r = r} holds) all x
+        (among (λ x. Walk.covers x (Regs-paging r) la) _ (Walk.root (Regs-paging r) ∷ t) m)
+
+-- ## What a walk lets through
+
+passes : {locked denied : Bool} {cause other : Translations.PageFaultCause} (marked : Bool)
+    → (marked && Option.isNone (if locked then some cause else if denied then some other else none))
+      ≡ true
+    → denied ≡ false
+passes {locked = false} {denied = false} true h = refl
+passes {locked = false} {denied = true} true h = absurd grind_qf
+passes {locked = true} true h = absurd grind_qf
+passes false h = absurd grind_qf
+
+rights : (g : Walk.Permissions) (dirty : Bool) (r : Paging) (acc : Access)
+    → (if Translations.Access-isShadow acc
+        then Walk.Permissions-denyShadow g dirty acc
+        else Walk.Permissions-deny g r acc)
+      ≡ false
+    → acc.privilege ≡ Privilege.user
+    → Access-stores acc ≡ true
+    → (g.user ≡ true) × ((g.writable || g.writableAbove) ≡ true)
+unfolding Walk.Permissions-deny Walk.Permissions-denyShadow Walk.checksWrite Walk.guardsUserPages
+    Translations.Access-isUser Translations.Access-isShadow Translations.Access-isFetch
+    Access-stores
+rights g dirty r (record { kind = AccessKind.read; .. }) h user stores = absurd grind_qf
+rights g dirty r (record { kind = AccessKind.execute; .. }) h user stores = absurd grind_qf
+rights g dirty r (record { kind = AccessKind.shadowRead; .. }) h user stores = absurd grind_qf
+rights g dirty r (record { kind = AccessKind.write; privilege = Privilege.user; .. }) h user
+      stores =
+    (grind_qf, grind_qf)
+rights g dirty r (record { kind = AccessKind.shadowWrite; privilege = Privilege.user; .. }) h user
+      stores =
+    (grind_qf, grind_qf)
+rights g dirty r (record { privilege = Privilege.supervisor _; .. }) h user stores = absurd grind_qf
+rights g dirty r (record { privilege = Privilege.implicit; .. }) h user stores = absurd grind_qf
+
+-- A write of user code goes only through entries that let it, and so does one to a shadow stack.
+not_refused : (x : Walk) (r : Paging) {page : Walk.Page} (acc : Access)
+    → x.result ≡ WalkResult.page page
+    → Walk.permits x r acc ≡ true
+    → acc.privilege ≡ Privilege.user
+    → Access-stores acc ≡ true
+    → (x.permissions.user ≡ true) × ((x.permissions.writable || x.permissions.writableAbove) ≡ true)
+unfolding Walk.permits Walk.faultCause
+not_refused x r {page} acc reached permits user stores =
+    let open_ = passes x.permissions.accessed (rw reached at permits) in
+    rights x.permissions page.dirty r acc open_ user stores
+
+unit_power : (x : Nat) → x / 2 ^ 0 ≡ x
+unit_power x = omega
+
+low_field : (la : Bits 64) (len : Nat) → Bits.field la 0 len ≡ Bits.toNat la % 2 ^ len
+unfolding Bits.field Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+low_field la len = rw (BitVec.toNat_ofNat len, BitVec.toNat_ofNat 64, unit_power (Bits.toNat la),
+    mod-eq_of_lt (BitVec.toNat_lt la))
+
+-- The upper bits of an address, and those of one of the kernel's.
+pub upper_field : (la : Bits 64) (low len : Nat)
+    → Nat.min low 64 ≡ low
+    → Bits.field la low len ≡ Bits.toNat la / 2 ^ low % 2 ^ len
+unfolding Bits.field Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+upper_field la low len small =
+    rw (small, BitVec.toNat_ofNat len, BitVec.toNat_ofNat 64)
+      (ap (λ x. x % 2 ^ len)
+        (mod-eq_of_lt (omega (BitVec.toNat_lt la, div-le_self (Bits.toNat la) (2 ^ low)))))
+
+upper_bits : {r : Regs} (la : Bits 64) (level : PageLevel)
+    → Long level
+    → r.efer.lma ≡ true
+    → Bits.toNat la < 2 ^ 47
+    → Walk.tagOf (Regs-paging r) la (PageLevel-shift level)
+      ≡ Bits.toNat la / 2 ^ PageLevel-shift level
+unfolding Walk.tagOf Long PageLevel-shift Cr4-linearBits
+upper_bits {r} la level long on small = rw on (go level long r.cr4.la57)
+  where
+    go : (level : PageLevel)
+        → Long level
+        → (wide : Bool)
+        → Bits.field la (PageLevel-shift level) ((if wide then 57 else 48) - PageLevel-shift level)
+          ≡ Bits.toNat la / 2 ^ PageLevel-shift level
+    go pt h true = omega (upper_field la 12 45 refl)
+    go pt h false = omega (upper_field la 12 36 refl)
+    go pd h true = omega (upper_field la 21 36 refl)
+    go pd h false = omega (upper_field la 21 27 refl)
+    go pdpt h true = omega (upper_field la 30 27 refl)
+    go pdpt h false = omega (upper_field la 30 18 refl)
+    go pml4 h true = omega (upper_field la 39 18 refl)
+    go pml4 h false = omega (upper_field la 39 9 refl)
+    go pml5 h true = omega (upper_field la 48 9 refl)
+    go pml5 h false = omega (upper_field la 48 0 refl)
+    go PageLevel.paePdpt h _ = absurd h
+    go PageLevel.pt32 h _ = absurd h
+    go PageLevel.pd32 h _ = absurd h
+
+low_part : (la : Bits 64) (level : PageLevel)
+    → Bits.field la 0 (PageLevel-shift level) ≡ Bits.toNat la % 2 ^ PageLevel-shift level
+low_part la level = low_field la (PageLevel-shift level)
+
+low_below : (la : Bits 64) (len : Nat) → Bits.field la 0 len < 2 ^ len
+unfolding Bits.field
+low_below la len = BitVec.toNat_lt (Bits.slice la 0 len)
+
+-- An address keeps its place in its page.
+same_place : (base : PAddr) (la : Bits 64) (level : PageLevel)
+    → Long level
+    → base % 4096 ≡ 0
+    → (base + Bits.field la 0 (PageLevel-shift level)) % 4096 ≡ Bits.toNat la % 4096
+unfolding Long PageLevel-shift
+same_place base la pt h aligned = omega (low_field la 12)
+same_place base la pd h aligned = omega (low_field la 21)
+same_place base la pdpt h aligned = omega (low_field la 30)
+same_place base la pml4 h aligned = omega (low_field la 39)
+same_place base la pml5 h aligned = omega (low_field la 48)
+same_place base la PageLevel.paePdpt h aligned = absurd h
+same_place base la PageLevel.pt32 h aligned = absurd h
+same_place base la PageLevel.pd32 h aligned = absurd h
+
+-- The answer that a translation comes to is what `Answers` asks for.
+answered : {w : World} {la : Bits 64} {acc : Access} (usable : Bool) {a : PAddr}
+    → (acc.privilege ≡ Privilege.user → Access-stores acc ≡ true → w.own a)
+    → a % 4096 ≡ Bits.toNat la % 4096
+    → (w.home (Bits.toNat la) → a ≡ Bits.toNat la)
+    → Answers w (Req.translate la acc) (if usable then Translation.ok a else Translation.unmodelled)
+unfolding Answers
+answered true mine same home = (mine, same, home)
+answered false mine same home = tt
+
+module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
+  -- Where a held walk leads, if it lets the access through.
+  pub lands : (x : Walk) {page : Walk.Page} (isRam : PAddr → Bool) (la : Bits 64) (acc : Access)
+      → Good tables x
+      → x.result ≡ WalkResult.page page
+      → x.tag ≡ Walk.tagOf (Regs-paging r) la (PageLevel-shift x.level)
+      → Walk.permits x (Regs-paging r) acc ≡ true
+      → Answers w (Req.translate la acc) (Walk.address x page isRam la)
+  unfolding Walk.address Walk.target Leads
+  lands x {page} isRam la acc good reached tag permits =
+      let leads : Leads tables x (WalkResult.page page) = page_of tables x good reached in
+      answered _
+        (λ user stores.
+          let (is_user, writable) = not_refused x (Regs-paging r) acc reached permits user stores in
+          leads.1 is_user writable _ (low_below la _))
+        (same_place page.base la x.level (level_of tables x good) leads.0)
+        λ home.
+          ap (λ k. page.base + k) (low_part la x.level)
+          ∙ leads.2 _ home (
+              sym (
+                tag
+                ∙ upper_bits {r = r} la x.level (level_of tables x good)
+                    (is_long tables {r = r} holds) (w.low home)))

@@ -1,0 +1,343 @@
+-- The delivery of an interrupt in long mode, with another way of writing the words of the frame.
+
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Config.Choice use Choice
+from X86.Config.Choice.Choice use badStackInternal, errorCodeFree, stackTopChecked, systemChecksReorder, deliveryKeepsBuffer, faultTagFree, heldTrapFree, interruptKeepsPrefetch, kernelBranchStepFree, pageFaultKeepsBuffer, systemTrapsInexact
+from X86.Config.Config use CpuModel-has
+use X86.Config.Feature
+from X86.Config.Quirk use Quirk
+from X86.Delivery.Delivery use afterHiddenExit, afterRaise, enter, enterByMode, forgetTag, isDebug, keepsBuffer, raiseDuring, run
+from X86.Delivery.EventKind use Interrupt-faultCode, Interrupt-setsExt, Interrupt-isDoubleFault
+from X86.Delivery.FredDelivery use Fred-enter
+use X86.Delivery.Gate
+from X86.Delivery.Gate use Delivery-admitGate, Delivery-errorCode, Delivery-saveFrames, Delivery-savedFrame, Delivery-startHandler, Delivery-writeWords, Gate, ReturnFrame-interrupted, ReturnFrame-words, Segment-handlerLevel, framePrivilege
+from X86.Delivery.LegacyDelivery use Delivery-enterProtected, Delivery-enterReal
+from X86.Delivery.LongDelivery use Delivery-badStack, Delivery-enterLong, Delivery-handlerShadow, Delivery-handlerStack, Delivery-readGate, Delivery-gateHalf
+use X86.Delivery.Tss
+from X86.Delivery.Tss use longModeStack
+from X86.Config.Choice.Choice use debugTrapsInexact, shadowFrameFirst
+from X86.State.Mode use Regs-shadowActive, Regs-inUserMode
+from X86.Sem.Fault use stuckIf
+from X86.Sem.ShadowFrame use enterShadow
+from X86.Sem.Sem use par, scratch
+from X86.Delivery.Gate use Delivery-mayMarkExternal
+from Microkernel.Stub.Refines use Follows, branch, follows_bind, follows_branch, follows_onFault, follows_same, follows_then
+from X86.State.Apic use Apic
+from X86.Base.Address use PAddr
+use X86.Sem.Sem
+from std.Path use ap, ◌∙◌
+from X86.State.Mode use CodeSize-mode, Mode, Regs-mode
+from X86.State.Mode.Mode use protected16, protected32, real16, real32, v86, wideV86
+from X86.State.Regs use Regs
+from X86.Sem.Sem use Env
+from X86.Init use ◌∷◌, [], List, ◌≡◌, refl, Bool, Nat, Option, addBits, addNat, eqBits, false, mulNat, none, some, subBits, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, true, ◌||◌
+from X86.Machine.Guest.GuestNotice use GuestNotice
+from X86.Machine.Memory use Fence
+from X86.Machine.Prog use Stop, Unmodelled
+from X86.Sem.Access use discardPrefetch, fence
+from X86.Sem.Breakpoint use AccessLog-aliased, Prog-watching, activeBreakpoints, noteHits, reportDebug, resetDue, setDue, singleStepTrap, watchingAccesses
+from X86.Sem.Order use inTurn, loadLate
+from X86.Sem.PageRoot use dropFaulted
+from X86.Sem.Progress use persistResumeFlag
+from X86.Sem.Registers use setGpr
+from X86.Sem.SegmentLoad use SystemTable-read, loadSegment, setCode, setSegment
+use X86.Sem.Segmentation
+from X86.Sem.Sem use detach, lift, Sem, pure, quirk, raise, raiseIf, regs, shows, usually, when, whenShownIf, ◌>>=◌, ◌>>◌, anyBits, anyBool, cpu, maybe, modifyRegs, notifyHost, onFault, persist, showsIf, startRegs, stop, stuck, unlessShown
+from X86.State.Debug use PendingBreakpoint
+use X86.State.Descriptor
+from X86.State.Descriptor use Descriptor
+from X86.State.Interrupt use ErrorCode-zero, ErrorIndex, Interrupt, vector as Interrupt-vector, Exception, Exception-escalate, Exception-report, exceptionClass as Interrupt-exceptionClass, isNmi as Interrupt-isNmi
+from X86.State.Interrupt.Exception use generalProtection, segmentNotPresent, stackFault, alignmentCheck, debug, pageFault
+from X86.State.Interrupt.Interrupt use exception
+from X86.State.Mode use Regs-mode, Regs-trapDue, Regs-trapPending
+from X86.State.Mode.Mode use protected16, protected32, real16, real32, v86, wideV86
+from X86.State.Regs use Gpr, Seg, ExceptionClass, InterruptShadow, eqInterruptShadow
+use X86.State.Segment
+from X86.State.Segment use Segment, CodeSize, SystemTable, TableRegister-table, eqCodeSize
+use X86.Std.List
+use X86.Std.Option
+
+-- What writes the words. These are all that it depends on, but for the registers.
+abbrev pub Writer : Type 0
+Writer =
+    (cpl : Bits 2) (badTarget : Bool) (targetFault : Exception) (refused : Sem Unit) (top : Bits 64)
+    (words : List (Bits 64))
+    → Sem Unit
+
+-- What sets CS. Entering 64-bit code from narrower code may change other registers, too.
+abbrev pub Turn : Type 0
+Turn = (cs : Segment) (cpl : Bits 2) → Sem Unit
+
+pub record Ways : Type 0 where
+  pub write : Writer
+  pub turn : Turn
+  pub report : Interrupt → Sem Unit
+
+abbrev pub own_writer : Writer
+own_writer cpl badTarget targetFault refused top words =
+    Delivery-writeWords (framePrivilege false cpl) refused top words (raiseIf badTarget targetFault)
+
+abbrev pub own_ways : Ways
+own_ways = record { write = own_writer; turn = setCode; report = reportDebug }
+
+-- As the model's `Delivery-saveFrames`, but `own` goes with a frame on the shadow stack, and there is no
+-- such stack here.
+abbrev pub save_frames :
+    (own push : Sem Unit) (e : Interrupt) (old : Regs) (size : Size)
+    (dedicated : Sem (Option (Bits 64)))
+    → Sem Unit
+save_frames own push e old size dedicated = do
+  r ← regs
+  stuckIf (r.efer.lma && Regs-shadowActive r && Regs-inUserMode r)
+  let lookup = Delivery-mayMarkExternal e dedicated
+  let shadow : Option (Bits 64) → Sem Unit =
+      λ stack. Delivery-mayMarkExternal e (enterShadow old size stack)
+  branch (← showsIf shadowFrameFirst (Regs-shadowActive r)) (do shadow (← lookup); own)
+    (branch (r.efer.lma && Regs-shadowActive r) (do shadow (← par (scratch own) lookup).1)
+      do push; shadow none)
+
+abbrev pub enter_long : Ways → (e : Interrupt) → Sem Unit
+enter_long w e = do
+  r ← regs
+  (lower, upper) ← Delivery-readGate e
+  cs ←
+      loadSegment (Descriptor.gateSelector lower) (Interrupt-setsExt e)
+        (λ d. Segment.codeSize d == CodeSize.code64 && Bits.ule d.dpl r.cpl) segmentNotPresent
+  let targetFault = generalProtection (Interrupt-faultCode e ErrorIndex.none)
+  let cpl = Segment-handlerLevel cs r.cpl
+  w.turn cs r.cpl
+  frame ← Delivery-savedFrame e r.cs.selector
+  let words = List.ofOption (← Delivery-errorCode e) ++ ReturnFrame-words frame
+  sp ← Delivery-handlerStack e (Gate.ofEntry r lower upper) cpl
+  let gate = Gate.ofEntry r lower (← loadLate upper (Delivery-gateHalf e 1))
+  let badTarget = ! Segmentation.canonical r gate.target
+  -- The handler's stack is aligned down to 16 bytes.
+  let top = (sp &&& ~~~ 15 # 64) - Bits.ofNat 64 (8 * List.length words)
+  let refused =
+      Delivery-badStack (gate.stack != 0 # 3 && cpl == r.cpl && (← quirk Quirk.istFaultNamesSs)) e
+  whenShownIf stackTopChecked (! Segmentation.canonical r sp) refused
+  setCode cs cpl
+  save_frames (own_writer cpl badTarget targetFault refused top words)
+      (w.write cpl badTarget targetFault refused top words)
+      e (ReturnFrame-interrupted frame r) Size.b64 (Delivery-handlerShadow gate)
+  when (cpl != r.cpl) (setSegment Seg.ss (Segment.null cpl))
+  setGpr Gpr.rsp top
+  Delivery-startHandler gate
+
+-- In long mode, whatever the size of the code that it interrupts
+abbrev pub by_mode : Ways → (e : Interrupt) → Sem Unit
+by_mode w e = do
+  r ← regs
+  branch (r.cr0.pe && r.efer.lma && ! r.cr4.fred) (enter_long w e) (enterByMode e)
+
+abbrev pub enter_with : Ways → (e : Interrupt) → Sem Unit
+enter_with w e = do
+  notifyHost (GuestNotice.delivering e (← regs).rip)
+  onFault (by_mode w e) (raiseDuring e)
+  when (isDebug e) (modifyRegs (setDue PendingBreakpoint.no))
+  notifyHost GuestNotice.delivered
+
+-- `m`, given that no breakpoint watches it, and `own` otherwise
+abbrev pub unwatched : (doubt : Choice) (own m : Sem Unit) → Sem Unit
+unwatched doubt own m = do
+  all ← activeBreakpoints
+  branch (List.isEmpty all.stores && List.isEmpty all.ports) m do
+    tree ← detach do own; regs
+    x ← lift (Prog-watching all (record { translated = []; hits = 0 # 4; near = false }) tree)
+    let switched = x.0.tr.selector.index != (← regs).tr.selector.index
+    let held = List.any [ (← startRegs), x.0 ] λ r. r.interruptShadow == InterruptShadow.movSs
+    modifyRegs λ _. x.0
+    let odd = switched || held || AccessLog-aliased x.1
+    when x.1.near (noteHits (if odd then debugTrapsInexact else doubt) x.1.hits)
+
+abbrev pub run_with : Ways → (e : Interrupt) → Sem Unit
+run_with w e = do
+  w.report e
+  forgetTag e
+  let dropped = Regs-trapDue (← regs) && ! (← showsIf heldTrapFree (Regs-trapDue (← regs)))
+  persist λ r.
+      record (resetDue
+        (Regs-trapPending r && r.interruptShadow == InterruptShadow.movSs && ! dropped) r) {
+          interruptShadow = InterruptShadow.none;
+          nmiBlocked = r.nmiBlocked || Interrupt-isNmi e;
+          delivering = some (Interrupt-exceptionClass e);
+        }
+  let drain = unlessShown (keepsBuffer e) (fence Fence.drain)
+  drain
+  unlessShown interruptKeepsPrefetch (fence Fence.discardPrefetch)
+  unwatched systemTrapsInexact (enter_with own_ways e) (enter_with w e)
+  modifyRegs λ r. record r { delivering = none }
+  unlessShown interruptKeepsPrefetch do drain; discardPrefetch
+  let stepping = (← startRegs).systemFlags.tf && (← regs).debug.debugCtl.btf
+  whenShownIf kernelBranchStepFree (stepping && (← quirk Quirk.interruptIsBranch)) singleStepTrap
+
+unfoldable pub either_way : Option Exception → (Exception → Sem Unit) → Sem Unit → Sem Unit
+either_way x f m = elim x [ some next ↦ f next | none ↦ m ]
+
+abbrev pub raised_with : Ways → (e : Exception) → Sem Unit
+raised_with w e = do
+  dropFaulted e
+  persist λ r. Exception-report r e
+  either_way (Exception-escalate e (Option.getD (← regs).delivering ExceptionClass.benign))
+    (λ next. run_with w (exception next)) (do maybe persistResumeFlag; stop Stop.shutdown)
+
+in_mode : Interrupt → Mode → Sem Unit
+in_mode e mode = elim mode [
+  | real16 ↦ Delivery-enterReal e
+  | real32 ↦ Delivery-enterReal e
+  | v86 ↦ Delivery-enterProtected e
+  | wideV86 ↦ Delivery-enterProtected e
+  | protected16 ↦ Delivery-enterProtected e
+  | protected32 ↦ Delivery-enterProtected e
+  | _ ↦ do if (← regs).cr4.fred then Fred-enter e else Delivery-enterLong e
+]
+
+long_mode : (e : Interrupt) (env : Env) (r : Regs) (size : CodeSize) → r.cr4.fred ≡ false
+    → in_mode e (CodeSize-mode true size) env r ≡ enter_long own_ways e env r
+unfolding Delivery-enterLong Delivery-saveFrames branch X86.Sem.Sem.◌>>=◌ regs X86.Machine.Prog.bind CodeSize-mode
+    Delivery-readGate in_mode
+long_mode e env r CodeSize.code16 no_fred = rw no_fred refl
+long_mode e env r CodeSize.reserved no_fred = rw no_fred refl
+long_mode e env r CodeSize.code32 no_fred = rw no_fred refl
+long_mode e env r CodeSize.code64 no_fred = rw no_fred refl
+
+by_its_mode : (e : Interrupt) (env : Env) (r : Regs)
+    → enterByMode e env r ≡ in_mode e (Regs-mode r) env r
+unfolding enterByMode X86.Sem.Sem.◌>>=◌ regs X86.Machine.Prog.bind in_mode Regs-mode
+by_its_mode e env r = refl
+
+is_long : (r : Regs)
+    → (r.cr0.pe && r.efer.lma && ! r.cr4.fred) ≡ true
+    → (Regs-mode r ≡ CodeSize-mode true (Segment.codeSize r.cs)) × (r.cr4.fred ≡ false)
+unfolding Regs-mode
+is_long r h = go r.cr0.pe r.efer.lma r.cr4.fred r.systemFlags.vm refl refl refl refl h
+  where
+    go : (pe lma fred vm : Bool)
+        → r.cr0.pe ≡ pe
+        → r.efer.lma ≡ lma
+        → r.cr4.fred ≡ fred
+        → r.systemFlags.vm ≡ vm
+        → (pe && lma && ! fred) ≡ true
+        → (Regs-mode r ≡ CodeSize-mode true (Segment.codeSize r.cs)) × (r.cr4.fred ≡ false)
+    go true true false false h h' h'' v e = (rw (h, h', v) refl, h'')
+    go true true false true h h' h'' v e = (rw (h, h', v) refl, h'')
+    go false lma fred vm h h' h'' v e = absurd (cc only e)
+    go true false fred vm h h' h'' v e = absurd (cc only e)
+    go true true true vm h h' h'' v e = absurd (cc only e)
+
+same_mode : (e : Interrupt) (env : Env) (r : Regs) → enterByMode e env r ≡ by_mode own_ways e env r
+unfolding X86.Sem.Sem.◌>>=◌ regs X86.Machine.Prog.bind branch
+same_mode e env r = go (r.cr0.pe && r.efer.lma && ! r.cr4.fred) refl
+  where
+    go : (b : Bool)
+        → (r.cr0.pe && r.efer.lma && ! r.cr4.fred) ≡ b
+        → enterByMode e env r ≡ (if b then enter_long own_ways e else enterByMode e) env r
+    go false h = refl
+    go true h =
+        let (long, no_fred) = is_long r h in
+        by_its_mode e env r
+        ∙ ap (λ mode. in_mode e mode env r) long
+        ∙ long_mode e env r (Segment.codeSize r.cs) no_fred
+
+same_enter : (e : Interrupt) → X86.Delivery.Delivery.enter e ≡ enter_with own_ways e
+unfolding X86.Delivery.Delivery.enter
+same_enter e i = do
+  notifyHost (GuestNotice.delivering e (← regs).rip)
+  onFault (λ env r. same_mode e env r i) (raiseDuring e)
+  when (isDebug e) (modifyRegs (setDue PendingBreakpoint.no))
+  notifyHost GuestNotice.delivered
+
+same_watch : (doubt : Choice) (m : Sem Unit) → watchingAccesses doubt m ≡ unwatched doubt m m
+unfolding watchingAccesses branch
+same_watch doubt m = refl
+
+run_watched : (e : Interrupt) (watched : Sem Unit) → Sem Unit
+run_watched e watched = do
+  reportDebug e
+  forgetTag e
+  let dropped = Regs-trapDue (← regs) && ! (← showsIf heldTrapFree (Regs-trapDue (← regs)))
+  persist λ r.
+      record (resetDue
+        (Regs-trapPending r && r.interruptShadow == InterruptShadow.movSs && ! dropped) r) {
+          interruptShadow = InterruptShadow.none;
+          nmiBlocked = r.nmiBlocked || Interrupt-isNmi e;
+          delivering = some (Interrupt-exceptionClass e);
+        }
+  let drain = unlessShown (keepsBuffer e) (fence Fence.drain)
+  drain
+  unlessShown interruptKeepsPrefetch (fence Fence.discardPrefetch)
+  watched
+  modifyRegs λ r. record r { delivering = none }
+  unlessShown interruptKeepsPrefetch do drain; discardPrefetch
+  let stepping = (← startRegs).systemFlags.tf && (← regs).debug.debugCtl.btf
+  whenShownIf kernelBranchStepFree (stepping && (← quirk Quirk.interruptIsBranch)) singleStepTrap
+
+pub same_run : (e : Interrupt) → X86.Delivery.Delivery.run e ≡ run_with own_ways e
+unfolding X86.Delivery.Delivery.run run_watched
+same_run e =
+    ap (λ m. run_watched e (watchingAccesses systemTrapsInexact m)) (same_enter e)
+    ∙ ap (run_watched e) (same_watch systemTrapsInexact (enter_with own_ways e))
+
+pub same_raised : (e : Exception) → afterRaise e ≡ raised_with own_ways e
+unfolding afterRaise either_way
+same_raised e i = do
+  dropFaulted e
+  persist λ r. Exception-report r e
+  elim (Exception-escalate e (Option.getD (← regs).delivering ExceptionClass.benign)) [
+    | some next ↦ same_run (exception next) i
+    | none ↦ do maybe persistResumeFlag; stop Stop.shutdown
+  ]
+
+-- ## Ways that do no more
+
+mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr → Bool) (env : Env)
+    (w w' : Ways)
+    (less : (cpl : Bits 2) (bad : Bool) (fault : Exception) (refused : Sem Unit) (top : Bits 64)
+        (words : List (Bits 64))
+      → Follows calm plain calm_apic fixed env (w.write cpl bad fault refused top words)
+        (w'.write cpl bad fault refused top words))
+    (turns : (cs : Segment) (cpl : Bits 2) → Follows calm plain calm_apic fixed env (w.turn cs cpl) (w'.turn cs cpl))
+    (reports : (e : Interrupt) → Follows calm plain calm_apic fixed env (w.report e) (w'.report e)) where
+  save_follows : {own push push' : Sem Unit} {e : Interrupt} {old : Regs} {size : Size}
+      {dedicated : Sem (Option (Bits 64))}
+      → Follows calm plain calm_apic fixed env push push'
+      → Follows calm plain calm_apic fixed env (save_frames own push e old size dedicated)
+          (save_frames own push' e old size dedicated)
+  save_follows h =
+      follows_then λ r. follows_then λ _. follows_then λ b.
+        follows_branch follows_same (follows_branch follows_same (follows_bind h λ _. follows_same))
+
+  long_follows : (e : Interrupt) → Follows calm plain calm_apic fixed env (enter_long w e) (enter_long w' e)
+  long_follows e =
+      follows_then λ r. follows_then λ x. follows_then λ cs. follows_bind (turns _ _) λ _. follows_then λ frame.
+        follows_then λ words. follows_then λ sp. follows_then λ late. follows_then λ named.
+          follows_then λ _. follows_then λ _. follows_bind (save_follows (less _ _ _ _ _ _)) λ _. follows_same
+
+  mode_follows : (e : Interrupt) → Follows calm plain calm_apic fixed env (by_mode w e) (by_mode w' e)
+  mode_follows e = follows_then λ r. follows_branch (long_follows e) follows_same
+
+  enter_follows : (e : Interrupt) → Follows calm plain calm_apic fixed env (enter_with w e) (enter_with w' e)
+  enter_follows e =
+      follows_then λ r. follows_then λ _.
+        follows_bind (follows_onFault (mode_follows e) λ _. follows_same) λ _. follows_same
+
+  pub run_follows : (e : Interrupt) → Follows calm plain calm_apic fixed env (run_with w e) (run_with w' e)
+  run_follows e =
+      follows_bind (reports e) λ _. follows_then λ _. follows_then λ r. follows_then λ r'. follows_then λ b.
+        follows_then λ _. follows_then λ _. follows_then λ _.
+          follows_bind
+            (follows_then λ all. follows_branch (enter_follows e) follows_same)
+            λ _. follows_same
+
+  way_follows : (x : Option Exception) {f g : Exception → Sem Unit} {m : Sem Unit}
+      → ((e : Exception) → Follows calm plain calm_apic fixed env (f e) (g e))
+      → Follows calm plain calm_apic fixed env (either_way x f m) (either_way x g m)
+  unfolding either_way
+  way_follows (some e) h = h e
+  way_follows none h = follows_same
+
+  pub raised_follows : (e : Exception) → Follows calm plain calm_apic fixed env (raised_with w e) (raised_with w' e)
+  raised_follows e = follows_then λ _. follows_then λ _. follows_then λ r. way_follows _ λ next. run_follows (exception next)

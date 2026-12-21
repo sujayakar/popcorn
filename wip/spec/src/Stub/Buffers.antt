@@ -1,0 +1,214 @@
+-- What a processor sees of memory through its store buffer.
+
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-write, Loc, PAddr, byteAfter, overlap
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use DecidableEq, eqNat, ◌==◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferEntry-passes, Memory, eqAgent
+from X86.Proofs.Basics use beq_self, by_cases, eq_of_beq, get_set_same, beq_false_of_ne
+from X86.Proofs.Bytes use Contents-get_write, seenBy_eq, written_outside
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub in_tail : {A : Type 0} {x first : A} {rest : List A}
+    → x ∈ first ∷ rest
+    → ¬ (x ≡ first)
+    → x ∈ rest
+in_tail ◌∈◌.head other = absurd (other refl)
+in_tail (◌∈◌.tail m) _ = m
+
+-- The bytes don't write `x`.
+abbrev pub Misses : Bytes → PAddr → Type 0
+Misses bytes x = ¬ (x ∈ Bytes-loc bytes)
+
+pub missing : (loc : Loc) (x : PAddr) → ¬ (x ∈ loc) → List.contains loc x ≡ false
+missing [] x _ = refl
+missing (first ∷ rest) x out =
+    rw (beq_false_of_ne x first λ e. out (subst (λ y. x ∈ y ∷ rest) e ◌∈◌.head))
+      (missing rest x λ m. out (◌∈◌.tail m))
+
+pub is_missing : (loc : Loc) (x : PAddr) → List.contains loc x ≡ false → ¬ (x ∈ loc)
+is_missing (first ∷ rest) x out ◌∈◌.head = false≢true (sym out ∙ rw (beq_self x) refl)
+is_missing (first ∷ rest) x out (◌∈◌.tail m) = is_missing rest x grind_qf m
+is_missing [] x out m = elim m [ ]
+
+pub unwritten : (bytes : Bytes) (x : PAddr) (old : Byte) → Misses bytes x
+    → byteAfter x old bytes ≡ old
+unwritten bytes x old out = written_outside bytes x old (missing (Bytes-loc bytes) x out)
+
+written : (bytes : Bytes) (x : PAddr)
+    → x ∈ Bytes-loc bytes
+    → (old other : Byte) → byteAfter x old bytes ≡ byteAfter x other bytes
+unfolding byteAfter Bytes-loc
+written [] x m _ _ = elim m [ ]
+written (first ∷ rest) x m old other =
+    by_cases (x == first.0)
+      (λ e. rw e refl)
+      λ e.
+        rw e (
+          written rest x
+            (in_tail m λ same. false≢true (sym e ∙ subst (λ y. (x == y) ≡ true) same (beq_self x)))
+            old other)
+
+pub keeps : (contents : Contents) (bytes : Bytes) (x : PAddr) → Misses bytes x
+    → Table.get (Contents-write contents bytes) x ≡ Table.get contents x
+keeps contents bytes x out =
+    Contents-get_write contents bytes x ∙ unwritten bytes x (Table.get contents x) out
+
+by_member : {A : Type 0} (x : PAddr) (loc : Loc) → (x ∈ loc → A) → (¬ (x ∈ loc) → A) → A
+by_member x loc of_in of_out =
+    by_cases (List.contains loc x) (λ e. of_in (found loc e)) λ e. of_out (is_missing loc x e)
+  where
+    found : (loc : Loc) → List.contains loc x ≡ true → x ∈ loc
+    found [] e = absurd (false≢true e)
+    found (first ∷ rest) e =
+        by_cases (x == first)
+          (λ same. subst (λ y. x ∈ y ∷ rest) (eq_of_beq x first same) ◌∈◌.head)
+          λ other. ◌∈◌.tail (found rest (rw other at e))
+
+-- What doesn't overlap has no address in common.
+pub apart : (loc other : Loc) → overlap loc other ≡ false → (x : PAddr) → x ∈ loc → ¬ (x ∈ other)
+unfolding overlap
+apart (first ∷ rest) other none x ◌∈◌.head = is_missing other x grind_qf
+apart (first ∷ rest) other none x (◌∈◌.tail m) = apart rest other grind_qf x m
+apart [] other none x m = elim m [ ]
+
+passes_apart : (profile : Profile) (newer older : BufferEntry)
+    → BufferEntry-passes profile newer older ≡ true
+    → overlap (Bytes-loc (BufferEntry-bytes newer)) (Bytes-loc (BufferEntry-bytes older)) ≡ false
+unfolding BufferEntry-passes
+passes_apart _ newer older passes = grind_qf only (passes)
+
+mod _ (x : PAddr) where
+  abbrev after : BufferEntry → Byte → Byte
+  after entry old = byteAfter x old (BufferEntry-bytes entry)
+
+  abbrev after_all : List BufferEntry → Byte → Byte
+  after_all entries old = List.foldl (byteAfter x) old (List.map BufferEntry-bytes entries)
+
+  twice : (bytes : Bytes) (old : Byte)
+      → byteAfter x (byteAfter x old bytes) bytes ≡ byteAfter x old bytes
+  twice bytes old =
+      by_member x (Bytes-loc bytes) (λ m. written bytes x m _ old) (unwritten bytes x _)
+
+  pub commutes : (newer older : Bytes) (old : Byte)
+      → overlap (Bytes-loc newer) (Bytes-loc older) ≡ false
+      → byteAfter x (byteAfter x old newer) older ≡ byteAfter x (byteAfter x old older) newer
+  commutes newer older old none =
+      by_member x (Bytes-loc newer)
+        (λ m.
+          let out = apart (Bytes-loc newer) (Bytes-loc older) none x m in
+          unwritten older x _ out ∙ ap (λ b. byteAfter x b newer) (sym (unwritten older x old out)))
+        λ out. ap (λ b. byteAfter x b older) (unwritten newer x old out) ∙ sym (unwritten newer x _ out)
+
+  -- An entry that passes the older ones may as well come before them.
+  overtakes : (profile : Profile) (entry : BufferEntry) (left was older : List BufferEntry)
+      → ((old : Byte) → after_all left (after entry old) ≡ after_all was old)
+      → List.all older (BufferEntry-passes profile entry) ≡ true
+      → (old : Byte) → after_all (older ++ left) (after entry old) ≡ after_all (older ++ was) old
+  overtakes _ _ _ _ [] same _ old = same old
+  overtakes profile entry left was (first ∷ rest) same passes old =
+      ap (after_all (rest ++ left))
+        (commutes (BufferEntry-bytes entry) (BufferEntry-bytes first) old
+          (passes_apart profile entry first grind_qf))
+      ∙ overtakes profile entry left was rest same grind_qf (after first old)
+
+  after_apart : (bytes : Bytes) (entries : List BufferEntry) (old : Byte)
+      → List.any (List.map BufferEntry-bytes entries) (λ s. overlap (Bytes-loc bytes) (Bytes-loc s))
+        ≡ false
+      → after_all entries (byteAfter x old bytes) ≡ byteAfter x (after_all entries old) bytes
+  after_apart bytes [] old _ = refl
+  after_apart bytes (first ∷ rest) old none =
+      ap (after_all rest) (commutes bytes (BufferEntry-bytes first) old grind_qf)
+      ∙ after_apart bytes rest (after first old) grind_qf
+
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ where
+  view_at : (m : Memory π) (a : Agent π) (x : PAddr)
+      → Table.get (Memory.view m a) x
+        ≡ after_all x (Table.get m.buffer a) (Table.get m.contents x)
+  unfolding Memory.view Memory.pending Table.get Table.ofFn
+  view_at _ _ _ = refl
+
+  -- Buffering a store writes it, as far as its own processor sees.
+  pub view_enqueue : (m : Memory π) (a : Agent π) (entry : BufferEntry)
+      → Memory.view (Memory.enqueue m a entry) a
+        ≡ Contents-write (Memory.view m a) (BufferEntry-bytes entry)
+  unfolding Memory.enqueue Memory.setBuffer Memory.pending
+  view_enqueue m a entry =
+      rw (seenBy_eq m a, seenBy_eq (Memory.enqueue m a entry) a, get_set_same m.buffer a)
+        (last (Table.get m.buffer a) m.contents)
+    where
+      last : (entries : List BufferEntry) (start : Contents)
+          → List.foldl Contents-write start (List.map BufferEntry-bytes (entries ++ [ entry ]))
+            ≡ Contents-write
+                (List.foldl Contents-write start (List.map BufferEntry-bytes entries))
+                (BufferEntry-bytes entry)
+      last [] _ = refl
+      last (_ ∷ rest) _ = last rest _
+
+  -- An entry that leaves the buffer changes nothing that its own processor sees.
+  pub view_leaves : {profile : Profile} {before : Memory π} {a : Agent π} {after : Memory π}
+      → Memory.Internal profile before a after
+      → Memory.view after a ≡ Memory.view before a
+  unfolding Memory.setBuffer Memory.land Memory.overwrite
+  view_leaves {profile} {before} {a} {after = now} (Memory.propagate older entry newer held passes) =
+      Table.ext _ _ λ x.
+        let was :
+            Table.get (Memory.view before a) x
+            ≡ after_all x (older ++ entry ∷ newer) (Table.get before.contents x) =
+          rw (← held) (view_at before a x) in
+        let is :
+            Table.get (Memory.view now a) x
+            ≡ after_all x (older ++ entry ∷ newer) (Table.get before.contents x) =
+          view_at now a x
+          ∙ rw (get_set_same before.buffer a (older ++ newer), Contents-get_write)
+              (overtakes x profile entry newer (entry ∷ newer) older (λ _. refl) passes _) in
+        is ∙ sym was
+  view_leaves {profile} {before} {a} {after = now}
+        (Memory.repeatStore older entry newer held passes _ _) =
+      Table.ext _ _ λ x.
+        let was :
+            Table.get (Memory.view before a) x
+            ≡ after_all x (older ++ entry ∷ newer) (Table.get before.contents x) =
+          rw (← held) (view_at before a x) in
+        let is :
+            Table.get (Memory.view now a) x
+            ≡ after_all x (older ++ entry ∷ newer) (Table.get before.contents x) =
+          view_at now a x
+          ∙ rw (held, Contents-get_write)
+              (overtakes x profile entry (entry ∷ newer) (entry ∷ newer) older
+                (λ old. ap (after_all x newer) (twice x (BufferEntry-bytes entry) old)) passes _) in
+        is ∙ sym was
+
+  -- A write past a buffer that holds nothing in its way.
+  pub view_avoids : (m : Memory π) (a : Agent π) (bytes : Bytes)
+      → Memory.avoids m a (Bytes-loc bytes) ≡ true
+      → Memory.view (Memory.overwrite m bytes) a ≡ Contents-write (Memory.view m a) bytes
+  unfolding Memory.avoids Memory.overwrite Memory.pending
+  view_avoids m a bytes free = Table.ext _ _ λ x.
+      view_at (Memory.overwrite m bytes) a x
+      ∙ rw Contents-get_write (
+          after_apart x bytes (Table.get m.buffer a) (Table.get m.contents x) grind_qf)
+      ∙ ap (λ b. byteAfter x b bytes) (sym (view_at m a x))
+      ∙ sym (Contents-get_write (Memory.view m a) bytes x)
+
+  pub unseen : (m : Memory π) (a : Agent π) (x : PAddr)
+      → ((entry : BufferEntry) → entry ∈ Table.get m.buffer a → Misses (BufferEntry-bytes entry) x)
+      → Table.get (Memory.view m a) x ≡ Table.get m.contents x
+  unseen m a x free = view_at m a x ∙ go (Table.get m.buffer a) (Table.get m.contents x) free
+    where
+      go : (entries : List BufferEntry) (old : Byte)
+          → ((entry : BufferEntry) → entry ∈ entries → Misses (BufferEntry-bytes entry) x)
+          → after_all x entries old ≡ old
+      go [] old _ = refl
+      go (first ∷ rest) old free =
+          go rest _ (λ entry m. free entry (◌∈◌.tail m))
+          ∙ unwritten (BufferEntry-bytes first) x old (free first ◌∈◌.head)

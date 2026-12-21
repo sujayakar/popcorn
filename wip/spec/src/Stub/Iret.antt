@@ -1,0 +1,208 @@
+-- The model's `iret` in protected mode, with four of its steps as parameters. Evaluation gets stuck on
+-- how the processor enters the code and on what popped flags become, since the address and the flags
+-- come from the process, and the frame is read in very many orders.
+
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Size
+from X86.Base.Size use Size, Size16Up-size, Size32Up
+use X86.Base.Table
+from X86.Config.Choice.Choice use farTargetWhole, frameFaultsReorder, loadsReorder, narrowTargetCanonical, outerTargetCanonical
+from X86.Config.Quirk.Quirk use farTargetTruncated, iretReadsStackFirst, targetBeforeStackSegment
+from X86.Base.Address use Size32Up-wrap, canonicalAt
+from X86.Init use !◌, eqBits, eqNat, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌==◌, ◌|||◌
+from X86.Insn.General.SegmentInstr use FarAddress
+from X86.Insn.System.FarTransfer use
+    dropIfPrivileged, enterCode, farOffset, farReturnFrame, farUnder, restoreStack, returnOnStack, returnSegment, readingFrames, returnWithStack
+use X86.Insn.System.FarInstr
+from X86.Insn.System.FlagInstr use keepGuardedFlags, restoreFlags
+from X86.Insn.System.KernelEntry use execIret, iret8086, iretFrame, iretFromCpl0, iretProtected, iretTask, interruptedStack, unblockNmi
+from X86.Machine.Memory use Fence
+from X86.Machine.Prog use Prog
+use X86.Proofs.Unfold
+from X86.Sem.Access use linearAddress, fence, serialize
+from X86.Sem.BusLock use inTurnLocking, parLocking
+from X86.Sem.Fault use gpIf
+from X86.Sem.Order use faultsInOrder, inTurn
+from X86.Sem.SegmentLoad use loadStack, setCode, setSegment
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use
+    Env, Sem, anyBoolIf, beforeFault, lift, modifyRegs, par, pure, quirk, regs, scratch, shows, showsIf, startRegs, void, when, whenQuirk, ◌>>=◌, ◌>>◌
+from X86.Sem.ShadowFrame use FarReturn, returnShadow, shadowToResume
+use X86.Sem.Stack
+from X86.Sem.Stack use stackWord
+from X86.State.Control use Cr4-linearBits, Flags, Flags-ofBits, Flags-toBits, SystemFlags, SystemFlags-ofBits, SystemFlags-toBits
+from X86.State.Mode use Mode, Regs-addressWidth, Regs-in64BitMode, Regs-in8086Mode, Regs-mode, Regs-shadowActive
+use X86.State.Regs
+from X86.State.Regs use Regs, Seg
+use X86.State.Segment
+from X86.State.Segment use Segment, ring0
+from X86.State.Translation use AccessKind, eqAccessKind
+from X86.Syntax.General use FarInstr
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from Prim.Native.Nat use ◌*◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- How the processor goes on at `rip` in `cs`
+abbrev pub Enter : Type 0
+Enter = Segment → Bits 64 → Bits 2 → Sem Unit
+
+-- What the flags become, given what they are
+abbrev pub Restore : Type 0
+Restore = Size → Flags → SystemFlags → Bits 2 → Bits 64 → Flags × SystemFlags
+
+abbrev pub restores : Restore
+restores size flags system cpl popped =
+    let old = Flags-toBits flags ||| SystemFlags-toBits system in
+    let v = Bits.splice old 0 (Bits.zext (Size.bits size) popped) in
+    let new = SystemFlags-ofBits v in
+    let guarded = if cpl == ring0 then new else system in
+    let can = Bits.ule cpl system.iopl in
+    (Flags-ofBits v, record new {
+      vm = system.vm;
+      iopl = guarded.iopl;
+      vif = guarded.vif;
+      vip = guarded.vip;
+      ie = if can then new.ie else system.ie;
+    })
+
+-- What the frame holds: the flags and the address, and the segments of the code and of the stack.
+abbrev pub Frame : Type 0
+Frame = (Bits 64 × Bits 64) × (Segment × Option FarAddress)
+
+abbrev pub free_frame : Size → Sem Frame
+free_frame size =
+    parLocking (par (stackWord size (2 * Size.bytes size)) (stackWord size 0)) (iretFrame size)
+
+-- The segments, once the first words have been read
+abbrev pub segments : Size → FarAddress → Sem (Segment × Option FarAddress)
+segments size target = do
+  let stack = interruptedStack size target.selector
+  let code = returnSegment target.selector
+  if (← quirk iretReadsStackFirst)
+      then do (outer, cs) ← inTurnLocking frameFaultsReorder stack code; pure (cs, outer)
+      else inTurnLocking frameFaultsReorder code stack
+
+abbrev pub first_words : Size → Sem (Bits 64 × FarAddress)
+first_words size =
+    inTurn frameFaultsReorder (stackWord size (2 * Size.bytes size))
+      (farUnder loadsReorder frameFaultsReorder size 0)
+
+abbrev pub ordered_frame : Size → Sem Frame
+ordered_frame size = do
+  x ← first_words size
+  rest ← segments size x.1
+  pure ((x.0, x.1.offset), rest)
+
+abbrev pub own_frame : Size → Sem Frame
+own_frame size = do
+  if (← shows frameFaultsReorder) then free_frame size else
+    faultsInOrder (free_frame size) (ordered_frame size)
+
+-- Words of the frame may be read before their turn.
+abbrev pub own_ahead : Size → Regs → Sem Unit → Sem Unit
+own_ahead size r =
+    readingFrames size (if Regs-in64BitMode r then [] else map (λ n. n * Size.bytes size) [ 1, 3, 4 ])
+
+pub record Steps : Type 0 where
+  pub enter : Enter
+  pub flags_of : Restore
+  pub frame : Size → Sem Frame
+  pub ahead : Size → Regs → Sem Unit → Sem Unit
+
+abbrev pub own_steps : Steps
+own_steps = record { enter = enterCode; flags_of = restores; frame = own_frame; ahead = own_ahead }
+
+mod _ (steps : Steps) where
+  abbrev pub to_stack : Segment → Bits 64 → FarAddress → Sem Unit
+  to_stack cs rip stack = do
+    r ← regs
+    let shadow = do
+      if (← anyBoolIf (Regs-shadowActive r))
+          then do pure (some (← shadowToResume r))
+          else pure none
+    let arrive = scratch do
+      beforeFault (steps.enter cs rip cs.selector.rpl)
+          do modifyRegs λ x. record x { rip = rip }; void shadow
+      shadow
+    setCode cs cs.selector.rpl
+    whenQuirk targetBeforeStackSegment (void arrive)
+    (ss, early) ← inTurnLocking frameFaultsReorder (loadStack stack.selector) arrive
+    setSegment Seg.ss ss
+    restoreStack stack.offset
+    steps.enter cs rip cs.selector.rpl
+    returnShadow r FarReturn.iret early
+    when (cs.selector.rpl != r.cpl) (Sem.forM dropIfPrivileged [ Seg.es, Seg.ds, Seg.fs, Seg.gs ])
+
+  abbrev pub restore : Size → Bits 64 → Sem Unit
+  restore size popped = modifyRegs λ r.
+      let new = steps.flags_of size r.flags r.systemFlags r.cpl popped in
+      record r { flags = new.0; systemFlags = new.1 }
+
+  abbrev pub in_protected : Size → Sem Unit
+  in_protected size = do
+    ((rflags, rip), (cs, outer)) ← steps.frame size
+    restore size rflags
+    elim outer [
+      | some stack ↦ to_stack cs rip stack
+      | none ↦ returnOnStack FarReturn.iret cs rip (3 * Size.bytes size)
+    ]
+
+  abbrev pub returning : Size → Sem Unit
+  returning size = do
+    unblockNmi
+    r ← regs
+    if Regs-in8086Mode r then iret8086 size
+        else if r.systemFlags.nt then iretTask
+        else if r.cpl == ring0 && ! r.efer.lma then own_ahead size r (iretFromCpl0 size)
+        else steps.ahead size r (in_protected size)
+    serialize
+
+  abbrev pub far_with : FarInstr → Sem Unit
+  far_with (FarInstr.iret size) = returning (Size16Up-size size)
+  far_with i = FarInstr.run i
+
+-- ## With the model's own, it is the model's
+
+same_protected : (size : Size) → in_protected own_steps size ≡ iretProtected size
+unfolding iretProtected returnWithStack enterCode Stack.jump Stack.checkTarget
+    linearAddress farOffset Segmentation.canonical restoreFlags keepGuardedFlags ◌>>=◌ modifyRegs
+    Cr4-linearBits Segmentation.linear Regs-mode pure X86.Machine.Prog.bind Segmentation.flat
+    X86.Std.BitVec.toNat regs X86.Sem.Registers.setRflags X86.Sem.Registers.setSystemFlags
+    Segmentation.checked X86.Init.◌>>>◌ when Regs.rflags ◌|||◌ X86.State.Mode.Regs-ioPrivileged
+    Bits.ule Segmentation.canonicalRange X86.Std.BitVec.ofNat shows lift X86.Machine.Prog.shows
+    X86.Machine.Prog.request quirk Sem.cpu Sem.usually
+same_protected size = refl
+
+-- `iret`, but for what it does in protected mode
+abbrev around : Size → Sem Unit → Sem Unit
+around size m = do
+  unblockNmi
+  r ← regs
+  if Regs-in8086Mode r then iret8086 size
+      else if r.systemFlags.nt then iretTask
+      else if r.cpl == ring0 && ! r.efer.lma then own_ahead size r (iretFromCpl0 size)
+      else own_ahead size r m
+  serialize
+
+same_around : (size : Size) → around size (iretProtected size) ≡ execIret size
+unfolding execIret ◌>>=◌ regs X86.Machine.Prog.bind
+same_around size = refl
+
+pub same_far : (i : FarInstr) → far_with own_steps i ≡ FarInstr.run i
+unfolding FarInstr.run
+same_far (FarInstr.iret size) =
+    ap (around (Size16Up-size size)) (same_protected (Size16Up-size size)) ∙ same_around (Size16Up-size size)
+same_far (FarInstr.jmpFar _ _) = refl
+same_far (FarInstr.callFar _ _) = refl
+same_far (FarInstr.retFar _ _) = refl
+same_far (FarInstr.int _) = refl
+same_far FarInstr.int3 = refl
+same_far FarInstr.int1 = refl
+same_far FarInstr.into = refl
+same_far (FarInstr.bound _ _ _) = refl
+same_far FarInstr.syscall = refl
+same_far FarInstr.sysenter = refl

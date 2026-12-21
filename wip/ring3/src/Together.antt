@@ -1,0 +1,255 @@
+-- User programs on all processors of a machine, with its memory and devices.
+use Ring3.Keeping.{Apart, Does, Programs, Sound, Untouched, seen, served, set_one, settled}
+use Ring3.Running.{InUser, Left, Next, step_ok}
+use Ring3.Stays.{Allowed}
+use Ring3.Tables.{Fits, Harmless, MemEvent-Fits, MemEvent-Harmless}
+use X86.Base.Lts.{Steps}
+use X86.Base.Table
+use X86.Config.Config
+use X86.Config.Config.{Config}
+use X86.Init.{Fin, List, Nat, [], eqFin, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌}
+use X86.Isa.{x86Isa}
+use X86.Machine.Label.{Label}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory.{Agent, DeviceAccess-event, MemEvent, x86Memory}
+use X86.Machine.Platform
+use X86.Machine.Platform.{Platform}
+use X86.Machine.Processor.{Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal}
+use X86.Machine.Step.{Machine-Serve, Machine-Step, Platform-Serve, Processor-Step, machine}
+use X86.Machine.Timers.{Machine-timerStep}
+use X86.Proofs.Basics.{get_set_same}
+use X86.Std.List.{◌∈◌}
+use std.Bool.{false≢true}
+use std.Path.{subst, sym, ◌∙◌}
+
+module _ {n : Nat} (all : Programs n) (apart : Apart all) where
+  -- Every processor runs its program, and no shootdown is on its way.
+  pub record Together (s : X86Machine n) : Type 0 where
+    pub users : (i : Fin n) → InUser (all.tables i) (Table.get s.processors i)
+    pub memory : Sound all s.mem
+    pub calm : s.platform.shootdowns ≡ []
+
+  -- The steps before a processor leaves its program, where devices write only to pages of theirs.
+  unfoldable pub Between : Label n → Type 0
+  Between (Label.processor _ (ProcessorEvent.raise _)) = ⊥
+  Between (Label.processor _ (ProcessorEvent.interrupt _)) = ⊥
+  Between (Label.device d e) = Does all (Agent.device d) (DeviceAccess-event e)
+  Between _ = Unit {0}
+
+  local_fits :
+      {i : Fin n} (e : ProcessorEvent) → ProcessorEvent-isLocal e ≡ true → Fits (all.tables i) e
+  unfolding Fits ProcessorEvent-isLocal
+  local_fits (ProcessorEvent.memory _) h = absurd (false≢true h)
+  local_fits (ProcessorEvent.speculative _) h = absurd (false≢true h)
+  local_fits ProcessorEvent.tau h = tt
+  local_fits (ProcessorEvent.platform _ _) h = tt
+  local_fits (ProcessorEvent.receive _) h = tt
+  local_fits (ProcessorEvent.commit _ _) h = tt
+  local_fits (ProcessorEvent.raise _) h = tt
+  local_fits (ProcessorEvent.interrupt _) h = tt
+  local_fits (ProcessorEvent.early _) h = tt
+  local_fits ProcessorEvent.evict h = tt
+
+  access_fits : {i : Fin n} (e : ProcessorEvent) {x : MemEvent}
+      → ProcessorEvent-access e ≡ some x
+      → MemEvent-Fits (all.tables i) x
+      → Fits (all.tables i) e
+  unfolding Fits ProcessorEvent-access
+  access_fits {i} (ProcessorEvent.memory y) h fits =
+      subst (MemEvent-Fits (all.tables i)) (sym cc) fits
+  access_fits {i} (ProcessorEvent.speculative y) h fits =
+      subst (MemEvent-Fits (all.tables i)) (sym cc) fits
+  access_fits ProcessorEvent.tau h fits = tt
+  access_fits (ProcessorEvent.platform _ _) h fits = tt
+  access_fits (ProcessorEvent.receive _) h fits = tt
+  access_fits (ProcessorEvent.commit _ _) h fits = tt
+  access_fits (ProcessorEvent.raise _) h fits = tt
+  access_fits (ProcessorEvent.interrupt _) h fits = tt
+  access_fits (ProcessorEvent.early _) h fits = tt
+  access_fits ProcessorEvent.evict h fits = tt
+
+  access_does : {i : Fin n} (e : ProcessorEvent) {x : MemEvent}
+      → ProcessorEvent-access e ≡ some x
+      → Harmless (all.tables i) e
+      → Does all (Agent.processor i) x
+  unfolding Harmless Does ProcessorEvent-access
+  access_does {i} (ProcessorEvent.memory y) h may = subst (MemEvent-Harmless (all.tables i)) cc may
+  access_does {i} (ProcessorEvent.speculative y) h may =
+      subst (MemEvent-Harmless (all.tables i)) cc may
+  access_does ProcessorEvent.tau h may = absurd cc
+  access_does (ProcessorEvent.platform _ _) h may = absurd cc
+  access_does (ProcessorEvent.receive _) h may = absurd cc
+  access_does (ProcessorEvent.commit _ _) h may = absurd cc
+  access_does (ProcessorEvent.raise _) h may = absurd cc
+  access_does (ProcessorEvent.interrupt _) h may = absurd cc
+  access_does (ProcessorEvent.early _) h may = absurd cc
+  access_does ProcessorEvent.evict h may = absurd cc
+
+  module _ {cfg : Config n} {s : X86Machine n} (now : Together s) where
+    fits : {i : Fin n} {e : ProcessorEvent} {t : X86Machine n}
+        → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+        → Fits (all.tables i) e
+    unfolding Fits
+    fits {e} (Machine-Serve.alone isLocal) = local_fits e isLocal
+    fits {e} (Machine-Serve.memory access served) =
+        access_fits e access (seen all apart served now.memory)
+    fits (Machine-Serve.platform _) = tt
+    fits (Machine-Serve.receive _ _ _ _) = tt
+
+    -- What the rest of the machine does for a processor.
+    serves : {i : Fin n} {e : ProcessorEvent} {t : X86Machine n}
+        → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+        → Harmless (all.tables i) e
+        → Sound all t.mem × Untouched all s.mem t.mem × (t.platform.shootdowns ≡ [])
+    unfolding Harmless Allowed
+    serves (Machine-Serve.alone isLocal) may = (now.memory, λ a kernel. refl, now.calm)
+    serves {e} (Machine-Serve.memory access answer) may =
+        let (sound, same) = served all apart answer (access_does e access may) now.memory in
+        (sound, same, now.calm)
+    serves (Machine-Serve.platform answer) may = (now.memory, λ a kernel. refl, calmly answer may)
+      where
+        calmly : {i : Fin n} {q a : _} {t : Platform n}
+            → Platform-Serve cfg s.platform i q a t
+            → Harmless (all.tables i) (ProcessorEvent.platform q a)
+            → t.shootdowns ≡ []
+        calmly Platform-Serve.tlbsync may = now.calm
+        calmly Platform-Serve.readMsr may = now.calm
+        calmly Platform-Serve.random may = now.calm
+        calmly Platform-Serve.clock may = now.calm
+        calmly Platform-Serve.invlpgb may = absurd may
+        calmly Platform-Serve.writeMsr may = absurd may
+        calmly Platform-Serve.ipi may = absurd may
+        calmly Platform-Serve.eoi may = absurd may
+        calmly Platform-Serve.portIn may = absurd may
+        calmly Platform-Serve.portOut may = absurd may
+    serves (Machine-Serve.receive before after sent inTurn) may =
+        (now.memory, λ a kernel. refl, now.calm)
+
+    -- When a processor makes a step, the others stay as they are.
+    after : {i : Fin n} {e : ProcessorEvent} {c : Processor} {t : X86Machine n}
+        → Processor-Step x86Isa cfg.profile
+            (cfg.cpu i)
+            (Config.isRam cfg)
+            (Table.get s.processors i)
+            e c
+        → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+        → Next (all.tables i) (cfg.cpu i) e c
+          × Sound all t.mem
+          × Untouched all s.mem t.mem
+          × (t.platform.shootdowns ≡ [])
+    after {i} step answer =
+        let (next, may) = step_ok (all.tables i) (now.users i) step (fits answer) in
+        let (sound, same, calm) = serves answer may in (next, sound, same, calm)
+
+    goes_on : {i : Fin n} (e : ProcessorEvent) {c : Processor}
+        → Between (Label.processor i e)
+        → Next (all.tables i) (cfg.cpu i) e c
+        → InUser (all.tables i) c
+    unfolding Between Next
+    goes_on ProcessorEvent.tau between next = next
+    goes_on (ProcessorEvent.memory _) between next = next
+    goes_on (ProcessorEvent.speculative _) between next = next
+    goes_on (ProcessorEvent.platform _ _) between next = next
+    goes_on (ProcessorEvent.receive _) between next = next
+    goes_on (ProcessorEvent.commit _ _) between next = next
+    goes_on (ProcessorEvent.early _) between next = next
+    goes_on ProcessorEvent.evict between next = next
+    goes_on (ProcessorEvent.raise _) between next = absurd between
+    goes_on (ProcessorEvent.interrupt _) between next = absurd between
+
+    none_sent :
+        {A P : Type 0} (before : List A) {x : A} {after : List A} → [] ≡ before ++ x ∷ after → P
+    none_sent [] h = absurd cc
+    none_sent (_ ∷ _) h = absurd cc
+
+    -- One step of the machine.
+    pub step_together : {l : Label n} {t : X86Machine n}
+        → machine x86Isa cfg s l t
+        → Between l
+        → Together t × Untouched all s.mem t.mem
+    unfolding Between Machine-timerStep Platform.post Platform.tick
+    step_together (Machine-Step.processor {i} {e} {c} {t} step served) between =
+        let (next, sound, same, calm) = after step served in
+        (record {
+          users =
+              set_one s.processors i c (λ i c. InUser (all.tables i) c) (goes_on e between next)
+                now.users;
+          memory = sound;
+          calm = calm;
+        },
+          same)
+    step_together (Machine-Step.memory step) between =
+        let (sound, same) = settled all apart step now.memory in
+        (record { users = now.users; memory = sound; calm = now.calm }, same)
+    step_together (Machine-Step.device served_) between =
+        let (sound, same) = served all apart served_ between now.memory in
+        (record { users = now.users; memory = sound; calm = now.calm }, same)
+    step_together Machine-Step.deviceInterrupt between =
+        (record { users = now.users; memory = now.memory; calm = now.calm }, λ a kernel. refl)
+    step_together Machine-Step.tick between =
+        (record { users = now.users; memory = now.memory; calm = now.calm }, λ a kernel. refl)
+    step_together (Machine-Step.timer {i} {which}) between =
+        (record {
+          users =
+              set_one s.processors i _ (λ i c. InUser (all.tables i) c)
+                (record {
+                  regs = (now.users i).regs;
+                  walks = (now.users i).walks;
+                  ahead = (now.users i).ahead;
+                  goes = (now.users i).goes;
+                })
+                now.users;
+          memory = now.memory;
+          calm = now.calm;
+        },
+          λ a kernel. refl)
+    step_together (Machine-Step.shootdown before _ sent _ _ _ _) between =
+        none_sent before (sym now.calm ∙ sent)
+    step_together (Machine-Step.skipShootdown before _ sent _ _ _) between =
+        none_sent before (sym now.calm ∙ sent)
+    step_together (Machine-Step.splitShootdown before _ sent _ _ _) between =
+        none_sent before (sym now.calm ∙ sent)
+
+  -- **While programs run on all processors, whatever their code is and in whatever order things
+  -- happen, no byte of the kernel's memory changes, and no register of the kernel.**
+  pub run_together : {cfg : Config n} {s t : X86Machine n} {labels : List (Label n)}
+      → Together s
+      → Steps (machine x86Isa cfg) s labels t
+      → ((l : Label n) → l ∈ labels → Between l)
+      → Together t × Untouched all s.mem t.mem
+  run_together now Steps.nil between = (now, λ a kernel. refl)
+  run_together now (Steps.cons step rest) between =
+      let (next, first) = step_together now step (between _ ◌∈◌.head) in
+      let (last, later) = run_together next rest λ l inside. between l (◌∈◌.tail inside) in
+      (last, λ a kernel. later a kernel ∙ first a kernel)
+
+  left : {cfg : Config n} {i : Fin n} {c : Processor} (e : ProcessorEvent)
+      → (Between (Label.processor i e) → ⊥)
+      → Next (all.tables i) (cfg.cpu i) e c
+      → Left (all.tables i) x86Isa (cfg.cpu i) c
+  unfolding Between Next
+  left (ProcessorEvent.raise _) leaves next = next
+  left (ProcessorEvent.interrupt _) leaves next = next
+  left ProcessorEvent.tau leaves next = absurd (leaves tt)
+  left (ProcessorEvent.memory _) leaves next = absurd (leaves tt)
+  left (ProcessorEvent.speculative _) leaves next = absurd (leaves tt)
+  left (ProcessorEvent.platform _ _) leaves next = absurd (leaves tt)
+  left (ProcessorEvent.receive _) leaves next = absurd (leaves tt)
+  left (ProcessorEvent.commit _ _) leaves next = absurd (leaves tt)
+  left (ProcessorEvent.early _) leaves next = absurd (leaves tt)
+  left ProcessorEvent.evict leaves next = absurd (leaves tt)
+
+  -- **When one of them then takes an exception or an interrupt, the kernel begins with its
+  -- registers and its memory as it left them.**
+  pub leave_together :
+      {cfg : Config n} {s : X86Machine n} {i : Fin n} {e : ProcessorEvent} {t : X86Machine n}
+      → Together s
+      → machine x86Isa cfg s (Label.processor i e) t
+      → (Between (Label.processor i e) → ⊥)
+      → Left (all.tables i) x86Isa (cfg.cpu i) (Table.get t.processors i)
+        × Sound all t.mem
+        × Untouched all s.mem t.mem
+  unfolding Between
+  leave_together {cfg} {s} now (Machine-Step.processor {i} {e} {c} {t} step served) leaves =
+      let (next, sound, same, calm) = after now step served in
+      (rw (get_set_same s.processors i c) (left {cfg = cfg} e leaves next), sound, same)

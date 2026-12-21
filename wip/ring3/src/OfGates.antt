@@ -1,0 +1,267 @@
+-- What user code may do with X86.Delivery: nothing. The kernel's table of interrupts is closed to
+-- the instructions that go through it, so each of them faults.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Boards
+use Ring3.OfBreakpoint
+use Ring3.OfProgress
+use Ring3.Settled
+use Ring3.Settled.{before_never}
+use Ring3.Stays.{Holds, World, entry, kept}
+use Ring3.Turns
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Delivery.Delivery
+use X86.Delivery.EventKind.{Interrupt-int1}
+use X86.Delivery.FredDelivery.{Fred-enter}
+use X86.Delivery.Gate
+use X86.Delivery.LegacyDelivery.{Delivery-enterProtected, Delivery-enterReal}
+use X86.Delivery.LongDelivery
+use X86.Init.{
+  Bool, Nat, addNat, eqBits, false, inl, inr, mulNat, refl, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌,
+  ◌+◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌,
+}
+use X86.Insn.System.KernelEntry
+use X86.Sem.Breakpoint
+use X86.Sem.Sem
+use X86.Sem.Sem.{◌>>=◌}
+use X86.State.Debug.{DebugCtl, DebugCtl-afterDebugException, Dr6}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Interrupt.{
+  ErrorCode, Exception, Interrupt, isSoftware as Interrupt-isSoftware, vector as Interrupt-vector,
+}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, boundRange, controlProtection, debug, deviceNotAvailable, divideError,
+  doubleFault, generalProtection, invalidOpcode, invalidTss, pageFault, segmentNotPresent,
+  simdError, stackFault, virtualization, x87Error, xfd,
+}
+use X86.State.Mode
+use X86.State.Mode.Mode.{protected16, protected32, real16, real32, v86, wideV86}
+use X86.State.Regs.{Regs}
+use X86.State.Segment
+use X86.State.Segment.{CodeSize, SystemTable, TableRegister-table, ring0, ring3}
+use std.Bool.{false≢true}
+use std.Path.{ap, refl, sym, ◌∙◌}
+
+one_number : Bits.toNat (1 # 8) ≡ 1
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+one_number = refl
+
+lower : Bits.ult ring0 ring3 ≡ true
+unfolding Bits.ult X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+lower = refl
+
+-- An event that an instruction asks for: an interrupt by number, or INT1.
+unfoldable pub Asked : Interrupt → Type 0
+Asked e = (Interrupt-isSoftware e ≡ true) ⊎ (Interrupt-vector e ≡ 1 # 8)
+
+module _ {world : World} where
+  -- A gate that turns the instruction down.
+  Closed : Interrupt → Descriptor → Type 0
+  Closed e g =
+      ((Interrupt-isSoftware e ≡ true) × (Descriptor.dpl g ≡ ring0))
+      ⊎ (Descriptor.present g ≡ false)
+
+  idt : (r : Regs)
+      → Holds world r
+      → TableRegister-table r.idtr ≡ TableRegister-table world.given.system.idtr
+  unfolding Holds
+  idt r holds = ap (λ k. TableRegister-table k.system.idtr) holds
+
+  gate_ok : {e : Interrupt} {p : Descriptor → Type 0}
+      → Asked e
+      → ((g : Descriptor) → Closed e g → p g)
+      → Safe world (LongDelivery.Delivery-gateHalf e 0) p
+  unfolding LongDelivery.Delivery-gateHalf Asked Closed
+  gate_ok {e} asked h = Acts.then_ok (
+      Acts.regs_ok λ r holds. Acts.then_ok (
+        rw (idt r holds) (
+          Boards.entry_known world.boards.gates omega
+            λ fits. Acts.pure_ok (h _ (shut asked _ omega fits)))))
+    where
+      table : SystemTable
+      table = TableRegister-table world.given.system.idtr
+
+      shut :
+          Asked e
+          → (offset : Nat) → offset ≡ 16 * Bits.toNat (Interrupt-vector e)
+          → offset + 8 ≤ Bits.toNat table.limit + 1
+          → Closed e (entry world.image table offset)
+      shut (inl soft) offset same fits = inl (soft,
+          rw same (world.boards.closed (Bits.toNat (Interrupt-vector e)) (omega (same, fits))))
+      shut (inr one) offset same fits =
+          let vector = ap Bits.toNat one ∙ one_number in
+          let there = same ∙ ap (λ n. 16 * n) vector in
+          inr (rw there (world.boards.no_debug (omega (there, fits))))
+
+  half_ok : {e : Interrupt} {k : Nat} {p : Descriptor → Type 0}
+      → ((g : Descriptor) → p g)
+      → Safe world (LongDelivery.Delivery-gateHalf e k) p
+  unfolding LongDelivery.Delivery-gateHalf
+  half_ok {e} h = Acts.then_ok (
+      Acts.regs_ok λ r holds.
+        Acts.then_ok
+          (rw (idt r holds) (Boards.entry_known world.boards.gates omega λ _. Acts.pure_ok (h _))))
+
+  admitGate_never : {e : Interrupt} {code : ErrorCode} {g : Descriptor} {p : Descriptor → Type 0}
+      → Closed e g
+      → Safe world (Gate.Delivery-admitGate e code g) p
+  unfolding Gate.Delivery-admitGate Closed
+  admitGate_never {e} {g} closed = Acts.then_ok (
+      Acts.regs_ok λ r holds. Acts.then_ok (
+        Acts.checked λ allowed.
+          Acts.then_ok
+            (Acts.checked λ there. absurd (refused closed (Settled.outer r holds) allowed there))))
+    where
+      always : (b : Bool) → (b || Bits.ult ring0 ring3) ≡ true
+      always true = refl
+      always false = lower
+
+      refused : {bad : Bool} {level : Bits 2}
+          → Closed e g
+          → level ≡ ring3
+          → (bad || (Interrupt-isSoftware e && Bits.ult (Descriptor.dpl g) level)) ≡ false
+          → (! Descriptor.present g) ≡ false
+          → ⊥
+      refused {bad} (inl (soft, low)) outer allowed there =
+          let clear = rw (soft, low, outer) at allowed in false≢true (sym clear ∙ always bad)
+      refused (inr absent) outer allowed there =
+          let clear = rw absent at there in false≢true (sym clear)
+
+  readGate_never : {e : Interrupt} {p : Descriptor × Descriptor → Type 0}
+      → Asked e
+      → Safe world (LongDelivery.Delivery-readGate e) p
+  unfolding LongDelivery.Delivery-readGate
+  readGate_never asked =
+      Turns.inTurn_ok {A = λ _. ⊥} {B = λ _. Unit {0}}
+        (Acts.then_ok (gate_ok asked λ g closed. admitGate_never closed)) (half_ok λ _. tt)
+        λ _ _ never _. absurd never
+
+  enterLong_never : {e : Interrupt} {p : Unit → Type 0}
+      → Asked e
+      → Safe world (LongDelivery.Delivery-enterLong e) p
+  unfolding LongDelivery.Delivery-enterLong
+  enterLong_never asked = Acts.then_ok (Acts.regs_ok λ r _. Acts.then_ok (readGate_never asked))
+
+  enterByMode_never :
+      {e : Interrupt} {p : Unit → Type 0} → Asked e → Safe world (Delivery.enterByMode e) p
+  unfolding Delivery.enterByMode Mode.CodeSize-mode
+  enterByMode_never {e} {p} asked =
+      Acts.then_ok
+        (Acts.regs_ok λ r holds. rw (Settled.long_mode r holds) (by_size (Segment.codeSize r.cs)))
+    where
+      long :
+          Safe world
+            (do if (← Sem.regs).cr4.fred then Fred-enter e else LongDelivery.Delivery-enterLong e)
+            p
+      long =
+          Acts.then_ok
+            (Acts.regs_ok λ r holds. rw (Settled.fred_off r holds) (enterLong_never asked))
+
+      by_size : (size : CodeSize)
+          → Safe world
+              (elim (Mode.CodeSize-mode true size) [
+                | real16 ↦ Delivery-enterReal e
+                | real32 ↦ Delivery-enterReal e
+                | v86 ↦ Delivery-enterProtected e
+                | wideV86 ↦ Delivery-enterProtected e
+                | protected16 ↦ Delivery-enterProtected e
+                | protected32 ↦ Delivery-enterProtected e
+                | _ ↦ do
+                  if (← Sem.regs).cr4.fred then Fred-enter e else LongDelivery.Delivery-enterLong e
+              ])
+              p
+      by_size CodeSize.code16 = long
+      by_size CodeSize.code32 = long
+      by_size CodeSize.code64 = long
+      by_size CodeSize.reserved = long
+
+  raiseDuring_never :
+      {e : Interrupt} (x : Exception) {p : Unit → Type 0} → Safe world (Delivery.raiseDuring e x) p
+  unfolding Delivery.raiseDuring
+  raiseDuring_never (alignmentCheck _) = search OfProgress.rules depth 40 fits 6000
+  raiseDuring_never divideError = Acts.raise_ok
+  raiseDuring_never (debug _) = Acts.raise_ok
+  raiseDuring_never boundRange = Acts.raise_ok
+  raiseDuring_never invalidOpcode = Acts.raise_ok
+  raiseDuring_never deviceNotAvailable = Acts.raise_ok
+  raiseDuring_never (xfd _) = Acts.raise_ok
+  raiseDuring_never doubleFault = Acts.raise_ok
+  raiseDuring_never (invalidTss _) = Acts.raise_ok
+  raiseDuring_never (segmentNotPresent _) = Acts.raise_ok
+  raiseDuring_never (stackFault _) = Acts.raise_ok
+  raiseDuring_never (generalProtection _) = Acts.raise_ok
+  raiseDuring_never (pageFault _ _ _) = Acts.raise_ok
+  raiseDuring_never x87Error = Acts.raise_ok
+  raiseDuring_never simdError = Acts.raise_ok
+  raiseDuring_never virtualization = Acts.raise_ok
+  raiseDuring_never (controlProtection _) = Acts.raise_ok
+
+  enter_never : {e : Interrupt} {p : Unit → Type 0} → Asked e → Safe world (Delivery.enter e) p
+  unfolding Delivery.enter
+  enter_never asked = Acts.then_ok (
+      Acts.regs_ok λ r _. Acts.then_ok (Acts.notifyHost_ok (before_never
+          (Acts.onFault_ok (enterByMode_never asked) λ x. raiseDuring_never x))))
+
+  -- What an exception leaves of the bits that make branches or locks of the bus trap.
+  abbrev left_on : Bool → DebugCtl → DebugCtl
+  left_on keeps control = if keeps then control else DebugCtl-afterDebugException control
+
+  off : (r : Regs) (keeps : Bool)
+      → Holds world r
+      → ((left_on keeps r.debug.debugCtl).btf ≡ false)
+        × ((left_on keeps r.debug.debugCtl).bld ≡ false)
+  unfolding Holds DebugCtl-afterDebugException
+  off r true holds = (ap (λ k. k.steps_branches) holds ∙ world.settings.no_branches,
+      ap (λ k. k.traps_locks) holds ∙ world.settings.no_locks)
+  off r false holds = (refl, ap (λ k. k.traps_locks) holds ∙ world.settings.no_locks)
+
+  -- The registers that say what the breakpoints watch, noted from one state into another.
+  noted : (r s : Regs) (dr6 : Dr6) (gd keeps : Bool)
+      → Holds world r
+      → Holds world s
+      → Holds world (record s {
+        debug.dr6 = dr6;
+        debug.dr7 = record r.debug.dr7 { gd = gd };
+        debug.debugCtl = left_on keeps r.debug.debugCtl;
+      })
+  unfolding Holds
+  noted r s dr6 gd keeps at_r at_s =
+      let (branches, locks) = off r keeps at_r in
+      ap
+        (λ d. record (kept s) {
+          system = record (kept s).system { debug = record (kept s).system.debug { dr7 = d } };
+          steps_branches = (left_on keeps r.debug.debugCtl).btf;
+          traps_locks = (left_on keeps r.debug.debugCtl).bld;
+        })
+        (ap (λ k. k.system.debug.dr7) (at_r ∙ sym at_s))
+      ∙ (λ i. record (kept s) {
+        steps_branches =
+            (branches ∙ sym (ap (λ k. k.steps_branches) at_s ∙ world.settings.no_branches)) i;
+        traps_locks = (locks ∙ sym (ap (λ k. k.traps_locks) at_s ∙ world.settings.no_locks)) i;
+      })
+      ∙ at_s
+
+  pub reportInt1_ok :
+      {p : Unit → Type 0} → p tt → Safe world (Breakpoint.reportDebug Interrupt-int1) p
+  unfolding Breakpoint.reportDebug
+  reportInt1_ok {p} h = Acts.then_ok (
+      Acts.regs_ok λ r at_r. Acts.then_ok (
+        Acts.if_ok
+          (λ _. Acts.pure_ok {a = true} (
+            search (OfProgress.rules, OfBreakpoint.own, noted r, OfBreakpoint.cleared r) depth 40
+              fits 6000))
+          λ _. OfBreakpoint.DebugCause-setsBusLockBit_ok λ b.
+            search (OfProgress.rules, OfBreakpoint.own, noted r, OfBreakpoint.cleared r) depth 40
+              fits 6000))
+
+  -- An interrupt that an instruction asks for never gets through.
+  pub softwareInterrupt_never : {e : Interrupt} {p : Unit → Type 0}
+      → Asked e
+      → ((q : Unit → Type 0) → q tt → Safe world (Breakpoint.reportDebug e) q)
+      → Safe world (KernelEntry.softwareInterrupt e) p
+  unfolding KernelEntry.softwareInterrupt
+  softwareInterrupt_never asked report_ok =
+      search (OfProgress.rules, OfBreakpoint.dropHeldCauses_ok, report_ok, enter_never asked) depth
+        40 fits 6000

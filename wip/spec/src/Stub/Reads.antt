@@ -1,0 +1,380 @@
+-- Computations that do nothing but read. However their steps are ordered, they come to the same.
+
+from Microkernel.Stub.Evaluate use Mem, is_low, is_ordinary, shown
+from Microkernel.Stub.Good use Ends, Goes
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from X86.Base.Bits use toNat
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Config.Choice use Choice
+from X86.Init use eqNat, if◌then◌else◌, ◌!=◌
+use X86.Sem.Interleave
+from X86.Sem.Interleave use Prog-interleave, Prog-interleaveAll, Prog-overtake, Prog-par, Prog-parAll, Prog-reorders
+use X86.Std.List
+from X86.State.Apic use Apic
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Translation
+from X86.Base.Address use Loc, Loc-Value, PAddr
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from native.Bool use leb, leb-eq-true_iff, ltb
+from X86.Proofs.Basics use by_cases
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- What a place in memory may be found to hold
+abbrev pub Finds : Type 1
+Finds = (loc : Loc) → Loc-Value loc → Type 0
+
+abbrev pub anything : Finds
+anything _ _ = Unit
+
+abbrev pub what : Mem → Finds
+what m loc v = v ≡ shown m loc
+
+mod _ (finds : Finds) where
+  -- The computation only reads, and if it finds what it may, it returns a result of which `Q` holds.
+  abbrev pub Reads : {A : Type 0} (Q : A → Type 0) → Prog A → Type 0
+  Reads Q (Prog.ret x) = Q x
+  Reads Q (Prog.exit _) = ⊥
+  Reads Q (Prog.ask (Req.any bound) k) = (i : ℕ) → (ltb bound 64 ≡ true → i ≤ bound) → Reads Q (k i)
+  Reads Q (Prog.ask (Req.choice d) k) = (b : Bool) → Reads Q (k b)
+  Reads Q (Prog.ask (Req.translate la acc) k) =
+      ((is_ordinary acc && is_low la) ≡ true) × Reads Q (k (Translation.ok (toNat la)))
+  Reads Q (Prog.ask (Req.load loc) k) = (v : Loc-Value loc) → finds loc v → Reads Q (k v)
+  Reads Q (Prog.ask _ k) = ⊥
+
+  -- ## What such a computation does
+
+  mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr → Bool) {A : Type 0}
+      (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) (there : (loc : Loc) → finds loc (shown m loc))
+      (Q : A → Type 0) (last : (x : A) → Q x → K x r m) where
+    pub reads_goes : (p : Prog A) → Reads Q p → Goes calm plain calm_apic fixed E K r m p
+    reads_goes (Prog.ret x) h = last x h
+    reads_goes (Prog.ask (Req.any bound) k) h = λ i l. reads_goes (k i) (h i l)
+    reads_goes (Prog.ask (Req.choice d) k) h = λ b. reads_goes (k b) (h b)
+    reads_goes (Prog.ask (Req.translate la acc) k) (t, h) = (t, reads_goes (k _) h)
+    reads_goes (Prog.ask (Req.load loc) k) h = reads_goes (k _) (h _ (there loc))
+    reads_goes (Prog.exit _) never = absurd never
+    reads_goes (Prog.ask (Req.translatePhysical _ _) k) never = absurd never
+    reads_goes (Prog.ask (Req.fetch _) k) never = absurd never
+    reads_goes (Prog.ask (Req.store _ _) k) never = absurd never
+    reads_goes (Prog.ask (Req.rmw _ _ _) k) never = absurd never
+    reads_goes (Prog.ask (Req.fence _) k) never = absurd never
+    reads_goes (Prog.ask (Req.persist _) k) never = absurd never
+    reads_goes (Prog.ask (Req.changeTlb _) k) never = absurd never
+    reads_goes (Prog.ask (Req.writeApic _) k) never = absurd never
+    reads_goes (Prog.ask (Req.platform _) k) never = absurd never
+    reads_goes (Prog.ask (Req.virt _) k) never = absurd never
+    reads_goes (Prog.ask Req.readApic k) never = absurd never
+
+  -- ## In sequence
+
+  mod _ {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (k : A → Prog B)
+      (last : (x : A) → P x → Reads Q (k x)) where
+    pub reads_bind : (p : Prog A) → Reads P p → Reads Q (Prog.bind p k)
+    unfolding X86.Machine.Prog.bind
+    reads_bind (Prog.ret x) h = last x h
+    reads_bind (Prog.ask (Req.any bound) q) h = λ i l. reads_bind (q i) (h i l)
+    reads_bind (Prog.ask (Req.choice d) q) h = λ b. reads_bind (q b) (h b)
+    reads_bind (Prog.ask (Req.translate la acc) q) (t, h) = (t, reads_bind (q _) h)
+    reads_bind (Prog.ask (Req.load loc) q) h = λ v e. reads_bind (q v) (h v e)
+    reads_bind (Prog.exit _) never = absurd never
+    reads_bind (Prog.ask (Req.translatePhysical _ _) k) never = absurd never
+    reads_bind (Prog.ask (Req.fetch _) k) never = absurd never
+    reads_bind (Prog.ask (Req.store _ _) k) never = absurd never
+    reads_bind (Prog.ask (Req.rmw _ _ _) k) never = absurd never
+    reads_bind (Prog.ask (Req.fence _) k) never = absurd never
+    reads_bind (Prog.ask (Req.persist _) k) never = absurd never
+    reads_bind (Prog.ask (Req.changeTlb _) k) never = absurd never
+    reads_bind (Prog.ask (Req.writeApic _) k) never = absurd never
+    reads_bind (Prog.ask (Req.platform _) k) never = absurd never
+    reads_bind (Prog.ask (Req.virt _) k) never = absurd never
+    reads_bind (Prog.ask Req.readApic k) never = absurd never
+
+  -- One that has no fault to return, and none that would end it.
+  mod _ {A : Type 0} (Q : A → Type 0) where
+    abbrev pub Fine : Exception ⊎ A → Type 0
+    Fine (inl _) = ⊥
+    Fine (inr x) = Q x
+
+    abbrev pub There : Option A → Type 0
+    There none = ⊥
+    There (some x) = Q x
+
+    pub reads_attempt : (p : Prog A) → Reads Q p → Reads Fine (Prog.attempt p)
+    unfolding X86.Machine.Prog.attempt
+    reads_attempt (Prog.ret x) h = h
+    reads_attempt (Prog.ask (Req.any bound) q) h = λ i l. reads_attempt (q i) (h i l)
+    reads_attempt (Prog.ask (Req.choice d) q) h = λ b. reads_attempt (q b) (h b)
+    reads_attempt (Prog.ask (Req.translate la acc) q) (t, h) = (t, reads_attempt (q _) h)
+    reads_attempt (Prog.ask (Req.load loc) q) h = λ v e. reads_attempt (q v) (h v e)
+    reads_attempt (Prog.exit _) never = absurd never
+    reads_attempt (Prog.ask (Req.translatePhysical _ _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.fetch _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.store _ _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.rmw _ _ _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.fence _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.persist _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.changeTlb _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.writeApic _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.platform _) k) never = absurd never
+    reads_attempt (Prog.ask (Req.virt _) k) never = absurd never
+    reads_attempt (Prog.ask Req.readApic k) never = absurd never
+
+    pub reads_option : (p : Prog A) → Reads Q p → Reads There (Prog.toOption p)
+    unfolding X86.Machine.Prog.toOption
+    reads_option (Prog.ret x) h = h
+    reads_option (Prog.ask (Req.any bound) q) h = λ i l. reads_option (q i) (h i l)
+    reads_option (Prog.ask (Req.choice d) q) h = λ b. reads_option (q b) (h b)
+    reads_option (Prog.ask (Req.translate la acc) q) (t, h) = (t, reads_option (q _) h)
+    reads_option (Prog.ask (Req.load loc) q) h = λ v e. reads_option (q v) (h v e)
+    reads_option (Prog.exit _) never = absurd never
+    reads_option (Prog.ask (Req.translatePhysical _ _) k) never = absurd never
+    reads_option (Prog.ask (Req.fetch _) k) never = absurd never
+    reads_option (Prog.ask (Req.store _ _) k) never = absurd never
+    reads_option (Prog.ask (Req.rmw _ _ _) k) never = absurd never
+    reads_option (Prog.ask (Req.fence _) k) never = absurd never
+    reads_option (Prog.ask (Req.persist _) k) never = absurd never
+    reads_option (Prog.ask (Req.changeTlb _) k) never = absurd never
+    reads_option (Prog.ask (Req.writeApic _) k) never = absurd never
+    reads_option (Prog.ask (Req.platform _) k) never = absurd never
+    reads_option (Prog.ask (Req.virt _) k) never = absurd never
+    reads_option (Prog.ask Req.readApic k) never = absurd never
+
+  -- ## Interleaved
+
+  pub reads_anyBool : {A : Type 0} (Q : A → Type 0) (k : Bool → Prog A)
+      → Reads Q (k false)
+      → Reads Q (k true)
+      → Reads Q (Prog.bind X86.Machine.Prog.anyBool k)
+  unfolding X86.Machine.Prog.anyBool X86.Machine.Prog.anyUpTo X86.Machine.Prog.bind
+      X86.Machine.Prog.request
+  reads_anyBool Q k no_ yes_ = λ i l. go (i != 0)
+    where
+      go : (b : Bool) → Reads Q (k b)
+      go false = no_
+      go true = yes_
+
+  pub reads_if : {A : Type 0} (Q : A → Type 0) (b : Bool) (p q : Prog A)
+      → Reads Q p
+      → Reads Q q
+      → Reads Q (if b then p else q)
+  reads_if Q true p q h h' = h
+  reads_if Q false p q h h' = h'
+
+  mod _ {B C : Type 0} (Q : B → Type 0) (R : C → Type 0) (resume : Prog B → Prog C)
+      (goes_on : (u : Prog B) → Reads Q u → Reads R (resume u)) where
+    reads_overtake : (u : Prog B) → Reads Q u → Reads R (Prog-overtake resume u)
+    unfolding X86.Sem.Interleave.Prog-overtake
+    reads_overtake (Prog.ret x) h = goes_on (Prog.ret x) h
+    reads_overtake (Prog.ask (Req.any bound) k) h = reads_anyBool R _ (goes_on (Prog.ask (Req.any bound) k) h)
+        (λ i l. reads_overtake (k i) (h i l))
+    reads_overtake (Prog.ask (Req.choice d) k) h = reads_anyBool R _ (goes_on (Prog.ask (Req.choice d) k) h)
+        (λ b. reads_overtake (k b) (h b))
+    reads_overtake (Prog.ask (Req.translate la acc) k) h = reads_anyBool R _ (goes_on (Prog.ask (Req.translate la acc) k) h)
+        ((h.0, reads_overtake (k _) h.1))
+    reads_overtake (Prog.ask (Req.load loc) k) h = reads_anyBool R _ (goes_on (Prog.ask (Req.load loc) k) h)
+        (λ v e. reads_overtake (k v) (h v e))
+    reads_overtake (Prog.exit _) never = absurd never
+    reads_overtake (Prog.ask (Req.translatePhysical _ _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.fetch _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.store _ _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.rmw _ _ _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.fence _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.persist _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.changeTlb _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.writeApic _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.platform _) k) never = absurd never
+    reads_overtake (Prog.ask (Req.virt _) k) never = absurd never
+    reads_overtake (Prog.ask Req.readApic k) never = absurd never
+
+  mod _ {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) where
+    abbrev pub Both : A × B → Type 0
+    Both x = P x.0 × Q x.1
+
+    pub reads_interleave : (t : Prog A) (u : Prog B)
+        → Reads P t
+        → Reads Q u
+        → Reads Both (Prog-interleave t u)
+    unfolding X86.Sem.Interleave.Prog-interleave
+    reads_interleave (Prog.ret x) u p h = reads_bind Q Both _ (λ y q. (p, q)) u h
+    reads_interleave (Prog.ask (Req.any bound) k) u h h' =
+        reads_overtake Q Both _ (λ rest more i l. reads_interleave (k i) rest (h i l) more) u h'
+    reads_interleave (Prog.ask (Req.choice d) k) u h h' =
+        reads_overtake Q Both _ (λ rest more b. reads_interleave (k b) rest (h b) more) u h'
+    reads_interleave (Prog.ask (Req.translate la acc) k) u (t, h) h' =
+        reads_overtake Q Both _ (λ rest more. (t, reads_interleave (k _) rest h more)) u h'
+    reads_interleave (Prog.ask (Req.load loc) k) u h h' =
+        reads_overtake Q Both _ (λ rest more v e. reads_interleave (k v) rest (h v e) more) u h'
+    reads_interleave (Prog.exit _) u never h = absurd never
+    reads_interleave (Prog.ask (Req.translatePhysical _ _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.fetch _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.store _ _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.rmw _ _ _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.fence _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.persist _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.changeTlb _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.writeApic _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.platform _) k) u never h = absurd never
+    reads_interleave (Prog.ask (Req.virt _) k) u never h = absurd never
+    reads_interleave (Prog.ask Req.readApic k) u never h = absurd never
+
+    pub reads_pair : (d : Choice) (t : Prog A) (u : Prog B)
+        → Reads P t
+        → Reads Q u
+        → Reads Both (Prog-par d t u)
+    unfolding X86.Sem.Interleave.Prog-par X86.Machine.Prog.bind X86.Machine.Prog.shows
+        X86.Machine.Prog.request
+    reads_pair d t u h h' = λ b. reads_if Both b _ _ (reads_interleave t u h h')
+        (reads_bind P Both _ (λ x p. reads_bind Q Both _ (λ y q. (p, q)) u h') t h)
+
+  -- ## Lists of computations, of whose results `Q` holds
+
+  mod _ {A : Type 0} (Q : A → Type 0) where
+    abbrev pub EachIs : List (Prog A) → Type 0
+    EachIs [] = Unit
+    EachIs (t ∷ ts) = Reads Q t × EachIs ts
+
+    interleaves_all : (ts : List (Prog A)) → EachIs ts → Reads (λ _. Unit) (Prog-interleaveAll ts)
+    unfolding X86.Sem.Interleave.Prog-interleaveAll
+    interleaves_all [] h = tt
+    interleaves_all (t ∷ ts) (h, more) =
+        reads_bind (Both Q (λ _. Unit)) (λ _. Unit) _ (λ _ _. tt) _
+          (reads_interleave Q (λ _. Unit) t (Prog-interleaveAll ts) h (interleaves_all ts more))
+
+    one_by_one : (ts : List (Prog A)) → EachIs ts → Reads (λ _. Unit) (X86.Machine.Prog.mapM (λ t. t) ts)
+    unfolding X86.Machine.Prog.mapM
+    one_by_one [] h = tt
+    one_by_one (t ∷ ts) (h, more) =
+        reads_bind Q (λ _. Unit) _ (λ _ _. reads_bind (λ _. Unit) (λ _. Unit) _ (λ _ _. tt) _ (one_by_one ts more)) t h
+
+    asks_only : (d : Choice) (ts : List (Prog A)) → Reads (λ _. Unit) (Prog-reorders d ts)
+    unfolding X86.Sem.Interleave.Prog-reorders X86.Machine.Prog.shows X86.Machine.Prog.request
+    asks_only d ts = reads_if (λ _. Unit) (X86.Std.List.length ts ≤ᵇ 1) _ _ tt λ _. tt
+
+    pub reads_all : (d : Choice) (ts : List (Prog A)) → EachIs ts → Reads (λ _. Unit) (Prog-parAll d ts)
+    unfolding X86.Sem.Interleave.Prog-parAll
+    reads_all d ts h =
+        reads_bind (λ _. Unit) (λ _. Unit) _
+          (λ b _. reads_if (λ _. Unit) b _ _ (interleaves_all ts h) (one_by_one ts h)) _
+          (asks_only d ts)
+
+-- ## What evaluation finds
+
+mod _ (m : Mem) where
+  pub data Tree (A : Type 0) : Type 0 where
+    leaf : A → Tree A
+    fork : Tree A → Tree A → Tree A
+
+  abbrev pub forked : {A : Type 0} → Option (Tree A) → Option (Tree A) → Option (Tree A)
+  forked none _ = none
+  forked (some _) none = none
+  forked (some a) (some b) = some (Tree.fork a b)
+
+  abbrev pub each_tree : {A : Type 0} (bound : ℕ) → (ℕ → Option (Tree A)) → Option (Tree A)
+  each_tree zero f = f 0
+  each_tree (suc bound) f = forked (f (suc bound)) (each_tree bound f)
+
+  abbrev pub found : {A : Type 0} → Prog A → Option (Tree A)
+  found (Prog.ret x) = some (Tree.leaf x)
+  found (Prog.exit _) = none
+  found (Prog.ask (Req.any bound) k) = cond (ltb bound 64) (each_tree bound λ i. found (k i)) none
+  found (Prog.ask (Req.choice d) k) = forked (found (k false)) (found (k true))
+  found (Prog.ask (Req.translate la acc) k) =
+      cond (is_ordinary acc && is_low la) (found (k (Translation.ok (toNat la)))) none
+  found (Prog.ask (Req.load loc) k) = found (k (shown m loc))
+  found (Prog.ask _ k) = none
+
+  abbrev pub filled : {A : Type 0} → A → Tree A → Tree A
+  filled v (Tree.leaf _) = Tree.leaf v
+  filled v (Tree.fork a b) = Tree.fork (filled v a) (filled v b)
+
+  -- Every result is `v`
+  abbrev pub all : {A : Type 0} → A → Option (Tree A) → Option (Tree A)
+  all v none = some (Tree.leaf v)
+  all v (some t) = some (filled v t)
+
+  mod _ {A : Type 0} (v : A) where
+    Same : Option (Tree A) → Type 0
+    Same t = t ≡ all v t
+
+    left_of : Option (Tree A) → Option (Tree A)
+    left_of (some (Tree.fork a _)) = some a
+    left_of t = t
+
+    right_of : Option (Tree A) → Option (Tree A)
+    right_of (some (Tree.fork _ b)) = some b
+    right_of t = t
+
+    leaf_of : Option (Tree A) → A
+    leaf_of (some (Tree.leaf x)) = x
+    leaf_of _ = v
+
+    is_some : Option (Tree A) → Type 0
+    is_some none = ⊥
+    is_some (some _) = Unit
+
+    never_none : Same none → ⊥
+    unfolding Same is_some
+    never_none h = subst is_some (sym h) tt
+
+    same_leaf : (x : A) → Same (some (Tree.leaf x)) → x ≡ v
+    unfolding Same leaf_of
+    same_leaf x h = ap leaf_of h
+
+    same_fork : (a b : Option (Tree A)) → Same (forked a b) → Same a × Same b
+    unfolding Same left_of right_of
+    same_fork none b h = absurd (never_none h)
+    same_fork (some a) none h = absurd (never_none h)
+    same_fork (some a) (some b) h = (ap left_of h, ap right_of h)
+
+    same_each : (bound : ℕ) (f : ℕ → Option (Tree A)) → Same (each_tree bound f)
+        → (i : ℕ) → i ≤ bound → Same (f i)
+    same_each zero f h i l = let e : 0 ≡ i = omega in subst (λ i. Same (f i)) e h
+    same_each (suc bound) f h i l =
+        by_cases (leb i bound)
+          (λ e.
+            same_each bound f (same_fork (f (suc bound)) (each_tree bound f) h).1 i
+              ((leb-eq-true_iff i bound).0 e))
+          λ e.
+            let last : suc bound ≡ i = grind (leb-eq-true_iff i bound) in
+            subst (λ i. Same (f i)) last (same_fork (f (suc bound)) (each_tree bound f) h).0
+
+    same_cond : (b : Bool) (t : Option (Tree A)) → Same (cond b t none) → (b ≡ true) × Same t
+    same_cond true t h = (refl, h)
+    same_cond false t h = absurd (never_none h)
+
+    either_ : (P : Bool → Type 0) → P false → P true → (b : Bool) → P b
+    either_ P no_ yes_ false = no_
+    either_ P no_ yes_ true = yes_
+
+    pub reads_found : (p : Prog A) → found p ≡ all v (found p) → Reads (what m) (◌≡ v) p
+    unfolding Same
+    reads_found (Prog.ret x) h = same_leaf x h
+    reads_found (Prog.exit _) h = never_none h
+    reads_found (Prog.ask (Req.any bound) k) h =
+        let (few, h) = same_cond (ltb bound 64) _ h in
+        λ i l. reads_found (k i) (same_each bound _ h i (l few))
+    reads_found (Prog.ask (Req.choice d) k) h =
+        let (no_, yes_) = same_fork (found (k false)) (found (k true)) h in
+        either_ (λ b. Reads (what m) (◌≡ v) (k b)) (reads_found (k false) no_) (reads_found (k true) yes_)
+    reads_found (Prog.ask (Req.translate la acc) k) h =
+        let (t, h) = same_cond (is_ordinary acc && is_low la) _ h in (t, reads_found (k _) h)
+    reads_found (Prog.ask (Req.load loc) k) h =
+        λ v' e. subst (λ v'. Reads (what m) (◌≡ v) (k v')) (sym e) (reads_found (k _) h)
+    reads_found (Prog.ask (Req.translatePhysical _ _) k) h = never_none h
+    reads_found (Prog.ask (Req.fetch _) k) h = never_none h
+    reads_found (Prog.ask (Req.store _ _) k) h = never_none h
+    reads_found (Prog.ask (Req.rmw _ _ _) k) h = never_none h
+    reads_found (Prog.ask (Req.fence _) k) h = never_none h
+    reads_found (Prog.ask (Req.persist _) k) h = never_none h
+    reads_found (Prog.ask (Req.changeTlb _) k) h = never_none h
+    reads_found (Prog.ask (Req.writeApic _) k) h = never_none h
+    reads_found (Prog.ask (Req.platform _) k) h = never_none h
+    reads_found (Prog.ask (Req.virt _) k) h = never_none h
+    reads_found (Prog.ask Req.readApic k) h = never_none h

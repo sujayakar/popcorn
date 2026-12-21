@@ -1,0 +1,203 @@
+-- The image as klink lays it out: `boot.bin` with the kernel's entry in its slot, and then the kernel.
+
+from Microkernel.Boots use HasHeader
+from Microkernel.Stub.Bytes use page0, page1, page2, page3
+from Microkernel.Stub.Image use HasStub, HasTable
+from Microkernel.Stub.States use after_slot, before_slot, code
+use Microkernel.Stub.Tables
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Machine.PageEntry use PageLevel
+use X86.Proofs.Unfold
+from native.List use drop, get_elem?, length, length-append, take
+from native.Nat use add_assoc, zero-add
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub first_page : (slot : ℕ → Bits 8) → List ℕ
+first_page slot =
+    take 0x100 page0 ++ map toNat [ slot 0, slot 1, slot 2, slot 3 ] ++ drop 0x104 page0
+
+abbrev pub linked : (slot : ℕ → Bits 8) (kernel : List ℕ) → List ℕ
+linked slot kernel = first_page slot ++ page1 ++ page2 ++ page3 ++ kernel
+
+-- ## Places in lists
+
+on_the_left : {A : Type 0} (xs ys : List A) (i : ℕ) (a : A)
+    → get_elem? xs i ≡ some a
+    → get_elem? (xs ++ ys) i ≡ some a
+on_the_left [] ys i a e = absurd cc
+on_the_left (x ∷ xs) ys zero a e = e
+on_the_left (x ∷ xs) ys (suc i) a e = on_the_left xs ys i a e
+
+on_the_right : {A : Type 0} (xs ys : List A) (n i : ℕ)
+    → length xs ≡ n
+    → get_elem? (xs ++ ys) (n + i) ≡ get_elem? ys i
+on_the_right [] ys n i e = ap (get_elem? ys) omega
+on_the_right (x ∷ xs) ys n i e =
+    let shifted : n + i ≡ suc (length xs + i) = omega e in
+    ap (get_elem? (x ∷ xs ++ ys)) shifted ∙ on_the_right xs ys (length xs) i refl
+
+in_a_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (a : A)
+    → get_elem? xs i ≡ some a
+    → get_elem? (map f xs) i ≡ some (f a)
+in_a_map f [] i a e = absurd cc
+in_a_map f (x ∷ xs) zero a e = cc
+in_a_map f (x ∷ xs) (suc i) a e = in_a_map f xs i a e
+
+-- ## Tables
+
+-- The bytes of `n` entries from `i` on.
+rows : (f : (i k : ℕ) → ℕ) (i n : ℕ) → List ℕ
+rows f i zero = []
+rows f i (suc n) = f i 0 ∷ f i 1 ∷ f i 2 ∷ f i 3 ∷ f i 4 ∷ f i 5 ∷ f i 6 ∷ f i 7 ∷ rows f (suc i) n
+
+in_a_row : (f : (i k : ℕ) → ℕ) (i n k : ℕ) → k < 8 → get_elem? (rows f i (suc n)) k ≡ some (f i k)
+unfolding rows
+in_a_row f i n zero l = refl
+in_a_row f i n (suc zero) l = refl
+in_a_row f i n (suc (suc zero)) l = refl
+in_a_row f i n (suc (suc (suc zero))) l = refl
+in_a_row f i n (suc (suc (suc (suc zero)))) l = refl
+in_a_row f i n (suc (suc (suc (suc (suc zero))))) l = refl
+in_a_row f i n (suc (suc (suc (suc (suc (suc zero)))))) l = refl
+in_a_row f i n (suc (suc (suc (suc (suc (suc (suc zero))))))) l = refl
+in_a_row f i n (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) l = absurd omega
+
+in_rows : (f : (i k : ℕ) → ℕ) (i n j k : ℕ)
+    → j < n
+    → k < 8
+    → get_elem? (rows f i n) (8 * j + k) ≡ some (f (i + j) k)
+unfolding rows
+in_rows f i zero j k l small = absurd omega
+in_rows f i (suc n) zero k l small =
+    ap (get_elem? (rows f i (suc n))) omega ∙ in_a_row f i n k small ∙ ap (λ i. some (f i k)) omega
+in_rows f i (suc n) (suc j) k l small =
+    let further : 8 * suc j + k ≡ suc (suc (suc (suc (suc (suc (suc (suc (8 * j + k)))))))) =
+      omega in
+    ap (get_elem? (rows f i (suc n))) further
+    ∙ in_rows f (suc i) n j k omega small
+    ∙ ap (λ i. some (f i k)) omega
+
+abbrev byte_of : PageLevel → (i k : ℕ) → ℕ
+byte_of level i k = toNat (Bits.lane (Tables.entry level i) 8 k)
+
+fourth : page1 ≡ rows (byte_of PageLevel.pml4) 0 512
+unfolding X86.Proofs.Unfold.all page1 rows
+fourth = refl
+
+third : page2 ≡ rows (byte_of PageLevel.pdpt) 0 512
+unfolding X86.Proofs.Unfold.all page2 rows
+third = refl
+
+second : page3 ≡ rows (byte_of PageLevel.pd) 0 512
+unfolding X86.Proofs.Unfold.all page3 rows
+second = refl
+
+-- ## The stub
+
+-- One table after `before`, which has `offset` bytes.
+has_table : (before page : List ℕ) (offset : ℕ) (level : PageLevel)
+    → length before ≡ offset
+    → page ≡ rows (byte_of level) 0 512
+    → HasTable (before ++ page) offset level
+has_table before page offset level long is_table i k l small =
+    ap (get_elem? (before ++ page)) (add_assoc offset (8 * i) k)
+    ∙ on_the_right before page offset (8 * i + k) long
+    ∙ ap (λ page. get_elem? page (8 * i + k)) is_table
+    ∙ in_rows (byte_of level) 0 512 i k l small
+    ∙ ap (λ i. some (byte_of level i k)) (zero-add i)
+
+with_more : (image more : List ℕ) (offset : ℕ) (level : PageLevel)
+    → HasTable image offset level
+    → HasTable (image ++ more) offset level
+with_more image more offset level has i k l small =
+    on_the_left image more (offset + 8 * i + k) _ (has i k l small)
+
+has_the_code : (slot : ℕ → Bits 8)
+    → first_page slot ≡ take 0x20 page0 ++ map toNat (code slot) ++ drop 0x108 page0
+unfolding X86.Proofs.Unfold.all page0 code before_slot after_slot
+has_the_code slot = refl
+
+mod _ (slot : ℕ → Bits 8) where
+  abbrev two_pages : List ℕ
+  two_pages = first_page slot ++ page1
+
+  abbrev three_pages : List ℕ
+  three_pages = two_pages ++ page2
+
+  abbrev four_pages : List ℕ
+  four_pages = three_pages ++ page3
+
+  length1 : length (first_page slot) ≡ 0x1000
+  unfolding page0
+  length1 = refl
+
+  length2 : length two_pages ≡ 0x2000
+  unfolding page1
+  length2 = length-append (first_page slot) page1 ∙ ap (λ n. n + length page1) length1
+
+  length3 : length three_pages ≡ 0x3000
+  unfolding page2
+  length3 = length-append two_pages page2 ∙ ap (λ n. n + length page2) length2
+
+  length4 : length four_pages ≡ 0x4000
+  unfolding page3
+  length4 = length-append three_pages page3 ∙ ap (λ n. n + length page3) length3
+
+  code_there : (i : ℕ) (b : Bits 8)
+      → get_elem? (code slot) i ≡ some b
+      → get_elem? (first_page slot) (0x20 + i) ≡ some (toNat b)
+  unfolding page0
+  code_there i b e =
+      ap (λ page. get_elem? page (0x20 + i)) (has_the_code slot)
+      ∙ on_the_left (take 0x20 page0 ++ map toNat (code slot)) (drop 0x108 page0) (0x20 + i)
+          (toNat b)
+          (on_the_right (take 0x20 page0) (map toNat (code slot)) 0x20 i refl
+            ∙ in_a_map toNat (code slot) i b e)
+
+  mod _ (kernel : List ℕ) where
+    pub has_stub : HasStub slot (linked slot kernel)
+    unfolding page0
+    has_stub = record {
+      base = refl;
+      entry = refl;
+      has_code = λ i b e.
+          let n = 0x20 + i in
+          on_the_left four_pages kernel n _ (
+            on_the_left three_pages page3 n _ (
+              on_the_left two_pages page2 n _
+                (on_the_left (first_page slot) page1 n _ (code_there i b e))));
+      fourth_level = with_more four_pages kernel 0x1000 PageLevel.pml4 (
+          with_more three_pages page3 0x1000 PageLevel.pml4 (
+            with_more two_pages page2 0x1000 PageLevel.pml4
+              (has_table (first_page slot) page1 0x1000 PageLevel.pml4 length1 fourth)));
+      third_level = with_more four_pages kernel 0x2000 PageLevel.pdpt (
+          with_more three_pages page3 0x2000 PageLevel.pdpt
+            (has_table two_pages page2 0x2000 PageLevel.pdpt length2 third));
+      second_level =
+          with_more four_pages kernel 0x3000 PageLevel.pd
+            (has_table three_pages page3 0x3000 PageLevel.pd length3 second);
+    }
+
+    pub kernel_follows : (i : ℕ) → get_elem? (linked slot kernel) (0x4000 + i) ≡ get_elem? kernel i
+    kernel_follows i = on_the_right four_pages kernel 0x4000 i length4
+
+    -- 64 MiB of memory above 1 MiB hold the image.
+    pub has_header : length kernel ≤ 0x3ff_c000 → HasHeader (linked slot kernel)
+    unfolding page0
+    has_header small = record {
+      magic = refl;
+      flags = refl;
+      checksum = refl;
+      header = refl;
+      load_end = refl;
+      bss_end = refl;
+      is_above_1_mib = omega;
+      fits = fits_in small;
+    }
+      where
+        fits_in : length kernel ≤ 0x3ff_c000 → 0x10_0000 + length (linked slot kernel) ≤ 0x410_0000
+        fits_in small = omega (length-append four_pages kernel, length4)

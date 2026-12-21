@@ -1,0 +1,573 @@
+-- Stores that the processor makes in any order. If each is a part of one content of memory, and together
+-- they cover what differs, that content is what they lead to.
+
+from Microkernel.Stub.Evaluate use Mem, is_low, is_ordinary, none_of, overlay
+from Microkernel.Stub.Good use Ends, Goes
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from X86.Base.Address use Bytes, Bytes-loc, Loc, PAddr
+from X86.Base.Bits use Bits, toNat
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Config.Choice use Choice
+from X86.Init use eqNat, if◌then◌else◌, ◌!=◌, ◌#◌, ◌==◌
+use X86.Sem.Interleave
+from X86.Sem.Interleave use
+    Prog-interleave, Prog-interleaveAll, Prog-overtake, Prog-par, Prog-parAll, Prog-reorder, Prog-reorders
+from X86.Std.List use ◌∈◌
+use X86.Sem.Physical
+from X86.Sem.Physical use DataMove, MovePart
+from X86.Machine.Memory use StoreKind
+use X86.Std.List
+from X86.State.Apic use Apic
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Translation
+from X86.Proofs.Basics use by_cases, mem_of_take
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `after` is what the stores lead to.
+mod _ (fixed : PAddr → Bool) (after : Mem) where
+  abbrev pub is_part : Bytes → Type 0
+  is_part [] = Unit
+  is_part (y ∷ rest) = (y.1 ≡ after y.0) × is_part rest
+
+  -- All that is left to store is at `loc`.
+  abbrev pub Covers : (loc : Loc) (now : Bytes) (later : Loc) → Type 0
+  Covers loc now later = (a : PAddr) → a ∈ loc → (a ∈ Bytes-loc now) ⊎ (a ∈ later)
+
+  -- The computation does nothing but store what is at `loc`, and returns a result of which `Q` holds.
+  abbrev pub Writes : {A : Type 0} (loc : Loc) (Q : A → Type 0) → Prog A → Type 0
+  Writes loc Q (Prog.ret x) = ((a : PAddr) → a ∈ loc → ⊥) × Q x
+  Writes loc Q (Prog.exit _) = ⊥
+  Writes loc Q (Prog.ask (Req.any bound) k) =
+      (i : ℕ) → (ltb bound 64 ≡ true → i ≤ bound) → Writes loc Q (k i)
+  Writes loc Q (Prog.ask (Req.choice d) k) = (b : Bool) → Writes loc Q (k b)
+  Writes loc Q (Prog.ask (Req.translate la acc) k) =
+      ((is_ordinary acc && is_low la) ≡ true) × Writes loc Q (k (Translation.ok (toNat la)))
+  Writes loc Q (Prog.ask (Req.store kind bytes) k) =
+      (none_of fixed bytes ≡ true)
+      × is_part bytes
+      × (later : Loc) × Covers loc bytes later × Writes later Q (k tt)
+  Writes loc Q (Prog.ask _ k) = ⊥
+
+  -- ## What such a computation does
+
+  -- All but what is at `loc` is as it will be.
+  abbrev pub Pending : Loc → Mem → Type 0
+  Pending loc m = (a : PAddr) → (a ∈ loc) ⊎ (m a ≡ after a)
+
+  put_right : (y : PAddr × Bits 8) (m : Mem) (a : PAddr)
+      → y.1 ≡ after y.0
+      → (a ≡ y.0) ⊎ (m a ≡ after a)
+      → cond (eqb a y.0) y.1 (m a) ≡ after a
+  put_right y m a e h =
+      by_cases (eqb a y.0) (λ t. rw t (e ∙ ap after (sym ((eqb-eq-true_iff a y.0).0 t))))
+        λ t. rw t (go t h)
+    where
+      go : eqb a y.0 ≡ false → (a ≡ y.0) ⊎ (m a ≡ after a) → m a ≡ after a
+      go t (inl same) = absurd (cc only (t, (eqb-eq-true_iff a y.0).1 same))
+      go t (inr h) = h
+
+  first_or_later : {A : Type 0} {x y : A} {ys : List A} → x ∈ y ∷ ys → (x ≡ y) ⊎ (x ∈ ys)
+  first_or_later ◌∈◌.head = inl refl
+  first_or_later (◌∈◌.tail there) = inr there
+
+  stays_right : (bytes : Bytes) (m : Mem) (a : PAddr)
+      → is_part bytes
+      → (a ∈ Bytes-loc bytes) ⊎ (m a ≡ after a)
+      → overlay bytes m a ≡ after a
+  unfolding Bytes-loc
+  stays_right [] m a _ (inr h) = h
+  stays_right [] m a _ (inl never) = elim never [ ]
+  stays_right (y ∷ rest) m a (e, part) h = stays_right rest _ a part (go h)
+    where
+      either_ : (a ≡ y.0) ⊎ (a ∈ Bytes-loc rest)
+          → (a ∈ Bytes-loc rest) ⊎ (cond (eqb a y.0) y.1 (m a) ≡ after a)
+      either_ (inl same) = inr (put_right y m a e (inl same))
+      either_ (inr there) = inl there
+
+      go : (a ∈ Bytes-loc (y ∷ rest)) ⊎ (m a ≡ after a)
+          → (a ∈ Bytes-loc rest) ⊎ (cond (eqb a y.0) y.1 (m a) ≡ after a)
+      go (inl there) = either_ (first_or_later there)
+      go (inr h) = inr (put_right y m a e (inr h))
+
+  fewer : (loc later : Loc) (bytes : Bytes) (m : Mem)
+      → is_part bytes
+      → Covers loc bytes later
+      → Pending loc m
+      → Pending later (overlay bytes m)
+  fewer loc later bytes m part covers pending a = go (pending a)
+    where
+      then_ : (a ∈ Bytes-loc bytes) ⊎ (a ∈ later) → (a ∈ later) ⊎ (overlay bytes m a ≡ after a)
+      then_ (inl now) = inr (stays_right bytes m a part (inl now))
+      then_ (inr more) = inl more
+
+      go : (a ∈ loc) ⊎ (m a ≡ after a) → (a ∈ later) ⊎ (overlay bytes m a ≡ after a)
+      go (inl there) = then_ (covers a there)
+      go (inr done) = inr (stays_right bytes m a part (inr done))
+
+  mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) {A : Type 0} (E : Exception → Ends)
+      (K : A → Ends) (r : Regs) (Q : A → Type 0) (last : (x : A) → Q x → K x r after) where
+    pub writes_goes : (p : Prog A) (loc : Loc) (m : Mem)
+        → Writes loc Q p
+        → Pending loc m
+        → Goes calm plain calm_apic fixed E K r m p
+    writes_goes (Prog.ret x) loc m (none_, q) pending =
+        subst (K x r) (sym λ i a. all_done a i) (last x q)
+      where
+        go : (a : PAddr) → (a ∈ loc) ⊎ (m a ≡ after a) → m a ≡ after a
+        go a (inl there) = absurd (none_ a there)
+        go a (inr done) = done
+
+        all_done : (a : PAddr) → m a ≡ after a
+        all_done a = go a (pending a)
+    writes_goes (Prog.ask (Req.any bound) k) loc m h pending =
+        λ i l. writes_goes (k i) loc m (h i l) pending
+    writes_goes (Prog.ask (Req.choice d) k) loc m h pending =
+        λ b. writes_goes (k b) loc m (h b) pending
+    writes_goes (Prog.ask (Req.translate la acc) k) loc m (t, h) pending =
+        (t, writes_goes (k _) loc m h pending)
+    writes_goes (Prog.ask (Req.store kind bytes) k) loc m (t, part, later, covers, h) pending =
+        (t, writes_goes (k tt) later _ h (fewer loc later bytes m part covers pending))
+    writes_goes (Prog.exit _) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.translatePhysical _ _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.fetch _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.load _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.rmw _ _ _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.fence _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.persist _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.changeTlb _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.writeApic _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.platform _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask (Req.virt _) k) loc m never pending = absurd never
+    writes_goes (Prog.ask Req.readApic k) loc m never pending = absurd never
+
+  -- ## In sequence
+
+  mod _ {A : Type 0} (Q : A → Type 0) where
+    pub writes_less : (p : Prog A) (loc more : Loc)
+        → ((a : PAddr) → a ∈ loc → a ∈ more)
+        → Writes more Q p
+        → Writes loc Q p
+    writes_less (Prog.ret x) loc more sub (none_, q) = (λ a there. none_ a (sub a there), q)
+    writes_less (Prog.ask (Req.any bound) k) loc more sub h = λ i l. writes_less (k i) loc more sub (h i l)
+    writes_less (Prog.ask (Req.choice d) k) loc more sub h = λ b. writes_less (k b) loc more sub (h b)
+    writes_less (Prog.ask (Req.translate la acc) k) loc more sub (t, h) =
+        (t, writes_less (k _) loc more sub h)
+    writes_less (Prog.ask (Req.store kind bytes) k) loc more sub (t, part, later, covers, h) =
+        (t, part, later, λ a there. covers a (sub a there), h)
+    writes_less (Prog.exit _) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.translatePhysical _ _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.fetch _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.load _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.rmw _ _ _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.fence _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.persist _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.changeTlb _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.writeApic _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.platform _) k) loc more sub never = absurd never
+    writes_less (Prog.ask (Req.virt _) k) loc more sub never = absurd never
+    writes_less (Prog.ask Req.readApic k) loc more sub never = absurd never
+
+  in_either : {A : Type 0} (xs ys : List A) (a : A) → a ∈ xs ++ ys → (a ∈ xs) ⊎ (a ∈ ys)
+  in_either [] ys a h = inr h
+  in_either (x ∷ xs) ys a ◌∈◌.head = inl ◌∈◌.head
+  in_either (x ∷ xs) ys a (◌∈◌.tail h) = go (in_either xs ys a h)
+    where
+      go : (a ∈ xs) ⊎ (a ∈ ys) → (a ∈ x ∷ xs) ⊎ (a ∈ ys)
+      go (inl h) = inl (◌∈◌.tail h)
+      go (inr h) = inr h
+
+  in_left : {A : Type 0} (xs ys : List A) (a : A) → a ∈ xs → a ∈ xs ++ ys
+  in_left [] ys a never = elim never [ ]
+  in_left (x ∷ xs) ys a ◌∈◌.head = ◌∈◌.head
+  in_left (x ∷ xs) ys a (◌∈◌.tail h) = ◌∈◌.tail (in_left xs ys a h)
+
+  in_right : {A : Type 0} (xs ys : List A) (a : A) → a ∈ ys → a ∈ xs ++ ys
+  in_right [] ys a h = h
+  in_right (x ∷ xs) ys a h = ◌∈◌.tail (in_right xs ys a h)
+
+  pub joined : (xs xs' ys ys' : Loc) (a : PAddr)
+      → (a ∈ xs → a ∈ xs')
+      → (a ∈ ys → a ∈ ys')
+      → a ∈ xs ++ ys
+      → a ∈ xs' ++ ys'
+  joined xs xs' ys ys' a f g h = go (in_either xs ys a h)
+    where
+      go : (a ∈ xs) ⊎ (a ∈ ys) → a ∈ xs' ++ ys'
+      go (inl h) = in_left xs' ys' a (f h)
+      go (inr h) = in_right xs' ys' a (g h)
+
+  cover_left : (xs ys later : Loc) (bytes : Bytes)
+      → Covers xs bytes later
+      → Covers (xs ++ ys) bytes (later ++ ys)
+  cover_left xs ys later bytes covers a h = go (in_either xs ys a h)
+    where
+      then_ : (a ∈ Bytes-loc bytes) ⊎ (a ∈ later) → (a ∈ Bytes-loc bytes) ⊎ (a ∈ later ++ ys)
+      then_ (inl h) = inl h
+      then_ (inr h) = inr (in_left later ys a h)
+
+      go : (a ∈ xs) ⊎ (a ∈ ys) → (a ∈ Bytes-loc bytes) ⊎ (a ∈ later ++ ys)
+      go (inl h) = then_ (covers a h)
+      go (inr h) = inr (in_right later ys a h)
+
+  cover_right : (xs ys later : Loc) (bytes : Bytes)
+      → Covers ys bytes later
+      → Covers (xs ++ ys) bytes (xs ++ later)
+  cover_right xs ys later bytes covers a h = go (in_either xs ys a h)
+    where
+      then_ : (a ∈ Bytes-loc bytes) ⊎ (a ∈ later) → (a ∈ Bytes-loc bytes) ⊎ (a ∈ xs ++ later)
+      then_ (inl h) = inl h
+      then_ (inr h) = inr (in_right xs later a h)
+
+      go : (a ∈ xs) ⊎ (a ∈ ys) → (a ∈ Bytes-loc bytes) ⊎ (a ∈ xs ++ later)
+      go (inl h) = inr (in_left xs later a h)
+      go (inr h) = then_ (covers a h)
+
+  mod _ {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (k : A → Prog B) (rest : Loc)
+      (last : (x : A) → P x → Writes rest Q (k x)) where
+    pub writes_bind : (p : Prog A) (loc : Loc) → Writes loc P p → Writes (loc ++ rest) Q (Prog.bind p k)
+    unfolding X86.Machine.Prog.bind
+    writes_bind (Prog.ret x) loc (none_, q) =
+        writes_less Q (k x) (loc ++ rest) rest (λ a h. go a (in_either loc rest a h)) (last x q)
+      where
+        go : (a : PAddr) → (a ∈ loc) ⊎ (a ∈ rest) → a ∈ rest
+        go a (inl never) = absurd (none_ a never)
+        go a (inr h) = h
+    writes_bind (Prog.ask (Req.any bound) q) loc h = λ i l. writes_bind (q i) loc (h i l)
+    writes_bind (Prog.ask (Req.choice d) q) loc h = λ b. writes_bind (q b) loc (h b)
+    writes_bind (Prog.ask (Req.translate la acc) q) loc (t, h) = (t, writes_bind (q _) loc h)
+    writes_bind (Prog.ask (Req.store kind bytes) q) loc (t, part, later, covers, h) =
+        (t, part, later ++ rest, cover_left loc rest later bytes covers, writes_bind (q tt) later h)
+    writes_bind (Prog.exit _) loc never = absurd never
+    writes_bind (Prog.ask (Req.translatePhysical _ _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.fetch _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.load _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.rmw _ _ _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.fence _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.persist _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.changeTlb _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.writeApic _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.platform _) k) loc never = absurd never
+    writes_bind (Prog.ask (Req.virt _) k) loc never = absurd never
+    writes_bind (Prog.ask Req.readApic k) loc never = absurd never
+
+  -- ## Interleaved
+
+  writes_anyBool : {A : Type 0} (Q : A → Type 0) (loc : Loc) (k : Bool → Prog A)
+      → Writes loc Q (k false)
+      → Writes loc Q (k true)
+      → Writes loc Q (Prog.bind X86.Machine.Prog.anyBool k)
+  unfolding X86.Machine.Prog.anyBool X86.Machine.Prog.anyUpTo X86.Machine.Prog.bind
+      X86.Machine.Prog.request
+  writes_anyBool Q loc k no_ yes_ = λ i l. go (i != 0)
+    where
+      go : (b : Bool) → Writes loc Q (k b)
+      go false = no_
+      go true = yes_
+
+  mod _ {B C : Type 0} (Q : B → Type 0) (R : C → Type 0) (resume : Prog B → Prog C) (first : Loc)
+      (goes_on : (u : Prog B) (loc : Loc) → Writes loc Q u → Writes (first ++ loc) R (resume u)) where
+    writes_overtake :
+        (u : Prog B) (loc : Loc) → Writes loc Q u → Writes (first ++ loc) R (Prog-overtake resume u)
+    unfolding X86.Sem.Interleave.Prog-overtake
+    writes_overtake (Prog.ret x) loc h = goes_on (Prog.ret x) loc h
+    writes_overtake (Prog.ask (Req.any bound) k) loc h =
+        writes_anyBool R (first ++ loc) _ (goes_on (Prog.ask (Req.any bound) k) loc h)
+          (λ i l. writes_overtake (k i) loc (h i l))
+    writes_overtake (Prog.ask (Req.choice d) k) loc h =
+        writes_anyBool R (first ++ loc) _ (goes_on (Prog.ask (Req.choice d) k) loc h)
+          (λ b. writes_overtake (k b) loc (h b))
+    writes_overtake (Prog.ask (Req.translate la acc) k) loc h =
+        writes_anyBool R (first ++ loc) _ (goes_on (Prog.ask (Req.translate la acc) k) loc h)
+          ((h.0, writes_overtake (k (Translation.ok (toNat la))) loc h.1))
+    writes_overtake (Prog.ask (Req.store kind bytes) k) loc (t, part, later, covers, h) =
+        writes_anyBool R (first ++ loc) _
+          (goes_on (Prog.ask (Req.store kind bytes) k) loc (t, part, later, covers, h))
+          (t, part, first ++ later, cover_right first loc later bytes covers,
+            writes_overtake (k tt) later h)
+    writes_overtake (Prog.exit _) loc never = absurd never
+    writes_overtake (Prog.ask (Req.translatePhysical _ _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.fetch _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.load _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.rmw _ _ _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.fence _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.persist _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.changeTlb _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.writeApic _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.platform _) k) loc never = absurd never
+    writes_overtake (Prog.ask (Req.virt _) k) loc never = absurd never
+    writes_overtake (Prog.ask Req.readApic k) loc never = absurd never
+
+  mod _ {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) where
+    abbrev pub Both : A × B → Type 0
+    Both x = P x.0 × Q x.1
+
+    pub writes_interleave : (t : Prog A) (u : Prog B) (loc more : Loc)
+        → Writes loc P t
+        → Writes more Q u
+        → Writes (loc ++ more) Both (Prog-interleave t u)
+    unfolding X86.Sem.Interleave.Prog-interleave
+    writes_interleave (Prog.ret x) u loc more (none_, p) h =
+        writes_less Both _ (loc ++ more) (more ++ []) (λ a there. go a (in_either loc more a there))
+          (writes_bind Q Both _ [] (λ y q. (λ a never. elim never [ ], (p, q))) u more h)
+      where
+        go : (a : PAddr) → (a ∈ loc) ⊎ (a ∈ more) → a ∈ more ++ []
+        go a (inl never) = absurd (none_ a never)
+        go a (inr h) = in_left more [] a h
+    writes_interleave (Prog.ask (Req.any bound) k) u loc more h h' =
+        writes_overtake Q Both _ loc
+          (λ rest later more_ i l. writes_interleave (k i) rest loc later (h i l) more_) u more h'
+    writes_interleave (Prog.ask (Req.choice d) k) u loc more h h' =
+        writes_overtake Q Both _ loc
+          (λ rest later more_ b. writes_interleave (k b) rest loc later (h b) more_) u more h'
+    writes_interleave (Prog.ask (Req.translate la acc) k) u loc more (t, h) h' =
+        writes_overtake Q Both _ loc
+          (λ rest later more_. (t, writes_interleave (k _) rest loc later h more_)) u more h'
+    writes_interleave (Prog.ask (Req.store kind bytes) k) u loc more (t, part, left, covers, h) h' =
+        writes_overtake Q Both _ loc
+          (λ rest later more_. (t, part, left ++ later, cover_left loc later left bytes covers,
+            writes_interleave (k tt) rest left later h more_))
+          u more h'
+    writes_interleave (Prog.exit _) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.translatePhysical _ _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.fetch _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.load _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.rmw _ _ _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.fence _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.persist _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.changeTlb _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.writeApic _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.platform _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask (Req.virt _) k) u loc more never h = absurd never
+    writes_interleave (Prog.ask Req.readApic k) u loc more never h = absurd never
+
+  -- ## Lists of computations
+
+  -- Each stores what is at its own place, and returns its own result.
+  abbrev pub Each : {A : Type 0} → List Loc → List A → List (Prog A) → Type 0
+  Each [] [] [] = Unit
+  Each (loc ∷ locs) (x ∷ xs) (t ∷ ts) = Writes loc (◌≡ x) t × Each locs xs ts
+  Each _ _ _ = ⊥
+
+  abbrev pub all_of_them : List Loc → Loc
+  all_of_them [] = []
+  all_of_them (loc ∷ locs) = loc ++ all_of_them locs
+
+  mod _ {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (k : A → Prog B)
+      (last : (x : A) → P x → Writes [] Q (k x)) where
+    -- Then nothing more is stored.
+    pub writes_then : (p : Prog A) (loc : Loc) → Writes loc P p → Writes loc Q (Prog.bind p k)
+    writes_then p loc h =
+        writes_less Q _ loc (loc ++ []) (in_left loc [])
+          (writes_bind P Q k [] last p loc h)
+
+  nothing : {A : Type 0} (a : A) → a ∈ [] → ⊥
+  nothing a never = elim never [ ]
+
+  mod _ {A : Type 0} where
+    interleaves_all : (ts : List (Prog A)) (locs : List Loc) (xs : List A)
+        → Each locs xs ts
+        → Writes (all_of_them locs) (◌≡ xs) (Prog-interleaveAll ts)
+    unfolding X86.Sem.Interleave.Prog-interleaveAll
+    interleaves_all [] [] [] h = (nothing, refl)
+    interleaves_all [] [] (_ ∷ _) h = absurd h
+    interleaves_all [] (_ ∷ _) [] h = absurd h
+    interleaves_all [] (_ ∷ _) (_ ∷ _) h = absurd h
+    interleaves_all (_ ∷ _) [] [] h = absurd h
+    interleaves_all (_ ∷ _) [] (_ ∷ _) h = absurd h
+    interleaves_all (_ ∷ _) (_ ∷ _) [] h = absurd h
+    interleaves_all (t ∷ ts) (loc ∷ locs) (x ∷ xs) (h, more) =
+        writes_then _ (◌≡ x ∷ xs) _ (λ y e. (nothing, λ i. e.0 i ∷ e.1 i)) _ _
+          (writes_interleave (◌≡ x) (◌≡ xs) t (Prog-interleaveAll ts) loc (all_of_them locs) h
+            (interleaves_all ts locs xs more))
+
+    one_by_one : (ts : List (Prog A)) (locs : List Loc) (xs : List A)
+        → Each locs xs ts
+        → Writes (all_of_them locs) (◌≡ xs) (X86.Machine.Prog.mapM (λ t. t) ts)
+    unfolding X86.Machine.Prog.mapM X86.Machine.Prog.bind
+    one_by_one [] [] [] h = (nothing, refl)
+    one_by_one [] [] (_ ∷ _) h = absurd h
+    one_by_one [] (_ ∷ _) [] h = absurd h
+    one_by_one [] (_ ∷ _) (_ ∷ _) h = absurd h
+    one_by_one (_ ∷ _) [] [] h = absurd h
+    one_by_one (_ ∷ _) [] (_ ∷ _) h = absurd h
+    one_by_one (_ ∷ _) (_ ∷ _) [] h = absurd h
+    one_by_one (t ∷ ts) (loc ∷ locs) (x ∷ xs) (h, more) =
+        writes_bind (◌≡ x) (◌≡ x ∷ xs) _ (all_of_them locs)
+          (λ y e.
+            writes_then (◌≡ xs) (◌≡ x ∷ xs) _ (λ ys e'. (nothing, λ i. e i ∷ e' i)) _ _
+              (one_by_one ts locs xs more))
+          t loc h
+
+    either_writes : (Q : List A → Type 0) (b : Bool) (p q : Prog (List A)) (loc : Loc)
+        → Writes loc Q p
+        → Writes loc Q q
+        → Writes loc Q (if b then p else q)
+    either_writes Q true p q loc h h' = h
+    either_writes Q false p q loc h h' = h'
+
+    asks_only : (d : Choice) (ts : List (Prog A)) → Writes [] (λ _. Unit) (Prog-reorders d ts)
+    unfolding X86.Sem.Interleave.Prog-reorders X86.Machine.Prog.shows X86.Machine.Prog.request
+    asks_only d ts = go (X86.Std.List.length ts ≤ᵇ 1)
+      where
+        go : (b : Bool) → Writes [] (λ _. Unit) (if b then Prog.ret false else X86.Machine.Prog.shows d)
+        go true = (nothing, tt)
+        go false = λ b. (nothing, tt)
+
+    pub writes_all : (d : Choice) (ts : List (Prog A)) (locs : List Loc) (xs : List A)
+        → Each locs xs ts
+        → Writes (all_of_them locs) (◌≡ xs) (Prog-parAll d ts)
+    unfolding X86.Sem.Interleave.Prog-parAll
+    writes_all d ts locs xs h =
+        writes_bind (λ _. Unit) (◌≡ xs) _ (all_of_them locs)
+          (λ b _. either_writes (◌≡ xs) b _ _ _ (interleaves_all ts locs xs h) (one_by_one ts locs xs h))
+          (Prog-reorders d ts) [] (asks_only d ts)
+
+  -- ## Moves
+
+  -- The same elements, in some order
+  abbrev pub Reordered : {A : Type 0} (xs ys : List A) → Type 0
+  Reordered {A} xs ys = ((x : A) → x ∈ xs → x ∈ ys) × ((x : A) → x ∈ ys → x ∈ xs)
+
+  mod _ {A : Type 0} where
+    in_part : (n : ℕ) (xs : List A) (x : A)
+        → x ∈ xs
+        → (x ∈ X86.Std.List.take n xs) ⊎ (x ∈ X86.Std.List.drop n xs)
+    in_part zero xs x h = inr h
+    in_part (suc n) [] x h = inr h
+    in_part (suc n) (y ∷ xs) x ◌∈◌.head = inl ◌∈◌.head
+    in_part (suc n) (y ∷ xs) x (◌∈◌.tail h) = go (in_part n xs x h)
+      where
+        go : (x ∈ X86.Std.List.take n xs) ⊎ (x ∈ X86.Std.List.drop n xs)
+            → (x ∈ y ∷ X86.Std.List.take n xs) ⊎ (x ∈ X86.Std.List.drop n xs)
+        go (inl h) = inl (◌∈◌.tail h)
+        go (inr h) = inr h
+
+    of_drop : (n : ℕ) (xs : List A) (x : A) → x ∈ X86.Std.List.drop n xs → x ∈ xs
+    of_drop zero xs x h = h
+    of_drop (suc n) [] x h = h
+    of_drop (suc n) (y ∷ xs) x h = ◌∈◌.tail (of_drop n xs x h)
+
+    inserted : (n : ℕ) (first : A) (xs ys : List A)
+        → Reordered xs ys
+        → Reordered (first ∷ xs) (X86.Std.List.take n ys ++ first ∷ X86.Std.List.drop n ys)
+    inserted n first xs ys (there, back) = (to, λ x h. from_ x (in_either _ _ x h))
+      where
+        placed : (x : A) → (x ∈ X86.Std.List.take n ys) ⊎ (x ∈ X86.Std.List.drop n ys)
+            → x ∈ X86.Std.List.take n ys ++ first ∷ X86.Std.List.drop n ys
+        placed x (inl h) = in_left _ _ x h
+        placed x (inr h) = in_right (X86.Std.List.take n ys) _ x (◌∈◌.tail h)
+
+        to : (x : A) → x ∈ first ∷ xs → x ∈ X86.Std.List.take n ys ++ first ∷ X86.Std.List.drop n ys
+        to x ◌∈◌.head = in_right (X86.Std.List.take n ys) _ x ◌∈◌.head
+        to x (◌∈◌.tail h) = placed x (in_part n ys x (there x h))
+
+        later : (x : A) → (x ≡ first) ⊎ (x ∈ X86.Std.List.drop n ys) → x ∈ first ∷ xs
+        later x (inl same) = subst (λ y. y ∈ first ∷ xs) (sym same) ◌∈◌.head
+        later x (inr h) = ◌∈◌.tail (back x (of_drop n ys x h))
+
+        from_ : (x : A) → (x ∈ X86.Std.List.take n ys) ⊎ (x ∈ first ∷ X86.Std.List.drop n ys)
+            → x ∈ first ∷ xs
+        from_ x (inl h) = ◌∈◌.tail (back x (mem_of_take n ys h))
+        from_ x (inr h) = later x (first_or_later h)
+
+    writes_upTo : (bound : ℕ) → Writes [] (λ _. Unit) (X86.Machine.Prog.anyUpTo bound)
+    unfolding X86.Machine.Prog.anyUpTo X86.Machine.Prog.request
+    writes_upTo bound = go (bound == 0)
+      where
+        go : (b : Bool) → Writes [] (λ _. Unit) (if b then Prog.ret 0 else Prog.ask (Req.any bound) Prog.ret)
+        go true = (nothing, tt)
+        go false = λ i l. (nothing, tt)
+
+    pub writes_reorder : (passes : (later earlier : A) → Bool) (xs : List A)
+        → Writes [] (Reordered xs) (Prog-reorder passes xs)
+    unfolding X86.Sem.Interleave.Prog-reorder
+    writes_reorder passes [] = (nothing, (λ x h. h, λ x h. h))
+    writes_reorder passes (x ∷ xs) =
+        writes_then (Reordered xs) (Reordered (x ∷ xs)) _
+          (λ ys same.
+            writes_then (λ _. Unit) (Reordered (x ∷ xs)) _
+              (λ n _. (nothing, inserted n x xs ys same)) _ [] (writes_upTo _))
+          (Prog-reorder passes xs) [] (writes_reorder passes xs)
+
+  abbrev pub places : List MovePart → Loc
+  places [] = []
+  places (part ∷ rest) = part.piece.loc ++ places rest
+
+  mod _ {n : ℕ} (kind : StoreKind) (values : List (Bits n)) where
+    -- The part stores what it should.
+    abbrev pub Stores : MovePart → Type 0
+    Stores part =
+        (part.isStore ≡ true)
+        × Writes part.piece.loc (λ _. Unit)
+            (Physical.storePiece kind (X86.Std.List.getD values part.move (0 # n)) part.piece)
+
+    pub writes_parts : (parts : List MovePart)
+        → ((part : MovePart) → part ∈ parts → Stores part)
+        → Writes (places parts) (λ _. Unit) (Physical.perform kind values parts)
+    unfolding X86.Sem.Physical.perform
+    writes_parts [] all = (nothing, tt)
+    writes_parts (part ∷ rest) all =
+        let (is_store, stores) = all part ◌∈◌.head in
+        rw is_store
+          (writes_bind (λ _. Unit) (λ _. Unit) _ (places rest)
+            (λ _ _. writes_parts rest λ x h. all x (◌∈◌.tail h)) _ part.piece.loc stores)
+
+    placed : (parts : List MovePart) (part : MovePart) (a : PAddr) → part ∈ parts → a ∈ part.piece.loc
+        → a ∈ places parts
+    placed [] part a never there = absurd (nothing part never)
+    placed (first ∷ rest) part a ◌∈◌.head there = in_left _ (places rest) a there
+    placed (first ∷ rest) part a (◌∈◌.tail h) there =
+        in_right first.piece.loc _ a (placed rest part a h there)
+
+    same_places : (xs ys : List MovePart) → ((x : MovePart) → x ∈ xs → x ∈ ys) → (a : PAddr)
+        → a ∈ places xs
+        → a ∈ places ys
+    same_places [] ys sub a h = absurd (nothing a h)
+    same_places (first ∷ rest) ys sub a h =
+        go (same_places rest ys (λ x h. sub x (◌∈◌.tail h)) a)
+          (in_either first.piece.loc (places rest) a h)
+      where
+        go : (a ∈ places rest → a ∈ places ys)
+            → (a ∈ first.piece.loc) ⊎ (a ∈ places rest)
+            → a ∈ places ys
+        go later (inl h) = placed ys first a (sub first ◌∈◌.head) h
+        go later (inr h) = later h
+
+    -- In whatever order the parts come
+    pub writes_moves : (passes : (later earlier : MovePart) → Bool) (parts : List MovePart)
+        → ((part : MovePart) → part ∈ parts → Stores part)
+        → Writes (places parts) (λ _. Unit)
+            (Prog.bind (Prog-reorder passes parts) (Physical.perform kind values))
+    writes_moves passes parts all =
+        writes_bind (Reordered parts) (λ _. Unit) _ (places parts)
+          (λ ys (there, back).
+            writes_less _ _ (places parts) (places ys) (same_places parts ys there)
+              (writes_parts ys λ x h. all x (back x h)))
+          (Prog-reorder passes parts) [] (writes_reorder passes parts)
+
+  mod _ {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) where
+    pub writes_pair : (d : Choice) (t : Prog A) (u : Prog B)
+        → Writes [] P t
+        → Writes [] Q u
+        → Writes [] (Both P Q) (Prog-par d t u)
+    unfolding X86.Sem.Interleave.Prog-par X86.Machine.Prog.shows X86.Machine.Prog.request
+        X86.Machine.Prog.bind
+    writes_pair d t u h h' = λ b. go b
+      where
+        go : (b : Bool)
+            → Writes [] (Both P Q)
+                (if b then Prog-interleave t u
+                  else Prog.bind t λ x. Prog.bind u λ y. Prog.ret (x, y))
+        go true = writes_interleave P Q t u [] [] h h'
+        go false =
+            writes_bind P (Both P Q) _ []
+              (λ x p. writes_then Q (Both P Q) _ (λ y q. (nothing, (p, q))) u [] h') t [] h

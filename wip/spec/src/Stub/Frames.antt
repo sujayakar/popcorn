@@ -1,0 +1,183 @@
+-- What the processor pushes on a trap, in whatever order it does so.
+
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Pushes use
+    Both, Each, Writes, all_of_them, joined, writes_all, writes_bind, writes_less, writes_pair, writes_then
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use Loc, PAddr
+from X86.Config.Choice use Choice
+from X86.Init use id, if◌then◌else◌
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Sem.Access
+use X86.Sem.Interleave
+from X86.Sem.Physical use DataMove, MoveOrder, Atomicity
+use X86.Sem.Physical
+use X86.Sem.Sem
+from X86.Machine.Memory use StoreKind
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌, pure
+from X86.State.Regs use Regs
+use X86.Std.List
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from X86.Std.List use ◌∈◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (fixed : PAddr → Bool) (after : Mem) (env : Env) (k : Regs) where
+  -- The parts of an instruction, each of which returns its own result and leaves the registers alone.
+  abbrev pub EachPart : {A : Type 0} → List Loc → List A → List (Sem A) → Type 0
+  EachPart [] [] [] = Unit
+  EachPart (loc ∷ locs) (x ∷ xs) (s ∷ ss) =
+      Writes fixed after loc (◌≡ (x, k)) (s env k) × EachPart locs xs ss
+  EachPart _ _ _ = ⊥
+
+  -- Its tree, without the registers
+  abbrev bare : {A : Type 0} → Sem A → Prog A
+  bare s = Prog.bind (s env k) λ x. Prog.ret x.0
+
+  detached : {A : Type 0} (ss : List (Sem A))
+      → Sem.mapM Sem.detach ss env k ≡ Prog.ret (X86.Std.List.map bare ss, k)
+  unfolding X86.Sem.Sem.mapM X86.Sem.Sem.detach X86.Machine.Prog.bind Sem.◌>>=◌ Sem.pure
+  detached [] = refl
+  detached (s ∷ ss) = rw (detached ss) refl
+
+  each_bare : {A : Type 0} (locs : List Loc) (xs : List A) (ss : List (Sem A))
+      → EachPart locs xs ss
+      → Each fixed after locs xs (X86.Std.List.map bare ss)
+  each_bare [] [] [] h = tt
+  each_bare [] [] (_ ∷ _) h = absurd h
+  each_bare [] (_ ∷ _) [] h = absurd h
+  each_bare [] (_ ∷ _) (_ ∷ _) h = absurd h
+  each_bare (_ ∷ _) [] [] h = absurd h
+  each_bare (_ ∷ _) [] (_ ∷ _) h = absurd h
+  each_bare (_ ∷ _) (_ ∷ _) [] h = absurd h
+  each_bare (loc ∷ locs) (x ∷ xs) (s ∷ ss) (h, more) =
+      (writes_then fixed after (◌≡ (x, k)) (◌≡ x) _
+        (λ y e. (λ a never. elim never [ ], ap (λ p. p.0) e)) (s env k) loc h,
+        each_bare locs xs ss more)
+
+  pub writes_parallel : {A : Type 0} (d : Choice) (locs : List Loc) (xs : List A) (ss : List (Sem A))
+      → EachPart locs xs ss
+      → Writes fixed after (all_of_them fixed after locs) (◌≡ (xs, k)) (Sem.parAllUnder d ss env k)
+  unfolding X86.Sem.Sem.parAllUnder Sem.◌>>=◌ X86.Sem.Sem.lift X86.Machine.Prog.bind
+  writes_parallel d locs xs ss h =
+      rw (detached ss)
+        (writes_then fixed after (◌≡ xs) (◌≡ (xs, k)) _
+          (λ y e. (λ a never. elim never [ ], ap (λ x. (x, k)) e)) _ _
+          (writes_all fixed after d _ locs xs (each_bare locs xs ss h)))
+
+  -- Steps that are done one after another
+  abbrev pub EachStep : List Loc → List (Sem Unit) → Type 0
+  EachStep [] [] = Unit
+  EachStep (loc ∷ locs) (s ∷ ss) = Writes fixed after loc (◌≡ (tt, k)) (s env k) × EachStep locs ss
+  EachStep _ _ = ⊥
+
+  in_turn : (locs : List Loc) (ss : List (Sem Unit))
+      → EachStep locs ss
+      → Writes fixed after (all_of_them fixed after locs) (◌≡ (tt, k)) (Sem.forM id ss env k)
+  unfolding X86.Sem.Sem.forM Sem.◌>>=◌ Sem.pure
+  in_turn [] [] h = (λ a never. elim never [ ], refl)
+  in_turn [] (_ ∷ _) h = absurd h
+  in_turn (_ ∷ _) [] h = absurd h
+  in_turn (loc ∷ locs) (s ∷ ss) (h, more) =
+      writes_bind fixed after (◌≡ (tt, k)) (◌≡ (tt, k)) _ (all_of_them fixed after locs)
+        (λ x e. rw e (in_turn locs ss more)) (s env k) loc h
+
+  as_parts : (locs : List Loc) (ss : List (Sem Unit)) → EachStep locs ss
+      → EachPart locs (X86.Std.List.map (λ _. tt) ss) ss
+  as_parts [] [] h = tt
+  as_parts [] (_ ∷ _) h = absurd h
+  as_parts (_ ∷ _) [] h = absurd h
+  as_parts (loc ∷ locs) (s ∷ ss) (h, more) = (h, as_parts locs ss more)
+
+  abbrev pub no_places : {A : Type 0} → List A → List Loc
+  no_places [] = []
+  no_places (_ ∷ xs) = [] ∷ no_places xs
+
+  nowhere : {A : Type 0} (xs : List A) (a : PAddr) → a ∈ [] → a ∈ all_of_them fixed after (no_places xs)
+  nowhere xs a never = elim never [ ]
+
+  and_last : (locs : List Loc) (a : PAddr) → a ∈ all_of_them fixed after locs
+      → a ∈ all_of_them fixed after (locs ++ [ [] ])
+  and_last [] a h = h
+  and_last (loc ∷ locs) a h =
+      joined fixed after loc loc (all_of_them fixed after locs) (all_of_them fixed after (locs ++ [ [] ])) a
+        (λ h. h) (and_last locs a) h
+
+  asks : {A : Type 0} (Q : A × Regs → Type 0) (loc : Loc) (d : Choice) (s : Bool → Sem A)
+      → ((b : Bool) → Writes fixed after loc Q (s b env k))
+      → Writes fixed after loc Q (Sem.◌>>=◌ (Sem.shows d) s env k)
+  unfolding X86.Sem.Sem.shows Sem.◌>>=◌ X86.Sem.Sem.lift X86.Machine.Prog.bind X86.Machine.Prog.shows
+      X86.Machine.Prog.request
+  asks Q loc d s h = h
+
+  -- Two parts that store nothing
+  writes_two : {A B : Type 0} (x : A) (y : B) (s : Sem A) (t : Sem B)
+      → Writes fixed after [] (◌≡ (x, k)) (s env k)
+      → Writes fixed after [] (◌≡ (y, k)) (t env k)
+      → Writes fixed after [] (◌≡ ((x, y), k)) (Sem.par s t env k)
+  unfolding X86.Sem.Sem.par X86.Sem.Sem.parUnder X86.Sem.Sem.detach Sem.◌>>=◌ X86.Sem.Sem.lift
+      X86.Machine.Prog.bind Sem.pure
+  writes_two x y s t h h' =
+      writes_then fixed after (Both fixed after (◌≡ x) (◌≡ y)) (◌≡ ((x, y), k)) _
+        (λ z e. (λ a never. elim never [ ], λ i. ((e.0 i, e.1 i), k))) _ _
+        (writes_pair fixed after (◌≡ x) (◌≡ y) _ (bare s) (bare t)
+          (writes_then fixed after (◌≡ (x, k)) (◌≡ x) _
+            (λ y e. (λ a never. elim never [ ], ap (λ p. p.0) e)) (s env k) [] h)
+          (writes_then fixed after (◌≡ (y, k)) (◌≡ y) _
+            (λ y e. (λ a never. elim never [ ], ap (λ p. p.0) e)) (t env k) [] h'))
+
+  -- `ms` say where the words go, and `dms` is what they say.
+  mod _ {n : ℕ} (locs : List Loc) (ms : List (Sem (DataMove n))) (dms : List (DataMove n)) (guard : Sem Unit) where
+    abbrev pub moved : MoveOrder → Sem Unit
+    moved order = X86.Sem.Access.transfer Atomicity.ordinary StoreKind.plain order dms
+
+    abbrev pub made : List (Sem Unit)
+    made = X86.Std.List.map (λ m. do X86.Sem.Access.transfer Atomicity.ordinary StoreKind.plain MoveOrder.inOrder [ (← m) ]) ms
+
+    pub writes_frame :
+        EachPart (no_places dms) dms ms
+        → Writes fixed after [] (◌≡ (tt, k)) (guard env k)
+        → EachStep (locs ++ [ [] ]) (made ++ [ guard ])
+        → ((order : MoveOrder) → Writes fixed after (all_of_them fixed after locs) (◌≡ (tt, k)) (moved order env k))
+        → (b : Bool)
+        → Writes fixed after (all_of_them fixed after locs) (◌≡ (tt, k)) (X86.Sem.Access.storeFrame b ms guard env k)
+    unfolding X86.Sem.Access.storeFrame Sem.void Sem.parAll Sem.◌>>=◌ Sem.pure
+    writes_frame finds guards steps moves true =
+        writes_less fixed after (◌≡ (tt, k)) _ _ _ (and_last locs) (in_turn (locs ++ [ [] ]) (made ++ [ guard ]) steps)
+    writes_frame finds guards steps moves false =
+        asks (◌≡ (tt, k)) (all_of_them fixed after locs) Choice.partialStoreOnFault otherwise either_way
+      where
+        together : Writes fixed after (all_of_them fixed after (locs ++ [ [] ])) (◌≡ (tt, k))
+            (Sem.void (Sem.parAll (made ++ [ guard ])) env k)
+        together =
+            writes_then fixed after (◌≡ (_, k)) (◌≡ (tt, k)) _
+              (λ y e. (λ a never. elim never [ ], ap (λ p. (tt, p.1)) e)) _ _
+              (writes_parallel _ _ _ (made ++ [ guard ]) (as_parts _ _ steps))
+
+        either_order : (b : Bool) → MoveOrder
+        either_order b = if b then MoveOrder.free else MoveOrder.inOrder
+
+        found : Writes fixed after [] (◌≡ ((tt, dms), k)) (Sem.par guard (Sem.parAll ms) env k)
+        found = writes_two tt dms guard (Sem.parAll ms) guards
+              (writes_less fixed after (◌≡ (dms, k)) _ [] _ (nowhere dms)
+                (writes_parallel _ (no_places dms) dms ms finds))
+
+        otherwise : Bool → Sem Unit
+        otherwise b =
+            if b then Sem.void (Sem.parAll (made ++ [ guard ])) else do
+              found ← Sem.par guard (Sem.parAll ms)
+              X86.Sem.Access.transfer Atomicity.ordinary StoreKind.plain
+                (if (← Sem.shows Choice.accessesReorder)
+                  then MoveOrder.free
+                  else MoveOrder.inOrder)
+                found.1
+
+        either_way : (b : Bool)
+            → Writes fixed after (all_of_them fixed after locs) (◌≡ (tt, k))
+                (otherwise b env k)
+        either_way true = writes_less fixed after (◌≡ (tt, k)) _ _ _ (and_last locs) together
+        either_way false =
+            writes_bind fixed after (◌≡ ((tt, dms), k)) (◌≡ (tt, k)) _ (all_of_them fixed after locs)
+              (λ x e. rw e (asks (◌≡ (tt, k)) _ _ (λ b. moved (either_order b)) λ b. moves (either_order b)))
+              _ [] found

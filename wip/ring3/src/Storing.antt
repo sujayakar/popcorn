@@ -1,0 +1,190 @@
+-- A store split into pieces stays in the bytes it was given.
+use Ring3.Stays.{Allowed, Each, Stays, World, bind_ok, weaker}
+use Ring3.Trees.{
+  anyUpTo_ok, cons, forM_ok, if_fine, joined, mapped, nil, permute_ok, request_ok, ret_ok,
+  showsIf_ok, shows_ok, shuffle_ok,
+}
+use X86.Base.Address.{Bytes-loc, Loc, Loc-place, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqNat, false, modNat, mulNat, none, some, subNat,
+  suc, true, if◌then◌else◌, ◌*◌, ◌++◌, ◌+◌, ◌>>>◌, ◌∷◌,
+}
+use X86.Machine.Memory.{RmwKind, StoreKind}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Request.{Req}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, Piece}
+use X86.Std.List
+
+-- ## Pieces
+
+-- Every byte of the piece is in the program's pages.
+abbrev pub Lands : (PAddr → Type 0) → Piece → Type 0
+Lands own p = Each own p.loc
+
+module _ {A : Type 0} {P : A → Type 0} where
+  join_ok : (alone : Bool) (k : Nat) (x : A) (gs : List (Nat × List A))
+      → P x
+      → Each (λ g. Each P g.1) gs
+      → Each (λ g. Each P g.1) (Physical.join alone k x gs)
+  unfolding Each Physical.join
+  join_ok alone k x [] h rest = ((h, tt), tt)
+  join_ok true k x (next ∷ gs) h rest = ((h, tt), rest)
+  join_ok false k x (next ∷ gs) h (some_, rest) = ((h, some_), rest)
+
+  pub groups_ok : (starts : Nat → Bool) (k : Nat) (xs : List A)
+      → Each P xs
+      → Each (λ g. Each P g.1) (Physical.groups starts k xs)
+  unfolding Each Physical.groups
+  groups_ok starts k [] h = tt
+  groups_ok starts k (x ∷ xs) (a, rest) =
+      join_ok (starts (k + 1)) k x (Physical.groups starts (k + 1) xs) a
+        (groups_ok starts (k + 1) xs rest)
+
+pub cut_ok : {own : PAddr → Type 0} (starts : Nat → Bool) (p : Piece)
+    → Lands own p
+    → Each (Lands own) (Physical.cut starts p)
+unfolding Physical.cut
+cut_ok starts p h = mapped _ _ (groups_ok _ p.offset p.loc h)
+
+placed : {n : Nat} {own : PAddr → Type 0} (loc : Loc) (v : Bits n) (i : Nat)
+    → Each own loc
+    → Each own (
+        List.map
+          (λ (x : PAddr × Bits 8). x.0)
+          (List.map (λ (x : PAddr × Nat). (x.0, Bits.lane v 8 x.1)) (List.zipIdxFrom loc i)))
+unfolding Each
+placed [] v i h = tt
+placed (a ∷ loc) v i (mine, rest) = (mine, placed loc v (suc i) rest)
+
+pub place_ok : {n : Nat} {own : PAddr → Type 0} (loc : Loc) (v : Bits n)
+    → Each own loc
+    → Each own (Bytes-loc (Loc-place loc v))
+unfolding Bytes-loc Loc-place
+place_ok loc v h = placed loc v 0 h
+
+module _ {w : World} where
+  abbrev Fine : {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
+  Fine = Stays w
+
+  -- ## How a store tears
+
+  pub tears_ok : (cpu : CpuModel) (atomicity : Atomicity) (start size : Nat) {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Fine (Physical.tears cpu atomicity start size) p
+  unfolding Physical.tears
+  tears_ok cpu atomicity start size {p} h = of (Physical.tearing cpu atomicity start size)
+    where
+      of : (d : Option Choice) → Fine (elim d [ none ↦ Prog.ret false | some d ↦ Prog.shows d ]) p
+      of none = ret_ok (h false)
+      of (some d) = shows_ok d h
+
+  words_ok : (d : Choice) (skew : Nat) {p : (Nat → Bool) → Type 0}
+      → ((f : Nat → Bool) → p f)
+      → Fine (Physical.words d skew) p
+  unfolding Physical.words
+  words_ok d skew h = bind_ok _ (shows_ok d λ b. ret_ok (h _))
+
+  fineGrain_ok : (atomicity : Atomicity) (skew size : Nat) {p : (Nat → Bool) → Type 0}
+      → ((f : Nat → Bool) → p f)
+      → Fine (Physical.fineGrain atomicity skew size) p
+  unfolding Physical.fineGrain
+  fineGrain_ok Atomicity.bytewise skew size h = ret_ok (h _)
+  fineGrain_ok Atomicity.direct skew size h = bind_ok _ (anyUpTo_ok _ λ n. ret_ok (h _))
+  fineGrain_ok Atomicity.lane skew size h = words_ok _ skew h
+  fineGrain_ok _ skew size h = bind_ok _ (words_ok _ skew λ f. ret_ok (h _))
+
+  pub grain_ok :
+      (atomicity : Atomicity) (isStore : Bool) (skew size : Nat) {p : (Nat → Bool) → Type 0}
+      → ((f : Nat → Bool) → p f)
+      → Fine (Physical.grain atomicity isStore skew size) p
+  unfolding Physical.grain
+  grain_ok atomicity isStore skew size h = bind_ok _ (
+      weaker {p = λ _. Unit {0}} _
+        (λ b _.
+          if_fine b (λ _. fineGrain_ok atomicity skew size h)
+            λ _. bind_ok _ (showsIf_ok _ _ λ c. ret_ok (h _)))
+        (if_fine _ (λ _. shows_ok _ λ _. tt) λ _. ret_ok tt))
+
+  pub arrange_ok :
+      {α : Type 0} {P : α → Type 0} (atomicity : Atomicity) (isStore : Bool) (xs : List α)
+      {p : List α → Type 0}
+      → Each P xs
+      → ((ys : List α) → Each P ys → p ys)
+      → Fine (Physical.arrange atomicity isStore xs) p
+  unfolding Physical.arrange
+  arrange_ok atomicity isStore xs h done =
+      if_fine _ (λ _. shuffle_ok _ xs h done) λ _. permute_ok xs h done
+
+  pub split_ok :
+      {P : PAddr → Type 0} (cpu : CpuModel) (atomicity : Atomicity) (isStore : Bool) (piece : Piece)
+      {p : List Piece → Type 0}
+      → Lands P piece
+      → ((ps : List Piece) → Each (Lands P) ps → p ps)
+      → Fine (Physical.split cpu atomicity isStore piece) p
+  unfolding Physical.split
+  split_ok cpu atomicity isStore piece h done = bind_ok _ (
+      tears_ok cpu atomicity _ _ λ b.
+        if_fine b
+          (λ _. bind_ok _ (
+            grain_ok atomicity isStore _ _
+              λ f. arrange_ok atomicity isStore _ (cut_ok f piece h) done))
+          λ _. ret_ok (done _ (cons h nil)))
+
+  -- ## Stores
+
+  pub storePiece_ok : {n : Nat} (kind : StoreKind) (v : Bits n) (piece : Piece) {p : Unit → Type 0}
+      → Lands w.own piece
+      → p tt
+      → Fine (Physical.storePiece kind v piece) p
+  unfolding Physical.storePiece Allowed
+  storePiece_ok kind v piece h done =
+      request_ok {q = Req.store kind (Loc-place piece.loc (v >>> (8 * piece.offset)))}
+        (place_ok piece.loc _ h) λ _ _. done
+
+  pub mayRepeat_ok : {α : Type 0} {P : α → Type 0} (n : Nat) (ps : List α) {p : List α → Type 0}
+      → Each P ps
+      → ((qs : List α) → Each P qs → p qs)
+      → Fine (Physical.mayRepeat n ps) p
+  unfolding Physical.mayRepeat
+  mayRepeat_ok {P} n ps {p} h done = bind_ok _ (showsIf_ok _ _ λ twice. ret_ok (either twice))
+    where
+      either : (twice : Bool) → p (if twice then ps ++ ps else ps)
+      either true = done _ (joined ps h h)
+      either false = done ps h
+
+  pub storePieces_ok :
+      {n : Nat} (kind : StoreKind) (v : Bits n) (ps : List Piece) {p : Unit → Type 0}
+      → Each (Lands w.own) ps
+      → p tt
+      → Fine (Physical.storePieces kind v ps) p
+  unfolding Physical.storePieces
+  storePieces_ok {n} kind v ps h done = bind_ok _ (
+      mayRepeat_ok n ps h
+        λ qs all. forM_ok qs (λ piece _ mine then_. storePiece_ok kind v piece mine then_) all done)
+
+  pub store_ok :
+      {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (loc : Loc) (v : Bits n)
+      {p : Unit → Type 0}
+      → Each w.own loc
+      → p tt
+      → Fine (Physical.store cpu atomicity kind loc v) p
+  unfolding Physical.store
+  store_ok cpu atomicity kind loc v h done = bind_ok _ (
+      split_ok cpu atomicity true (record { offset = 0; loc = loc }) h
+        λ ps all. storePieces_ok kind v ps all done)
+
+  pub rmw_ok : {n : Nat} (who : RmwKind) (loc : Loc) (f : Bits n → Bits n) {p : Bits n → Type 0}
+      → Each w.own loc
+      → ((old : Bits n) → p old)
+      → Fine (Physical.rmw who loc f) p
+  unfolding Physical.rmw Allowed
+  rmw_ok who loc f h done = bind_ok _ (
+      request_ok {q = Req.rmw who loc λ old. Bits.zext _ (f (Bits.zext _ old))} h
+        λ old _. ret_ok (done _))

@@ -1,0 +1,262 @@
+-- What the handler of a trap does, by evaluation: it saves the process's registers and gives the
+-- kernel its own ones back.
+
+from Microkernel.Stub.Evaluate use Claims, Mem, at, claim, holds, lefts, rights, shown
+from Microkernel.Stub.Pieces use Evaluates
+from Microkernel.Stub.Stages use Piece
+from Microkernel.Stub.States use given, loaded
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel, Vendor
+use X86.Config.Feature
+from X86.Init use ◌#◌, ◌<<<◌, ◌|||◌
+use X86.Proofs.Unfold
+use X86.State.Mxcsr
+from X86.State.Apic use Apic
+from X86.State.Control use Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known
+from X86.State.Regs use Gpr, HiddenRegs-initial, Regs, eqGpr
+use X86.State.Segment
+from X86.State.Segment use CodeSize, Segment, SegmentKind, ring0
+from X86.Base.Size use Size16To32
+use X86.State.Virt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ## Registers
+
+-- What holds while it runs, at `rip` and with the stack at `rsp`
+abbrev pub handling : (cr0 rip rsp : ℕ) → Regs → Regs
+handling cr0 rip rsp r = record r {
+  rip = rip # 64;
+  gpr = Table.set r.gpr Gpr.rsp (rsp # 64);
+  cr0 = Cr0-ofBits (cr0 # 64);
+  cr3 = Cr3-ofBits (0x101000 # 64);
+  cr4 = Cr4-ofBits (0x40620 # 64);
+  efer = Efer-known (0x500 # 64);
+  pat = 0x7040600070406 # 64;
+  gdtr = record { base = 0x100108 # 64; limit = 0x37 # 16 };
+  cs = loaded (SegmentKind.codeSegment CodeSize.code64 true false) 8 0x8001;
+  ss = Segment.null ring0;
+  cpl = ring0;
+  systemFlags.ie = false;
+  systemFlags.tf = false;
+  systemFlags.nt = false;
+  systemFlags.rf = false;
+  systemFlags.vm = false;
+  systemFlags.iopl = 0 # 2;
+  debug.dr7.enables = 0 # 8;
+  debug.debugCtl.btf = false;
+  debug.debugCtl.bld = false;
+  virt = Virt.initial;
+  tr.size = Size16To32.b32;
+  hidden = record HiddenRegs-initial {
+    nmiBlocked = r.nmiBlocked;
+    xrstorInfo = r.xrstorInfo;
+    monitored = r.monitored;
+  };
+}
+
+abbrev pub has : (g : Gpr) → Bits 64 → Regs → Apic → Claims → Claims
+has g v x a rest = claim (record x { rip = Table.get x.gpr g }, a) (record x { rip = v }, a) rest
+
+-- The kernel's word `n` of the eight that it has saved
+abbrev pub word : ℕ → Mem → Bits 64
+word n m =
+    let p = 0x41fffc0 + 8 * n in
+    let v = shown m [ p, p + 1, p + 2, p + 3, p + 4, p + 5, p + 6, p + 7 ] in
+    Bits.zext 64 (0 # 64 ||| (Bits.zext 64 v <<< (8 * 0)))
+
+-- With no flag set
+abbrev pub unflagged : Regs → Regs
+unflagged r = record r {
+  flags = record { cf = false; pf = false; af = false; zf = false; sf = false; of = false; df = false };
+  systemFlags.ac = false;
+  systemFlags.id = false;
+}
+
+-- ## The parts
+
+abbrev virtuals : List Bool → Regs → Regs
+virtuals bits r = record r { systemFlags.vif = at bits 0; systemFlags.vip = at bits 1 }
+
+abbrev same_cpu : List Bool → CpuModel → CpuModel
+same_cpu _ c = c
+
+-- Each vector's own instructions
+abbrev pub saving : Regs → Regs → Regs
+saving r x = record r { rip = 0x100a26 # 64; gpr = x.gpr }
+
+abbrev pub first : (n entry stack : ℕ) → Piece
+first n entry stack = record {
+  n = n;
+  start = λ bits r. virtuals bits (handling 0x8001003b entry stack r);
+  on = same_cpu;
+  last = λ r _ a x _. claim (saving r x, a) (x, a) (has Gpr.rsp (0x43fffc8 # 64) x a holds);
+}
+
+-- All of the process's registers, and then what the kernel's own code needs
+abbrev pub saved : Regs → Regs → Regs
+saved r x = record r {
+  rip = 0x100d4d # 64;
+  gpr = x.gpr;
+  cr0 = Cr0-ofBits (0x80010033 # 64);
+  mxcsr = Mxcsr.ofBits (0x1f80 # 32);
+  flags = record { cf = false; pf = true; af = false; zf = true; sf = false; of = false; df = r.flags.df };
+}
+
+abbrev pub second : Piece
+second = record {
+  n = 20;
+  start = λ bits r. virtuals bits (handling 0x8001003b 0x100a26 0x43fffc8 r);
+  on = λ bits. given Feature.misalignedSse (at bits 2);
+  last = λ r _ a x _. claim (saved r x, a) (x, a) (has Gpr.rsp (0x1000e8 # 64) x a holds);
+}
+
+-- The flags
+abbrev pub cleared : Regs → Regs → Regs
+cleared r x = record (unflagged r) { rip = 0x100d4e # 64; gpr = x.gpr }
+
+abbrev pub third : Piece
+third = record {
+  n = 1;
+  start = λ bits r. virtuals bits (record (handling 0x80010033 0x100d4d 0x1000e8 r) {
+    flags = record { cf = false; pf = true; af = false; zf = true; sf = false; of = false; df = at bits 2 };
+    systemFlags.ac = at bits 3;
+    systemFlags.id = at bits 4;
+  });
+  on = same_cpu;
+  last = λ r _ a x _. claim (cleared r x, a) (x, a) (has Gpr.rsp (0x1000f0 # 64) x a holds);
+}
+
+-- The segments
+abbrev pub flat : Segment
+flat = loaded (SegmentKind.dataSegment true true false) 16 0x8001
+
+abbrev pub segmented : Regs → Regs → Regs
+segmented r x = record r {
+  rip = 0x100d66 # 64;
+  gpr = x.gpr;
+  ds = flat;
+  es = flat;
+  ss = flat;
+  fs = Segment.null ring0;
+  gs = Segment.null ring0;
+}
+
+abbrev pub fourth : Piece
+fourth = record {
+  n = 9;
+  start = λ bits r. virtuals bits (handling 0x80010033 0x100d4e 0x1000f0 r);
+  on = λ bits. given Feature.nullSelectorClearsBase (at bits 2);
+  last = λ r _ a x _. claim (segmented r x, a) (x, a) holds;
+}
+
+-- The registers that a function must keep
+abbrev pub reloading : Regs → Regs
+reloading r = record (handling 0x80010033 0x100d66 0 r) { gpr = r.gpr; ss = flat }
+
+abbrev pub reloaded : Regs → Regs → Regs
+reloaded r x = record r { rip = 0x100da6 # 64; gpr = x.gpr }
+
+abbrev pub words : Mem → Regs → Apic → Claims
+words m x a =
+    has Gpr.rcx (word 0 m) x a
+      (has Gpr.rsp (word 1 m) x a
+        (has Gpr.rbx (word 2 m) x a
+          (has Gpr.rbp (word 3 m) x a
+            (has Gpr.r12 (word 4 m) x a
+              (has Gpr.r13 (word 5 m) x a
+                (has Gpr.r14 (word 6 m) x a (has Gpr.r15 (word 7 m) x a holds)))))))
+
+abbrev pub fifth : Piece
+fifth = record {
+  n = 8;
+  start = λ bits r. virtuals bits (reloading r);
+  on = same_cpu;
+  last = λ r m a x _. claim (reloaded r x, a) (x, a) (words m x a);
+}
+
+-- ## By evaluation
+
+pub first_0 : Evaluates 2 (first 3 0x100820 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_0 cpu r m a o = refl
+
+pub first_5 : Evaluates 2 (first 3 0x100870 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_5 cpu r m a o = refl
+
+pub first_6 : Evaluates 2 (first 3 0x100880 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_6 cpu r m a o = refl
+
+pub first_7 : Evaluates 2 (first 3 0x100890 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_7 cpu r m a o = refl
+
+pub first_8 : Evaluates 2 (first 2 0x1008a0 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_8 cpu r m a o = refl
+
+pub first_10 : Evaluates 2 (first 2 0x1008c0 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_10 cpu r m a o = refl
+
+pub first_11 : Evaluates 2 (first 2 0x1008d0 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_11 cpu r m a o = refl
+
+pub first_12 : Evaluates 2 (first 2 0x1008e0 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_12 cpu r m a o = refl
+
+pub first_13 : Evaluates 2 (first 2 0x1008f0 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block10 lefts rights
+first_13 cpu r m a o = refl
+
+pub first_14 : Evaluates 2 (first 2 0x100900 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9 Microkernel.Stub.Code.block10 lefts rights
+first_14 cpu r m a o = refl
+
+pub first_16 : Evaluates 2 (first 3 0x100920 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9 Microkernel.Stub.Code.block10 lefts rights
+first_16 cpu r m a o = refl
+
+pub first_17 : Evaluates 2 (first 2 0x100930 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9 Microkernel.Stub.Code.block10 lefts rights
+first_17 cpu r m a o = refl
+
+pub first_19 : Evaluates 2 (first 3 0x100950 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9 Microkernel.Stub.Code.block10 lefts rights
+first_19 cpu r m a o = refl
+
+pub first_20 : Evaluates 2 (first 3 0x100960 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9 Microkernel.Stub.Code.block10 lefts rights
+first_20 cpu r m a o = refl
+
+pub first_21 : Evaluates 2 (first 2 0x100970 0x43fffd0)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9 Microkernel.Stub.Code.block10 lefts rights
+first_21 cpu r m a o = refl
+
+pub first_32 : Evaluates 2 (first 3 0x100a20 0x43fffd8)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block10 lefts rights
+first_32 cpu r m a o = refl
+
+pub second_works : Evaluates 3 second
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block10 Microkernel.Stub.Code.block12 Microkernel.Stub.Code.block13 lefts rights
+second_works cpu r m a o = refl
+
+pub third_works : Evaluates 5 third
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block13 lefts rights
+third_works cpu r m a o = refl
+
+pub fourth_works : Evaluates 3 fourth
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block1 Microkernel.Stub.Code.block13 lefts rights
+fourth_works cpu r m a o = refl
+
+pub fifth_works : Evaluates 2 fifth
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block13 lefts rights
+fifth_works cpu r m a o = refl

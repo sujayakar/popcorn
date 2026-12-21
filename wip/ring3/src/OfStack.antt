@@ -1,0 +1,129 @@
+-- What user code may do with X86.Sem.Stack.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfControlFlow
+use Ring3.Stays.{Each, World}
+use Ring3.Writes
+use X86.Base.Address.{Loc}
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Init.{Bool, List, Nat, [], addBits, addNat, divNat, eqBits, eqNat, mulNat, ◌+◌, ◌∷◌}
+use X86.Sem.Physical.{DataMove, MoveSource}
+use X86.Sem.Sem.{Sem, pure, ◌>>=◌}
+use X86.Sem.Stack
+use X86.Std.List
+
+module _ {world : World} where
+  pub stackOffset_ok : {delta : Bits 64} {p : Bits 64 → Type 0}
+      → ((x : Bits 64) → p x)
+      → Safe world (Stack.stackOffset delta) p
+  unfolding Stack.stackOffset
+  stackOffset_ok h = search (OfControlFlow.rules) depth 40 fits 6000
+
+  pub setStack_ok : {v : Bits 64} {p : Unit → Type 0} → p tt → Safe world (Stack.setStack v) p
+  unfolding Stack.setStack
+  setStack_ok h = search OfControlFlow.rules depth 40 fits 6000
+
+  pub clearUpperRsp_ok : {p : Unit → Type 0} → p tt → Safe world Stack.clearUpperRsp p
+  unfolding Stack.clearUpperRsp
+  clearUpperRsp_ok h = search OfControlFlow.rules depth 40 fits 6000
+
+  pub moveStack_ok :
+      {delta : Bits 64} {p : Unit → Type 0} → p tt → Safe world (Stack.moveStack delta) p
+  unfolding Stack.moveStack
+  moveStack_ok h = search (OfControlFlow.rules, setStack_ok) depth 40 fits 6000
+
+  pub stackSlot_ok : {n i : Nat} {p : Loc → Type 0}
+      → ((x : Loc) → Each world.own x → p x)
+      → Safe world (Stack.stackSlot n i) p
+  unfolding Stack.stackSlot
+  stackSlot_ok h = search (OfControlFlow.rules, stackOffset_ok) depth 40 fits 6000
+
+  pub pushValue_ok :
+      {n : Nat} {v : Bits n} {p : Unit → Type 0} → p tt → Safe world (Stack.pushValue {n = n} v) p
+  unfolding Stack.pushValue
+  pushValue_ok h = search (OfControlFlow.rules, moveStack_ok, stackSlot_ok) depth 40 fits 6000
+
+  pub fillSlots_ok :
+      {n : Nat} {inOrder : Bool} {slot : Nat → Sem Loc} {srcs : List (Sem (MoveSource n))}
+      {guard : Sem Unit} {p : Unit → Type 0}
+      → ((i : Nat) → Safe world (slot i) (Each world.own))
+      → Each (λ m. Safe world m λ _. Unit {0}) srcs
+      → Safe world guard (λ _. Unit {0})
+      → p tt
+      → Safe world (Stack.fillSlots {n = n} inOrder slot srcs guard) p
+  unfolding Stack.fillSlots Ring3.Stays.Each
+  fillSlots_ok {n} {slot} {srcs} lands reads check h =
+      Writes.storeFrame_ok (made srcs 0 reads) check h
+    where
+      made : (ms : List (Sem (MoveSource n))) (k : Nat)
+          → Each (λ m. Safe world m λ _. Unit {0}) ms
+          → Each
+              (λ (m : Sem (DataMove n)). Safe world m λ (x : DataMove n). Each world.own x.dst)
+              (List.map
+                (λ x. do pure (record { src = (← x.0); dst = (← slot (x.1 + 1)) }))
+                (List.zipIdxFrom ms k))
+      made [] k good = tt
+      made (m ∷ ms) k (a, rest) =
+          (Acts.then_ok (
+              Acts.weaken
+                (λ _ _. Acts.then_ok (Acts.weaken (λ _ mine. Acts.pure_ok mine) (lands _))) a),
+            made ms (Nat.suc k) rest)
+
+  pub pushTo_ok :
+      {n : Nat} {inOrder : Bool} {slot : Nat → Sem Loc} {srcs : List (Sem (MoveSource n))}
+      {guard : Sem Unit} {p : Unit → Type 0}
+      → ((i : Nat) → Safe world (slot i) (Each world.own))
+      → Each (λ m. Safe world m λ _. Unit {0}) srcs
+      → Safe world guard (λ _. Unit {0})
+      → p tt
+      → Safe world (Stack.pushTo {n = n} inOrder slot srcs guard) p
+  unfolding Stack.pushTo
+  pushTo_ok lands reads check h = Acts.then_ok (fillSlots_ok lands reads check (moveStack_ok h))
+
+  pub pushWords_ok :
+      {n : Nat} {srcs : List (Sem (MoveSource n))} {guard : Sem Unit} {p : Unit → Type 0}
+      → Each (λ m. Safe world m λ _. Unit {0}) srcs
+      → Safe world guard (λ _. Unit {0})
+      → p tt
+      → Safe world (Stack.pushWords {n = n} srcs guard) p
+  unfolding Stack.pushWords
+  pushWords_ok reads check h =
+      Acts.then_ok (Acts.shows_ok λ _. pushTo_ok (λ i. stackSlot_ok λ _ mine. mine) reads check h)
+
+  pub pushAll_ok :
+      {n : Nat} {srcs : List (Sem (MoveSource n))} {guard : Sem Unit} {p : Unit → Type 0}
+      → Each (λ m. Safe world m λ _. Unit {0}) srcs
+      → Safe world guard (λ _. Unit {0})
+      → p tt
+      → Safe world (Stack.pushAll {n = n} srcs guard) p
+  unfolding Stack.pushAll
+  pushAll_ok reads check h = pushTo_ok (λ i. stackSlot_ok λ _ mine. mine) reads check h
+
+  pub popValue_ok :
+      {n : Nat} {p : Bits n → Type 0} → ((x : Bits n) → p x) → Safe world (Stack.popValue n) p
+  unfolding Stack.popValue
+  popValue_ok h = search (OfControlFlow.rules, stackOffset_ok, moveStack_ok) depth 40 fits 6000
+
+  pub checkTarget_ok :
+      {target : Bits 64} {p : Unit → Type 0} → p tt → Safe world (Stack.checkTarget target) p
+  unfolding Stack.checkTarget
+  checkTarget_ok h = search OfControlFlow.rules depth 40 fits 6000
+
+  pub jump_ok : {target : Bits 64} {p : Unit → Type 0} → p tt → Safe world (Stack.jump target) p
+  unfolding Stack.jump
+  jump_ok h = search (OfControlFlow.rules, checkTarget_ok) depth 40 fits 6000
+
+  pub stackWord_ok : {size : Size} {offset : Nat} {p : Bits 64 → Type 0}
+      → ((x : Bits 64) → p x)
+      → Safe world (Stack.stackWord size offset) p
+  unfolding Stack.stackWord
+  stackWord_ok h = search (OfControlFlow.rules, stackOffset_ok) depth 40 fits 6000
+
+  pub ruleset rules = (OfControlFlow.rules, stackOffset_ok, setStack_ok, clearUpperRsp_ok,
+      moveStack_ok, stackSlot_ok, pushValue_ok, fillSlots_ok, pushTo_ok, pushWords_ok, pushAll_ok,
+      popValue_ok, checkTarget_ok, jump_ok, stackWord_ok)
+
+  pub ruleset own = (stackOffset_ok, setStack_ok, clearUpperRsp_ok, moveStack_ok, stackSlot_ok,
+      pushValue_ok, fillSlots_ok, pushTo_ok, pushWords_ok, pushAll_ok, popValue_ok, checkTarget_ok,
+      jump_ok, stackWord_ok)

@@ -1,0 +1,357 @@
+-- What user code may do with X86.Insn.System.FarTransfer: move to other code of its own level.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfControlFlow
+use Ring3.OfProgress
+use Ring3.OfReadWrite
+use Ring3.OfSegmentInstr
+use Ring3.OfSegmentLoad
+use Ring3.OfShadowFrame
+use Ring3.OfStack
+use Ring3.Settled
+use Ring3.Stays.{Each, Holds, Quiet, World}
+use Ring3.Turns
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size, bytes as Size-bytes}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Nat, Option, addBits, addNat, eqBits, eqNat, false, modNat, mulNat, none, refl, some,
+  subBits, true, !◌, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌||◌, ◌≡◌,
+}
+use X86.Insn.General.SegmentInstr.{FarAddress}
+use X86.Insn.System.FarTransfer
+use X86.Sem.BusLock
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, ◌>>◌}
+use X86.Sem.ShadowFrame.{FarReturn}
+use X86.Sem.Stack
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Regs.{Regs, Seg}
+use X86.State.Segment.{Segment, Selector, eqCodeSize, ring3}
+use X86.Std.BitVec
+use std.Path.{sym}
+
+-- Where a return leads: never to a more privileged level, so from user code it stays there.
+abbrev pub Outer : Segment → Type 0
+Outer cs = cs.selector.rpl ≡ ring3
+
+module _ {world : World} where
+  -- A computation of a value of which nothing is needed.
+  abbrev pub Any : {α : Type 0} → Sem α → Type 1
+  Any {α} m = (q : α → Type 0) → ((x : α) → q x) → Safe world m q
+
+  pub farOffset_ok : {rip : Bits 64} {p : Bits 64 → Type 0}
+      → ((x : Bits 64) → p x)
+      → Safe world (FarTransfer.farOffset rip) p
+  unfolding FarTransfer.farOffset
+  farOffset_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub enterCode_ok : {cs : Segment} {rip : Bits 64} {cpl : Bits 2} {p : Unit → Type 0}
+      → cpl ≡ ring3
+      → p tt
+      → Safe world (FarTransfer.enterCode cs rip cpl) p
+  unfolding FarTransfer.enterCode
+  enterCode_ok same h =
+      Acts.then_ok
+        (OfSegmentLoad.setCode_ok same (Acts.then_ok (farOffset_ok λ x. OfStack.jump_ok h)))
+
+  pub enterSameLevel_ok : {cs : Segment} {rip : Bits 64} {calling : Bool} {p : Unit → Type 0}
+      → p tt
+      → Safe world (FarTransfer.enterSameLevel cs rip calling) p
+  unfolding FarTransfer.enterSameLevel
+  enterSameLevel_ok h = Acts.then_ok (
+      Acts.regs_ok λ r holds. Acts.then_ok (
+        enterCode_ok (Settled.outer r holds)
+          (search (OfProgress.rules, OfControlFlow.own) depth 40 fits 6000)))
+
+  pub directTarget_ok : {s : Selector} {d : Descriptor} {p : Segment → Type 0}
+      → Quiet d
+      → ((x : Segment) → p x)
+      → Safe world (FarTransfer.directTarget s d) p
+  unfolding FarTransfer.directTarget
+  directTarget_ok quiet h =
+      Acts.then_ok (Acts.regs_ok λ r _. OfSegmentLoad.admitSegment_ok quiet λ seg _. h seg)
+
+  -- The kernel's table has no call gates.
+  no_gate : (r : Regs) (d : Descriptor)
+      → Holds world r
+      → Quiet d
+      → Descriptor.hasType d r Descriptor.callGate ≡ false
+  unfolding Descriptor.hasType Quiet
+  no_gate r d holds (plain, _) = rw (Settled.long_on r holds, plain) refl
+
+  no_task :
+      (r : Regs) (d : Descriptor) → Holds world r → (Descriptor.isSystem d && ! r.efer.lma) ≡ false
+  no_task r d holds = rw (Settled.long_on r holds) (off (Descriptor.isSystem d))
+    where
+      off : (b : Bool) → (b && false) ≡ false
+      off true = refl
+      off false = refl
+
+  pub jumpProtected_ok : {s : Selector} {offset : Sem (Bits 64)} {p : Unit → Type 0}
+      → Any offset
+      → p tt
+      → Safe world (FarTransfer.jumpProtected s offset) p
+  unfolding FarTransfer.jumpProtected
+  jumpProtected_ok {offset} offset_ok h = Acts.then_ok (
+      Acts.regs_ok λ r holds. Acts.then_ok (
+        OfSegmentLoad.readDescriptor_ok λ d quiet.
+          rw (no_gate r d holds quiet, no_task r d holds)
+            (Acts.then_ok (Acts.then_ok (
+                directTarget_ok quiet λ seg. Acts.then_ok (
+                  offset_ok _ λ rip. enterSameLevel_ok (
+                    search (OfProgress.rules, OfStack.own, OfControlFlow.own, OfReadWrite.own) depth
+                      40 fits 6000)))))))
+
+  pub farJump_ok : {s : Selector} {offset : Sem (Bits 64)} {p : Unit → Type 0}
+      → Any offset
+      → p tt
+      → Safe world (FarTransfer.farJump s offset) p
+  unfolding FarTransfer.farJump
+  farJump_ok offset_ok h =
+      Acts.then_ok
+        (Acts.regs_ok λ r holds. rw (Settled.old_modes_off r holds) (jumpProtected_ok offset_ok h))
+
+  pub pushCaller_ok : {size : Size} {r : Regs} {guard : Sem Unit} {p : Unit → Type 0}
+      → Safe world guard (λ _. Unit {0})
+      → p tt
+      → Safe world (FarTransfer.pushCaller size r guard) p
+  unfolding FarTransfer.pushCaller Each
+  pushCaller_ok guard_ok h =
+      OfStack.pushWords_ok (Acts.pure_ok tt, (Acts.pure_ok tt, tt)) guard_ok h
+
+  pub enforceCall_ok : {size : Size} {old : Regs} {p : Unit → Type 0}
+      → Holds world old
+      → p tt
+      → Safe world (FarTransfer.enforceCall size old) p
+  unfolding FarTransfer.enforceCall
+  enforceCall_ok before h =
+      search (OfProgress.rules, OfControlFlow.own, OfShadowFrame.enterShadow_ok before) depth 40
+        fits 6000
+
+  pub callSameLevel_ok :
+      {size : Size} {cs : Segment} {rip : Bits 64} {direct : Bool} {p : Unit → Type 0}
+      → p tt
+      → Safe world (FarTransfer.callSameLevel size cs rip direct) p
+  unfolding FarTransfer.callSameLevel
+  callSameLevel_ok h = Acts.then_ok (
+      Acts.regs_ok λ r holds.
+        search (OfProgress.rules, OfSegmentLoad.own, pushCaller_ok, enterSameLevel_ok,
+            OfSegmentLoad.selectCode_ok (Settled.outer r holds), enforceCall_ok holds)
+          depth 40 fits 6000)
+
+  pub callProtected_ok : {size : Size} {s : Selector} {offset : Sem (Bits 64)} {p : Unit → Type 0}
+      → Any offset
+      → p tt
+      → Safe world (FarTransfer.callProtected size s offset) p
+  unfolding FarTransfer.callProtected
+  callProtected_ok offset_ok h = Acts.then_ok (
+      Acts.regs_ok λ r holds. Acts.then_ok (
+        OfSegmentLoad.readDescriptor_ok λ d quiet.
+          rw (no_gate r d holds quiet, no_task r d holds)
+            (Acts.then_ok
+              (directTarget_ok quiet λ seg. Acts.then_ok (offset_ok _ λ rip. callSameLevel_ok h)))))
+
+  pub farCall_ok : {size : Size} {s : Selector} {offset : Sem (Bits 64)} {p : Unit → Type 0}
+      → Any offset
+      → p tt
+      → Safe world (FarTransfer.farCall size s offset) p
+  unfolding FarTransfer.farCall
+  farCall_ok offset_ok h =
+      Acts.then_ok
+        (Acts.regs_ok λ r holds. rw (Settled.old_modes_off r holds) (callProtected_ok offset_ok h))
+
+  outermost : (x : Bits 2) → Bits.ult x ring3 ≡ false → x ≡ ring3
+  unfolding Bits.ult BitVec.toNat BitVec.ofNat
+  outermost x h = BitVec.ext x ring3 (top (Bits.toNat x) (BitVec.toNat_lt x) h)
+    where
+      top : (n : Nat) → n < 4 → (n <ᵇ 3) ≡ false → n ≡ 3
+      top n small h = grind
+
+  returnCode_ok : {s : Selector} {p : Segment → Type 0}
+      → ((seg : Segment) → seg.selector ≡ s → p seg)
+      → Safe world (FarTransfer.returnCode s) p
+  unfolding FarTransfer.returnCode
+  returnCode_ok h = Acts.then_ok (Acts.regs_ok λ r _. OfSegmentLoad.loadSegment_ok h)
+
+  pub returnSegment_ok : {s : Selector} {p : Segment → Type 0}
+      → ((seg : Segment) → Outer seg → p seg)
+      → Safe world (FarTransfer.returnSegment s) p
+  unfolding FarTransfer.returnSegment Sem.when
+  returnSegment_ok {s} h = Acts.then_ok (
+      Acts.regs_ok λ r holds. Acts.then_ok (
+        Acts.if_ok
+          (λ _. Acts.then_ok (
+            Acts.whenQuirk_ok (Acts.void_ok (OfSegmentLoad.readDescriptor_ok λ _ _. Acts.raise_ok))
+              Acts.raise_ok))
+          λ fine. Acts.pure_ok (
+            returnCode_ok
+              λ seg same. h seg (rw same (outermost s.rpl (within (Settled.outer r holds) fine))))))
+    where
+      within : {level : Bits 2} {b : Bool}
+          → level ≡ ring3
+          → (Bits.ult s.rpl level || b) ≡ false
+          → Bits.ult s.rpl ring3 ≡ false
+      within same h = rw (sym same) grind_qf
+
+  pub farUnder_ok : {loads faults : Choice} {size : Size} {offset : Nat} {p : FarAddress → Type 0}
+      → ((x : FarAddress) → p x)
+      → Safe world (FarTransfer.farUnder loads faults size offset) p
+  unfolding FarTransfer.farUnder
+  farUnder_ok h = Acts.then_ok (
+      Turns.inTurnUnder_ok {A = λ _. Unit {0}} {B = λ _. Unit {0}}
+        (OfSegmentInstr.stackSelector_ok λ _. tt) (OfStack.stackWord_ok λ _. tt)
+        λ _ _ _ _. Acts.pure_ok (h _))
+
+  pub farOnStack_ok : {faults : Choice} {size : Size} {offset : Nat} {p : FarAddress → Type 0}
+      → ((x : FarAddress) → p x)
+      → Safe world (FarTransfer.farOnStack faults size offset) p
+  unfolding FarTransfer.farOnStack
+  farOnStack_ok h = farUnder_ok h
+
+  dropIfNull_ok : {seg : Seg} {p : Unit → Type 0} → p tt → Safe world (FarTransfer.dropIfNull seg) p
+  unfolding FarTransfer.dropIfNull
+  dropIfNull_ok h = search (OfProgress.rules, OfSegmentLoad.own) depth 40 fits 6000
+
+  dropIfPrivileged_ok :
+      {seg : Seg} {p : Unit → Type 0} → p tt → Safe world (FarTransfer.dropIfPrivileged seg) p
+  unfolding FarTransfer.dropIfPrivileged
+  dropIfPrivileged_ok h =
+      search (OfProgress.rules, OfSegmentLoad.own, dropIfNull_ok) depth 40 fits 6000
+
+  restoreStack_ok :
+      {saved : Bits 64} {p : Unit → Type 0} → p tt → Safe world (FarTransfer.restoreStack saved) p
+  unfolding FarTransfer.restoreStack
+  restoreStack_ok h = search (OfProgress.rules, OfReadWrite.own, OfStack.own) depth 40 fits 6000
+
+  pub returnWithStack_ok :
+      {kind : FarReturn} {cs : Segment} {rip : Bits 64} {stack : FarAddress} {p : Unit → Type 0}
+      → Outer cs
+      → p tt
+      → Safe world (FarTransfer.returnWithStack kind cs rip stack) p
+  unfolding FarTransfer.returnWithStack
+  returnWithStack_ok {kind} {cs} {rip} outer h = Acts.then_ok (
+      Acts.regs_ok λ r holds. rw (Settled.shadows_off r holds) (
+        search (OfProgress.rules, OfSegmentLoad.own, OfStack.own, enterCode_ok outer,
+            OfSegmentLoad.setCode_ok outer, OfShadowFrame.returnShadow_ok holds, restoreStack_ok,
+            dropIfPrivileged_ok)
+          depth 40 fits 6000))
+
+  pub returnOnStack_ok :
+      {kind : FarReturn} {cs : Segment} {rip : Bits 64} {frame : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (FarTransfer.returnOnStack kind cs rip frame) p
+  unfolding FarTransfer.returnOnStack
+  returnOnStack_ok h = Acts.then_ok (
+      Acts.regs_ok λ r holds.
+        search (OfProgress.rules, OfStack.own, enterCode_ok (Settled.outer r holds),
+            OfShadowFrame.returnShadow_ok holds)
+          depth 40 fits 6000)
+
+  pub callerStack_ok :
+      {kind : FarReturn} {size : Size} {offset : Nat} {cs : Selector}
+      {p : Option FarAddress → Type 0}
+      → ((x : Option FarAddress) → p x)
+      → Safe world (FarTransfer.callerStack kind size offset cs) p
+  unfolding FarTransfer.callerStack
+  callerStack_ok h = search (OfProgress.rules, farOnStack_ok) depth 40 fits 6000
+
+  pub callerOf_ok :
+      {kind : FarReturn} {size : Size} {offset : Nat} {s : Selector}
+      {p : Segment × Option FarAddress → Type 0}
+      → ((cs : Segment) (outer : Option FarAddress) → Outer cs → p (cs, outer))
+      → Safe world (FarTransfer.callerOf kind size offset s) p
+  unfolding FarTransfer.callerOf
+  callerOf_ok h = Acts.then_ok (
+      Acts.showsIf_ok λ b.
+        Acts.if_ok
+          (λ _. Acts.then_ok (
+            Turns.inTurnLocking_ok {A = λ _. Unit {0}} {B = Outer} (callerStack_ok λ _. tt)
+              (returnSegment_ok λ _ outer. outer)
+              λ stack cs _ outer. Acts.pure_ok (h cs stack outer)))
+          λ _.
+            Turns.inTurnLocking_ok {A = Outer} {B = λ _. Unit {0}}
+              (returnSegment_ok λ _ outer. outer) (callerStack_ok λ _. tt)
+              λ cs stack outer _. h cs stack outer)
+
+  pub farReturnFrame_ok :
+      {kind : FarReturn} {size : Size} {offset : Nat} {p : Segment × Option FarAddress → Type 0}
+      → ((cs : Segment) (outer : Option FarAddress) → Outer cs → p (cs, outer))
+      → Safe world (FarTransfer.farReturnFrame kind size offset) p
+  unfolding FarTransfer.farReturnFrame
+  farReturnFrame_ok h = Acts.then_ok (OfSegmentInstr.stackSelector_ok λ s. callerOf_ok h)
+
+  pub readingFrames_ok : {size : Size} {offsets : List Nat} {m : Sem Unit} {p : Unit → Type 0}
+      → Safe world m p
+      → Safe world (FarTransfer.readingFrames size offsets m) p
+  unfolding FarTransfer.readingFrames Each
+  readingFrames_ok h = Acts.then_ok (
+      Acts.regs_ok λ r holds.
+        rw (Settled.shadows_off r holds, Settled.in_user r holds) (Turns.readingAhead_ok tt h))
+
+  pub returnProtected_ok : {size : Size} {parameters : Bits 16} {p : Unit → Type 0}
+      → p tt
+      → Safe world (FarTransfer.returnProtected size parameters) p
+  unfolding FarTransfer.returnProtected
+  returnProtected_ok {size} {parameters} {p} h = Acts.then_ok (
+      Acts.shows_ok λ b. Acts.then_ok (
+        Acts.if_ok {b = b} (λ _. free_ok)
+          λ _. Turns.faultsInOrder_ok free_ok (
+            Acts.then_ok (
+              farUnder_ok λ target. Acts.then_ok (
+                Acts.shows_ok λ again.
+                  Turns.parLocking_ok {A = Caller} {B = λ _. Unit {0}}
+                    (callerOf_ok λ _ _ outer. outer)
+                    (Acts.if_ok {b = again} (λ _. OfStack.stackWord_ok λ _. tt)
+                      λ _. Acts.pure_ok tt)
+                    λ x rip outer _. arrive x.0 x.1 rip outer)))))
+    where
+      popped : Nat
+      popped = 2 * Size-bytes size + Bits.toNat parameters
+
+      Caller : Segment × Option FarAddress → Type 0
+      Caller x = Outer x.0
+
+      arrive : (cs : Segment) (stack : Option FarAddress) (rip : Bits 64)
+          → Outer cs
+          → Safe world
+              (elim stack [
+                | some to ↦ do
+                  FarTransfer.returnWithStack FarReturn.ret cs rip to
+                  Stack.moveStack (Bits.zext 64 parameters)
+                | none ↦ FarTransfer.returnOnStack FarReturn.ret cs rip popped
+              ])
+              p
+      arrive cs (some to) rip outer =
+          Acts.then_ok (returnWithStack_ok outer (OfStack.moveStack_ok h))
+      arrive cs none rip outer = returnOnStack_ok h
+
+      free_ok :
+          Safe world
+            (BusLock.parLocking
+              (FarTransfer.farReturnFrame FarReturn.ret size popped)
+              (Stack.stackWord size 0))
+            λ x.
+              Safe world
+                (elim x.0.1 [
+                  | some to ↦ do
+                    FarTransfer.returnWithStack FarReturn.ret x.0.0 x.1 to
+                    Stack.moveStack (Bits.zext 64 parameters)
+                  | none ↦ FarTransfer.returnOnStack FarReturn.ret x.0.0 x.1 popped
+                ])
+                p
+      free_ok =
+          Turns.parLocking_ok {A = Caller} {B = λ _. Unit {0}}
+            (farReturnFrame_ok λ _ _ outer. outer) (OfStack.stackWord_ok λ _. tt)
+            λ x rip outer _. arrive x.0 x.1 rip outer
+
+  pub farReturn_ok : {size : Size} {parameters : Bits 16} {p : Unit → Type 0}
+      → p tt
+      → Safe world (FarTransfer.farReturn size parameters) p
+  unfolding FarTransfer.farReturn
+  farReturn_ok h = Acts.then_ok (
+      Acts.regs_ok
+        λ r holds. rw (Settled.old_modes_off r holds) (readingFrames_ok (returnProtected_ok h)))

@@ -1,0 +1,67 @@
+-- What user code may do with X86.Insn.System.FarInstr: fault, or go on in ring 3.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfControlFlow
+use Ring3.OfFarTransfer
+use Ring3.OfFarTransfer.{Any}
+use Ring3.OfGates
+use Ring3.OfKernelEntry
+use Ring3.OfProgress
+use Ring3.OfReadWrite
+use Ring3.OfSegmentInstr
+use Ring3.Stays.{World}
+use Ring3.Turns
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Init.{inl, inr, refl}
+use X86.Insn.General.SegmentInstr
+use X86.Insn.System.FarInstr
+use X86.Sem.Sem.{Sem}
+use X86.State.Segment.{Selector}
+use X86.Syntax.General.{FarInstr, FarPointer}
+use X86.Syntax.General.FarInstr.{
+  bound, callFar, int, int1, int3, into, iret, jmpFar, retFar, syscall, sysenter,
+}
+
+module _ {world : World} where
+  follow_ok :
+      {size : Size} {transfer : Selector → Sem (Bits 64) → Sem Unit} {x : FarPointer size}
+      {p : Unit → Type 0}
+      → ((s : Selector) (offset : Sem (Bits 64)) (q : Unit → Type 0)
+          → Any {world = world} offset
+          → q tt
+          → Safe world (transfer s offset) q)
+      → p tt
+      → Safe world (SegmentInstr.FarPointer-follow transfer x) p
+  unfolding SegmentInstr.FarPointer-follow
+  follow_ok {x = FarPointer.mem a} go h = Acts.then_ok (
+      OfSegmentInstr.readFarAddress_ok λ pointer.
+        go _ _ _
+          (λ q good. Acts.then_ok (
+            Turns.loadLate_ok (OfSegmentInstr.readFarAddress_ok λ _. tt)
+              λ late. Acts.pure_ok (good _)))
+          h)
+  follow_ok {x = FarPointer.imm selector offset} go h = Acts.then_ok (
+      Acts.regs_ok λ before _. Acts.then_ok (
+        go _ _ _ (λ q good. Acts.pure_ok (good _))
+          (search (OfProgress.rules, OfControlFlow.own) depth 40 fits 6000)))
+
+  pub run_ok : {i : FarInstr} {p : Unit → Type 0} → p tt → Safe world (FarInstr.run i) p
+  unfolding FarInstr.run OfGates.Asked X86.State.Interrupt.isSoftware X86.State.Interrupt.vector
+      X86.State.Interrupt.Exception-vector X86.Sem.Breakpoint.reportDebug
+  run_ok {i = jmpFar _ target} h = follow_ok (λ s offset q. OfFarTransfer.farJump_ok) h
+  run_ok {i = callFar size target} h = follow_ok (λ s offset q. OfFarTransfer.farCall_ok) h
+  run_ok {i = retFar size popBytes} h = OfFarTransfer.farReturn_ok h
+  run_ok {i = int vector} h = OfKernelEntry.execInt_never
+  run_ok {i = int3} h = OfGates.softwareInterrupt_never (inl refl) λ q done. Acts.pure_ok done
+  run_ok {i = int1} h =
+      OfGates.softwareInterrupt_never (inr refl) λ q done. OfGates.reportInt1_ok done
+  run_ok {i = into} h = Acts.then_ok (
+      Acts.regs_ok λ r _.
+        Acts.when_ok (λ _. OfGates.softwareInterrupt_never (inl refl) λ q done. Acts.pure_ok done)
+          h)
+  run_ok {i = bound size index bounds} h =
+      search (OfProgress.rules, Turns.turns, OfReadWrite.own) depth 40 fits 6000
+  run_ok {i = iret size} h = OfKernelEntry.execIret_ok h
+  run_ok {i = syscall} h = OfKernelEntry.execSyscall_never
+  run_ok {i = sysenter} h = OfKernelEntry.execSysenter_never

@@ -1,0 +1,399 @@
+-- What a processor's caches of translations hold while the stub runs.
+
+from Microkernel.Stub.Calm use caches_on, is_bare
+from Microkernel.Stub.Evaluate use is_harmless, is_ordinary, still
+from Microkernel.Stub.States use plain
+from Microkernel.Stub.Tables use Cached, Free, HasTables, free, is_on, on
+from Microkernel.Stub.Translates use
+    AllCached, more, HasRam, IsLow, ShowsEntry, filled, found, is_paged, is_read, needs_no_mark, refused,
+    translated, unnoted
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use ◌#◌
+from X86.Machine.Guest.GuestPaging use GuestTlb-Translate
+use X86.Machine.Guest.GuestTlb
+from X86.Machine.Guest.GuestTlb use GuestTlb
+from X86.Machine.Memory use MemEvent
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use Walk, WalkResult, eqPagePart
+from X86.Proofs.Basics use by_cases, mem_of_filter, split_ne_nil
+use X86.Proofs.Unfold
+from X86.State.Mode use Regs-paging
+use X86.State.Paging
+from X86.State.Paging use Paging
+from X86.State.Regs use Regs
+from X86.State.Translation use
+    Access, Asids-has, Lookup, PageFaultCause, TlbFlush, TlbOp, Translation
+use X86.State.Virt
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use ◌&&◌, Bool, cond, false, false≢true, true, true≢false, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record IsTidy (r : Regs) (m : Mmu) : Type 0 where
+  pub cached : AllCached m.tlb
+  -- Nothing is cached before paging is on.
+  pub before : r.cr0.pg ≡ false → m.tlb ≡ []
+  pub no_guest : m.guestTlb ≡ GuestTlb.empty
+
+-- ## Dropping translations
+
+guest_stays_empty : (r : Paging) (v : TlbOp)
+    → is_harmless v ≡ true
+    → GuestTlb.change GuestTlb.empty (record r { inGuest = false }) v ≡ GuestTlb.empty
+unfolding X86.Proofs.Unfold.all
+guest_stays_empty r (TlbOp.invlpg _) h = refl
+guest_stays_empty r (TlbOp.invpcidAddress _ _) h = refl
+guest_stays_empty r (TlbOp.invpcidContext _) h = refl
+guest_stays_empty r (TlbOp.flush _) h = refl
+guest_stays_empty r TlbOp.dropAllButGlobal h = refl
+guest_stays_empty r TlbOp.dropAll h = refl
+guest_stays_empty r TlbOp.dropFailedWalks h = refl
+guest_stays_empty r TlbOp.dropPdptes h = refl
+guest_stays_empty r (TlbOp.addPdptes _) h = absurd (false≢true h)
+guest_stays_empty r TlbOp.newControls h = refl
+guest_stays_empty r (TlbOp.faulted _ _) h = refl
+guest_stays_empty r (TlbOp.invept _) h = refl
+guest_stays_empty r TlbOp.vmEntry h = refl
+guest_stays_empty r (TlbOp.settle _) h = absurd (false≢true h)
+
+same_rereading : (w : Walk) (r : Paging)
+    → Walk.reread (unnoted w) r ≡ none
+    → Walk.reread w r ≡ none
+unfolding Walk.reread
+same_rereading w r =
+    pick (Walk.WalkResult-retyped r w.result) (w.permissions.executable || r.efer.nxe)
+  where
+    pick : {f : WalkResult → Walk} {g : WalkResult → Walk} {x y : Walk}
+        (changed : Option WalkResult) (runs : Bool)
+        → elim changed [ some x ↦ some (f x) | none ↦ cond runs none (some x) ] ≡ none
+        → elim changed [ some x ↦ some (g x) | none ↦ cond runs none (some y) ] ≡ none
+    pick (some _) _ e = absurd cc
+    pick none true e = refl
+    pick none false e = absurd cc
+
+re_read : (u : Free) {w : Walk} → Cached w → Walk.reread w (on u) ≡ none
+unfolding X86.Proofs.Unfold.all
+re_read u Cached.first = refl
+re_read u Cached.second = refl
+re_read u Cached.third = refl
+re_read u (Cached.page k _) = refl
+re_read u (Cached.beyond _) = refl
+re_read u (Cached.between _) = refl
+
+none_added :
+    (u : Free) (t : Tlb) → AllCached t → List.filterMap (λ x. Walk.reread x (on u)) t ≡ []
+none_added u [] all = refl
+none_added u (w ∷ t) all =
+    ap
+      (λ x. elim x [
+        | none ↦ List.filterMap (λ x. Walk.reread x (on u)) t
+        | some y ↦ y ∷ List.filterMap (λ x. Walk.reread x (on u)) t
+      ])
+      (same_rereading w (on u) (re_read u (all w ◌∈◌.head)))
+    ∙ none_added u t λ x m. all x (◌∈◌.tail m)
+
+append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (x ∷◌) (append_nil xs)
+
+left_part : (w : Walk) (x : Walk.PagePart) (rest : Tlb) → Cached (unnoted w) → AllCached rest
+    → AllCached (elim (Walk.without w x) [ none ↦ rest | some y ↦ y ∷ rest ])
+unfolding Walk.without
+left_part (record { result = WalkResult.page _; .. }) x rest c all = more rest _ all c
+left_part (record { result = WalkResult.table _; .. }) x rest c all = all
+left_part (record { result = WalkResult.failed _; .. }) x rest c all = all
+
+-- A page fault leaves a part of a walk, or all of it.
+part_kept : (r : Paging) (la : Bits 64) (acc : Access) (t : Tlb) → AllCached t
+    → AllCached (Tlb.afterFault t r la acc)
+unfolding Tlb.afterFault Walk.without
+part_kept r la acc [] all = all
+part_kept r la acc (w ∷ t) all =
+    pick (Walk.faultedBy w r la acc && List.contains w.failures (Walk.part r la acc)) (all w ◌∈◌.head)
+      (part_kept r la acc t λ x m. all x (◌∈◌.tail m))
+  where
+    after : Tlb
+    after = Tlb.afterFault t r la acc
+
+    pick : (b : Bool) → Cached (unnoted w) → AllCached after
+        → AllCached (elim (cond b (Walk.without w (Walk.part r la acc)) (some w)) [ none ↦ after | some x ↦ x ∷ after ])
+    pick false c rest = more _ w rest c
+    pick true c rest = left_part w (Walk.part r la acc) after c rest
+
+host_keeps : (u : Free) (v : TlbOp) (t : Tlb)
+    → is_harmless v ≡ true
+    → AllCached t
+    → AllCached (Tlb.change t (on u) v)
+unfolding Tlb.change
+host_keeps u TlbOp.newControls t h all =
+    subst AllCached (sym (ap (t ++◌) (none_added u t all) ∙ append_nil t)) all
+host_keeps u (TlbOp.addPdptes _) t h all = absurd (false≢true h)
+host_keeps u (TlbOp.faulted la acc) t h all = part_kept (on u) la acc t all
+host_keeps u (TlbOp.settle _) t h all = absurd (false≢true h)
+host_keeps u (TlbOp.invlpg _) t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u (TlbOp.invpcidAddress _ _) t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u (TlbOp.invpcidContext _) t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u (TlbOp.flush _) t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u TlbOp.dropAllButGlobal t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u TlbOp.dropAll t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u TlbOp.dropFailedWalks t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u TlbOp.dropPdptes t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u (TlbOp.invept _) t h all = λ w m. all w (mem_of_filter _ _ m)
+host_keeps u TlbOp.vmEntry t h all = λ w m. all w (mem_of_filter _ _ m)
+
+host_change : (u : Free) (v : TlbOp) (t : Tlb)
+    → is_harmless v ≡ true
+    → AllCached t
+    → AllCached (Mmu.Tlb-changeHost t (on u) v)
+unfolding Mmu.Tlb-changeHost X86.State.Paging.space
+host_change u (TlbOp.flush f) t h all = pick (Asids-has (0 # 32) f.asids)
+  where
+    pick : (b : Bool) → AllCached (cond b (Tlb.change t (on u) (TlbOp.flush f)) t)
+    pick true = host_keeps u (TlbOp.flush f) t h all
+    pick false = all
+host_change u TlbOp.newControls t h all = host_keeps u _ t h all
+host_change u (TlbOp.addPdptes _) t h all = host_keeps u _ t h all
+host_change u (TlbOp.faulted _ _) t h all = host_keeps u _ t h all
+host_change u (TlbOp.settle _) t h all = host_keeps u _ t h all
+host_change u (TlbOp.invlpg _) t h all = host_keeps u _ t h all
+host_change u (TlbOp.invpcidAddress _ _) t h all = host_keeps u _ t h all
+host_change u (TlbOp.invpcidContext _) t h all = host_keeps u _ t h all
+host_change u TlbOp.dropAllButGlobal t h all = host_keeps u _ t h all
+host_change u TlbOp.dropAll t h all = host_keeps u _ t h all
+host_change u TlbOp.dropFailedWalks t h all = host_keeps u _ t h all
+host_change u TlbOp.dropPdptes t h all = host_keeps u _ t h all
+host_change u (TlbOp.invept _) t h all = host_keeps u _ t h all
+host_change u TlbOp.vmEntry t h all = host_keeps u _ t h all
+
+same_either : {A : Type 0} (b : Bool) (x : A) → cond b x x ≡ x
+same_either true x = refl
+same_either false x = refl
+
+nothing_changes : (r : Paging) (v : TlbOp)
+    → is_harmless v ≡ true
+    → Mmu.Tlb-changeHost [] (record r { inGuest = false }) v ≡ []
+unfolding X86.Proofs.Unfold.all
+nothing_changes r (TlbOp.flush f) h = same_either _ []
+nothing_changes r (TlbOp.addPdptes _) h = absurd (false≢true h)
+nothing_changes r (TlbOp.faulted _ _) h = refl
+nothing_changes r (TlbOp.settle _) h = absurd (false≢true h)
+nothing_changes r TlbOp.newControls h = refl
+nothing_changes r (TlbOp.invlpg _) h = refl
+nothing_changes r (TlbOp.invpcidAddress _ _) h = refl
+nothing_changes r (TlbOp.invpcidContext _) h = refl
+nothing_changes r TlbOp.dropAllButGlobal h = refl
+nothing_changes r TlbOp.dropAll h = refl
+nothing_changes r TlbOp.dropFailedWalks h = refl
+nothing_changes r TlbOp.dropPdptes h = refl
+nothing_changes r (TlbOp.invept _) h = refl
+nothing_changes r TlbOp.vmEntry h = refl
+
+-- ## Keeping them tidy
+
+pub none_held : (r : Regs) (t : Tlb) (la : Bits 64)
+    → r.cr0.pg ≡ false
+    → {w : Walk} → w ∈ Tlb.lookup t (Regs-paging r) la
+    → ⊥
+unfolding Tlb.lookup
+none_held r t la off {w} held =
+    let usable : List Walk =
+      List.filter (λ x. Walk.covers x (Regs-paging r) la) (Walk.root (Regs-paging r) ∷ t) in
+    elim (subst (λ b. w ∈ cond b usable []) off held) [ ]
+
+mod _ {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy r m) where
+  outside : Virt.inGuest r.virt ≡ false
+  unfolding Virt.inGuest Virt.initial
+  outside = ap Virt.inGuest (is_bare r is_plain)
+
+  -- `Regs-paging r`, where it is plain that this is no guest.
+  pub is_host : Regs-paging r ≡ record (Regs-paging r) { inGuest = false }
+  is_host = ap (λ b. record (Regs-paging r) { inGuest = b }) outside
+
+  pub change_tidy : (v : TlbOp) → is_harmless v ≡ true → IsTidy r (Mmu.change (Regs-paging r) m v)
+  unfolding Mmu.change
+  change_tidy v h =
+      by_cases r.cr0.pg
+        (λ pg. record {
+          cached =
+              subst (λ p. AllCached (Mmu.Tlb-changeHost m.tlb p v)) (sym (is_on r is_plain pg))
+                (host_change (free r) v m.tlb h tidy.cached);
+          before = λ off. absurd (true≢false (sym pg ∙ off));
+          no_guest = guest;
+        })
+        λ off.
+          let none : Mmu.Tlb-changeHost m.tlb (Regs-paging r) v ≡ [] =
+            ap (λ t. Mmu.Tlb-changeHost t (Regs-paging r) v) (tidy.before off)
+            ∙ ap (λ p. Mmu.Tlb-changeHost [] p v) is_host
+            ∙ nothing_changes (Regs-paging r) v h in
+          record {
+            cached = λ w held. elim (subst (w ∈◌) none held) [ ];
+            before = λ _. none;
+            no_guest = guest;
+          }
+    where
+      guest : GuestTlb.change m.guestTlb (Regs-paging r) v ≡ GuestTlb.empty
+      guest =
+          ap (λ g. GuestTlb.change g (Regs-paging r) v) tidy.no_guest
+          ∙ ap (λ p. GuestTlb.change GuestTlb.empty p v) is_host
+          ∙ guest_stays_empty (Regs-paging r) v h
+
+  pub evict_tidy : {m' : Mmu} → Mmu.Evict m m' → IsTidy r m'
+  unfolding GuestTlb.empty
+  evict_tidy (Mmu.Evict.host before after w held) = record {
+    cached = λ x inside. tidy.cached x (subst (x ∈◌) (sym held) (widen before inside));
+    before = λ off. absurd (split_ne_nil before w after (sym (tidy.before off) ∙ held));
+    no_guest = tidy.no_guest;
+  }
+    where
+      widen : (before : List Walk) {x : Walk} → x ∈ before ++ after → x ∈ before ++ w ∷ after
+      widen [] m = ◌∈◌.tail m
+      widen (y ∷ before) ◌∈◌.head = ◌∈◌.head
+      widen (y ∷ before) (◌∈◌.tail m) = ◌∈◌.tail (widen before m)
+  evict_tidy (Mmu.Evict.linear k held) =
+      absurd (none_below (subst (λ g. k < List.length g.linear) tidy.no_guest held))
+    where
+      none_below : k < List.length GuestTlb.empty.linear → ⊥
+      none_below l = omega
+  evict_tidy (Mmu.Evict.nested k held) =
+      absurd (none_below (subst (λ g. k < List.length g.nested) tidy.no_guest held))
+    where
+      none_below : k < List.length GuestTlb.empty.nested → ⊥
+      none_below l = omega
+
+  mod _ {p : Profile} {cpu : CpuModel} (contents : Contents) (tables : HasTables contents) where
+    pub fill_tidy : {e : MemEvent} {m' : Mmu}
+        → Mmu.Fill p cpu (Regs-paging r) m e m'
+        → ShowsEntry contents e
+        → (is_read e ≡ true) × IsTidy r m'
+    fill_tidy {e} (Mmu.Fill.host {t} fill _) shows =
+        by_cases r.cr0.pg
+          (λ pg.
+            let (reads, cached) =
+              filled {p = p} {cpu = cpu} {isRam = λ _. true} (free r) contents tables m.tlb
+                tidy.cached (subst (λ q. Tlb.Fill p cpu q m.tlb e t) (is_on r is_plain pg) fill)
+                shows in
+            (reads,
+              record {
+                cached = cached;
+                before = λ off. absurd (true≢false (sym pg ∙ off));
+                no_guest = tidy.no_guest;
+              }))
+          λ off. absurd (no_walk off fill)
+      where
+        no_walk : {e : MemEvent} {t : Tlb}
+            → r.cr0.pg ≡ false
+            → Tlb.Fill p cpu (Regs-paging r) m.tlb e t
+            → ⊥
+        no_walk off (Tlb.Fill.extend w table la e held _ _) = none_held r m.tlb la off held
+        no_walk off (Tlb.Fill.setAccessed w table la e held _ _ _ _) = none_held r m.tlb la off held
+        no_walk off (Tlb.Fill.failEarly w table la e _ held _ _) = none_held r m.tlb la off held
+    fill_tidy (Mmu.Fill.guest _ inside) shows = absurd (false≢true (sym outside ∙ inside))
+
+    unpaged_at : {isRam : PAddr → Bool}
+        → HasRam isRam
+        → (la : Bits 64) → IsLow la
+        → Tlb.unpagedAddress isRam (Regs-paging r) la ≡ Translation.ok (toNat la)
+    unfolding Tlb.unpagedAddress
+    unpaged_at ram la low = rw (caches_on r is_plain, ram (toNat la) low.0 low.1) refl
+
+    pub translate_tidy : {isRam : PAddr → Bool}
+        → HasRam isRam
+        → {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {m' : Mmu}
+        → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
+        → IsLow la
+        → is_ordinary acc ≡ true
+        → ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
+        → (a ≡ Translation.ok (toNat la)) × (m' ≡ m) × (e ≡ none)
+    unfolding Virt.inGuest X86.State.Translation.Lookup-linear?
+    translate_tidy ram (Mmu.Translate.guest _ inside) low plain shows =
+        absurd (false≢true (sym (ap (λ b. b || false) outside) ∙ inside))
+    translate_tidy {isRam} ram {la} {acc} {e} {a} (Mmu.Translate.host {t} answer _) low plain
+          shows =
+        by_cases r.cr0.pg
+          (λ pg.
+            let (lands, same, silent) =
+              translated {p = p} {cpu = cpu} (free r) contents tables m.tlb tidy.cached la acc
+                (subst (λ q. Tlb.Translate p cpu isRam q la acc m.tlb e a t) (is_on r is_plain pg)
+                  answer)
+                low plain ram shows in
+            (lands, ap (λ t. record m { tlb = t }) same, silent))
+          λ off. straight off answer
+      where
+        straight : {e : Option MemEvent} {a : Translation} {t : Tlb}
+            → r.cr0.pg ≡ false
+            → Tlb.Translate p cpu isRam (Regs-paging r) la acc m.tlb e a t
+            → (a ≡ Translation.ok (toNat la)) × (record m { tlb = t } ≡ m) × (e ≡ none)
+        straight off (Tlb.Translate.unpaged _) = (unpaged_at ram la low, refl, refl)
+        straight off (Tlb.Translate.tableOutsideRam _ _ other held _ _) =
+            absurd (none_held r m.tlb other off held)
+        straight off (Tlb.Translate.hit _ _ held _ _ _ _) = absurd (none_held r m.tlb la off held)
+        straight off (Tlb.Translate.setDirty _ _ _ _ _ held _ _ _ _ _ _) =
+            absurd (none_held r m.tlb la off held)
+        straight off (Tlb.Translate.fault _ _ _ _ held _ _) = absurd (none_held r m.tlb la off held)
+        straight off (Tlb.Translate.stalePermissions _ _ _ held _ _ _) =
+            absurd (none_held r m.tlb la off held)
+        straight off (Tlb.Translate.staleFailure _ _ held _ _ _) =
+            absurd (none_held r m.tlb la off held)
+
+    -- An address above all that is mapped.
+    pub refuse_tidy : {isRam : PAddr → Bool}
+        → HasRam isRam
+        → {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {m' : Mmu}
+        → r.cr0.pg ≡ true
+        → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
+        → Bits.field la 39 9 ≢ 0
+        → ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
+        → ((cause : PageFaultCause) × (a ≡ Translation.pageFault cause))
+          × ((x : MemEvent) → e ≡ some x → is_read x ≡ true)
+          × IsTidy r m'
+    unfolding Virt.inGuest X86.State.Translation.Lookup-linear?
+    refuse_tidy ram pg (Mmu.Translate.guest _ inside) high shows =
+        absurd (false≢true (sym (ap (λ b. b || false) outside) ∙ inside))
+    refuse_tidy {isRam} ram {la} {acc} {e} {a} pg (Mmu.Translate.host {t} answer _) high shows =
+        let (faults, reads, cached) =
+          refused {p = p} {cpu = cpu} (free r) contents tables m.tlb tidy.cached la acc
+            (subst (λ q. Tlb.Translate p cpu isRam q la acc m.tlb e a t) (is_on r is_plain pg) answer)
+            high ram shows in
+        (faults, reads, record {
+            cached = cached;
+            before = λ off. absurd (true≢false (sym pg ∙ off));
+            no_guest = tidy.no_guest;
+          })
+
+    pub no_marks : {la : Bits 64} {acc : Access} {b : Bool} {e : MemEvent} {m' : Mmu}
+        → Mmu.SetDirty p cpu (Regs-paging r) m (Lookup.linear la acc) b e m'
+        → ⊥
+    no_marks {la}
+          (Mmu.SetDirty.host
+            (Tlb.SetDirty.dirty old _ _ page _ _ _ held reached _ _ _ unmarked _ _ _ _ _) _) =
+        by_cases r.cr0.pg
+          (λ pg.
+            let (cached, _) =
+              found (free r) la m.tlb old tidy.cached
+                (subst (λ q. old ∈ Tlb.lookup m.tlb q la) (is_on r is_plain pg) held) in
+            true≢false (sym (needs_no_mark cached reached) ∙ unmarked))
+          λ off. none_held r m.tlb la off held
+    no_marks (Mmu.SetDirty.guest _ inside) = false≢true (sym outside ∙ inside)
+
+pub save_tidy : (r x : Regs) (m : Mmu) → still r x ≡ x → IsTidy r m → IsTidy x m
+save_tidy r x m stays tidy = record {
+  cached = tidy.cached;
+  before = λ off. tidy.before (was_off r.cr0.pg x.cr0.pg (ap (λ r. r.cr0.pg) stays) off);
+  no_guest = tidy.no_guest;
+}
+  where
+    was_off : (a b : Bool) → (a || b) ≡ b → b ≡ false → a ≡ false
+    was_off false b h off = refl
+    was_off true b h off = absurd (true≢false (h ∙ off))

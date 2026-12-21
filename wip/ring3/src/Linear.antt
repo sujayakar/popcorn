@@ -1,0 +1,231 @@
+-- Loads, stores that translate as they go, and moves from memory to memory.
+use Ring3.Locating.{Grants, locate_ok}
+use Ring3.Stays.{Allowed, Each, Stays, World, bind_ok, weaker}
+use Ring3.Storing.{
+  Lands, arrange_ok, cut_ok, grain_ok, mayRepeat_ok, split_ok, storePiece_ok, tears_ok,
+}
+use Ring3.Trees.{
+  cons, each_by, either_ok, every, flattened, forM_ok, if_fine, joined, mapM_ok, mapped, nil,
+  reorder_ok, request_ok, ret_ok, showsIf_ok, shows_ok,
+}
+use X86.Base.Address.{Loc}
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{Bool, List, Nat, [], addBits, addNat, divNat, false, mulNat, suc, true, ◌∷◌, ◌≡◌}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog, ◌>>=◌}
+use X86.Machine.Request.{Req}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, DataMove, MoveOrder, MovePart, MoveSource, Piece}
+use X86.State.Translation.{Access, Access-stores, Privilege}
+use X86.Std.List
+use std.Bool.{false≢true}
+
+module _ {A : Type 0} {P : A → Type 0} {U V : Type 0} where
+  -- What a condition grants, byte by byte.
+  spread : (xs : List A) → (U → V → Each P xs) → Each (λ x. U → V → P x) xs
+  unfolding Each
+  spread [] h = tt
+  spread (x ∷ xs) h = (λ u v. (h u v).0, spread xs λ u v. (h u v).1)
+
+  gathered : (xs : List A) → Each (λ x. U → V → P x) xs → U → V → Each P xs
+  unfolding Each
+  gathered [] h u v = tt
+  gathered (x ∷ xs) (a, rest) u v = (a u v, gathered xs rest u v)
+
+module _ {w : World} where
+  abbrev Fine : {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
+  Fine = Stays w
+
+  -- ## Loads
+
+  pub loadPiece_ok : (n : Nat) (piece : Piece) {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Fine (Physical.loadPiece n piece) p
+  unfolding Physical.loadPiece Allowed
+  loadPiece_ok n piece h = bind_ok _ (request_ok {q = Req.load piece.loc} tt λ v _. ret_ok (h _))
+
+  pub loadPieces_ok : (n : Nat) (ps : List Piece) {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Fine (Physical.loadPieces n ps) p
+  unfolding Physical.loadPieces
+  loadPieces_ok n ps h = bind_ok _ (
+      mapM_ok {P = λ _. Unit {0}} {Q = λ _. Unit {0}} ps
+        (λ piece q _ then_. loadPiece_ok n piece λ v. then_ v tt) (every ps λ _. tt)
+        λ vs _. ret_ok (h _))
+
+  pub load_ok : (cpu : CpuModel) (atomicity : Atomicity) (n : Nat) (loc : Loc) {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Fine (Physical.load cpu atomicity n loc) p
+  unfolding Physical.load
+  load_ok cpu atomicity n loc h = bind_ok _ (
+      split_ok {P = λ _. Unit {0}} cpu atomicity false _ (every loc λ _. tt)
+        λ ps _. loadPieces_ok n ps h)
+
+  -- ## Translating as they go
+
+  -- An access that may be written to.
+  abbrev Lent : Access → Piece → Type 0
+  Lent acc piece = Grants w acc piece.loc
+
+  locateGroup_ok : (acc : Access) (la : Bits 64) (g : Nat × List Nat) {p : Piece → Type 0}
+      → ((piece : Piece) → Lent acc piece → p piece)
+      → Fine (Physical.locateGroup acc la g) p
+  unfolding Physical.locateGroup
+  locateGroup_ok acc la g h = bind_ok _ (locate_ok _ _ acc λ loc mine. ret_ok (h _ mine))
+
+  -- Where the access is a write by user code, `asked` holds and the pieces are the program's.
+  pub linearPieces_ok :
+      (cpu : CpuModel) (atomicity : Atomicity) (isStore : Bool) (d : Choice) (acc : Access)
+      (la : Bits 64) (size : Nat) {p : List (Prog Piece) → Type 0}
+      → ((ps : List (Prog Piece)) → Each (λ t. Fine t (Lent acc)) ps → p ps)
+      → Fine (Physical.linearPieces cpu atomicity isStore d acc la size) p
+  unfolding Physical.linearPieces
+  linearPieces_ok cpu atomicity isStore d acc la size {p} done = bind_ok _ (
+      tears_ok cpu atomicity _ _ λ torn.
+        if_fine torn
+          (λ _. bind_ok _ (
+            showsIf_ok _ _ λ late. bind_ok _ (
+              grain_ok atomicity isStore _ _ λ f.
+                if_fine late
+                  (λ _. bind_ok _ (
+                    shows_ok _ λ first.
+                      bind_ok _
+                        (if_fine first (λ _. ret_ok (one f)) λ _. locate_ok _ _ acc λ _ _. one f)))
+                  λ _. bind_ok _ (
+                    whole_ok λ piece mine.
+                      arrange_ok atomicity isStore _
+                        (mapped _ _ (each_by _ (λ _ lent. ret_ok lent) (pieces f piece mine)))
+                        done))))
+          λ _. ret_ok (done _ (cons (whole_ok λ _ mine. mine) nil)))
+    where
+      whole_ok : {q : Piece → Type 0}
+          → ((piece : Piece) → Lent acc piece → q piece)
+          → Fine
+              (Prog.◌>>=◌
+                (Physical.locate la size acc)
+                λ loc. Prog.ret (record { offset = 0; loc = loc }))
+              q
+      whole_ok h = bind_ok _ (locate_ok _ _ acc λ loc mine. ret_ok (h _ mine))
+
+      one : (f : Nat → Bool)
+          → Fine
+              (Physical.arrange atomicity isStore
+                (List.map (Physical.locateGroup acc la) (Physical.groups f 0 (List.range size))))
+              p
+      one f =
+          arrange_ok atomicity isStore _
+            (mapped _ _ (every _ λ g. locateGroup_ok acc la g λ _ mine. mine)) done
+
+      pieces :
+          (f : Nat → Bool) (piece : Piece) → Lent acc piece → Each (Lent acc) (Physical.cut f piece)
+      pieces f piece mine =
+          each_by _ (λ part. gathered part.loc) (cut_ok f piece (spread piece.loc mine))
+
+  pub loadLinear_ok :
+      (cpu : CpuModel) (atomicity : Atomicity) (acc : Access) (la : Bits 64) (n : Nat)
+      {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Fine (Physical.loadLinear cpu atomicity acc la n) p
+  unfolding Physical.loadLinear
+  loadLinear_ok cpu atomicity acc la n h = bind_ok _ (
+      linearPieces_ok cpu atomicity false _ acc la _ λ ps each. bind_ok _ (
+        mapM_ok {Q = λ _. Unit {0}} ps
+          (λ t q lent then_.
+            bind_ok t (weaker t (λ piece _. loadPiece_ok n piece λ v. then_ v tt) lent))
+          each λ vs _. ret_ok (h _)))
+
+  pub storeLinear_ok :
+      {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (acc : Access)
+      (la : Bits 64) (v : Bits n) {p : Unit → Type 0}
+      → acc.privilege ≡ Privilege.user
+      → Access-stores acc ≡ true
+      → p tt
+      → Fine (Physical.storeLinear cpu atomicity kind acc la v) p
+  unfolding Physical.storeLinear
+  storeLinear_ok {n} cpu atomicity kind acc la v user stores h = bind_ok _ (
+      linearPieces_ok cpu atomicity true _ acc la _ λ ps each. bind_ok _ (
+        mayRepeat_ok n ps each λ qs all.
+          forM_ok qs
+            (λ t q lent then_.
+              bind_ok t
+                (weaker t (λ piece mine. storePiece_ok kind v piece (mine user stores) then_) lent))
+            all h))
+
+  -- ## Moves
+
+  -- A part that stores does so in the program's pages.
+  abbrev Moved : MovePart → Type 0
+  Moved part = part.isStore ≡ true → Lands w.own part.piece
+
+  sourcePieces_ok :
+      {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (src : MoveSource n)
+      {p : List Piece → Type 0}
+      → ((ps : List Piece) → p ps)
+      → Fine (Physical.sourcePieces cpu atomicity src) p
+  unfolding Physical.sourcePieces
+  sourcePieces_ok cpu atomicity (MoveSource.value v) h = ret_ok (h _)
+  sourcePieces_ok cpu atomicity (MoveSource.memory loc) h =
+      split_ok {P = λ _. Unit {0}} cpu atomicity false _ (every loc λ _. tt) λ ps _. h ps
+
+  -- The bytes that a move writes are the program's.
+  abbrev Into : {n : Nat} → DataMove n → Type 0
+  Into m = Each w.own m.dst
+
+  parts_ok :
+      {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (m : DataMove n) (number : Nat)
+      {p : List MovePart → Type 0}
+      → Into m
+      → ((ps : List MovePart) → Each Moved ps → p ps)
+      → Fine (Physical.parts cpu atomicity m number) p
+  unfolding Physical.parts
+  parts_ok cpu atomicity m number mine h = bind_ok _ (
+      sourcePieces_ok cpu atomicity m.src λ loads. bind_ok _ (
+        split_ok cpu atomicity true _ mine λ stores lands. ret_ok (
+          h _ (
+            joined _ (mapped _ loads (every loads λ _ loaded. absurd (false≢true loaded)))
+              (mapped _ stores (each_by stores (λ _ good _. good) lands))))))
+
+  numbered : {A : Type 0} {P : A → Type 0} (xs : List A) (i : Nat)
+      → Each P xs
+      → Each (λ (x : A × Nat). P x.0) (List.zipIdxFrom xs i)
+  unfolding Each
+  numbered [] i h = tt
+  numbered (x ∷ xs) i (a, rest) = (a, numbered xs (suc i) rest)
+
+  schedule_ok :
+      {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (order : MoveOrder)
+      (ms : List (DataMove n)) {p : List MovePart → Type 0}
+      → Each Into ms
+      → ((ps : List MovePart) → Each Moved ps → p ps)
+      → Fine (Physical.schedule cpu atomicity order ms) p
+  unfolding Physical.schedule
+  schedule_ok cpu atomicity order ms mine h = bind_ok _ (
+      mapM_ok {Q = Each Moved} _ (λ x q good then_. parts_ok cpu atomicity x.0 x.1 good then_)
+        (numbered ms 0 mine) λ ps all. reorder_ok _ _ (flattened ps all) h)
+
+  perform_ok :
+      {n : Nat} (kind : StoreKind) (ps : List MovePart) (values : List (Bits n)) {p : Unit → Type 0}
+      → Each Moved ps
+      → p tt
+      → Fine (Physical.perform kind values ps) p
+  unfolding Each Physical.perform
+  perform_ok kind [] values mine h = ret_ok h
+  perform_ok kind (part ∷ ps) values (good, rest) h =
+      either_ok part.isStore (λ _. bind_ok _ (loadPiece_ok _ _ λ v. perform_ok kind ps _ rest h))
+        λ stores.
+          bind_ok _
+            (storePiece_ok kind _ part.piece (good stores) (perform_ok kind ps values rest h))
+
+  pub transfer_ok :
+      {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (order : MoveOrder)
+      (ms : List (DataMove n)) {p : Unit → Type 0}
+      → Each Into ms
+      → p tt
+      → Fine (Physical.transfer cpu atomicity kind order ms) p
+  unfolding Physical.transfer
+  transfer_ok cpu atomicity kind order ms mine h =
+      bind_ok _ (schedule_ok cpu atomicity order ms mine λ ps all. perform_ok kind ps _ all h)

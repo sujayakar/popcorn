@@ -1,0 +1,79 @@
+-- What a computation leaves as it was: memory where `fixed` holds.
+
+from Microkernel.Stub.Evaluate use Mem, none_of, overlay, shown
+from Microkernel.Stub.Good use Ends, Goes
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use Bytes, Loc, Loc-place, PAddr
+from X86.Machine.Memory use Fence
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.State.Apic use Apic
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub Unchanged : (fixed : PAddr → Bool) → (old new : Mem) → Type 0
+Unchanged fixed old new = (a : PAddr) → fixed a ≡ true → new a ≡ old a
+
+mod _ (fixed : PAddr → Bool) where
+  same_number : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+  same_number a b e = grind (eqb-eq-true_iff a b)
+
+  pub written : (bytes : Bytes) (m : Mem) → none_of fixed bytes ≡ true → Unchanged fixed m (overlay bytes m)
+  written [] m none_ a here = refl
+  written (y ∷ rest) m none_ a here =
+      go (fixed y.0) refl none_ (eqb a y.0) refl λ all. written rest (λ x. cond (eqb x y.0) y.1 (m x)) all a here
+    where
+      go : (b : Bool) → fixed y.0 ≡ b → (not b && none_of fixed rest) ≡ true
+          → (c : Bool) → eqb a y.0 ≡ c
+          → (none_of fixed rest ≡ true
+            → overlay rest (λ x. cond (eqb x y.0) y.1 (m x)) a ≡ cond (eqb a y.0) y.1 (m a))
+          → overlay rest (λ x. cond (eqb x y.0) y.1 (m x)) a ≡ m a
+      go true h all c e later = absurd (cc only all)
+      go false h all true e later =
+          absurd (false≢true (sym h ∙ ap fixed (sym (same_number a y.0 e)) ∙ here))
+      go false h all false e later = later all ∙ ap (λ c. cond c y.1 (m a)) e
+
+  mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) {A : Type 0} (E : Exception → Ends) (K : A → Ends) (start : Mem) where
+    abbrev goes : (r : Regs) (m : Mem) → Prog A → Type 0
+    goes = Goes calm plain calm_apic fixed E K
+
+    abbrev keeps : (r : Regs) (m : Mem) → Prog A → Type 0
+    keeps = Goes calm plain calm_apic fixed (λ e r m. E e r m × Unchanged fixed start m)
+        (λ x r m. K x r m × Unchanged fixed start m)
+
+    then_ : {m m' : Mem} → Unchanged fixed start m → Unchanged fixed m m' → Unchanged fixed start m'
+    then_ first next a here = next a here ∙ first a here
+
+    pub go : (p : Prog A) (r : Regs) (m : Mem) → Unchanged fixed start m → goes r m p → keeps r m p
+    go (Prog.ret x) r m s h = (h, s)
+    go (Prog.exit (Exit.raise e)) r m s h = (h, s)
+    go (Prog.exit (Exit.stop _)) r m s h = h
+    go (Prog.exit Exit.resume) r m s h = h
+    go (Prog.exit (Exit.stuck _)) r m s h = h
+    go (Prog.ask (Req.any bound) k) r m s h = λ i l. go (k i) r m s (h i l)
+    go (Prog.ask (Req.choice d) k) r m s h = λ b. go (k b) r m s (h b)
+    go (Prog.ask (Req.translate la acc) k) r m s (t, h) = (t, go (k _) r m s h)
+    go (Prog.ask (Req.fetch loc) k) r m s (t, h) = (t, go (k _) r m s h)
+    go (Prog.ask (Req.load loc) k) r m s h = go (k _) r m s h
+    go (Prog.ask (Req.store kind bytes) k) r m s (t, h) =
+        (t, go (k tt) r (overlay bytes m) (then_ s (written bytes m t)) h)
+    go (Prog.ask (Req.rmw who loc f) k) r m s (t, h) = (t, go (k _) r _ (then_ s (written _ m t)) h)
+    go (Prog.ask (Req.persist g) k) r m s (n, h) = (n, go (k tt) (g r) m s h)
+    go (Prog.ask (Req.changeTlb v) k) r m s (t, h) = (t, go (k tt) r m s h)
+    go (Prog.ask (Req.fence (Fence.buffered _)) k) r m s h = h
+    go (Prog.ask (Req.fence Fence.lfence) k) r m s h = go (k tt) r m s h
+    go (Prog.ask (Req.fence Fence.drain) k) r m s h = go (k tt) r m s h
+    go (Prog.ask (Req.fence Fence.discardPrefetch) k) r m s h = go (k tt) r m s h
+    go (Prog.ask (Req.fence Fence.discardRewritten) k) r m s h = go (k tt) r m s h
+    go (Prog.ask (Req.writeApic g) k) r m s (t, h) = (t, go (k tt) r m s h)
+    go (Prog.ask (Req.translatePhysical _ _) k) r m s h = h
+    go (Prog.ask Req.readApic k) r m s h = λ a. go (k _) r m s (h a)
+    go (Prog.ask (Req.platform _) k) r m s h = h
+    go (Prog.ask (Req.virt _) k) r m s h = h
+
+    pub same : (r : Regs) (p : Prog A) → goes r start p → keeps r start p
+    same r p h = go p r start (λ a here. refl) h

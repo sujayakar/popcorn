@@ -1,0 +1,293 @@
+use X86.Proofs.Unfold
+from Microkernel.Stub.Arrive use arrived, trapping
+from Microkernel.Stub.Evaluate use at, evaluated, lefts, rights, Claims, Hold, Mem, both, claim, for_bits, holds, no_catch, tree
+from Microkernel.Stub.Known use image, is_window
+from Microkernel.Stub.States use calm, calm_apic, host, plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+use X86.Machine.Prog
+from X86.Machine.Prog use Stop
+from X86.Base.Address use PAddr
+from X86.Base.Size use Size32Up
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel, Vendor
+from X86.Init use ◌#◌
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+use X86.Base.Table
+from Microkernel.Stub.Entries use on_exception, on_interrupt
+from X86.State.Apic use Apic
+from X86.State.Interrupt use Interrupt, ErrorCode, ErrorIndex, ControlFault, DebugCause, Exception, Exception-vector
+from X86.State.Regs use Gpr, ExceptionClass, InterruptShadow, Regs
+use X86.State.Segment
+from X86.State.Segment use CodeSize, SegmentKind, ring3
+from X86.State.Translation use NestedFault, Access, AccessKind, PageFaultCause, Privilege
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub fixed : PAddr → Bool
+fixed a = not (is_window a)
+
+abbrev pub in_user : (kind : SegmentKind) (steps begun : Bool) → Regs → Regs
+in_user kind steps begun r = record (trapping r) {
+  cs.kind = kind;
+  systemFlags.tf = steps;
+  hidden.delivering = cond begun (some ExceptionClass.benign) none;
+}
+
+-- After a fault in the delivery, which has no gate
+abbrev pub retrying : (r x : Regs) → Regs
+retrying r x = record r {
+  hidden.interruptShadow = InterruptShadow.none;
+  hidden.delivering = some ExceptionClass.benign;
+  nmiBlocked = x.nmiBlocked;
+  monitored = x.monitored;
+  debug.dr6 = x.debug.dr6;
+  debug.dr7.gd = x.debug.dr7.gd;
+  debug.debugCtl = record x.debug.debugCtl { btf = r.debug.debugCtl.btf; bld = r.debug.debugCtl.bld };
+}
+
+abbrev pub catches : (raised : Bool) (u : Regs) (a : Apic) → Exception → (ℕ → ℕ) → Regs → Mem → Claims
+catches true u a (Exception.generalProtection _) o x m = claim (retrying u x, a) (x, a) holds
+catches _ u a _ o x m = none
+
+abbrev pub lands : (entry stack : ℕ) (u : Regs) (a : Apic) → (ℕ → ℕ) → Regs → Mem → Claims
+lands entry stack u a o x m =
+    claim (arrived entry u x, a) (x, a)
+      (claim (record u { rip = stack # 64 }, a) (record u { rip = Table.get x.gpr Gpr.rsp }, a) holds)
+
+-- `raised` says whether the delivery ends in a fault, or else at the handler.
+abbrev pub claims : (s : Sem Unit) (vector : Bits 8) (raised : Bool) (cpu : CpuModel) (u : Regs) (m : Mem) (a : Apic) (o : ℕ → ℕ) (stack : ℕ) → Claims
+claims s vector raised cpu u m a o stack =
+    tree calm plain calm_apic fixed a (catches raised u a)
+      (λ o x m. cond raised none (lands (0x100820 + 16 * toNat vector) stack u a o x m)) o u (image m)
+      (X86.Sem.Sem.run s cpu u)
+
+abbrev pub kinds : (b c d : Bool) → (SegmentKind → Claims) → Claims
+kinds b c d f =
+    both (f SegmentKind.unusable) (
+      both (both (f (SegmentKind.dataSegment false c d)) (f (SegmentKind.dataSegment true c d))) (
+        both
+          (both (f (SegmentKind.codeSegment CodeSize.code64 b c))
+            (f (SegmentKind.codeSegment CodeSize.code32 b c)))
+          (both (f (SegmentKind.codeSegment CodeSize.code16 b c))
+            (f (SegmentKind.codeSegment CodeSize.reserved b c)))))
+
+abbrev pub everywhere : (b c d : Bool) → (Vendor → SegmentKind → Claims) → Claims
+everywhere b c d f = both (kinds b c d (f Vendor.intel)) (kinds b c d (f Vendor.amd))
+
+abbrev pub all_ways : (s : Sem Unit) (vector : Bits 8) (raised : Bool) (stack : ℕ) (cpu : CpuModel) (r : Regs) (m : Mem) (a : Apic) (o : ℕ → ℕ) (b c d : Bool) → Claims
+all_ways s vector raised stack cpu r m a o b c d = everywhere b c d λ v kind. for_bits 2 λ bits.
+    claims s vector raised (host v cpu) (in_user kind (at bits 0) (at bits 1) r) m a o stack
+
+abbrev pub Lands : (s : Sem Unit) (vector : Bits 8) (raised : Bool) (stack : ℕ) → Type 0
+Lands s vector raised stack = (cpu : CpuModel) (r : Regs) (m : Mem) (a : Apic) (o : ℕ → ℕ) (b c d : Bool)
+    → lefts (all_ways s vector raised stack cpu r m a o b c d) ≡ rights (all_ways s vector raised stack cpu r m a o b c d)
+
+-- There is no gate for a debug exception.
+abbrev pub Faults : Exception → ℕ → Type 0
+Faults e stack = Lands (on_exception e) (Exception-vector e) true stack
+
+abbrev pub Traps : Exception → ℕ → Type 0
+Traps e stack = Lands (on_exception e) (Exception-vector e) false stack
+
+pub l_de : Traps Exception.divideError 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_de  cpu r m a o b c d = refl
+
+pub l_br : Traps Exception.boundRange 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_br  cpu r m a o b c d = refl
+
+pub l_ud : Traps Exception.invalidOpcode 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_ud  cpu r m a o b c d = refl
+
+pub l_nm : Traps Exception.deviceNotAvailable 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_nm  cpu r m a o b c d = refl
+
+pub l_xfd : (x : Bits 64) → Traps (Exception.xfd x) 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_xfd x cpu r m a o b c d = refl
+
+pub l_df : Traps Exception.doubleFault 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_df  cpu r m a o b c d = refl
+
+pub l_ts : (x : ErrorCode) → Traps (Exception.invalidTss x) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_ts x cpu r m a o b c d = refl
+
+pub l_np : (x : ErrorCode) → Traps (Exception.segmentNotPresent x) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_np x cpu r m a o b c d = refl
+
+pub l_ss : (x : ErrorCode) → Traps (Exception.stackFault x) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_ss x cpu r m a o b c d = refl
+
+pub l_gp : (x : ErrorCode) → Traps (Exception.generalProtection x) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_gp x cpu r m a o b c d = refl
+
+pub l_pf_user_notPresent : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.user; width = width }) PageFaultCause.notPresent) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_user_notPresent la kind width cpu r m a o b c d = refl
+
+pub l_pf_user_reservedBit : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.user; width = width }) PageFaultCause.reservedBit) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_user_reservedBit la kind width cpu r m a o b c d = refl
+
+pub l_pf_user_permissions : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.user; width = width }) PageFaultCause.permissions) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_user_permissions la kind width cpu r m a o b c d = refl
+
+pub l_pf_user_protectionKey : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.user; width = width }) PageFaultCause.protectionKey) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_user_protectionKey la kind width cpu r m a o b c d = refl
+
+pub l_pf_user_notEnclave : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.user; width = width }) PageFaultCause.notEnclave) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_user_notEnclave la kind width cpu r m a o b c d = refl
+
+pub l_pf_user_nested : (la : Bits 64) (kind : AccessKind) (width : Size32Up) (f : NestedFault) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.user; width = width }) (PageFaultCause.nested f)) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_user_nested la kind width f cpu r m a o b c d = refl
+
+pub l_pf_implicit_notPresent : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.implicit; width = width }) PageFaultCause.notPresent) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_implicit_notPresent la kind width cpu r m a o b c d = refl
+
+pub l_pf_implicit_reservedBit : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.implicit; width = width }) PageFaultCause.reservedBit) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_implicit_reservedBit la kind width cpu r m a o b c d = refl
+
+pub l_pf_implicit_permissions : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.implicit; width = width }) PageFaultCause.permissions) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_implicit_permissions la kind width cpu r m a o b c d = refl
+
+pub l_pf_implicit_protectionKey : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.implicit; width = width }) PageFaultCause.protectionKey) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_implicit_protectionKey la kind width cpu r m a o b c d = refl
+
+pub l_pf_implicit_notEnclave : (la : Bits 64) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.implicit; width = width }) PageFaultCause.notEnclave) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_implicit_notEnclave la kind width cpu r m a o b c d = refl
+
+pub l_pf_implicit_nested : (la : Bits 64) (kind : AccessKind) (width : Size32Up) (f : NestedFault) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.implicit; width = width }) (PageFaultCause.nested f)) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_implicit_nested la kind width f cpu r m a o b c d = refl
+
+pub l_pf_supervisor_notPresent : (la : Bits 64) (ac : Bool) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.supervisor ac; width = width }) PageFaultCause.notPresent) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_supervisor_notPresent la ac kind width cpu r m a o b c d = refl
+
+pub l_pf_supervisor_reservedBit : (la : Bits 64) (ac : Bool) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.supervisor ac; width = width }) PageFaultCause.reservedBit) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_supervisor_reservedBit la ac kind width cpu r m a o b c d = refl
+
+pub l_pf_supervisor_permissions : (la : Bits 64) (ac : Bool) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.supervisor ac; width = width }) PageFaultCause.permissions) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_supervisor_permissions la ac kind width cpu r m a o b c d = refl
+
+pub l_pf_supervisor_protectionKey : (la : Bits 64) (ac : Bool) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.supervisor ac; width = width }) PageFaultCause.protectionKey) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_supervisor_protectionKey la ac kind width cpu r m a o b c d = refl
+
+pub l_pf_supervisor_notEnclave : (la : Bits 64) (ac : Bool) (kind : AccessKind) (width : Size32Up) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.supervisor ac; width = width }) PageFaultCause.notEnclave) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_supervisor_notEnclave la ac kind width cpu r m a o b c d = refl
+
+pub l_pf_supervisor_nested : (la : Bits 64) (ac : Bool) (kind : AccessKind) (width : Size32Up) (f : NestedFault) → Traps (Exception.pageFault la (record { kind = kind; privilege = Privilege.supervisor ac; width = width }) (PageFaultCause.nested f)) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_pf_supervisor_nested la ac kind width f cpu r m a o b c d = refl
+
+pub l_mf : Traps Exception.x87Error 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_mf  cpu r m a o b c d = refl
+
+pub l_ac : (x : Bool) → Traps (Exception.alignmentCheck x) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_ac x cpu r m a o b c d = refl
+
+pub l_xm : Traps Exception.simdError 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_xm  cpu r m a o b c d = refl
+
+pub l_ve : Traps Exception.virtualization 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_ve  cpu r m a o b c d = refl
+
+pub l_cp : (x : ControlFault) → Traps (Exception.controlProtection x) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_cp x cpu r m a o b c d = refl
+
+pub l_db_singleStep : Faults (Exception.debug DebugCause.singleStep) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_db_singleStep cpu r m a o b c d = refl
+
+pub l_db_memory : Faults (Exception.debug DebugCause.memory) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_db_memory cpu r m a o b c d = refl
+
+pub l_db_registerAccess : Faults (Exception.debug DebugCause.registerAccess) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_db_registerAccess cpu r m a o b c d = refl
+
+pub l_db_taskSwitch : Faults (Exception.debug DebugCause.taskSwitch) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_db_taskSwitch cpu r m a o b c d = refl
+
+pub l_db_int1 : Faults (Exception.debug DebugCause.int1) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_db_int1 cpu r m a o b c d = refl
+
+pub l_db_code : (hits : Bits 4) → Faults (Exception.debug (DebugCause.code hits)) 0x43fffd0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_db_code hits cpu r m a o b c d = refl
+
+pub l_timer : (stopped : Option Stop) → Lands (on_interrupt stopped (Interrupt.external (32 # 8))) (32 # 8) false 0x43fffd8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Deliver.either_way Microkernel.Stub.Refines.branch
+    Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block6 Microkernel.Stub.Code.block7 Microkernel.Stub.Code.block8 Microkernel.Stub.Code.block1 lefts rights
+l_timer stopped cpu r m a o b c d = refl

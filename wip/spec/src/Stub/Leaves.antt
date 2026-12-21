@@ -1,0 +1,158 @@
+-- A process leaves ring 3, by a fault or by the timer's interrupt, and the kernel goes on where it
+-- entered it.
+
+from Microkernel.Stub.Arrive use arrived, trapping
+from Microkernel.Stub.Arrives use fixed, retrying
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Good use Ends, Good, goes_map, plus
+use Microkernel.Stub.Handler
+from Microkernel.Stub.Handler use first, flat, handling, unflagged, word
+from Microkernel.Stub.Handled use Restored, Returned, handled, restored, same_word
+from Microkernel.Stub.Jumps use landing
+from Microkernel.Stub.Keeps use Unchanged
+from Microkernel.Stub.Known use image
+from Microkernel.Stub.Pieces use After, Evaluates, after_map, changes, keeps_image
+from Microkernel.Stub.Stages use Runs, is_host, set_same
+from Microkernel.Stub.States use calm, calm_apic, host, plain
+from Microkernel.Stub.Trapped use Caught, IsProtection, Landed, Traps-from, has_code, may_fault, stack_of, timed, trapped
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Init use ◌#◌, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Accept use Accepted
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Stop
+from X86.Proofs.Basics use eq_of_beq
+from X86.State.Interrupt use Exception, Exception-vector, Interrupt
+from X86.State.Regs use Gpr, HiddenRegs-initial, Regs, eqGpr
+from std.Bool use Bool, cond, false, true, false≢true
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The registers when the kernel goes on: `r` is as they were in ring 3, and `x` as they are now.
+abbrev pub back : (r x : Regs) → Regs
+back r x = restored (arrived 0 r x) x
+
+arrives_handling : (entry stack : ℕ) (r x : Regs)
+    → trapping r ≡ r
+    → x ≡ arrived entry r x
+    → Table.get x.gpr Gpr.rsp ≡ stack # 64
+    → handling 0x8001003b entry stack x ≡ x
+unfolding HiddenRegs-initial
+arrives_handling entry stack r x set e g =
+    subst (λ x. handling 0x8001003b entry stack x ≡ x) (sym e)
+      (subst (λ r. handling 0x8001003b entry stack (arrived entry r x) ≡ arrived entry r x) set
+        (ap (λ g. record (arrived entry (trapping r) x) { gpr = g })
+          (set_same x.gpr Gpr.rsp (stack # 64) (λ x y. eq_of_beq x y) g)))
+
+abbrev pub how_many : Bool → ℕ
+how_many code = cond code 2 3
+
+works_for : (e : Exception)
+    → may_fault e ≡ false
+    → Evaluates 2 (first (how_many (has_code e)) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e))
+unfolding X86.Proofs.Unfold.all
+works_for Exception.divideError _ = Handler.first_0
+works_for Exception.boundRange _ = Handler.first_5
+works_for Exception.invalidOpcode _ = Handler.first_6
+works_for Exception.deviceNotAvailable _ = Handler.first_7
+works_for (Exception.xfd _) _ = Handler.first_7
+works_for Exception.doubleFault _ = Handler.first_8
+works_for (Exception.invalidTss _) _ = Handler.first_10
+works_for (Exception.segmentNotPresent _) _ = Handler.first_11
+works_for (Exception.stackFault _) _ = Handler.first_12
+works_for (Exception.generalProtection _) _ = Handler.first_13
+works_for (Exception.pageFault _ _ _) _ = Handler.first_14
+works_for Exception.x87Error _ = Handler.first_16
+works_for (Exception.alignmentCheck _) _ = Handler.first_17
+works_for Exception.simdError _ = Handler.first_19
+works_for Exception.virtualization _ = Handler.first_20
+works_for (Exception.controlProtection _) _ = Handler.first_21
+works_for (Exception.debug _) e = absurd (false≢true (sym e))
+
+-- The words that the kernel saved are the same later on.
+returned_from : (m m' : Mem) (x : Regs) → Unchanged fixed m m' → Returned m' x → Returned m x
+returned_from m m' x u h = record {
+  rip = h.rip ∙ ap landing (same_word m m' u 0 refl);
+  rsp = h.rsp ∙ same_word m m' u 1 refl;
+  rbx = h.rbx ∙ same_word m m' u 2 refl;
+  rbp = h.rbp ∙ same_word m m' u 3 refl;
+  r12 = h.r12 ∙ same_word m m' u 4 refl;
+  r13 = h.r13 ∙ same_word m m' u 5 refl;
+  r14 = h.r14 ∙ same_word m m' u 6 refl;
+  r15 = h.r15 ∙ same_word m m' u 7 refl;
+}
+
+is_back : (entry : ℕ) (r x y : Regs)
+    → x ≡ arrived entry r x
+    → restored x y ≡ y
+    → back r y ≡ y
+is_back entry r x y e f =
+    subst (λ y. back r y ≡ y) f (subst (λ x. back r (restored x y) ≡ restored x y) (sym e) refl)
+
+mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem) (from_ : Traps-from r) (code : image m ≡ m)
+    (low : toNat (landing (word 0 m)) < 0x1_0000_0000) where
+  -- The kernel's registers are its own again, and nothing outside the window has changed.
+  pub record Left (x : Regs) (m' : Mem) : Type 0 where
+    pub registers : back r x ≡ x
+    pub reloaded : Returned m x
+    pub memory : Unchanged fixed m m'
+
+  -- The handler's instructions, once the processor is there
+  goes_on : (n entry stack : ℕ)
+      → Evaluates 2 (first n entry stack)
+      → (x : Regs) (m' : Mem)
+      → Landed false entry stack r m x m'
+      → After c runs Left (plus n 39) x m'
+  goes_on n entry stack works x m' (_, e, g, u) =
+      after_map c runs
+        (λ y m'' (e', back_, u').
+          record {
+            registers = is_back entry r x y e e';
+            reloaded = returned_from m m' y u back_;
+            memory = changes m m' m'' u u';
+          })
+        (plus n 39) x m'
+        (handled c runs x m' (keeps_image m m' u code)
+          (subst (λ v. toNat (landing v) < 0x1_0000_0000) (sym (same_word m m' u 0 refl)) low) n entry stack works
+          (arrives_handling entry stack r x from_.is_set e g))
+
+  -- A fault of the process's own, or one that the processor meets as it delivers that
+  pub leaves : (e : Exception)
+      → Good calm plain calm_apic fixed (Caught (may_fault e) r m)
+          (After c runs Left (plus (how_many (has_code e)) 39)) r m
+          (x86Isa c r (EntryPoint.exception e))
+  leaves e =
+      goes_map calm plain calm_apic fixed _ _ _ _ (λ _ _ _ h. h)
+        (λ x _ m' (n, h). (n, onwards (may_fault e) refl x m' h))
+        (x86Isa c r (EntryPoint.exception e)) r m
+        (subst
+          (λ c.
+            Good calm plain calm_apic fixed (Caught (may_fault e) r m)
+              (Landed (may_fault e) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) r m) r m
+              (x86Isa c r (EntryPoint.exception e)))
+          (is_host c runs) (trapped c.vendor c r m e from_ code))
+    where
+      onwards : (b : Bool) → may_fault e ≡ b → (x : Regs) (m' : Mem)
+          → Landed b (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) r m x m'
+          → After c runs Left (plus (how_many (has_code e)) 39) x m'
+      onwards true _ x m' h = absurd (false≢true (sym h.0))
+      onwards false e' x m' h =
+          goes_on (how_many (has_code e)) (0x100820 + 16 * toNat (Exception-vector e)) (stack_of e) (works_for e e') x m' h
+
+  -- The timer
+  pub leaves_in_time : (stopped : Option Stop)
+      → Good calm plain calm_apic fixed (Caught false r m) (After c runs Left 42) r m
+          (x86Isa c r (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped))
+  leaves_in_time stopped =
+      goes_map calm plain calm_apic fixed _ _ _ _ (λ _ _ _ h. h)
+        (λ x _ m' (n, h). (n, goes_on 3 0x100a20 0x43fffd8 Handler.first_32 x m' h))
+        (x86Isa c r (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped)) r m
+        (subst
+          (λ c.
+            Good calm plain calm_apic fixed (Caught false r m) (Landed false 0x100a20 0x43fffd8 r m) r m
+              (x86Isa c r (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped)))
+          (is_host c runs) (timed c.vendor c r m stopped from_ code))

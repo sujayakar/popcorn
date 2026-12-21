@@ -1,0 +1,75 @@
+-- How a trap from ring 3 arrives in the kernel.
+
+from Microkernel.Stub.Evaluate use Claims, both, for_bits
+from Microkernel.Stub.States use loaded
+from Prim.Native.Nat use ℕ
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Base.Size use Size16To32
+from X86.Init use ◌#◌
+from X86.State.Control use Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known
+from X86.State.Debug use PendingBreakpoint
+from X86.State.Regs use InterruptShadow, Regs
+use X86.State.Segment
+from X86.State.Segment use CodeSize, Segment, SegmentKind, Selector-ofBits, ring0, ring3
+use X86.State.Virt
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use none
+
+-- What holds of the registers in ring 3
+abbrev pub trapping : Regs → Regs
+trapping r = record r {
+  cr0 = Cr0-ofBits (0x8001003b # 64);
+  cr3 = Cr3-ofBits (0x101000 # 64);
+  cr4 = Cr4-ofBits (0x40620 # 64);
+  efer = Efer-known (0x500 # 64);
+  pat = 0x7040600070406 # 64;
+  cpl = ring3;
+  systemFlags.ie = true;
+  systemFlags.vm = false;
+  systemFlags.iopl = 0 # 2;
+  debug.dr7.enables = 0 # 8;
+  debug.debugCtl.btf = false;
+  debug.debugCtl.bld = false;
+  virt = Virt.initial;
+  tr.selector = Selector-ofBits (0x28 # 16);
+  tr.table.base = 0x10015c # 64;
+  tr.table.limit = 0x65 # 32;
+  tr.size = Size16To32.b32;
+  gdtr = record { base = 0x100108 # 64; limit = 0x37 # 16 };
+  idtr = record { base = 0x100600 # 64; limit = 0x20f # 16 };
+  breakpointDue = PendingBreakpoint.no;
+  busLockDue = false;
+}
+
+-- At a handler's first instruction. `r` is as it was in ring 3, and `x` as it is now.
+abbrev pub arrived : (entry : ℕ) (r x : Regs) → Regs
+arrived entry r x = record r {
+  rip = entry # 64;
+  cs = loaded (SegmentKind.codeSegment CodeSize.code64 true false) 8 0x8001;
+  ss = Segment.null ring0;
+  cpl = ring0;
+  systemFlags.ie = false;
+  systemFlags.tf = false;
+  systemFlags.nt = false;
+  systemFlags.rf = false;
+  interruptShadow = InterruptShadow.none;
+  delivering = none;
+  -- An interrupt of 32-bit code may lose the upper halves of eight registers.
+  gpr = x.gpr;
+  -- What a trap may leave a report in
+  nmiBlocked = x.nmiBlocked;
+  monitored = x.monitored;
+  cr2 = x.cr2;
+  xfdErr = x.xfdErr;
+  debug.dr6 = x.debug.dr6;
+  debug.dr7.gd = x.debug.dr7.gd;
+  debug.debugCtl = record x.debug.debugCtl { btf = r.debug.debugCtl.btf; bld = r.debug.debugCtl.bld };
+}
+
+abbrev pub all_kinds : (SegmentKind → Claims) → Claims
+all_kinds f =
+    both (f SegmentKind.unusable) (for_bits 2 λ bits. elim bits [ [ b, c ] ↦ both
+      (both (f (SegmentKind.codeSegment CodeSize.code64 b c)) (f (SegmentKind.codeSegment CodeSize.code32 b c)))
+      (both (f (SegmentKind.codeSegment CodeSize.code16 b c)) (f (SegmentKind.codeSegment CodeSize.reserved b c))) | _ ↦ none ])

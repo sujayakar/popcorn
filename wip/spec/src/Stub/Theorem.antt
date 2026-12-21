@@ -1,0 +1,224 @@
+-- The boot stub is correct: an image that starts with it boots, if its kernel is correct from the
+-- state in which the stub leaves the machine.
+
+from Microkernel.Boots use Boots, HasHeader, IsCorrectOn, IsHost, base_of
+from Microkernel.Handoff use Handoff, the_processor
+from Microkernel.Ports use PortEvent
+from Microkernel.Stub.Ahead use IsSettled
+from Microkernel.Stub.Caches use IsTidy
+from Microkernel.Stub.File use has_header, has_stub, linked
+from Microkernel.Stub.Image use HasStub, IsAt, agrees, tables
+from Microkernel.Stub.Jump use landing, loaded_from
+use Microkernel.Stub.Progress
+use Microkernel.Stub.Reaches
+from Microkernel.Stub.Runs use Entered, Runs, calm0, steps, stub_runs
+from Microkernel.Stub.Silent use IsSilent
+from Microkernel.Stub.Start use starts
+from Microkernel.Stub.States use at0, calm, known
+use Microkernel.Stub.Steps
+from Microkernel.Stub.Still use IsStill
+from Microkernel.Stub.Translates use HasRam
+from Prim.Native.Nat use suc-le-suc, ℕ, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Lts use Steps
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config, CpuModel-has
+use X86.Config.Feature
+from X86.Config.Feature use Feature
+from X86.Init use eqFin
+from X86.Isa use x86Isa
+from X86.Machine.Fresh use Processor-Fresh
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Processor use EntryPoint, Processor, Status
+from X86.Machine.Prog use Prog
+from X86.State.Apic use ApicSignal
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin, first
+from X86.Std.List use ◌∈◌
+from native.List use length
+from native.Nat use le_trans, mod-le
+from std.List use List, []
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The machine when the kernel starts. `contents` is the memory that the loader left, and `slot` has
+-- the kernel's entry.
+pub record IsEntered (slot : ℕ → Bits 8) (contents : Contents) (s : X86Machine 1) : Type 0 where
+  pub is_ready : (the_processor s).status ≡ Status.ready
+  pub is_calm : calm (the_processor s).regs ≡ (the_processor s).regs
+  pub registers : Entered slot (the_processor s).regs
+  -- Nothing is cached but what the stub's tables say.
+  pub tidy : IsTidy (the_processor s).regs (the_processor s).mmu
+  pub ahead : IsSettled (the_processor s).readAhead
+  -- No interrupt waits, but perhaps the timer's.
+  pub silent : IsSilent (the_processor s).apic
+  pub messages : (x : Fin 1 × ApicSignal) → x ∈ s.platform.inFlight → x.1 ≡ ApicSignal.timer
+  pub no_shootdowns : s.platform.shootdowns ≡ []
+  -- The stub has written nothing.
+  pub memory : IsStill contents s.mem
+
+zext_below :
+    {w : ℕ} (n : ℕ) (x : Bits w) (bound : ℕ) → toNat x < bound → toNat (Bits.zext n x) < bound
+unfolding Bits.zext X86.Std.BitVec.setWidth X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+zext_below n x bound small = le_trans (suc-le-suc (mod-le (toNat x) (2 ^ n))) small
+
+-- The slot has 32 bits.
+below_4_gib : (slot : ℕ → Bits 8) → toNat (landing (loaded_from slot)) < 0x1_0000_0000
+below_4_gib slot =
+    zext_below 64 _ _ (zext_below 64 _ _ (zext_below 64 _ _ (X86.Std.BitVec.toNat_lt _)))
+
+supported : (cfg : Config 1) → IsHost cfg → Runs (cfg.cpu (first 0))
+unfolding CpuModel-has
+supported cfg host = record {
+  supports = record {
+    saves =
+        host.has_features Feature.xsave
+          (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail ◌∈◌.head))))));
+    says_so = host.reports_xsave;
+    reported = host.saves_vectors;
+    works = host.shows_vectors;
+  };
+  has_features = host.has_features;
+}
+
+pub ram : (cfg : Config 1) → IsHost cfg → HasRam (Config.isRam cfg)
+unfolding Config.isRam
+ram cfg host x above below = host.has_memory (x / 4096) grind grind
+
+none_in : {A B : Type 0} {x : A} → x ∈ [] → B
+none_in m = elim m [ ]
+
+nothing_there : {A : Type 0} {x : A} → none ≡ some x → ⊥
+nothing_there e = cc
+
+fresh_memory : {contents : Contents} → IsStill contents (Memory.initial {π = Fin 1} contents)
+unfolding Memory.initial Table.get Table.const
+fresh_memory = record { same = refl; nothing_waits = λ a. refl; copies = λ a copy m. none_in m }
+
+mod _ {slot : ℕ → Bits 8} {image : List ℕ} (has : HasStub slot image) (cfg : Config 1)
+    (host : IsHost cfg) (Answers Allows Finishes : List PortEvent → Type 0) (nothing : Allows [])
+    {s : X86Machine 1} (handoff : Handoff 0x10_0000 0x10_0020 image s) where
+  abbrev contents : Contents
+  contents = s.mem.contents
+
+  abbrev UnderWay : ℕ → X86Machine 1 → Type 0
+  UnderWay =
+      Progress.IsUnderWay (tables has handoff.has_image) (known slot) (agrees has handoff.has_image)
+        cfg (ram cfg host) (Entered slot)
+
+  abbrev code : Regs → Prog Regs
+  code r = x86Isa (cfg.cpu (first 0)) r EntryPoint.instruction
+
+  at_start : UnderWay steps s
+  at_start = record {
+    processor = record {
+      is_calm = subst (λ r. calm r ≡ r) before (calm0 c.regs);
+      doing =
+          subst
+            (λ status. Steps.Doing contents (known slot) code (Entered slot) steps status c.regs)
+            (sym handoff.is_ready)
+            (stub_runs slot (cfg.cpu (first 0)) (supported cfg host) (below_4_gib slot) c.regs
+              before);
+      tidy = record {
+        cached = λ w m. none_in (subst (λ t. w ∈ t) own.tlb m);
+        before = λ _. own.tlb;
+        no_guest = own.guestTlb;
+      };
+      silent = record {
+        no_nmi = handoff.others.nothing_waits.0;
+        no_init = handoff.others.nothing_waits.1;
+        timer = λ v e. absurd (nothing_there (sym own.timer ∙ e));
+      };
+      settled = subst IsSettled (sym own.readAhead) tt;
+    };
+    memory = subst (IsStill contents) (sym handoff.is_fresh.mem) fresh_memory;
+    messages = λ x m. none_in (subst (λ xs. x ∈ xs) handoff.is_fresh.inFlight m);
+    no_shootdowns = handoff.is_fresh.shootdowns;
+  }
+    where
+      c : Processor
+      c = the_processor s
+
+      own : Processor-Fresh c
+      own = handoff.is_fresh.processors (first 0)
+
+      before : at0 c.regs ≡ c.regs
+      before = starts c own handoff.registers handoff.others
+
+  mod _
+      (kernel : (t : X86Machine 1)
+        → IsEntered slot contents t
+        → IsCorrectOn Answers Allows Finishes cfg t) where
+    entered : (t : X86Machine 1)
+        → UnderWay 0 t × ((the_processor t).status ≡ Status.ready)
+        → IsCorrectOn Answers Allows Finishes cfg t
+    entered t (way, ready) = kernel t (record {
+      is_ready = ready;
+      is_calm = way.processor.is_calm;
+      registers =
+          subst
+            (λ status.
+              Steps.Doing contents (known slot) code (Entered slot) 0 status (the_processor t).regs)
+            ready way.processor.doing;
+      tidy = way.processor.tidy;
+      ahead = way.processor.settled;
+      silent = way.processor.silent;
+      messages = way.messages;
+      no_shootdowns = way.no_shootdowns;
+      memory = way.memory;
+    })
+
+    -- From the loader's handoff on, whatever the processor and the devices do.
+    pub stub_is_correct : IsCorrectOn Answers Allows Finishes cfg s
+    stub_is_correct = record {
+      is_safe = λ labels t path.
+          Reaches.is_safe (tables has handoff.has_image) (known slot) (agrees has handoff.has_image)
+            cfg (ram cfg host) (Entered slot) Answers Allows Finishes nothing entered steps path
+            at_start;
+      finishes = λ run begins fair answers.
+          Reaches.leads (tables has handoff.has_image) (known slot) (agrees has handoff.has_image)
+            cfg (ram cfg host) (Entered slot) Answers Allows Finishes nothing entered steps run
+            (record { fair = fair; answers = answers })
+            (subst (UnderWay steps) (sym begins) at_start)
+            (ap (λ s. (the_processor s).status) begins ∙ handoff.is_ready);
+    }
+
+-- So of a boot image, only its kernel is left to prove.
+pub stub_boots :
+    {slot : ℕ → Bits 8} {image : List ℕ} (Answers Allows Finishes : List PortEvent → Type 0)
+    → HasHeader image
+    → HasStub slot image
+    → Allows []
+    → ((cfg : Config 1) (contents : Contents) (s : X86Machine 1)
+        → IsHost cfg
+        → IsAt 0x10_0000 image contents
+        → IsEntered slot contents s
+        → IsCorrectOn Answers Allows Finishes cfg s)
+    → Boots Answers Allows Finishes image
+stub_boots {slot} {image} Answers Allows Finishes header has nothing kernel = record {
+  has_header = header;
+  is_correct = λ cfg s host handoff.
+      let at_base : Handoff 0x10_0000 0x10_0020 image s =
+        subst (λ base. Handoff base 0x10_0020 image s) has.base
+          (subst (λ entry. Handoff (base_of image) entry image s) has.entry handoff) in
+      stub_is_correct has cfg host Answers Allows Finishes nothing at_base
+        λ t. kernel cfg s.mem.contents t host at_base.has_image;
+}
+
+-- The file that klink writes boots, whatever kernel is in it, if that kernel is correct.
+pub linked_boots :
+    (slot : ℕ → Bits 8) (kernel : List ℕ) (Answers Allows Finishes : List PortEvent → Type 0)
+    → length kernel ≤ 0x3ff_c000
+    → Allows []
+    → ((cfg : Config 1) (contents : Contents) (s : X86Machine 1)
+        → IsHost cfg
+        → IsAt 0x10_0000 (linked slot kernel) contents
+        → IsEntered slot contents s
+        → IsCorrectOn Answers Allows Finishes cfg s)
+    → Boots Answers Allows Finishes (linked slot kernel)
+linked_boots slot kernel Answers Allows Finishes small =
+    stub_boots Answers Allows Finishes (has_header slot kernel small) (has_stub slot kernel)

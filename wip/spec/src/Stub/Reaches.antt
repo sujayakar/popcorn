@@ -1,0 +1,295 @@
+-- A machine that runs the stub does no harm, and reaches what comes after it.
+
+from Microkernel.Boots use IsCorrectOn, IsGood, is_trap, labels_until, quiet
+from Microkernel.Handoff use the_processor
+from Microkernel.Ports use PortEvent, before, ports_used
+from Microkernel.Stub.Progress use IsUnderWay, Progress, Unseen, only_one, progress
+from Microkernel.Stub.Steps use Advance, Agrees, Doing
+from Microkernel.Stub.Tables use HasTables
+from Microkernel.Stub.Tail use still_fair, tail
+from Microkernel.Stub.Translates use HasRam
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
+from X86.Base.Lts use Run, Steps
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Isa use x86Isa
+use X86.Machine.Fair
+from X86.Machine.Fair use Fair, ProcessorEvent-executes, Status-runnable
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use
+    Machine-NotStuck, Machine-outcome, Machine-quiescent, Outcome, Processor-outcome, join
+from X86.Machine.Processor use EntryPoint, Processor, ProcessorEvent, Status
+from X86.Machine.Prog use Exit, Prog, Unmodelled
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Basics use add_one
+from X86.State.Regs use Regs
+use X86.Std.Fin
+from X86.Std.Fin use Fin, first
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {contents : Contents} (tables : HasTables contents) (known : PAddr → Option (Bits 8))
+    (agrees : Agrees known contents) (cfg : Config 1)
+    (ram : HasRam (Config.isRam cfg))
+    (Q : Regs → Type 0) (Answers Allows Finishes : List PortEvent → Type 0)
+    (nothing : Allows []) where
+  abbrev UnderWay : ℕ → X86Machine 1 → Type 0
+  UnderWay = IsUnderWay tables known agrees cfg ram Q
+
+  abbrev code : Regs → Prog Regs
+  code r = x86Isa (cfg.cpu (first 0)) r EntryPoint.instruction
+
+  abbrev IsDone : X86Machine 1 → Type 0
+  IsDone s = UnderWay 0 s × ((the_processor s).status ≡ Status.ready)
+
+  mod _ (after : (s : X86Machine 1) → IsDone s → IsCorrectOn Answers Allows Finishes cfg s) where
+    -- ## Safety
+
+    goes_on : Outcome → Bool
+    goes_on Outcome.running = true
+    goes_on _ = false
+
+    is_running : {n : ℕ} (c : Processor) (s : Status) (r : Regs)
+        → c.status ≡ s
+        → Doing contents known code Q n s r
+        → Processor-outcome c ≡ Outcome.running
+    unfolding Processor-outcome
+    is_running c Status.ready r e doing = rw e refl
+    is_running c (Status.running entry (Prog.ret x)) r e doing = rw e refl
+    is_running c (Status.running entry (Prog.ask q k)) r e doing = rw e refl
+    is_running c (Status.running entry (Prog.exit x)) r e doing = absurd doing
+    is_running c (Status.stopped _) r e doing = absurd doing
+
+    fine : (n : ℕ) (s : X86Machine 1) → UnderWay n s → IsGood Allows [] s
+    unfolding Machine-outcome goes_on join
+    fine n s way = record {
+      is_modeled = modeled;
+      is_up = up;
+      never_traps = λ l m. elim m [ ];
+      ports = nothing;
+    }
+      where
+        running : Processor-outcome (the_processor s) ≡ Outcome.running
+        running = is_running (the_processor s) _ _ refl way.processor.doing
+
+        modeled : Machine-NotStuck s
+        modeled i reason e =
+            let e : Processor-outcome (the_processor s) ≡ Outcome.stuck reason =
+              subst (λ i. Processor-outcome (Table.get s.processors i) ≡ Outcome.stuck reason)
+                (only_one i) e in
+            true≢false (ap goes_on (sym running ∙ e))
+
+        together : (b : Bool)
+            → join Outcome.running (cond b Outcome.halted Outcome.running) ≡ Outcome.running
+        together true = refl
+        together false = refl
+
+        up : Machine-outcome s ≢ Outcome.shutdown
+        up e =
+            let joined : Machine-outcome s ≡ Outcome.running =
+              rw running (together (Machine-quiescent s)) in
+            true≢false (ap goes_on (sym joined ∙ e))
+
+    extend : (l : Label 1) (labels : List (Label 1)) (s : X86Machine 1)
+        → Unseen l
+        → IsGood Allows labels s
+        → IsGood Allows (l ∷ labels) s
+    extend l labels s (no_trap, silent) good = record {
+      is_modeled = good.is_modeled;
+      is_up = good.is_up;
+      never_traps = traps;
+      ports = subst Allows (sym (silent (ports_used labels))) good.ports;
+    }
+      where
+        traps : (label : Label 1) → label ∈ l ∷ labels → is_trap label ≡ false
+        traps label ◌∈◌.head = no_trap
+        traps label (◌∈◌.tail m) = good.never_traps label m
+
+    rested : (n : ℕ) (s : Status) → (n ≡ 0) × (s ≡ Status.ready) ⊎ (s ≡ Status.ready → 0 < n)
+    rested zero Status.ready = inl (refl, refl)
+    rested zero (Status.running _ _) = inr λ e. absurd cc
+    rested zero (Status.stopped _) = inr λ e. absurd cc
+    rested (suc n) s = inr λ e. omega
+
+    pub is_safe : (n : ℕ) {s t : X86Machine 1} {labels : List (Label 1)}
+        → Steps (quiet cfg) s labels t
+        → UnderWay n s
+        → IsGood Allows labels t
+    is_safe n (Steps.nil {s}) way = fine n s way
+    is_safe n (Steps.cons {s} {t} {u} {l} {ls} step rest) way =
+        go (rested n (the_processor s).status) λ m. is_safe m rest
+      where
+        go :
+            (n ≡ 0) × ((the_processor s).status ≡ Status.ready)
+              ⊎ ((the_processor s).status ≡ Status.ready → 0 < n)
+            → ((m : ℕ) → UnderWay m t → IsGood Allows ls u)
+            → IsGood Allows (l ∷ ls) u
+        go (inl (e, ready)) later =
+            (after s (subst (λ n. UnderWay n s) e way, ready)).is_safe _ _ (Steps.cons step rest)
+        go (inr busy) later =
+            let (unseen, next) = progress tables known agrees cfg ram Q n step way busy in
+            extend l ls u unseen (elim next [
+              | Progress.waits _ _ _ way ↦ later n way
+              | Progress.moves m _ way ↦ later m way
+            ])
+
+    -- ## Liveness
+
+    abbrev Finishing : Run (quiet cfg) → Type 0
+    Finishing run = (n : ℕ) × Finishes (ports_used (labels_until run.label n))
+
+    pub record IsRun (run : Run (quiet cfg)) : Type 0 where
+      pub fair : Fair run.state run.label
+      pub answers : (n : ℕ) → Answers (ports_used (labels_until run.label n))
+
+    -- What the first label adds to the ports used.
+    first_adds : (run : Run (quiet cfg)) (n : ℕ)
+        → Unseen (run.label 0)
+        → ports_used (labels_until run.label (suc n)) ≡ ports_used (labels_until (tail run).label n)
+    first_adds run n unseen =
+        unseen.1 _
+        ∙ ap (λ label. ports_used (labels_until label n)) λ i t. run.label (sym (add_one t) i)
+
+    tail_runs : (run : Run (quiet cfg)) → Unseen (run.label 0) → IsRun run → IsRun (tail run)
+    tail_runs run unseen is = record {
+      fair = still_fair run is.fair;
+      answers = λ n. subst Answers (first_adds run n unseen) (is.answers (suc n));
+    }
+
+    finish_later :
+        (run : Run (quiet cfg)) → Unseen (run.label 0) → Finishing (tail run) → Finishing run
+    finish_later run unseen (n, h) = (suc n, subst Finishes (sym (first_adds run n unseen)) h)
+
+    -- From `status`, every fair run finishes.
+    abbrev Leads : ℕ → Status → Type 0
+    Leads n status =
+        (run : Run (quiet cfg))
+        → IsRun run
+        → UnderWay n (run.state 0)
+        → (the_processor (run.state 0)).status ≡ status
+        → Finishing run
+
+    -- The processor is made to step at `u`.
+    abbrev Executes : Run (quiet cfg) → ℕ → Type 0
+    Executes run u =
+        (Status-runnable (Table.get (run.state u).processors (first 0)).status ≡ false)
+        ⊎ ((e : ProcessorEvent) × (run.label u ≡ Label.processor (first 0) e)
+            × (ProcessorEvent-executes e ≡ true))
+
+    runnable : (n : ℕ) (s : Status) (r : Regs)
+        → Doing contents known code Q n s r
+        → Status-runnable s ≡ true
+    unfolding Status-runnable
+    runnable n Status.ready r doing = refl
+    runnable n (Status.running _ (Prog.ret _)) r doing = refl
+    runnable n (Status.running _ (Prog.ask _ _)) r doing = refl
+    runnable n (Status.running _ (Prog.exit _)) r doing = absurd doing
+    runnable n (Status.stopped _) r doing = absurd doing
+
+    -- It is enough to follow the steps that the code asks for.
+    wait : (n : ℕ) (status : Status)
+        → (status ≡ Status.ready → 0 < n)
+        → ((m : ℕ) (next : Status) (r x : Regs)
+            → Advance contents known code Q n status r m next x
+            → Leads m next)
+        → (u : ℕ) (run : Run (quiet cfg)) → Executes run u
+        → IsRun run
+        → UnderWay n (run.state 0)
+        → (the_processor (run.state 0)).status ≡ status
+        → Finishing run
+    wait n status busy leads zero run executes is way at =
+        let (unseen, next) =
+          progress tables known agrees cfg ram Q n (run.step 0) way λ e. busy (sym at ∙ e) in
+        finish_later run unseen (elim next [
+          | Progress.moves m step way ↦
+              leads m _ (the_processor (run.state 0)).regs (the_processor (run.state 1)).regs
+                (subst
+                  (λ s.
+                    Advance contents known code Q n s (the_processor (run.state 0)).regs m
+                      (the_processor (run.state 1)).status (the_processor (run.state 1)).regs)
+                  at step)
+                (tail run) (tail_runs run unseen is) way refl
+          | Progress.waits same _ idle way' ↦ absurd (elim executes [
+            | inl off ↦ true≢false (sym (runnable n _ _ way.processor.doing) ∙ off)
+            | inr (e, label, on) ↦ true≢false (sym on ∙ idle e label)
+          ])
+        ])
+    wait n status busy leads (suc u) run executes is way at =
+        let (unseen, next) =
+          progress tables known agrees cfg ram Q n (run.step 0) way λ e. busy (sym at ∙ e) in
+        finish_later run unseen (elim next [
+          | Progress.moves m step way ↦
+              leads m _ (the_processor (run.state 0)).regs (the_processor (run.state 1)).regs
+                (subst
+                  (λ s.
+                    Advance contents known code Q n s (the_processor (run.state 0)).regs m
+                      (the_processor (run.state 1)).status (the_processor (run.state 1)).regs)
+                  at step)
+                (tail run) (tail_runs run unseen is) way refl
+          | Progress.waits same _ idle way' ↦
+              wait n status busy leads u (tail run)
+                (subst (Executes run) (sym (add_one u)) executes) (tail_runs run unseen is) way'
+                (same ∙ at)
+        ])
+
+    -- After a return comes the next instruction.
+    after_ret : (n m : ℕ) (entry : EntryPoint) (y : Regs) (next : Status) (r x : Regs)
+        → Leads n Status.ready
+        → Advance contents known code Q n (Status.running entry (Prog.ret y)) r m next x
+        → Leads m next
+    after_ret n m entry y next r x ready Advance.finish = ready
+
+    after_ask :
+        (n m : ℕ) (entry : EntryPoint) (q : Req) (k : Req-Ans q → Prog Regs) (next : Status)
+        (r x : Regs)
+        → ((a : Req-Ans q) → Leads n (Status.running entry (k a)))
+        → Advance contents known code Q n (Status.running entry (Prog.ask q k)) r m next x
+        → Leads m next
+    after_ask n m entry q k next r x rest (Advance.reply {a}) = rest a
+
+    after_exit : (n m : ℕ) (entry : EntryPoint) (e : Exit) (next : Status) (r x : Regs)
+        → Advance contents known code Q n (Status.running entry (Prog.exit e)) r m next x
+        → Leads m next
+    after_exit n m entry e next r x step = elim step [ ]
+
+    start_waiting : (n : ℕ) (status : Status)
+        → (status ≡ Status.ready → 0 < n)
+        → ((m : ℕ) (next : Status) (r x : Regs)
+            → Advance contents known code Q n status r m next x
+            → Leads m next)
+        → Leads n status
+    start_waiting n status busy leads run is way at =
+        let (u, _, executes) = is.fair.executes (first 0) 0 in
+        wait n status busy leads u run executes is way at
+
+    follow : (n : ℕ) (entry : EntryPoint) (rest : Prog Regs)
+        → Leads n Status.ready
+        → Leads n (Status.running entry rest)
+    follow n entry (Prog.ret y) ready =
+        start_waiting n _ (λ e. absurd cc)
+          λ m next r x step. after_ret n m entry y next r x ready step
+    follow n entry (Prog.exit e) ready =
+        start_waiting n _ (λ e. absurd cc) λ m next r x step. after_exit n m entry e next r x step
+    follow n entry (Prog.ask q k) ready =
+        start_waiting n _ (λ e. absurd cc)
+          λ m next r x step. after_ask n m entry q k next r x (λ a. follow n entry (k a) ready) step
+
+    after_begin : (n m : ℕ) (r : Regs) (next : Status) (x : Regs)
+        → Leads n Status.ready
+        → Advance contents known code Q (suc n) Status.ready r m next x
+        → Leads m next
+    after_begin n m r next x ready Advance.begin = follow n EntryPoint.instruction (code r) ready
+
+    pub leads : (n : ℕ) → Leads n Status.ready
+    leads zero run is way at = (after (run.state 0) (way, at)).finishes run refl is.fair is.answers
+    leads (suc n) run is way at =
+        start_waiting (suc n) _ (λ _. omega)
+          (λ m next r x step. after_begin n m r next x (leads n) step) run is way at

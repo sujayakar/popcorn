@@ -1,0 +1,226 @@
+-- The instruction cycle with `iret` replaced by one that does all it may do.
+
+from Microkernel.Stub.Checks use Fixed, Writes, anywhere, cycle, run_fetched_with, run_with, within
+from Microkernel.Stub.Deliver use unwatched
+from Microkernel.Stub.Iret use
+    Enter, Frame, Restore, Steps, far_with, in_protected, own_ahead, own_steps, returning, to_stack
+from Microkernel.Stub.Reads use EachIs, Reads, anything, reads_all, reads_bind, reads_option
+from Microkernel.Stub.Refines use
+    Follows, Refines, branch, follows_bind, follows_branch, follows_same, follows_then
+from X86.Base.Address use PAddr
+from X86.Base.Bits use Bits
+from X86.Base.Size use Size
+from X86.Config.Choice use Choice
+use X86.Cycle
+from X86.Cycle use Instr-runWithTrapsAs, cycleWith, runFetched, singleStep
+from X86.Init use !◌, eqBits, if◌then◌else◌, ◌&&◌, ◌==◌
+use X86.Insn.Instr
+from X86.Insn.StepTrap use Instr-trapChoice
+from X86.Base.Address use Size32Up-wrap
+from X86.State.Mode use Regs-addressWidth, Regs-in8086Mode
+from X86.Insn.System.KernelEntry use iret8086, iretFromCpl0, iretTask
+from X86.State.Segment use ring0
+from X86.State.Regs use InterruptShadow
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Sem.Breakpoint
+from X86.Sem.Breakpoint use watchingAccesses
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, modifyRegs, ◌>>=◌, ◌>>◌
+from X86.State.Apic use Apic
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Syntax.General use FarInstr
+from X86.Syntax.Instr use Instr
+from X86.Syntax.System use Privileged, StateInstr
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- ## A cycle in which `m` runs if nothing is watched, and `own` otherwise
+
+abbrev traps : (start : Regs) (i : Instr) (own m : Sem Unit) → Sem Unit
+traps start i own m = do
+  modifyRegs λ r. record r {
+    rip = Size32Up-wrap (Regs-addressWidth r) r.rip;
+    interruptShadow = InterruptShadow.none;
+    systemFlags.rf = false;
+  }
+  unwatched (Instr-trapChoice i) own m
+  singleStep i start
+
+abbrev fetched : (w w' : Writes) → Regs → Option Instr → Sem Unit
+fetched w w' start none = runFetched start none
+fetched w w' start (some i) = traps start i (run_with w i) (run_with w' i)
+
+abbrev pub loose_cycle : (w w' : Writes) → Env → Regs → Prog (Unit × Regs)
+loose_cycle w w' env r = cycleWith (fetched w w') (λ _ _ _. true) env r
+
+same_traps : (start : Regs) (i : Instr) (m : Sem Unit) → traps start i m m ≡ Instr-runWithTrapsAs start i m
+unfolding Instr-runWithTrapsAs watchingAccesses branch
+same_traps start i m = refl
+
+same_fetched : (w : Writes) (start : Regs) (i : Option Instr)
+    → fetched w w start i ≡ run_fetched_with w start i
+same_fetched w start none = refl
+same_fetched w start (some i) = same_traps start i (run_with w i)
+
+pub same_cycle : (w : Writes) (env : Env) (r : Regs) → loose_cycle w w env r ≡ cycle w env r
+same_cycle w env r = ap (λ run. cycleWith run (λ _ _ _. true) env r) (λ i start o. same_fetched w start o i)
+
+mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr → Bool} {env : Env} where
+  abbrev follows : {A : Type 0} (s t : Sem A) → Type 1
+  follows = Follows calm plain calm_apic fixed env
+
+  run_follows : (w : Writes) (far : FarInstr → Fixed)
+      → ((i : FarInstr) → follows (anywhere (w.far i)) (anywhere (far i)))
+      → (i : Instr) → follows (run_with w i) (run_with (record w { far = far }) i)
+  run_follows w far h (Instr.far i) = follows_then λ _. follows_then λ _. follows_then λ _. h i
+  run_follows w far h (Instr.move i) = follows_same
+  run_follows w far h (Instr.exchange i) = follows_same
+  run_follows w far h (Instr.stack i) = follows_same
+  run_follows w far h (Instr.arithmetic i) = follows_same
+  run_follows w far h (Instr.shift i) = follows_same
+  run_follows w far h (Instr.bitOps i) = follows_same
+  run_follows w far h (Instr.branch i) = follows_same
+  run_follows w far h (Instr.string i) = follows_same
+  run_follows w far h (Instr.port i) = follows_same
+  run_follows w far h (Instr.flag i) = follows_same
+  run_follows w far h (Instr.segment i) = follows_same
+  run_follows w far h (Instr.cache i) = follows_same
+  run_follows w far h (Instr.x87 i) = follows_same
+  run_follows w far h (Instr.mmxMove i) = follows_same
+  run_follows w far h (Instr.simdMove i) = follows_same
+  run_follows w far h (Instr.simdInt i) = follows_same
+  run_follows w far h (Instr.simdCompare i) = follows_same
+  run_follows w far h (Instr.simdShuffle i) = follows_same
+  run_follows w far h (Instr.opmask i) = follows_same
+  run_follows w far h (Instr.simdFloat i) = follows_same
+  run_follows w far h (Instr.simdMath i) = follows_same
+  run_follows w far h (Instr.simdConvert i) = follows_same
+  run_follows w far h (Instr.crypto i) = follows_same
+  run_follows w far h (Instr.amx i) = follows_same
+  run_follows w far h (Instr.system i) = follows_same
+  run_follows w far h (Instr.wait i) = follows_same
+  run_follows w far h (Instr.tsx i) = follows_same
+  run_follows w far h (Instr.cet i) = follows_same
+  run_follows w far h (Instr.uintr i) = follows_same
+  run_follows w far h (Instr.vmx i) = follows_same
+  run_follows w far h (Instr.svm i) = follows_same
+  run_follows w far h (Instr.confidential i) = follows_same
+  run_follows w far h (Instr.state (StateInstr.ldmxcsr a0)) = follows_same
+  run_follows w far h (Instr.state (StateInstr.vldmxcsr a0)) = follows_same
+  run_follows w far h (Instr.state (StateInstr.stmxcsr a0)) = follows_same
+  run_follows w far h (Instr.state (StateInstr.vstmxcsr a0)) = follows_same
+  run_follows w far h (Instr.state StateInstr.vzeroupper) = follows_same
+  run_follows w far h (Instr.state StateInstr.vzeroall) = follows_same
+  run_follows w far h (Instr.state StateInstr.emms) = follows_same
+  run_follows w far h (Instr.state (StateInstr.fxsave a0 a1)) = follows_same
+  run_follows w far h (Instr.state (StateInstr.fxrstor a0 a1)) = follows_same
+  run_follows w far h (Instr.state (StateInstr.xsave a0 a1 a2)) = follows_same
+  run_follows w far h (Instr.state (StateInstr.xrstor a0 a1 a2)) = follows_same
+  run_follows w far h (Instr.state StateInstr.xgetbv) = follows_same
+  run_follows w far h (Instr.state StateInstr.xsetbv) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.sysret a0)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.sysexit a0)) = follows_same
+  run_follows w far h (Instr.privileged Privileged.erets) = follows_same
+  run_follows w far h (Instr.privileged Privileged.eretu) = follows_same
+  run_follows w far h (Instr.privileged Privileged.swapgs) = follows_same
+  run_follows w far h (Instr.privileged Privileged.clac) = follows_same
+  run_follows w far h (Instr.privileged Privileged.stac) = follows_same
+  run_follows w far h (Instr.privileged Privileged.hlt) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.movToCr a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.movFromCr a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.movToDr a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.movFromDr a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.lmsw a0)) = follows_same
+  run_follows w far h (Instr.privileged Privileged.clts) = follows_same
+  run_follows w far h (Instr.privileged Privileged.rdmsr) = follows_same
+  run_follows w far h (Instr.privileged Privileged.wrmsr) = follows_same
+  run_follows w far h (Instr.privileged Privileged.wrmsrns) = follows_same
+  run_follows w far h (Instr.privileged Privileged.rdmsrlist) = follows_same
+  run_follows w far h (Instr.privileged Privileged.wrmsrlist) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.rdmsrImm a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.wrmsrnsImm a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.lgdt a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.lidt a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.lldt a0)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.ltr a0)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.lkgs a0)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.invlpg a0)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.invlpga a0)) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.invlpgb a0)) = follows_same
+  run_follows w far h (Instr.privileged Privileged.tlbsync) = follows_same
+  run_follows w far h (Instr.privileged (Privileged.invpcid a0 a1)) = follows_same
+  run_follows w far h (Instr.privileged Privileged.invd) = follows_same
+  run_follows w far h (Instr.privileged Privileged.wbinvd) = follows_same
+  run_follows w far h (Instr.privileged Privileged.wbnoinvd) = follows_same
+  run_follows w far h (Instr.privileged Privileged.repneWbinvd) = follows_same
+  run_follows w far h (Instr.privileged Privileged.hreset) = follows_same
+
+  traps_follow : (start : Regs) (i : Instr) (own : Sem Unit) {m m' : Sem Unit}
+      → follows m m'
+      → follows (traps start i own m) (traps start i own m')
+  traps_follow start i own h =
+      follows_then λ _.
+        follows_bind (follows_then λ all. follows_branch h follows_same) λ _. follows_same
+
+  pub cycle_follows : (w v : Writes) (far : FarInstr → Fixed) (r : Regs)
+      → ((i : FarInstr) → follows (anywhere (v.far i)) (anywhere (far i)))
+      → Refines calm plain calm_apic fixed (loose_cycle w v env r)
+          (loose_cycle w (record v { far = far }) env r)
+  unfolding cycleWith
+  cycle_follows w v far r h =
+      (follows_then λ start. follows_then λ _. follows_then λ dialect. follows_then (step start)).anywhere
+        r
+    where
+      step : (start : Regs) (i : Option Instr)
+          → follows (fetched w v start i) (fetched w (record v { far = far }) start i)
+      step start none = follows_same
+      step start (some i) = traps_follow start i (run_with w i) (run_follows v far h i)
+
+  pub if_follows : {A : Type 0} (b : Bool) (s t s' t' : Sem A)
+      → follows s t
+      → follows s' t'
+      → follows (if b then s else s') (if b then t else t')
+  if_follows true s t s' t' h h' = h
+  if_follows false s t s' t' h h' = h'
+
+  -- ## `iret`, with looser parts
+
+  mod _ (enter : Enter) (flags_of : Restore) (frame frame' : Size → Sem Frame)
+      (ahead ahead' : Size → Regs → Sem Unit → Sem Unit)
+      (frames : (size : Size) → follows (frame size) (frame' size))
+      (aheads : (size : Size) (r : Regs) (m m' : Sem Unit)
+        → follows m m'
+        → follows (ahead size r m) (ahead' size r m')) where
+    abbrev before : Steps
+    before = record { enter = enter; flags_of = flags_of; frame = frame; ahead = ahead }
+
+    abbrev after : Steps
+    after = record { enter = enter; flags_of = flags_of; frame = frame'; ahead = ahead' }
+
+    protected_follows : (size : Size) → follows (in_protected before size) (in_protected after size)
+    protected_follows size = follows_bind (frames size) λ _. follows_same
+
+    returning_follows : (size : Size) → follows (returning before size) (returning after size)
+    returning_follows size =
+        follows_then λ _. follows_then λ r. follows_bind
+          (if_follows (Regs-in8086Mode r) (iret8086 size) _ _ _ follows_same
+            (if_follows r.systemFlags.nt iretTask _ _ _ follows_same
+              (if_follows (r.cpl == ring0 && ! r.efer.lma) (own_ahead size r (iretFromCpl0 size)) _ _ _
+                follows_same (aheads size r _ _ (protected_follows size)))))
+          λ _. follows_same
+
+    pub far_follows : (i : FarInstr) → follows (far_with before i) (far_with after i)
+    far_follows (FarInstr.iret size) = returning_follows _
+    far_follows (FarInstr.jmpFar _ _) = follows_same
+    far_follows (FarInstr.callFar _ _) = follows_same
+    far_follows (FarInstr.retFar _ _) = follows_same
+    far_follows (FarInstr.int _) = follows_same
+    far_follows FarInstr.int3 = follows_same
+    far_follows FarInstr.int1 = follows_same
+    far_follows FarInstr.into = follows_same
+    far_follows (FarInstr.bound _ _ _) = follows_same
+    far_follows FarInstr.syscall = follows_same
+    far_follows FarInstr.sysenter = follows_same

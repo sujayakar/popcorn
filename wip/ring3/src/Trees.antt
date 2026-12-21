@@ -1,0 +1,319 @@
+-- Rules for the trees that instructions are made of.
+use Ring3.Stays.{Allowed, Answers, Each, Stays, World, bind_ok, weaker}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqNat, false, inl, inr, none, refl, some, suc, true, zero,
+  if◌then◌else◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.Sem.Interleave.{
+  Prog-interleave, Prog-interleaveAll, Prog-overtake, Prog-par, Prog-parAll, Prog-permute,
+  Prog-reorder, Prog-reorders, Prog-shuffle,
+}
+use X86.State.Interrupt.{Exception}
+use X86.Std.List
+
+-- ## Lists
+
+module _ {A : Type 0} {P : A → Type 0} where
+  pub joined : (xs : List A) {ys : List A} → Each P xs → Each P ys → Each P (xs ++ ys)
+  unfolding Each
+  joined [] _ h = h
+  joined (x ∷ xs) (a, rest) h = (a, joined xs rest h)
+
+  pub taken : (n : Nat) (xs : List A) → Each P xs → Each P (List.take n xs)
+  unfolding Each
+  taken zero xs h = tt
+  taken (suc n) [] h = tt
+  taken (suc n) (x ∷ xs) (a, rest) = (a, taken n xs rest)
+
+  pub dropped : (n : Nat) (xs : List A) → Each P xs → Each P (List.drop n xs)
+  unfolding Each
+  dropped zero xs h = h
+  dropped (suc n) [] h = tt
+  dropped (suc n) (x ∷ xs) (a, rest) = dropped n xs rest
+
+  pub flattened : (xss : List (List A)) → Each (Each P) xss → Each P (List.flatten xss)
+  unfolding Each
+  flattened [] h = tt
+  flattened (xs ∷ xss) (a, rest) = joined xs a (flattened xss rest)
+
+pub mapped : {A B : Type 0} {P : B → Type 0} (f : A → B) (xs : List A)
+    → Each (λ x. P (f x)) xs
+    → Each P (List.map f xs)
+unfolding Each
+mapped f [] h = tt
+mapped f (x ∷ xs) (a, rest) = (a, mapped f xs rest)
+
+pub every : {A : Type 0} {P : A → Type 0} (xs : List A) → ((x : A) → P x) → Each P xs
+unfolding Each
+every [] h = tt
+every (x ∷ xs) h = (h x, every xs h)
+
+pub each_if : {A : Type 0} {P : A → Type 0} {b : Bool} {xs ys : List A}
+    → Each P xs
+    → Each P ys
+    → Each P (if b then xs else ys)
+each_if {b = true} h _ = h
+each_if {b = false} _ h = h
+
+pub every_mapped : {A B : Type 0} {P : B → Type 0} {f : A → B} {xs : List A}
+    → ((x : A) → P (f x))
+    → Each P (List.map f xs)
+every_mapped {f} {xs} h = mapped f xs (every xs h)
+
+pub nil : {A : Type 0} {P : A → Type 0} → Each P []
+unfolding Each
+nil = tt
+
+pub cons : {A : Type 0} {P : A → Type 0} {x : A} {xs : List A} → P x → Each P xs → Each P (x ∷ xs)
+unfolding Each
+cons h rest = (h, rest)
+
+pub first : {A : Type 0} {P : A → Type 0} {x : A} {xs : List A} → Each P (x ∷ xs) → P x
+unfolding Each
+first h = h.0
+
+pub others : {A : Type 0} {P : A → Type 0} {x : A} {xs : List A} → Each P (x ∷ xs) → Each P xs
+unfolding Each
+others h = h.1
+
+pub each_by :
+    {A : Type 0} {P Q : A → Type 0} (xs : List A) → ((x : A) → P x → Q x) → Each P xs → Each Q xs
+unfolding Each
+each_by [] by h = tt
+each_by (x ∷ xs) by (a, rest) = (by x a, each_by xs by rest)
+
+-- ## Trees
+
+module _ {w : World} where
+  abbrev Fine : {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
+  Fine = Stays w
+
+  pub ret_ok : {α : Type 0} {a : α} {p : α → Type 0} → p a → Fine (ret a) p
+  unfolding Stays
+  ret_ok h = h
+
+  pub exit_ok : {α : Type 0} {x : _} {p : α → Type 0} → Fine (exit x) p
+  unfolding Stays
+  exit_ok = tt
+
+  at_end : {α : Type 0} {a : α} {p : α → Type 0} → Fine (ret a) p → p a
+  unfolding Stays
+  at_end h = h
+
+  pub ask_ok : {α : Type 0} {q : Req} {k : Req-Ans q → Prog α} {p : α → Type 0}
+      → Allowed w q
+      → ((a : Req-Ans q) → Answers w q a → Fine (k a) p)
+      → Fine (ask q k) p
+  unfolding Stays
+  ask_ok allowed h = (allowed, h)
+
+  module _ {α : Type 0} {q : Req} {k : Req-Ans q → Prog α} {p : α → Type 0}
+      (h : Fine (ask q k) p) where
+    pub may : Allowed w q
+    unfolding Stays
+    may = h.0
+
+    pub after : (a : Req-Ans q) → Answers w q a → Fine (k a) p
+    unfolding Stays
+    after = h.1
+
+  pub request_ok : {q : Req} {p : Req-Ans q → Type 0}
+      → Allowed w q
+      → ((a : Req-Ans q) → Answers w q a → p a)
+      → Fine (Prog.request q) p
+  unfolding Prog.request Stays
+  request_ok may h = (may, h)
+
+  pub if_fine : {α : Type 0} (b : Bool) {x y : Prog α} {p : α → Type 0}
+      → (b ≡ true → Fine x p)
+      → (b ≡ false → Fine y p)
+      → Fine (if b then x else y) p
+  if_fine true on off = on refl
+  if_fine false on off = off refl
+
+  pub either_ok : {α : Type 0} (b : Bool) {x y : Prog α} {p : α → Type 0}
+      → (b ≡ false → Fine x p)
+      → (b ≡ true → Fine y p)
+      → Fine (elim b [ false ↦ x | true ↦ y ]) p
+  either_ok false off _ = off refl
+  either_ok true _ on = on refl
+
+  pub anyUpTo_ok :
+      (bound : Nat) {p : Nat → Type 0} → ((n : Nat) → p n) → Fine (Prog.anyUpTo bound) p
+  unfolding Prog.anyUpTo Allowed
+  anyUpTo_ok bound h =
+      if_fine (bound == 0) (λ _. ret_ok (h 0)) λ _. request_ok {q = Req.any bound} tt λ a _. h a
+
+  pub anyBool_ok : {p : Bool → Type 0} → ((b : Bool) → p b) → Fine Prog.anyBool p
+  unfolding Prog.anyBool
+  anyBool_ok h = bind_ok _ (anyUpTo_ok _ λ n. ret_ok (h _))
+
+  pub shows_ok : (d : Choice) {p : Bool → Type 0} → ((b : Bool) → p b) → Fine (Prog.shows d) p
+  unfolding Prog.shows Allowed
+  shows_ok d h = request_ok {q = Req.choice d} tt λ a _. h a
+
+  pub showsIf_ok : (d : Choice) (matters : Bool) {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Fine (Prog.showsIf d matters) p
+  showsIf_ok d matters h = if_fine matters (λ _. shows_ok d h) λ _. ret_ok (h false)
+
+  pub mapM_ok :
+      {α β : Type 0} {P : α → Type 0} {Q : β → Type 0} {f : α → Prog β} (xs : List α)
+      {p : List β → Type 0}
+      → ((x : α) (q : β → Type 0) → P x → ((y : β) → Q y → q y) → Fine (f x) q)
+      → Each P xs
+      → ((ys : List β) → Each Q ys → p ys)
+      → Fine (Prog.mapM f xs) p
+  unfolding Prog.mapM Each
+  mapM_ok [] each h done = ret_ok (done [] tt)
+  mapM_ok (x ∷ xs) each (a, rest) done =
+      bind_ok _ (
+        each x _ a λ y good. bind_ok _ (mapM_ok xs each rest λ ys all. ret_ok (done _ (good, all))))
+
+  pub forM_ok : {α : Type 0} {P : α → Type 0} {f : α → Prog Unit} (xs : List α) {p : Unit → Type 0}
+      → ((x : α) (q : Unit → Type 0) → P x → q tt → Fine (f x) q)
+      → Each P xs
+      → p tt
+      → Fine (Prog.forM f xs) p
+  unfolding Prog.forM Each
+  forM_ok [] each h done = ret_ok done
+  forM_ok (x ∷ xs) each (a, rest) done = bind_ok _ (each x _ a (forM_ok xs each rest done))
+
+  pub reorder_ok :
+      {α : Type 0} {P : α → Type 0} (passes : (later earlier : α) → Bool) (xs : List α)
+      {p : List α → Type 0}
+      → Each P xs
+      → ((ys : List α) → Each P ys → p ys)
+      → Fine (Prog-reorder passes xs) p
+  unfolding Prog-reorder Each
+  reorder_ok passes [] h done = ret_ok (done [] tt)
+  reorder_ok passes (x ∷ xs) (a, rest) done = bind_ok _ (
+      reorder_ok passes xs rest λ later all. bind_ok _ (
+        anyUpTo_ok _ λ i.
+          ret_ok
+            (done _ (joined (List.take i later) (taken i later all) (a, dropped i later all)))))
+
+  pub reorders_ok : {α : Type 0} (d : Choice) (xs : List α) {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Fine (Prog-reorders d xs) p
+  unfolding Prog-reorders
+  reorders_ok d xs h = if_fine (List.length xs ≤ᵇ 1) (λ _. ret_ok (h false)) λ _. shows_ok d h
+
+  pub permute_ok : {α : Type 0} {P : α → Type 0} (xs : List α) {p : List α → Type 0}
+      → Each P xs
+      → ((ys : List α) → Each P ys → p ys)
+      → Fine (Prog-permute xs) p
+  unfolding Prog-permute
+  permute_ok xs h done = reorder_ok _ xs h done
+
+  pub shuffle_ok : {α : Type 0} {P : α → Type 0} (d : Choice) (xs : List α) {p : List α → Type 0}
+      → Each P xs
+      → ((ys : List α) → Each P ys → p ys)
+      → Fine (Prog-shuffle d xs) p
+  unfolding Prog-shuffle
+  shuffle_ok d xs h done =
+      bind_ok _
+        (reorders_ok d xs λ b. if_fine b (λ _. permute_ok xs h done) λ _. ret_ok (done xs h))
+
+  -- ## Interleaving
+
+  overtake_ok :
+      {β γ : Type 0} {P : β → Type 0} {resume : Prog β → Prog γ} (u : Prog β) {p : γ → Type 0}
+      → ((rest : Prog β) → Fine rest P → Fine (resume rest) p)
+      → Fine u P
+      → Fine (Prog-overtake resume u) p
+  unfolding Prog-overtake
+  overtake_ok (ret b) go h = go (ret b) h
+  overtake_ok (exit x) go h =
+      bind_ok _ (anyBool_ok λ b. if_fine b (λ _. exit_ok) λ _. go (exit x) h)
+  overtake_ok (ask q k) go h = bind_ok _ (
+      anyBool_ok λ b.
+        either_ok b (λ _. go (ask q k) h)
+          λ _. ask_ok (may h) λ a fine. overtake_ok (k a) go (after h a fine))
+
+  pub interleave_ok :
+      {α β : Type 0} {P : α → Type 0} {Q : β → Type 0} (t : Prog α) (u : Prog β)
+      {p : α × β → Type 0}
+      → Fine t P
+      → Fine u Q
+      → ((a : α) (b : β) → P a → Q b → p (a, b))
+      → Fine (Prog-interleave t u) p
+  unfolding Prog-interleave
+  interleave_ok (ret a) u h g done =
+      bind_ok u (weaker u (λ b good. ret_ok (done a b (at_end h) good)) g)
+  interleave_ok (exit x) u h g done = overtake_ok u (λ _ _. exit_ok) g
+  interleave_ok (ask q k) u h g done =
+      overtake_ok u
+        (λ rest fine_rest.
+          ask_ok (may h) λ a fine. interleave_ok (k a) rest (after h a fine) fine_rest done)
+        g
+
+  pub interleaveAll_ok : {α : Type 0} {P : α → Type 0} (ts : List (Prog α)) {p : List α → Type 0}
+      → Each (λ t. Fine t P) ts
+      → ((xs : List α) → Each P xs → p xs)
+      → Fine (Prog-interleaveAll ts) p
+  unfolding Prog-interleaveAll Each
+  interleaveAll_ok [] h done = ret_ok (done [] tt)
+  interleaveAll_ok {P} (t ∷ ts) (a, rest) done = bind_ok _ (
+      interleave_ok {Q = Each P} t _ a (interleaveAll_ok ts rest λ xs all. all)
+        λ x xs good all. ret_ok (done _ (good, all)))
+
+  pub parAll_ok :
+      {α : Type 0} {P : α → Type 0} (d : Choice) (ts : List (Prog α)) {p : List α → Type 0}
+      → Each (λ t. Fine t P) ts
+      → ((xs : List α) → Each P xs → p xs)
+      → Fine (Prog-parAll d ts) p
+  unfolding Prog-parAll
+  parAll_ok d ts h done = bind_ok _ (
+      reorders_ok d ts λ b.
+        if_fine b (λ _. interleaveAll_ok ts h done)
+          λ _. mapM_ok ts (λ t _ fine by. weaker t by fine) h done)
+
+  pub par_ok :
+      {α β : Type 0} {P : α → Type 0} {Q : β → Type 0} (d : Choice) (t : Prog α) (u : Prog β)
+      {p : α × β → Type 0}
+      → Fine t P
+      → Fine u Q
+      → ((a : α) (b : β) → P a → Q b → p (a, b))
+      → Fine (Prog-par d t u) p
+  unfolding Prog-par
+  par_ok d t u h g done = bind_ok _ (
+      shows_ok d λ b.
+        if_fine b (λ _. interleave_ok t u h g done)
+          λ _.
+            bind_ok t (
+              weaker t (λ x good. bind_ok u (weaker u (λ y fine. ret_ok (done x y good fine)) g))
+                h))
+
+  -- ## Faults
+
+  pub attempt_ok : {α : Type 0} (t : Prog α) {p : Exception ⊎ α → Type 0}
+      → Fine t (λ a. p (inr a))
+      → ((e : Exception) → p (inl e))
+      → Fine (Prog.attempt t) p
+  unfolding Prog.attempt
+  attempt_ok (ret a) h faults = ret_ok (at_end h)
+  attempt_ok (exit (Exit.raise e)) h faults = ret_ok (faults e)
+  attempt_ok (exit _) h faults = exit_ok
+  attempt_ok (ask q k) h faults = ask_ok (may h) λ a fine. attempt_ok (k a) (after h a fine) faults
+
+  pub toOption_ok : {α : Type 0} (t : Prog α) {p : Option α → Type 0}
+      → Fine t (λ a. p (some a))
+      → p none
+      → Fine (Prog.toOption t) p
+  unfolding Prog.toOption
+  toOption_ok (ret a) h faults = ret_ok (at_end h)
+  toOption_ok (exit (Exit.raise e)) h faults = ret_ok faults
+  toOption_ok (exit (Exit.stuck e)) h faults = ret_ok faults
+  toOption_ok (exit _) h faults = exit_ok
+  toOption_ok (ask q k) h faults =
+      ask_ok (may h) λ a fine. toOption_ok (k a) (after h a fine) faults
+
+  pub ruleset fine =
+      (bind_ok, ret_ok, exit_ok, if_fine, anyUpTo_ok, anyBool_ok, shows_ok, showsIf_ok)
