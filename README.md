@@ -60,7 +60,7 @@ The linker's part rests on two promises that [our fork of Rattle](third_party/ra
 
 ## The microkernel to come
 
-[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. The plan is to prove that the kernel does what the model says, and to prove programs against the model.
+[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. The plan is to have the whole kernel do what the model says, and to prove programs against the model.
 
 These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the model, for every program and every order in which several cores may run them:
 
@@ -68,6 +68,7 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 - **`as_if_alone`**: a new process that got no channel from its maker, with all that comes of it, does what it would do if it were the only process there is.
 - **`never_runs_out`**: the kernel needs no more memory than it had at the start, whatever processes and channels come and go. The first process is given all pages and slots there are. All pages in use never come to more than that, and nor do all processes and channels.
 - **`nothing_is_lost`**: whatever the processes do and however they end, once the first process has taken back all its children, it has every page again that there was at the start. Once it holds no channel either, it has every slot.
+- **`ends_are_once`**: an end of a channel is never copied and never lost. It is always in exactly one place: some process has it, or it is on its way in a message, or it is closed.
 - **`can_be_forgotten`**: once a process has ended and its maker has taken back what it had, it never does anything again. So the kernel can use its slot for another.
 - **`promises_hold`**: programs that are each proved on their own add up. One says what may be sent on each channel and proves of each program that it only sends that, supposing that it only receives that. Then it is so of the whole system, always.
 - **`beside_any_code`**: that still holds next to programs that nothing is known about, as long as they never get an end of a channel about which something was promised.
@@ -76,4 +77,8 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
 
-[`system/`](system/src/lib.rt) has the first code of the microkernel: a store of 64 processes and 64 channels, in fixed memory, and all of the system calls but those about pages. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general. [`Same.antt`](system/lemmas/Same.antt) proves that what a call does to one process and one channel is what the model does. That the store as a whole does the model's turns isn't proved yet, and the hello kernel doesn't use it yet. A call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock.
+[`system/`](system/src/lib.rt) has the first code of the microkernel: a store of 64 processes and 64 channels, in fixed memory, and all of the system calls but those about pages. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general.
+
+By `does_the_model` in [`Turns.antt`](system/lemmas/Turns.antt), the store does what the model does: whichever processes have turns, and in whatever order, there is a run of the model that ends in the same state. So every theorem above that is about all runs holds of the store too. A turn is `turned` in [`Turn.antt`](system/specs/Turn.antt): the kernel first closes the ends that the process gave up, and only then carries out what it asks for. By `always_has_room` in `Turns.antt`, no count ever gets too large on the way, which is what the store's functions ask of whoever calls them.
+
+What is missing from that: pages, which the store doesn't hand out yet, and the loop that gives the processes their turns. The hello kernel doesn't use the store yet either. A call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock.

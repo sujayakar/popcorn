@@ -1,0 +1,129 @@
+-- A turn of a process, as the kernel carries it out: in terms of its own data, the registers it keeps for
+-- each process, and the memory.
+
+from PopcornModel.System use Answer
+from PopcornModel.Tables use Table, look
+from Prim.Native.Nat use ℕ
+from Rattle.system.specs.Process use Process
+from Rattle.system.specs.Store use
+    Store, closed, connected, exited, received, sent, settled, spawned, start, waited
+from Rattle.system.specs.Table use mapped
+from Rattle.system.types use
+    passing-Received as Received, passing-Sent as Sent, process-Budget as Budget,
+    process-Estate as Estate, store-Waited as Waited
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a process does next. The words of a message are numbers.
+pub data Ask (Registers : Type 0) : Type 0 where
+  send : (handle : ℕ) → List ℕ → (passed : Option ℕ) → Ask Registers
+  receive : (handle : ℕ) → Ask Registers
+  close : (handle : ℕ) → Ask Registers
+  connect : Ask Registers
+  spawn : Registers → Estate → Ask Registers
+  wait : (child : ℕ) → Ask Registers
+  -- It asks to, or did something that it may not.
+  exit : Ask Registers
+
+pub record Machine : Type 1 where
+  pub Registers : Type 0
+  pub Page : Type 0
+  pub blank : Page
+  pub no_registers : Registers
+  pub next : Registers → Table Page → Ask Registers
+  pub resume : Registers → Answer (List ℕ) → Registers
+
+abbrev pub in_place : {A : Type 0} → ℕ → A → (ℕ → A) → ℕ → A
+in_place at new map other = cond (eqb at other) new (map other)
+
+mod _ (machine : Machine) where
+  pub record State : Type 0 where
+    pub store : Store
+    -- By the place where the kernel keeps the process.
+    pub registers : ℕ → machine.Registers
+    pub memory : ℕ → machine.Page
+
+  -- One that has no answer yet asks again on its next turn.
+  abbrev pub answered :
+      ℕ → Option (Answer (List ℕ)) → (ℕ → machine.Registers) → ℕ → machine.Registers
+  answered me answer old = in_place me (by_answer answer) old
+    where
+      by_answer : Option (Answer (List ℕ)) → machine.Registers
+      by_answer none = old me
+      by_answer (some it) = machine.resume (old me) it
+
+  abbrev pub to_sent : Sent → Option (Answer (List ℕ))
+  to_sent Sent.Done = some Answer.done
+  to_sent Sent.Refused = some Answer.refused
+  to_sent Sent.Closed = some Answer.closed
+  to_sent Sent.Full = none
+
+  abbrev pub to_received : Received → Option (Answer (List ℕ))
+  to_received (Received.Done words passed) = some (Answer.received words passed)
+  to_received Received.Refused = some Answer.refused
+  to_received Received.Closed = some Answer.closed
+  to_received Received.Empty = none
+
+  abbrev pub to_closed : Bool → Option (Answer (List ℕ))
+  to_closed true = some Answer.done
+  to_closed false = some Answer.refused
+
+  abbrev pub to_connected : Option (ℕ × ℕ) → Option (Answer (List ℕ))
+  to_connected none = some Answer.refused
+  to_connected (some (sender, receiver)) = some (Answer.opened sender receiver)
+
+  abbrev pub to_waited : Waited → Option (Answer (List ℕ))
+  to_waited Waited.Done = some Answer.done
+  to_waited Waited.Refused = some Answer.refused
+  to_waited Waited.NotYet = none
+
+  abbrev pub went_on : {A : Type 0} → ℕ → State → (A → Option (Answer (List ℕ))) → A × Store → State
+  went_on me old answer (it, store) = record {
+    store = store;
+    registers = answered me (answer it) old.registers;
+    memory = old.memory;
+  }
+
+  abbrev pub made_one : ℕ → machine.Registers → State → Option (ℕ × ℕ) × Store → State
+  made_one me _ old (none, store) = went_on me old to_connected (none, store)
+  made_one me registers old (some (child, place), store) = record {
+    store = store;
+    registers = in_place place registers (answered me (some (Answer.spawned child)) old.registers);
+    memory = old.memory;
+  }
+
+  abbrev pub asked : ℕ → State → Ask machine.Registers → State
+  asked me old (Ask.send handle words passed) =
+      went_on me old to_sent (sent me old.store handle words passed)
+  asked me old (Ask.receive handle) = went_on me old to_received (received me old.store handle)
+  asked me old (Ask.close handle) = went_on me old to_closed (closed me old.store handle)
+  asked me old Ask.connect = went_on me old to_connected (connected me old.store)
+  asked me old (Ask.spawn registers estate) =
+      made_one me registers old (spawned me old.store estate)
+  asked me old (Ask.wait child) = went_on me old to_waited (waited me old.store child)
+  asked me old Ask.exit = record old { store = (exited me old.store).1 }
+
+  -- `Store::settle` has said whether the process may go on. If so, it has its turn.
+  abbrev pub after_settling : (me : ℕ) → State → Bool × Store → Option Process → State
+  after_settling me old (true, _) (some it) =
+      asked me old (machine.next (old.registers me) (mapped old.memory it.pages))
+  after_settling _ old (_, store) _ = record old { store = store }
+
+  -- The kernel first closes what is left to close. Only when that is done may the process go on.
+  abbrev pub turned : (me : ℕ) → State → State
+  turned me old = after_settling me old (settled me old.store) (look me old.store.processes)
+
+  -- These have a turn, one after another. At a place without a process, nothing happens.
+  unfoldable pub ran : List ℕ → State → State
+  ran [] old = old
+  ran (me ∷ later) old = ran later (turned me old)
+
+  -- The first process is at place 0.
+  abbrev pub begun : machine.Registers → Budget → (memory : ℕ → machine.Page) → State
+  begun registers budget memory = record {
+    store = start budget;
+    registers = in_place 0 registers λ _. machine.no_registers;
+    memory = memory;
+  }

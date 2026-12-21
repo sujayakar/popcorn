@@ -1,0 +1,980 @@
+-- Each call that the kernel carries out is a turn of the model.
+
+from PopcornModel.Holdings use
+    AreOnce, FitsIn, how_often, is_kept, is_open_to, slots_in, slots_of, times_held
+from PopcornModel.Names use Name, is_same, put
+from PopcornModel.Proofs.Accounts use IsAccounted, slots_at
+use PopcornModel.Proofs.Children as Children
+use PopcornModel.Proofs.Counting as Counting
+from PopcornModel.Proofs.Lists use put_here
+from PopcornModel.Proofs.Places use first_is_open, is_end_itself, is_open_if_there, times_emptied
+from PopcornModel.Proofs.Tidy use IsTidy
+use PopcornModel.System as Model
+from PopcornModel.System use Answer, Effect, Resource, alone, on_channel, on_child, sender_of
+from PopcornModel.Tables use Table, add, behind, contents, first_in, look, pick, set
+from Prim use grind_qf
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.system.specs.Channel use Waiting, passed_in
+from Rattle.system.specs.Lemmas.Images use
+    each, placed, same_add, same_both, same_contents, same_first_in, same_length, same_look,
+    same_pick, same_set
+from Rattle.system.specs.Lemmas.Keeping use Keeps
+from Rattle.system.specs.Lemmas.Messages use Did, goes_on, receives, says, sends, waits
+from Rattle.system.specs.Lemmas.Moving use
+    alone_stands, on_channel_stands, on_child_stands, on_new_channel_stands, same_children,
+    same_process, taken_back_stands, with_it
+from Rattle.system.specs.Lemmas.Room use is_free, never_full, same_free
+from Rattle.system.specs.Lemmas.Standing use
+    IsLike, Places, Stands, cpu, end_of, estate_of, message_of, process_of, side_of, waiting_of
+from Rattle.system.specs.Passing use Connected, with_receiver, with_sender
+use Rattle.system.specs.Process as Process
+from Rattle.system.specs.Process use Process, senders_of, spawned_with
+use Rattle.system.specs.Store as Store
+from Rattle.system.specs.Store use
+    Store, closed, connected, connected_at, connected_to, exited, if_open, receive_from, received,
+    send_to, sent, settled, spawned, spawned_at, spawned_to, taken_back, waited
+from Rattle.system.specs.Table use free_in, is_chosen, mapped, on_some
+from Rattle.system.specs.Turn use
+    Machine, State, answered, in_place, made_one, to_closed, to_connected, to_received, to_sent,
+    to_waited, went_on
+from Rattle.system.types use
+    channel-End as End, channel-Side as Side, passing-Sent as Sent, process-Estate as Estate
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use length, replicate
+from native.Nat use le_refl
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+nothing_there : {A : Type 0} (place : ℕ) (table : Table A)
+    → look place table ≡ none
+    → set place none table ≡ table
+unfolding look set
+nothing_there _ [] _ = refl
+nothing_there zero (_ ∷ rest) found = ap (λ first. first ∷ rest) (sym found)
+nothing_there (suc place) (first ∷ rest) found =
+    ap (λ rest. first ∷ rest) (nothing_there place rest found)
+
+none_picked :
+    {A : Type 0} (table : Table A) → pick (λ _. false) table ≡ replicate (length table) none
+unfolding pick replicate
+none_picked [] = refl
+none_picked (_ ∷ rest) = ap (λ rest. none ∷ rest) (none_picked rest)
+
+as_long : {A : Type 0} (it : A) (table : Table A) (place : ℕ) (after : Table A)
+    → add it table ≡ some (place, after)
+    → length after ≡ length table
+unfolding add behind
+as_long _ [] _ _ never = grind_qf only never
+as_long it (none ∷ rest) _ after same =
+    let same : some it ∷ rest ≡ after = grind_qf only same in sym (ap length same)
+as_long {A = A} it (some first ∷ rest) place after same =
+    by_rest (add it rest) refl (as_long it rest) same
+  where
+    by_rest : (found : Option (ℕ × Table A))
+        → add it rest ≡ found
+        → ((place : ℕ) (after : Table A)
+            → add it rest ≡ some (place, after)
+            → length after ≡ length rest)
+        → behind (some first) found ≡ some (place, after)
+        → length after ≡ suc (length rest)
+    by_rest none _ _ never = grind_qf only never
+    by_rest (some (before, others)) was further this =
+        let same : some first ∷ others ≡ after = grind_qf only this in
+        omega (ap length same, further before others was)
+
+same_in_place : {A : Type 0} (at : ℕ) (map : ℕ → A) → in_place at (map at) map ≡ map
+same_in_place at map = fun_ext λ other. by_test other (eqb at other) refl
+  where
+    by_test :
+        (other : ℕ) (test : Bool) → eqb at other ≡ test → cond test (map at) (map other) ≡ map other
+    by_test other true same = ap map ((eqb-eq-true_iff at other).0 same)
+    by_test _ false _ = refl
+
+same_again : {A : Type 0} (place : ℕ) (table : Table A) (it : A)
+    → look place table ≡ some it
+    → set place (some it) table ≡ table
+unfolding look set
+same_again _ [] _ _ = refl
+same_again zero (_ ∷ rest) _ found = ap (λ first. first ∷ rest) (sym found)
+same_again (suc place) (first ∷ rest) it found =
+    ap (λ rest. first ∷ rest) (same_again place rest it found)
+
+-- What holds of every system that comes of one process.
+pub record IsSound (machine : Machine) (pages slots : ℕ) (system : Model.System (cpu machine))
+    : Type 0 where
+  pub tidy : IsTidy (cpu machine) system
+  pub accounted : IsAccounted (cpu machine) pages slots system
+  pub once : AreOnce (cpu machine) system
+
+-- What the kernel has of a process.
+pub record Is (machine : Machine) (places : Places) (state : State machine) (self : Name)
+    (me : Model.Process (cpu machine)) : Type 0 where
+  pub pages : Table ℕ
+  pub there :
+      look (places.process self) state.store.processes
+      ≡ some (process_of machine places self pages me)
+  pub registers : state.registers (places.process self) ≡ me.registers
+  pub memory : mapped state.memory pages ≡ me.memory
+
+pub is_there :
+    (machine : Machine) (places : Places) (state : State machine)
+    (system : Model.System (cpu machine))
+    → Stands machine places state system
+    → (self : Name) → is_kept (cpu machine) system.processes self ≡ true
+    → Is machine places state self (system.processes self)
+is_there machine places state system stands self kept =
+    let (it, found, like) = stands.processes.present self kept in
+    record {
+      pages = it.pages;
+      there = found ∙ ap some like.same;
+      registers = like.registers;
+      memory = like.memory;
+    }
+
+mod _ (machine : Machine) (pages slots : ℕ) (places : Places) (state : State machine)
+    (system : Model.System (cpu machine)) (stands : Stands machine places state system)
+    (sound : IsSound machine pages slots system) (self : Name)
+    (kept : is_kept (cpu machine) system.processes self ≡ true)
+    (is : Is machine places state self (system.processes self)) where
+  abbrev me : Model.Process (cpu machine)
+  me = system.processes self
+
+  abbrev at : ℕ
+  at = places.process self
+
+  abbrev its : Process
+  its = process_of machine places self is.pages me
+
+  -- The kernel's next state stands for the model's, once everything has its place.
+  abbrev pub Follows : State machine → Effect (cpu machine) → Type 0
+  Follows after effect =
+      (places : Places) × Stands machine places after (Model.apply (cpu machine) self effect system)
+
+  same_registers : (answer : Option (Answer (List ℕ)))
+      → answered machine at answer state.registers
+        ≡ in_place at
+            (elim answer [ none ↦ me.registers | some it ↦ machine.resume me.registers it ])
+            state.registers
+  same_registers none = ap (λ it. in_place at it state.registers) is.registers
+  same_registers (some it) =
+      ap (λ old. in_place at (machine.resume old it) state.registers) is.registers
+
+  alone_follows :
+      (it : Model.Process (cpu machine)) (pages : Table ℕ) (answer : Option (Answer (List ℕ)))
+      → it.children ≡ me.children
+      → mapped state.memory pages ≡ it.memory
+      → it.registers ≡ (elim answer [
+        | none ↦ me.registers
+        | some it ↦ machine.resume me.registers it
+      ])
+      → Follows
+          (record {
+            store = record state.store {
+              processes =
+                  set at (some (process_of machine places self pages it)) state.store.processes;
+            };
+            registers = answered machine at answer state.registers;
+            memory = state.memory;
+          })
+          (alone it)
+  alone_follows it pages answer children memory registers = (places,
+      rw (same_registers answer, sym registers)
+        (alone_stands machine places state system stands self kept it pages children memory))
+
+  mod _ (name : Name) (opened : Model.is_open (cpu machine) (system.channels name) ≡ true) where
+    channel_there :
+        look (places.channel name) state.store.channels
+        ≡ some (waiting_of places (system.channels name))
+    channel_there =
+        let (_, found, same) = stands.channels.present name opened in found ∙ ap some same
+
+    stays_open : (channel : Model.Channel (List ℕ))
+        → Model.is_open (cpu machine) channel ≡ true
+        → if_open (waiting_of places channel) ≡ some (waiting_of places channel)
+    unfolding Model.is_open
+    stays_open _ still_open = rw still_open refl
+
+    did_follows :
+        {answer : Option (Answer (List ℕ))} {handles : Table End} {channel : Waiting}
+        {effect : Effect (cpu machine)}
+        → Did machine places me name (system.channels name) answer handles channel effect
+        → Follows
+            (record {
+              store = record {
+                processes = set at (some (record its { handles = handles })) state.store.processes;
+                channels = set (places.channel name) (some channel) state.store.channels;
+              };
+              registers = answered machine at answer state.registers;
+              memory = state.memory;
+            })
+            effect
+    unfolding Model.answer
+    did_follows waits =
+        rw (same_again (places.channel name) state.store.channels _ channel_there)
+          (alone_follows me is.pages none refl is.memory refl)
+    did_follows (says it) =
+        unfold Model.answer in
+        rw (same_again (places.channel name) state.store.channels _ channel_there)
+          (alone_follows (Model.answer (cpu machine) me it) is.pages (some it) refl is.memory refl)
+    did_follows (goes_on it left after still_open) = (places,
+        rw (same_registers (some it), sym (stays_open after still_open))
+          (on_channel_stands machine places state system stands self kept
+            (record (Model.answer (cpu machine) me it) { handles = left }) is.pages
+            (unfold Model.answer in refl) (unfold Model.answer in is.memory) name after opened))
+
+  answers : (it : Answer (List ℕ))
+      → Follows
+          (record {
+            store = record state.store { processes = set at (some its) state.store.processes };
+            registers = answered machine at (some it) state.registers;
+            memory = state.memory;
+          })
+          (alone (Model.answer (cpu machine) me it))
+  unfolding Model.answer
+  answers it =
+      alone_follows (Model.answer (cpu machine) me it) is.pages (some it) refl is.memory refl
+
+  has_end : (handle : ℕ) (end : Model.End)
+      → look handle me.handles ≡ some end
+      → is_open_to (cpu machine) (system.channels end.channel) end.side ≡ true
+  unfolding times_held
+  has_end handle end found =
+      is_open_if_there (cpu machine) system sound.once end self
+        (omega (times_emptied end handle me.handles end found, ap how_often (is_end_itself end)))
+
+  open_to_send : (channel : Model.Channel (List ℕ))
+      → channel.has_sender ≡ true
+      → Model.is_open (cpu machine) channel ≡ true
+  unfolding Model.is_open
+  open_to_send _ sends = rw sends refl
+
+  open_to_receive : (channel : Model.Channel (List ℕ))
+      → channel.has_receiver ≡ true
+      → Model.is_open (cpu machine) channel ≡ true
+  unfolding Model.is_open
+  open_to_receive (record { queue = _; has_sender = true; has_receiver = _ }) _ = refl
+  open_to_receive (record { queue = _; has_sender = false; has_receiver = _ }) receives = receives
+
+  pub sends_follow : (handle : ℕ) (words : List ℕ) (passed : Option ℕ)
+      → Follows
+          (went_on machine at state (to_sent machine) (sent at state.store handle words passed))
+          (Model.send_to (cpu machine) me system.channels words passed (look handle me.handles))
+  sends_follow handle words passed =
+      rw (is.there, same_look (end_of places) handle me.handles)
+        (by_end (look handle me.handles) refl)
+    where
+      by_end : (found : Option Model.End)
+          → look handle me.handles ≡ found
+          → Follows
+              (went_on machine at state
+                (to_sent machine)
+                let after =
+                    send_to its state.store.channels words passed (on_some (end_of places) found) in
+                  (after.0, Store.apply at after.1 state.store))
+              (Model.send_to (cpu machine) me system.channels words passed found)
+      by_end none _ = unfold Model.send_to Model.refuse in answers Answer.refused
+      by_end (some (record { side = Model.Side.receiving; channel = _ })) _ =
+          unfold Model.send_to Model.refuse in answers Answer.refused
+      by_end (some (record { side = Model.Side.sending; channel = name })) found =
+          let opened = open_to_send (system.channels name) (has_end handle _ found) in
+          rw (channel_there name opened)
+            unfold Model.send_to in
+              did_follows name opened
+                (sends machine places me name (system.channels name) words passed)
+
+  pub receives_follow : (handle : ℕ)
+      → Follows
+          (went_on machine at state (to_received machine) (received at state.store handle))
+          (Model.receive_from (cpu machine) me system.channels (look handle me.handles))
+  receives_follow handle =
+      rw (is.there, same_look (end_of places) handle me.handles)
+        (by_end (look handle me.handles) refl)
+    where
+      by_end : (found : Option Model.End)
+          → look handle me.handles ≡ found
+          → Follows
+              (went_on machine at state
+                (to_received machine)
+                let after = receive_from its state.store.channels (on_some (end_of places) found) in
+                  (after.0, Store.apply at after.1 state.store))
+              (Model.receive_from (cpu machine) me system.channels found)
+      by_end none _ = unfold Model.receive_from Model.refuse in answers Answer.refused
+      by_end (some (record { side = Model.Side.sending; channel = _ })) _ =
+          unfold Model.receive_from Model.refuse in answers Answer.refused
+      by_end (some (record { side = Model.Side.receiving; channel = name })) found =
+          let opened = open_to_receive (system.channels name) (has_end handle _ found) in
+          rw (channel_there name opened)
+            unfold Model.receive_from in
+              did_follows name opened
+                (receives machine places me name (system.channels name) opened)
+
+  mod _ (idle : me.closing ≡ []) where
+    pub closes_follow : (handle : ℕ)
+        → Follows
+            (went_on machine at state (to_closed machine) (closed at state.store handle))
+            (Model.close_at (cpu machine) me handle (look handle me.handles))
+    closes_follow handle =
+        rw (is.there, same_look (end_of places) handle me.handles)
+          (by_end (look handle me.handles) refl)
+      where
+        by_end : (found : Option Model.End)
+            → look handle me.handles ≡ found
+            → Follows
+                (went_on machine at state
+                  (to_closed machine)
+                  (Process.is_some (on_some (end_of places) found),
+                    record state.store {
+                      processes =
+                          set at
+                            (some (record its {
+                              handles = set handle none (mapped (end_of places) me.handles);
+                              closing = Process.if_any (on_some (end_of places) found);
+                            }))
+                            state.store.processes;
+                    }))
+                (Model.close_at (cpu machine) me handle found)
+        by_end none found =
+            rw (same_set (end_of places) handle none me.handles,
+                nothing_there handle me.handles found, sym (ap (each (end_of places)) idle))
+              unfold Model.close_at Model.refuse in answers Answer.refused
+        by_end (some it) _ =
+            rw (same_set (end_of places) handle none me.handles)
+              unfold Model.close_at Model.answer in
+                alone_follows
+                  (record (Model.answer (cpu machine) me Answer.done) {
+                    handles = set handle none me.handles;
+                    closing = [ it ];
+                  })
+                  is.pages (some Answer.done) refl is.memory refl
+
+    pub exits_follow :
+        Follows (record state { store = (exited at state.store).1 }) (Model.end_it (cpu machine) me)
+    exits_follow =
+        rw (is.there, same_pick (end_of places) (λ _. false) me.handles,
+            same_contents (end_of places) me.handles, as_many,
+            sym (same_in_place at state.registers))
+          unfold Model.end_it Model.gains in
+            alone_follows
+              (record me {
+                memory = pick (λ _. false) me.memory;
+                handles = pick (λ _. false) me.handles;
+                budget =
+                    Model.gains (cpu machine) Resource.page (length (contents me.memory)) me.budget;
+                is_running = false;
+                closing = contents me.handles;
+              })
+              (pick (λ _. false) is.pages) none refl
+              (sym (same_pick state.memory (λ _. false) is.pages) ∙ ap (pick λ _. false) is.memory)
+              refl
+      where
+        as_many : length (contents is.pages) ≡ length (contents me.memory)
+        as_many =
+            sym (same_length state.memory (contents is.pages))
+            ∙ ap length (sym (same_contents state.memory is.pages))
+            ∙ ap (λ memory. length (contents memory)) is.memory
+
+  -- ## The kernel's own turns
+
+  same_senders : (queue : List (Model.Message (List ℕ)))
+      → senders_of (passed_in (each (message_of places) queue))
+        ≡ each (end_of places) (Model.ends_in (cpu machine) queue)
+  unfolding Model.ends_in
+  same_senders [] = refl
+  same_senders (record { words = _; passed = none } ∷ rest) = same_senders rest
+  same_senders (record { words = _; passed = some channel } ∷ rest) =
+      ap (λ rest. end_of places (sender_of channel) ∷ rest) (same_senders rest)
+
+  same_state : (it : Model.Process (cpu machine))
+      → it.registers ≡ me.registers
+      → in_place at it.registers state.registers ≡ state.registers
+  same_state it same =
+      ap (λ registers. in_place at registers state.registers) (same ∙ sym is.registers)
+      ∙ same_in_place at state.registers
+
+  closes_on : (it : Model.Process (cpu machine))
+      → it.children ≡ me.children
+      → it.registers ≡ me.registers
+      → it.memory ≡ me.memory
+      → (name : Name) → Model.is_open (cpu machine) (system.channels name) ≡ true
+      → (after : Model.Channel (List ℕ))
+      → Follows
+          (record state {
+            store = record {
+              processes =
+                  set at (some (process_of machine places self is.pages it)) state.store.processes;
+              channels =
+                  set
+                    (places.channel name)
+                    (if_open (waiting_of places after))
+                    state.store.channels;
+            };
+          })
+          (on_channel it name after)
+  closes_on it children registers memory name opened after = (places,
+      rw (sym (same_state it registers)) (
+        on_channel_stands machine places state system stands self kept it is.pages children
+          (is.memory ∙ sym memory) name after opened))
+
+  -- The next end is closed.
+  pub closes_one_follows : (first : Model.End) (rest : List Model.End)
+      → me.closing ≡ first ∷ rest
+      → ((settled at state.store).0 ≡ false)
+        × Follows
+            (record state { store = (settled at state.store).1 })
+            (Model.close_one (cpu machine) me system.channels first rest)
+  unfolding Store.closed_at Model.close_one Model.close_to Model.gains Model.is_open
+  closes_one_follows (record { side = Model.Side.sending; channel = name }) rest was =
+      let opened =
+        open_to_send (system.channels name)
+          (first_is_open (cpu machine) self system sound.tidy sound.once _ rest was) in
+      rw (is.there, was, channel_there name opened) (refl,
+          closes_on
+            (record me {
+              budget =
+                  Model.gains (cpu machine) Resource.slot
+                    (cond
+                      (Model.is_open (cpu machine) (system.channels name)
+                        && not (
+                            Model.is_open (cpu machine)
+                              (record (system.channels name) { has_sender = false })))
+                      1 0)
+                    me.budget;
+              closing = rest;
+            })
+            refl refl refl name opened (record (system.channels name) { has_sender = false }))
+  closes_one_follows (record { side = Model.Side.receiving; channel = name }) rest was =
+      let opened =
+        open_to_receive (system.channels name)
+          (first_is_open (cpu machine) self system sound.tidy sound.once _ rest was) in
+      rw (is.there, was, channel_there name opened, same_senders (system.channels name).queue,
+          sym (
+            same_both (end_of places) (Model.ends_in (cpu machine) (system.channels name).queue)
+              rest))
+        (refl,
+          closes_on
+            (record me {
+              budget =
+                  Model.gains (cpu machine) Resource.slot
+                    (cond
+                      (Model.is_open (cpu machine) (system.channels name)
+                        && not (
+                            Model.is_open (cpu machine)
+                              (record (system.channels name) { has_receiver = false; queue = [] })))
+                      1 0)
+                    me.budget;
+              closing = Model.ends_in (cpu machine) (system.channels name).queue ++ rest;
+            })
+            refl refl refl name opened
+            (record (system.channels name) { has_receiver = false; queue = [] }))
+
+  -- ## Taking back what a child had
+
+  same_empty : {A B : Type 0} (f : A → B) (list : List A)
+      → Process.is_empty (each f list) ≡ Model.is_empty (cpu machine) list
+  unfolding Model.is_empty
+  same_empty _ [] = refl
+  same_empty _ (_ ∷ _) = refl
+
+  mod _ (place child : ℕ) (there : look place me.children ≡ some child) where
+    abbrev its_child : Model.Process (cpu machine)
+    its_child = system.processes (child ∷ self)
+
+    abbrev one_back : Model.Process (cpu machine)
+    one_back = Model.take_back (cpu machine) me place its_child
+
+    child_there : Is machine places state (child ∷ self) its_child
+    child_there =
+        is_there machine places state system stands (child ∷ self)
+          unfold is_kept in Children.is_there place me.children child there
+
+    abbrev after_taking : Store
+    after_taking = record state.store {
+      processes =
+          set (places.process (child ∷ self)) none (
+            set at (some (process_of machine places self is.pages one_back)) state.store.processes);
+    }
+
+    comes_back : (it : Model.Process (cpu machine))
+        → process_of machine places self is.pages it
+          ≡ process_of machine places self is.pages one_back
+        → it.children ≡ set place none me.children
+        → it.memory ≡ me.memory
+        → Follows
+            (record {
+              store = after_taking;
+              registers = in_place at it.registers state.registers;
+              memory = state.memory;
+            })
+            (alone it)
+    comes_back it same children memory = (places,
+        rw (sym same) (
+          taken_back_stands machine places state system stands self kept place child there
+            (sound.accounted.all_differ self) it is.pages (is.memory ∙ sym memory) children))
+
+  unchanged : (answer : Option (Answer (List ℕ)))
+      → Follows
+          (record {
+            store = state.store;
+            registers = answered machine at answer state.registers;
+            memory = state.memory;
+          })
+          (alone (elim answer [ none ↦ me | some it ↦ Model.answer (cpu machine) me it ]))
+  unchanged none =
+      rw (sym (same_again at state.store.processes its is.there))
+        (alone_follows me is.pages none refl is.memory refl)
+  unchanged (some it) = rw (sym (same_again at state.store.processes its is.there)) (answers it)
+
+  spelled_out : (it : Model.Process (cpu machine)) (test : Bool)
+      → Model.has_ended (cpu machine) it ≡ test
+      → (not it.is_running
+          && (Model.is_empty (cpu machine) it.closing
+              && Model.is_empty (cpu machine) (contents it.children)))
+        ≡ test
+  unfolding Model.has_ended
+  spelled_out _ _ ended = ended
+
+  pub waits_follow : (place : ℕ) (found : Option ℕ)
+      → look place me.children ≡ found
+      → Follows
+          (went_on machine at state (to_waited machine) (waited at state.store place))
+          (Model.wait_for (cpu machine) me place (λ child. system.processes (child ∷ self)) found)
+  unfolding Model.wait_for Model.refuse Model.answer Model.take_back Model.gains
+  waits_follow place none is_none =
+      rw (is.there, same_look (λ child. places.process (child ∷ self)) place me.children, is_none)
+        (unchanged (some Answer.refused))
+  waits_follow place (some child) there = by_test (Model.has_ended (cpu machine) its) refl
+    where
+      its : Model.Process (cpu machine)
+      its = system.processes (child ∷ self)
+
+      by_test : (test : Bool)
+          → Model.has_ended (cpu machine) (system.processes (child ∷ self)) ≡ test
+          → Follows (went_on machine at state (to_waited machine) (waited at state.store place)) (
+              cond test
+                (alone (
+                  Model.answer
+                    (cpu machine)
+                    (Model.take_back (cpu machine) me place (system.processes (child ∷ self)))
+                    Answer.done))
+                (alone me))
+      by_test true ended =
+          rw (is.there, same_look (λ child. places.process (child ∷ self)) place me.children, there,
+              (child_there place child there).there,
+              same_contents (λ number. places.process (number ∷ child ∷ self)) its.children,
+              same_empty (end_of places) its.closing,
+              same_empty (λ number. places.process (number ∷ child ∷ self)) (contents its.children),
+              spelled_out its true ended, is.there,
+              same_set (λ number. places.process (number ∷ self)) place none me.children,
+              is.registers)
+            (comes_back place child there
+              (Model.answer (cpu machine) (Model.take_back (cpu machine) me place its) Answer.done)
+              refl refl refl)
+      by_test false ended =
+          rw (is.there, same_look (λ child. places.process (child ∷ self)) place me.children, there,
+              (child_there place child there).there,
+              same_contents (λ number. places.process (number ∷ child ∷ self)) its.children,
+              same_empty (end_of places) its.closing,
+              same_empty (λ number. places.process (number ∷ child ∷ self)) (contents its.children),
+              spelled_out its false ended)
+            (unchanged none)
+
+  stays : Follows state (alone me)
+  stays =
+      subst (λ registers. Follows (record state { registers = registers }) (alone me))
+        (same_in_place at state.registers) (unchanged none)
+
+  settles : (effect : Effect (cpu machine)) (store : Store)
+      → settled at state.store ≡ (false, store)
+      → Follows (record state { store = store }) effect
+      → ((settled at state.store).0 ≡ false)
+        × Follows (record state { store = (settled at state.store).1 }) effect
+  settles effect _ same follows =
+      subst (λ (it : Bool × Store). (it.0 ≡ false) × Follows (record state { store = it.1 }) effect)
+        (sym same) (refl, follows)
+
+  -- One that has ended takes back what its children had.
+  pub ends_follow :
+      me.closing ≡ []
+      → me.is_running ≡ false
+      → (found : Option (ℕ × ℕ)) → first_in me.children ≡ found
+      → ((settled at state.store).0 ≡ false)
+        × Follows
+            (record state { store = (settled at state.store).1 })
+            (Model.on_end (cpu machine) me (λ child. system.processes (child ∷ self)) found)
+  unfolding Model.on_end Model.take_back Model.gains
+  ends_follow idle ended none is_none = settles (alone me) state.store nothing stays
+    where
+      nothing : settled at state.store ≡ (false, state.store)
+      nothing =
+          rw (is.there, idle, ended,
+              same_first_in (λ child. places.process (child ∷ self)) me.children, is_none)
+            refl
+  ends_follow idle ended (some (place, child)) is_first =
+      by_test (Model.has_ended (cpu machine) its) refl
+    where
+      its : Model.Process (cpu machine)
+      its = system.processes (child ∷ self)
+
+      there : look place me.children ≡ some child
+      there = Children.found_first me.children place child is_first
+
+      after : Store
+      after = after_taking place child there
+
+      by_test : (test : Bool)
+          → Model.has_ended (cpu machine) (system.processes (child ∷ self)) ≡ test
+          → ((settled at state.store).0 ≡ false)
+            × Follows
+                (record state { store = (settled at state.store).1 })
+                (cond test
+                  (alone (Model.take_back (cpu machine) me place (system.processes (child ∷ self))))
+                  (alone me))
+      by_test true over = settles (alone back) after taken (
+          subst
+            (λ registers.
+              Follows (record { store = after; registers = registers; memory = state.memory })
+                (alone back))
+            (same_state back refl) (comes_back place child there back refl refl refl))
+        where
+          back : Model.Process (cpu machine)
+          back = Model.take_back (cpu machine) me place its
+
+          taken : settled at state.store ≡ (false, after)
+          taken =
+              rw (is.there, idle, ended,
+                  same_first_in (λ child. places.process (child ∷ self)) me.children, is_first,
+                  (child_there place child there).there,
+                  same_contents (λ number. places.process (number ∷ child ∷ self)) its.children,
+                  same_empty (end_of places) its.closing,
+                  same_empty (λ number. places.process (number ∷ child ∷ self))
+                    (contents its.children),
+                  spelled_out its true over, is.there, idle, ended,
+                  same_set (λ number. places.process (number ∷ self)) place none me.children)
+                refl
+      by_test false over = settles (alone me) state.store still_there stays
+        where
+          still_there : settled at state.store ≡ (false, state.store)
+          still_there =
+              rw (is.there, idle, ended,
+                  same_first_in (λ child. places.process (child ∷ self)) me.children, is_first,
+                  (child_there place child there).there,
+                  same_contents (λ number. places.process (number ∷ child ∷ self)) its.children,
+                  same_empty (end_of places) its.closing,
+                  same_empty (λ number. places.process (number ∷ child ∷ self))
+                    (contents its.children),
+                  spelled_out its false over)
+                refl
+
+  -- ## Making something
+
+  mod _ (enough : slots ≤ 64) where
+    fits : FitsIn slots (slots_at (cpu machine) system)
+    fits = sound.accounted.all_slots.fits
+
+    has_two : 1 ≤ me.budget Resource.slot → 2 ≤ slots_at (cpu machine) system self
+    has_two one = unfold slots_of in rw kept (omega one)
+
+    room_for_channel : 1 ≤ me.budget Resource.slot → free_in state.store.channels ≡ none → ⊥
+    room_for_channel one none_free =
+        never_full stands.channels none_free slots (slots_at (cpu machine) system)
+          (λ name is_open. unfold slots_in in rw is_open omega) self (has_two one) fits
+          (omega (enough, stands.channel_places))
+
+    room_for_process : 1 ≤ me.budget Resource.slot → free_in state.store.processes ≡ none → ⊥
+    room_for_process one none_free =
+        never_full stands.processes none_free slots (slots_at (cpu machine) system)
+          (λ name is_kept. rw is_kept omega) self (has_two one) fits
+          (omega (enough, stands.process_places))
+
+    abbrev new : Name
+    new = me.made ∷ self
+
+    abbrev opened : Model.Channel (List ℕ)
+    opened = record { queue = []; has_sender = true; has_receiver = true }
+
+    mod _ (spot : ℕ) (found : free_in state.store.channels ≡ some spot) where
+      abbrev then : Places
+      then = record places { channel = put new spot places.channel }
+
+      -- The process, whose handles are at the same places as ever.
+      abbrev it : Process
+      it = process_of machine then self is.pages me
+
+      abbrev when_connected : Connected → State machine
+      when_connected (handles, after, left) =
+          went_on machine at state (to_connected machine)
+            let after = connected_to spot (handles,
+                record it {
+                  handles = after;
+                  budget = record { pages = it.budget.pages; slots = left };
+                }) in
+              (after.0, Store.apply at after.1 state.store)
+
+      refuses :
+          Follows
+            (when_connected (none, it.handles, it.budget.slots))
+            (Model.refuse (cpu machine) me)
+      refuses =
+          subst
+            (λ it.
+              Follows
+                (went_on machine at state (to_connected machine)
+                  (none, Store.apply at (Store.alone it) state.store))
+                (Model.refuse (cpu machine) me))
+            (sym (
+              same_process machine places state system stands self kept sound.tidy spot self
+                is.pages))
+            unfold Model.refuse in answers Answer.refused
+
+      -- The new channel's name has the new place.
+      now_has : (side : Model.Side) (left : Table Model.End)
+          → add (record { side = side_of then side; channel = spot }) (mapped (end_of then) left)
+            ≡ placed (end_of then) (add (record { side = side; channel = new }) left)
+      now_has side left =
+          ap
+            (λ channel.
+              add (record { side = side_of then side; channel = channel })
+                (mapped (end_of then) left))
+            (sym (put_here new spot places.channel))
+          ∙ same_add (end_of then) (record { side = side; channel = new }) left
+
+      connects_receiver : (sender : ℕ) (found : Option (ℕ × Table Model.End))
+          → Follows
+              (when_connected
+                (with_receiver sender (placed (end_of then) found) it.handles it.budget.slots))
+              (Model.open_with (cpu machine) me new sender found)
+      unfolding Model.open_with Model.answer Model.pays
+      connects_receiver _ none = refuses
+      connects_receiver sender (some (receiver, left)) = (then,
+          rw (same_registers (some (Answer.opened sender receiver))) (
+            on_new_channel_stands machine places state system stands self kept sound.tidy spot
+              (record (Model.answer (cpu machine) me (Answer.opened sender receiver)) {
+                handles = left;
+                budget = Model.pays (cpu machine) Resource.slot 1 me.budget;
+                made = me.made + 1;
+              })
+              is.pages refl is.memory opened (unfold Model.is_open in refl)
+              (is_free state.store.channels spot found).0
+              ((is_free state.store.channels spot found).1 _)))
+
+      connects_sender : (found : Option (ℕ × Table Model.End))
+          → Follows
+              (when_connected
+                (with_sender (placed (end_of then) found) it.handles it.budget.slots spot))
+              (Model.open_one (cpu machine) me new found)
+      unfolding Model.open_one
+      connects_sender none = refuses
+      connects_sender (some (sender, left)) =
+          rw (now_has Model.Side.receiving left) (connects_receiver sender _)
+
+      connects_at :
+          Follows
+            (went_on machine at state
+              (to_connected machine)
+              let after = connected_at it (some spot) in
+                (after.0, Store.apply at after.1 state.store))
+            (Model.open_new (cpu machine) me new)
+      unfolding Model.open_new
+      connects_at =
+          rw (now_has Model.Side.sending me.handles) (by_test (leb 1 (me.budget Resource.slot)))
+        where
+          by_test : (test : Bool)
+              → Follows
+                  (when_connected (
+                    cond test
+                      (with_sender
+                        (placed
+                          (end_of then)
+                          (add (record { side = Model.Side.sending; channel = new }) me.handles))
+                        it.handles it.budget.slots spot)
+                      (none, it.handles, it.budget.slots)))
+                  (cond test
+                    (Model.open_one
+                      (cpu machine)
+                      me new
+                      (add (record { side = Model.Side.sending; channel = new }) me.handles))
+                    (Model.refuse (cpu machine) me))
+          by_test true = connects_sender _
+          by_test false = refuses
+
+    pub connects_follow :
+        Follows
+          (went_on machine at state (to_connected machine) (connected at state.store))
+          (Model.open_new (cpu machine) me new)
+    connects_follow = rw is.there (by_free (free_in state.store.channels) refl)
+      where
+        by_free : (found : Option ℕ)
+            → free_in state.store.channels ≡ found
+            → Follows
+                (went_on machine at state
+                  (to_connected machine)
+                  let after = connected_at its found in
+                    (after.0, Store.apply at after.1 state.store))
+                (Model.open_new (cpu machine) me new)
+        by_free none none_free = by_test (leb 1 (me.budget Resource.slot)) refl
+          where
+            by_test : (test : Bool)
+                → leb 1 (me.budget Resource.slot) ≡ test
+                → Follows
+                    (went_on machine at state
+                      (to_connected machine)
+                      (none, Store.apply at (Store.alone its) state.store))
+                    (Model.open_new (cpu machine) me new)
+            by_test true one = absurd (room_for_channel ((leb-eq-true_iff _ _).0 one) none_free)
+            by_test false poor =
+                unfold Model.open_new Model.refuse in rw poor (answers Answer.refused)
+        by_free (some spot) found =
+            subst
+              (λ it.
+                Follows
+                  (went_on machine at state (to_connected machine)
+                    let after = connected_at it (some spot) in
+                      (after.0, Store.apply at after.1 state.store))
+                  (Model.open_new (cpu machine) me new))
+              (same_process machine places state system stands self kept sound.tidy spot self
+                is.pages)
+              (connects_at spot found)
+
+    mod _ (registers : machine.Registers) (estate : Estate) where
+      abbrev given : Model.Estate machine.Registers
+      given = estate_of machine registers estate
+
+      mod _ (spot : ℕ) (found : free_in state.store.processes ≡ some spot) where
+        abbrev also : Places
+        also = record places { process = put new spot places.process }
+
+        abbrev maker : Process
+        maker = process_of machine also self is.pages me
+
+        abbrev when_spawned : Option (ℕ × Process) × Process → State machine
+        when_spawned after =
+            made_one machine at registers state
+              let done = spawned_to spot after in (done.0, Store.apply at done.1 state.store)
+
+        cant : Follows (when_spawned (none, maker)) (Model.refuse (cpu machine) me)
+        cant =
+            subst
+              (λ it.
+                Follows
+                  (went_on machine at state (to_connected machine)
+                    (none, Store.apply at (Store.alone it) state.store))
+                  (Model.refuse (cpu machine) me))
+              (sym (
+                same_children machine places state system stands self kept sound.tidy spot self
+                  is.pages))
+              unfold Model.refuse in answers Answer.refused
+
+        spawns_with : (added : Option (ℕ × Table ℕ))
+            → add me.made me.children ≡ added
+            → Follows
+                (when_spawned
+                  (spawned_with maker estate (placed (λ child. also.process (child ∷ self)) added)))
+                (Model.spawn_at (cpu machine) me given added)
+        unfolding Model.spawn_at Model.left_after Model.child_of Model.answer Model.pays replicate
+        spawns_with none _ = cant
+        spawns_with (some (place, children)) added = (also,
+            rw (same_registers (some (Answer.spawned place)),
+                same_pick (end_of places) (is_chosen estate.handles) me.handles,
+                same_pick (end_of places) (λ place. not (is_chosen estate.handles place))
+                  me.handles,
+                sym (no_children λ child. also.process (child ∷ new)))
+              (on_child_stands machine places state system stands self kept sound.tidy spot
+                (Model.left_after (cpu machine) me given place children)
+                (Model.child_of (cpu machine) me given)
+                (pick (λ place. not (is_chosen estate.pages place)) is.pages)
+                (pick (is_chosen estate.pages) is.pages) place added
+                (Counting.none_picked me.children)
+                (sym (same_pick state.memory (λ place. not (is_chosen estate.pages place)) is.pages)
+                  ∙ ap (pick λ place. not (is_chosen estate.pages place)) is.memory)
+                (sym (same_pick state.memory (is_chosen estate.pages) is.pages)
+                  ∙ ap (pick (is_chosen estate.pages)) is.memory)
+                (as_long me.made me.children place children added ∙ nursery)
+                (rw (none_picked me.children, nursery) refl)
+                (Children.never_there me.made me.made (contents me.children) (le_refl _)
+                  (sound.tidy.processes self).children)
+                (is_free state.store.processes spot found).0
+                ((is_free _ spot
+                  (same_free (places.process self) state.store.processes _ _ is.there ∙ found)).1)))
+          where
+            nursery : length me.children ≡ 16
+            nursery = (stands.processes.present self kept).2.nursery
+
+            no_children : (f : ℕ → ℕ) → mapped f (pick (λ _. false) me.children) ≡ replicate 16 none
+            no_children _ = rw (none_picked me.children, nursery) refl
+
+        spawns_at :
+            Follows
+              (made_one machine at registers state
+                let after = spawned_at maker estate (some spot) in
+                  (after.0, Store.apply at after.1 state.store))
+              (Model.spawn_new (cpu machine) me given)
+        unfolding Model.spawn_new
+        spawns_at = rw (now_has me.children) (
+            by_test (
+              leb estate.budget.pages (me.budget Resource.page)
+              && leb (estate.budget.slots + 1) (me.budget Resource.slot)))
+          where
+            now_has : (children : Table ℕ)
+                → add spot (mapped (λ child. also.process (child ∷ self)) children)
+                  ≡ placed (λ child. also.process (child ∷ self)) (add me.made children)
+            now_has children =
+                ap (λ place. add place (mapped (λ child. also.process (child ∷ self)) children))
+                  (sym (put_here new spot places.process))
+                ∙ same_add (λ child. also.process (child ∷ self)) me.made children
+
+            by_test : (test : Bool)
+                → Follows
+                    (when_spawned (
+                      cond test
+                        (spawned_with maker estate
+                          (placed (λ child. also.process (child ∷ self)) (add me.made me.children)))
+                        (none, maker)))
+                    (cond test
+                      (Model.spawn_at (cpu machine) me given (add me.made me.children))
+                      (Model.refuse (cpu machine) me))
+            by_test true = spawns_with _ refl
+            by_test false = cant
+
+      pub spawns_follow :
+          Follows
+            (made_one machine at registers state (spawned at state.store estate))
+            (Model.spawn_new (cpu machine) me given)
+      unfolding Model.spawn_new
+      spawns_follow = rw is.there (by_free (free_in state.store.processes) refl)
+        where
+          by_free : (found : Option ℕ)
+              → free_in state.store.processes ≡ found
+              → Follows
+                  (made_one machine at registers state
+                    let after = spawned_at its estate found in
+                      (after.0, Store.apply at after.1 state.store))
+                  (Model.spawn_new (cpu machine) me given)
+          by_free none none_free =
+              by_tests (leb estate.budget.pages (me.budget Resource.page))
+                (leb (estate.budget.slots + 1) (me.budget Resource.slot)) (leb-eq-true_iff _ _).0
+            where
+              by_tests : (one other : Bool)
+                  → (other ≡ true → estate.budget.slots + 1 ≤ me.budget Resource.slot)
+                  → Follows
+                      (made_one machine at registers state
+                        (none, Store.apply at (Store.alone its) state.store))
+                      (cond
+                        (one && other)
+                        (Model.spawn_at (cpu machine) me given (add me.made me.children))
+                        (Model.refuse (cpu machine) me))
+              by_tests true true enough = absurd (room_for_process (omega (enough refl)) none_free)
+              by_tests true false _ = unfold Model.refuse in answers Answer.refused
+              by_tests false _ _ = unfold Model.refuse in answers Answer.refused
+          by_free (some spot) found =
+              subst
+                (λ it.
+                  Follows
+                    (made_one machine at registers state
+                      let after = spawned_at it estate (some spot) in
+                        (after.0, Store.apply at after.1 state.store))
+                    (Model.spawn_new (cpu machine) me given))
+                (same_children machine places state system stands self kept sound.tidy spot self
+                  is.pages)
+                (spawns_at spot found)

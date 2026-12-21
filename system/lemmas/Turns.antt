@@ -1,0 +1,373 @@
+-- Whatever processes the kernel gives turns to, and in whatever order, it does a run of the model.
+
+from PopcornModel.Holdings use is_kept, is_listed, pages_of, slots_of, total
+from PopcornModel.Names use Name, is_same, put
+from PopcornModel.Proofs.Accounts use
+    IsAccounted, kept_only_first, pages_at, slots_at, starts_accounted, stays_accounted
+from PopcornModel.Proofs.Lists use put_here
+from PopcornModel.Proofs.Places use starts_once, stays_once
+from PopcornModel.Proofs.Tidy use IsNewcomer, starts_tidy, stays_tidy
+use PopcornModel.System as Model
+from PopcornModel.System use Resource
+from PopcornModel.Tables use Table, contents, first_in, look, set
+from Prim use grind_qf
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.system.specs.Channel use Waiting
+from Rattle.system.specs.Lemmas.Calls use
+    Follows, Is, IsSound, closes_follow, closes_one_follows, connects_follow, ends_follow,
+    exits_follow, is_there, receives_follow, sends_follow, spawns_follow, waits_follow
+from Rattle.system.specs.Lemmas.Images use same_contents, same_length
+from Rattle.system.specs.Lemmas.Keeping use Keeps
+from Rattle.system.specs.Lemmas.Standing use
+    IsLike, Places, Stands, budget_for, call_of, cpu, estate_of
+use Rattle.system.specs.Process as Process
+from Rattle.system.specs.Process use Process
+from Rattle.system.specs.Store use Store, closed_at, has_room, is_ready, looked_back, settled
+from Rattle.system.specs.Table use mapped
+from Rattle.system.specs.Turn use Ask, Machine, State, after_settling, asked, begun, ran, turned
+from Rattle.system.types use channel-End as End, process-Budget as Budget
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+true_isnt_false : ¬ (true ≡ false)
+true_isnt_false never = grind_qf only never
+
+mod _ (machine : Machine) (pages slots : ℕ) where
+  -- ## One turn
+
+  mod _ (places : Places) (state : State machine) (system : Model.System (cpu machine))
+      (stands : Stands machine places state system) (sound : IsSound machine pages slots system)
+      (enough : slots ≤ 64) (self : Name)
+      (kept : is_kept (cpu machine) system.processes self ≡ true) where
+    abbrev me : Model.Process (cpu machine)
+    me = system.processes self
+
+    abbrev at : ℕ
+    at = places.process self
+
+    is : Is machine places state self me
+    is = is_there machine places state system stands self kept
+
+    abbrev children : ℕ → Model.Process (cpu machine)
+    children child = system.processes (child ∷ self)
+
+    abbrev Does : State machine → Model.Effect (cpu machine) → Type 0
+    Does = Follows machine pages slots places state system stands sound self kept is
+
+    calls_follow :
+        me.closing ≡ []
+        → (ask : Ask machine.Registers)
+        → Does
+            (asked machine at state ask)
+            (Model.on_call (cpu machine) self me system.channels children (call_of machine ask))
+    unfolding Model.on_call
+    calls_follow idle (Ask.send handle words passed) =
+        sends_follow machine pages slots places state system stands sound self kept is handle words
+          passed
+    calls_follow idle (Ask.receive handle) =
+        receives_follow machine pages slots places state system stands sound self kept is handle
+    calls_follow idle (Ask.close handle) =
+        closes_follow machine pages slots places state system stands sound self kept is idle handle
+    calls_follow idle Ask.connect =
+        connects_follow machine pages slots places state system stands sound self kept is enough
+    calls_follow idle (Ask.spawn registers estate) =
+        spawns_follow machine pages slots places state system stands sound self kept is enough
+          registers estate
+    calls_follow idle (Ask.wait child) =
+        waits_follow machine pages slots places state system stands sound self kept is child
+          (look child me.children) refl
+    calls_follow idle Ask.exit =
+        exits_follow machine pages slots places state system stands sound self kept is idle
+
+    -- Such a turn is the kernel's own.
+    kernels_own :
+        (after : Bool × Store) (found : Option Process) (effect : Model.Effect (cpu machine))
+        → (after.0 ≡ false) × Does (record state { store = after.1 }) effect
+        → Does (after_settling machine at state after found) effect
+    kernels_own (false, _) _ _ (_, follows) = follows
+    kernels_own (true, _) _ _ (never, _) = grind_qf only never
+
+    goes_on : (after : Bool × Store) (it : Process) (effect : Model.Effect (cpu machine))
+        → after ≡ (true, state.store)
+        → look at state.store.processes ≡ some it
+        → Does
+            (asked machine at state
+              (machine.next (state.registers at) (mapped state.memory it.pages)))
+            effect
+        → Does (after_settling machine at state after (look at state.store.processes)) effect
+    goes_on _ _ _ goes there follows = rw (goes, there) follows
+
+    turn_follows :
+        Does
+          (turned machine at state)
+          (Model.on_turn (cpu machine) self me system.channels children me.closing)
+    unfolding Model.on_turn Model.on_move
+    turn_follows = by_closing me.closing refl
+      where
+        by_running : (test : Bool)
+            → me.is_running ≡ test
+            → me.closing ≡ []
+            → Does (turned machine at state) (
+                cond test
+                  (Model.on_move
+                    (cpu machine)
+                    self me system.channels children
+                    ((cpu machine).next me.registers me.memory))
+                  (Model.on_end (cpu machine) me children (first_in me.children)))
+        by_running true runs idle =
+            goes_on _ _ _ (rw (is.there, idle, runs) refl) is.there (
+              rw (is.registers, is.memory)
+                (calls_follow idle (machine.next me.registers me.memory)))
+        by_running false ended idle =
+            kernels_own (settled at state.store) (look at state.store.processes) _ (
+              ends_follow machine pages slots places state system stands sound self kept is idle
+                ended (first_in me.children) refl)
+
+        by_closing : (closing : List Model.End)
+            → me.closing ≡ closing
+            → Does
+                (turned machine at state)
+                (Model.on_turn (cpu machine) self me system.channels children closing)
+        by_closing [] idle = by_running me.is_running refl idle
+        by_closing (first ∷ rest) was =
+            kernels_own (settled at state.store) (look at state.store.processes) _ (
+              closes_one_follows machine pages slots places state system stands sound self kept is
+                first rest was)
+
+  -- What the kernel keeps stands for this system, which came of one process.
+  pub record Matches (state : State machine) (system : Model.System (cpu machine)) : Type 0 where
+    pub places : Places
+    pub stands : Stands machine places state system
+    pub sound : IsSound machine pages slots system
+
+  mod _ (enough : slots ≤ 64) where
+    pub one_turn :
+        (state : State machine) (system : Model.System (cpu machine)) (all : Matches state system)
+        (self : Name)
+        → is_kept (cpu machine) system.processes self ≡ true
+        → Matches
+            (turned machine (all.places.process self) state)
+            (Model.turn (cpu machine) self system)
+    unfolding Model.turn
+    one_turn state system (record { places = places; stands = stands; sound = sound }) self kept =
+        let (after, now) = turn_follows places state system stands sound enough self kept in
+        record {
+          places = after;
+          stands = now;
+          sound = record {
+            tidy = stays_tidy (cpu machine) self system sound.tidy;
+            accounted =
+                stays_accounted (cpu machine) pages slots self system sound.tidy sound.accounted;
+            once = stays_once (cpu machine) self system sound.tidy sound.once;
+          };
+        }
+
+    -- ## Any number of turns
+
+    pub follows : (order : List ℕ) (state : State machine) (system : Model.System (cpu machine))
+        → Matches state system
+        → (names : List Name) × Matches
+            (ran machine order state)
+            (Model.run (cpu machine) names system)
+    unfolding ran Model.run
+    follows [] _ _ all = ([], all)
+    follows (at ∷ later) state system all =
+        by_place (follows later) (look at state.store.processes) refl
+      where
+        by_place :
+            ((state : State machine) (system : Model.System (cpu machine))
+              → Matches state system
+              → (names : List Name) × Matches
+                  (ran machine later state)
+                  (Model.run (cpu machine) names system))
+            → (found : Option Process) → look at state.store.processes ≡ found
+            → (names : List Name) × Matches
+                (ran machine later (turned machine at state))
+                (Model.run (cpu machine) names system)
+        by_place then none nobody = rw nobody (then state system all)
+        by_place then (some it) there =
+            let (self, kept, here) = all.stands.processes.reached at it there in
+            let (names, last) = then _ _ (
+              subst (λ at. Matches (turned machine at state) (Model.turn (cpu machine) self system))
+                here (one_turn state system all self kept)) in
+            (self ∷ names, last)
+
+    -- ## What the store's functions need
+
+    -- No count is ever too large for a word.
+    pub has_room_always :
+        pages < 2 ^ 63
+        → (state : State machine) (system : Model.System (cpu machine)) → Matches state system
+        → has_room state.store
+    unfolding pages_of slots_of is_listed total
+    has_room_always few state system (record { places = places; stands = stands; sound = sound }) at
+          process there =
+        let (name, kept, here) = stands.processes.reached at process there in
+        let (it, found, like) = stands.processes.present name kept in
+        let same : it ≡ process =
+          grind_qf only (sym found ∙ ap (λ at. look at state.store.processes) here ∙ there) in
+        let like : IsLike machine places state name (system.processes name) process =
+          subst (IsLike machine places state name (system.processes name)) same like in
+        let its_budget = ap (λ (it : Process). it.budget) like.same in
+        let its_pages : length (contents process.pages)
+            ≡ length (contents (system.processes name).memory) =
+          sym (same_length state.memory (contents process.pages))
+          ∙ ap length (sym (same_contents state.memory process.pages))
+          ∙ ap (λ memory. length (contents memory)) like.memory in
+        let all_pages = sound.accounted.all_pages.fits [ name ] (refl, tt) in
+        let all_slots = sound.accounted.all_slots.fits [ name ] (refl, tt) in
+        let has_pages : pages_of (cpu machine) (system.processes name)
+            ≤ pages_at (cpu machine) system name =
+          rw kept omega in
+        let has_slots : slots_of (cpu machine) (system.processes name) + 1
+            ≤ slots_at (cpu machine) system name =
+          rw kept omega in
+        (omega (few, has_pages, all_pages, its_pages, ap (λ (it : Budget). it.pages) its_budget),
+          omega (enough, has_slots, all_slots, ap (λ (it : Budget). it.slots) its_budget))
+
+  -- ## The start
+
+  -- The first process has everything.
+  abbrev pub first_one : machine.Registers → Budget → Model.Process (cpu machine)
+  first_one registers budget = record {
+    registers = registers;
+    memory = replicate 16 none;
+    handles = replicate 16 none;
+    budget = budget_for budget;
+    made = 0;
+    children = replicate 16 none;
+    is_running = true;
+    closing = [];
+  }
+
+nothing_at : {A : Type 0} (places at : ℕ) → look at (replicate {A = Option A} places none) ≡ none
+unfolding look replicate
+nothing_at zero _ = refl
+nothing_at (suc _) zero = refl
+nothing_at (suc places) (suc at) = nothing_at places at
+
+-- When `Store::settle` says that the process may go on, it may.
+pub is_ready_then : (me : ℕ) (old new : Store) → settled me old ≡ (true, new) → is_ready me old
+unfolding closed_at
+is_ready_then me old new goes process there = by_closing process.closing refl
+  where
+    is_closing : (it : Process) (place : ℕ) (found : Option Waiting)
+        → (closed_at me it place found old).0 ≡ false
+    is_closing _ _ none = refl
+    is_closing _ _ (some _) = refl
+
+    looks_back : (found : Option (ℕ × ℕ)) → (looked_back me found old).0 ≡ false
+    looks_back none = refl
+    looks_back (some _) = refl
+
+    not_both : (settled me old).0 ≡ false → ⊥
+    not_both never = grind_qf only (goes, never)
+
+    by_running :
+        (test : Bool) → process.is_running ≡ test → process.closing ≡ [] → Process.is_ready process
+    by_running true runs idle = (runs, idle)
+    by_running false ended idle =
+        absurd (not_both (rw (there, idle, ended) (looks_back (first_in process.children))))
+
+    by_closing : (closing : List End) → process.closing ≡ closing → Process.is_ready process
+    by_closing [] idle = by_running process.is_running refl idle
+    by_closing (end ∷ rest) was = absurd (not_both (
+          rw (there, was)
+            (is_closing (record process { closing = end ∷ rest }) end.channel
+              (look end.channel old.channels))))
+
+mod _ (machine : Machine) (registers : machine.Registers) (budget : Budget)
+    (memory : ℕ → machine.Page) where
+  abbrev it : Model.Process (cpu machine)
+  it = first_one machine budget.pages (budget.slots + 1) registers budget
+
+  abbrev start : Model.System (cpu machine)
+  start = Model.only (cpu machine) [] it
+
+  is_new : IsNewcomer (cpu machine) it
+  unfolding contents replicate
+  is_new = record { no_handles = refl; closes_none = refl; made_none = refl; no_children = refl }
+
+  is_first : (name : Name) → is_kept (cpu machine) start.processes name ≡ true → name ≡ []
+  unfolding is_same Model.only
+  is_first [] _ = refl
+  is_first (number ∷ maker) kept = absurd (true_isnt_false
+        (sym kept ∙ kept_only_first (cpu machine) it refl is_new (number ∷ maker) refl))
+
+  only_at_first : (at : ℕ) (process : Process)
+      → look at (begun machine registers budget memory).store.processes ≡ some process
+      → 0 ≡ at
+  unfolding look set replicate
+  only_at_first zero _ _ = refl
+  only_at_first (suc at) process never = grind_qf only (sym (nothing_at 63 at) ∙ never)
+
+  accounted : IsAccounted (cpu machine) budget.pages (budget.slots + 1) start
+  unfolding pages_of slots_of contents replicate
+  accounted =
+      subst (λ pages. IsAccounted (cpu machine) pages (budget.slots + 1) start) omega
+        (starts_accounted (cpu machine) it refl is_new)
+
+  pub matches_at_start :
+      Matches machine budget.pages (budget.slots + 1) (begun machine registers budget memory) start
+  unfolding contents replicate look set Model.only pages_of slots_of
+  matches_at_start = record {
+    places = record { process = λ _. 0; channel = λ _. 0 };
+    stands = record {
+      processes = record {
+        present = λ name there. rw (is_first name there) (_, refl, like);
+        reached = λ at process found. ([], unfold is_kept in refl, only_at_first at process found);
+        apart = λ one other there there' _. is_first one there ∙ sym (is_first other there');
+      };
+      channels = record {
+        present = λ _ never. absurd (none_open never);
+        reached = λ at channel never. grind_qf only (sym (nothing_at 64 at) ∙ never);
+        apart = λ _ _ never _ _. absurd (none_open never);
+      };
+      process_places = refl;
+      channel_places = refl;
+    };
+    sound = record {
+      tidy = starts_tidy (cpu machine) it is_new;
+      accounted = accounted;
+      once = starts_once (cpu machine) it is_new;
+    };
+  }
+    where
+      none_open : ¬ (Model.is_open (cpu machine) (Model.no_channel (cpu machine)) ≡ true)
+      none_open never = unfold Model.is_open Model.no_channel in true_isnt_false (sym never)
+
+      like :
+          IsLike machine
+            (record { process = λ _. 0; channel = λ _. 0 })
+            (begun machine registers budget memory)
+            []
+            (put [] it (λ _. Model.nobody (cpu machine)) [])
+            (Process.first budget)
+      like =
+          rw (put_here [] it λ _. Model.nobody (cpu machine))
+            (record { same = refl; registers = refl; memory = refl; nursery = refl })
+
+  -- From the start on, whoever has turns and in whatever order, the kernel does a run of the model. So all
+  -- that is proved about every run of the model is true of the kernel.
+  pub does_the_model :
+      budget.slots < 64
+      → (order : List ℕ)
+      → (names : List Name) × Matches machine budget.pages
+          (budget.slots + 1)
+          (ran machine order (begun machine registers budget memory))
+          (Model.run (cpu machine) names start)
+  does_the_model few order =
+      follows machine budget.pages (budget.slots + 1) (omega few) order _ start matches_at_start
+
+  -- And whatever the store's functions need is always so.
+  pub always_has_room :
+      budget.slots < 64
+      → budget.pages < 2 ^ 63
+      → (order : List ℕ)
+      → has_room (ran machine order (begun machine registers budget memory)).store
+  always_has_room few fewer order =
+      let (_, all) = does_the_model few order in
+      has_room_always machine budget.pages (budget.slots + 1) (omega few) fewer _ _ all

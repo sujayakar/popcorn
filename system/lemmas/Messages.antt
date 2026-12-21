@@ -1,0 +1,165 @@
+-- Sending and receiving do to one process and one channel what the model says.
+
+from PopcornModel.Names use Name
+use PopcornModel.System as Model
+from PopcornModel.System use Answer, Effect, alone, on_channel, sender_of
+from PopcornModel.Tables use Table, add, look, set
+from Prim.Native.Nat use ℕ
+from Rattle.system.specs.Channel use Waiting, without_first
+from Rattle.system.specs.Lemmas.Images use
+    each, placed, same_add, same_both, same_length, same_look, same_set
+from Rattle.system.specs.Lemmas.Standing use Places, cpu, end_of, message_of, waiting_of
+from Rattle.system.specs.Passing use Outcome, received, sent, taken, with_end, with_room
+from Rattle.system.specs.Table use mapped, on_some
+from Rattle.system.specs.Turn use Machine, to_received, to_sent
+from Rattle.system.types use
+    channel-End as End, channel-Message as Message, passing-Received as Received,
+    passing-Sent as Sent
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (machine : Machine) (places : Places) (me : Model.Process (cpu machine)) (name : Name)
+    (old : Model.Channel (List ℕ)) where
+  abbrev handles : Table End
+  handles = mapped (end_of places) me.handles
+
+  abbrev channel : Waiting
+  channel = waiting_of places old
+
+  -- What the process is answered, its handles and the channel are as after that effect.
+  pub data Did
+      : Option (Answer (List ℕ)) → Table End → Waiting → Effect (cpu machine) → Type 0 where
+    waits : Did none handles channel (alone me)
+    says : (it : Answer (List ℕ))
+        → Did (some it) handles channel (alone (Model.answer (cpu machine) me it))
+    goes_on : (it : Answer (List ℕ)) (left : Table Model.End) (after : Model.Channel (List ℕ))
+        → Model.is_open (cpu machine) after ≡ true
+        → Did
+            (some it)
+            (mapped (end_of places) left)
+            (waiting_of places after)
+            (on_channel (record (Model.answer (cpu machine) me it) { handles = left }) name after)
+
+  abbrev pub has_sent : Outcome Sent → Effect (cpu machine) → Type 0
+  has_sent it effect = Did (to_sent machine it.0) it.1 it.2 effect
+
+  abbrev pub has_received : Outcome Received → Effect (cpu machine) → Type 0
+  has_received it effect = Did (to_received machine it.0) it.1 it.2 effect
+
+  mod _ (words : List ℕ) (opened : old.has_receiver ≡ true) where
+    is_open_to_receive : (sends receives : Bool) → receives ≡ true → (sends || receives) ≡ true
+    is_open_to_receive true _ _ = refl
+    is_open_to_receive false _ is_open = is_open
+
+    pushed : (passed : Option Name)
+        → each (message_of places) old.queue
+            ++ [ message_of places (record { words = words; passed = passed }) ]
+          ≡ each (message_of places) (old.queue ++ [ record { words = words; passed = passed } ])
+    pushed passed =
+        sym (same_both (message_of places) old.queue [ record { words = words; passed = passed } ])
+
+    sends_end : (place : ℕ) (found : Option Model.End)
+        → has_sent
+            (with_end words place (on_some (end_of places) found) handles channel)
+            (Model.send_end (cpu machine) me name old words place found)
+    unfolding Model.send_end Model.enqueue Model.refuse Model.is_open Model.answer
+    sends_end _ none = says Answer.refused
+    sends_end _ (some (record { side = Model.Side.receiving; channel = _ })) = says Answer.refused
+    sends_end place (some (record { side = Model.Side.sending; channel = passed })) =
+        rw (same_set (end_of places) place none me.handles, pushed (some passed))
+          (goes_on Answer.done (set place none me.handles)
+            (record old { queue = old.queue ++ [ record { words = words; passed = some passed } ] })
+            (is_open_to_receive old.has_sender _ opened))
+
+    sends_some : (passed : Option ℕ)
+        → has_sent
+            (with_room words passed handles channel)
+            (Model.send_some (cpu machine) me name old words passed)
+    unfolding Model.send_some Model.enqueue Model.is_open Model.answer
+    sends_some none = rw (pushed none) (
+        goes_on Answer.done me.handles
+          (record old { queue = old.queue ++ [ record { words = words; passed = none } ] })
+          (is_open_to_receive old.has_sender _ opened))
+    sends_some (some place) =
+        rw (same_look (end_of places) place me.handles) (sends_end place (look place me.handles))
+
+  pub sends : (words : List ℕ) (passed : Option ℕ)
+      → has_sent
+          (sent handles channel words passed)
+          (Model.send_to (cpu machine) me (λ _. old) words passed (some (sender_of name)))
+  unfolding Model.send_to
+  sends words passed = rw (same_length (message_of places) old.queue) (
+      by_tests old.has_receiver (leb 4 (length old.queue)) λ opened. sends_some words opened passed)
+    where
+      by_tests : (is_open is_full : Bool) {done : Outcome Sent} {done' : Effect (cpu machine)}
+          → (is_open ≡ true → has_sent done done')
+          → has_sent
+              (cond is_open
+                (cond is_full (Sent.Full, handles, channel) done)
+                (Sent.Closed, handles, channel))
+              (cond is_open
+                (cond is_full (alone me) done')
+                (alone (Model.answer (cpu machine) me Answer.closed)))
+      by_tests false _ _ = says Answer.closed
+      by_tests true true _ = waits
+      by_tests true false same = same refl
+
+-- One that has a receiver is still open once a message has been taken out.
+pub receives :
+    (machine : Machine) (places : Places) (me : Model.Process (cpu machine)) (name : Name)
+    (old : Model.Channel (List ℕ))
+    → Model.is_open (cpu machine) old ≡ true
+    → has_received machine places me name old
+        (received (mapped (end_of places) me.handles) (waiting_of places old))
+        (Model.receive_from
+          (cpu machine)
+          me
+          (λ _. old)
+          (some (record { side = Model.Side.receiving; channel = name })))
+unfolding Model.receive_from Model.take_first Model.take_end Model.refuse Model.is_open Model.answer
+receives _ _ _ _ (record { queue = []; has_sender = true; has_receiver = _ }) _ = waits
+receives _ _ _ _ (record { queue = []; has_sender = false; has_receiver = _ }) _ =
+    says Answer.closed
+receives _ _ me _
+      (record {
+        queue = record { words = words; passed = none } ∷ rest;
+        has_sender = gives;
+        has_receiver = takes;
+      })
+      is_open =
+    goes_on (Answer.received words none) me.handles
+      (record { queue = rest; has_sender = gives; has_receiver = takes }) is_open
+receives machine places me name
+      (record {
+        queue = record { words = words; passed = some passed } ∷ rest;
+        has_sender = gives;
+        has_receiver = takes;
+      })
+      is_open =
+    rw (same_add (end_of places) (sender_of passed) me.handles)
+      (by_room (add (sender_of passed) me.handles))
+  where
+    before : Model.Channel (List ℕ)
+    before = record {
+      queue = record { words = words; passed = some passed } ∷ rest;
+      has_sender = gives;
+      has_receiver = takes;
+    }
+
+    left : Model.Channel (List ℕ)
+    left = record { queue = rest; has_sender = gives; has_receiver = takes }
+
+    by_room : (found : Option (ℕ × Table Model.End))
+        → has_received machine places me name before
+            (taken words
+              (placed (end_of places) found)
+              (mapped (end_of places) me.handles)
+              (waiting_of places before))
+            (Model.take_end (cpu machine) me name left words found)
+    by_room none = says Answer.refused
+    by_room (some (place, handles)) =
+        goes_on (Answer.received words (some place)) handles left is_open
