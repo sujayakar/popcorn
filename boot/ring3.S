@@ -80,6 +80,9 @@ long_mode:
     xsetbv
     ldmxcsr default_mxcsr(%rip)
 
+    movl $default_flags, %esp
+    cmpl %esp, %esp                     # So the proof has fewer old flags to consider.
+    popfq
     movl $STACK_BOTTOM, %ebx
     movl $STACK_TOP, %esp
     movl $0, %eax                       # No local descriptors
@@ -306,6 +309,15 @@ leave:
     ldmxcsr default_mxcsr(%rip)
     movl $default_flags, %esp
     popfq
+    movl $16, %eax                      # The process may have loaded others.
+    movl %eax, %ds
+    movl %eax, %es
+    movl %eax, %ss
+    movl %eax, %fs                      # On some processors, 0 alone leaves the old base.
+    movl %eax, %gs
+    movl $0, %eax
+    movl %eax, %fs
+    movl %eax, %gs
     movq KERNEL, %rcx
     movq KERNEL + 8, %rsp
     movq KERNEL + 16, %rbx
