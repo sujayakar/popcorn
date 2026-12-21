@@ -129,7 +129,7 @@ A machine in hardware is still missing: page tables, so that a process really re
 
 That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.antt) says what the kernel has to see to: a page that isn't the program's belongs to the kernel alone, or is below a table that is read-only as a whole. It isn't enough for only the last entry to be read-only, as the processor may mark such an entry dirty, and then it is a shadow stack, which `call` writes to. [`Space.antt`](ring3/src/Space.antt) has tables for one program that do, with any pages for it at any addresses under one table, and with the kernel's memory in them for the kernel. [`Layout.antt`](ring3/src/Layout.antt) puts such programs together on a machine. What else is open:
 
-- It covers the integer instructions: moves, exchanges, the stack, arithmetic, shifts, bits, near branches, caches and strings. The theorems take a filter that refuses every other instruction. A real processor has no such filter, so they don't cover a program that uses x87, SSE, AVX, `syscall` or ports.
+- It covers every instruction except port accesses, segment loads and far transfers, such as `in`, `mov %ax, %ds` and `syscall`. Those read the kernel's descriptor tables. The theorems take a filter that refuses them, and a real processor has no such filter, so they don't cover a program that uses one. The kernel has to switch off what it doesn't save: x87, SSE and AVX instructions then fault, and [`Stays.antt`](ring3/src/Stays.antt) lists the settings.
 - It ends where the kernel takes over. Delivering the exception, and the kernel's own code after that, aren't covered.
 - It says nothing about what a program can read.
 - Devices write only to pages that are theirs, which has to be assumed of them.
