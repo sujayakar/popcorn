@@ -5,7 +5,7 @@
 from PopcornModel.Machine use Ask, Machine
 from PopcornModel.System use Answer
 from PopcornModel.Tables use Table, look
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
@@ -17,6 +17,7 @@ from std.Option use Option, none, some
 pub data Op : Type 0 where
   set : (to value : ℕ) → Op
   add : (to one other : ℕ) → Op
+  subtract : (to one other : ℕ) → Op
   copy : (to from : ℕ) → Op
   jump : (target : ℕ) → Op
   -- Goes on at `target` unless it is 0.
@@ -33,6 +34,49 @@ pub data Op : Type 0 where
   free : Op
   exit : Op
 
+-- What instructions are made of. Each is a number of 32 bits: the first 8 say what it does, and the next
+-- three times 4 are registers. A value or a target is in the last 20.
+mod _ (code : ℕ) where
+  abbrev pub first : ℕ
+  first = code / 2 ^ 20 % 16
+
+  abbrev pub second : ℕ
+  second = code / 2 ^ 16 % 16
+
+  abbrev pub third : ℕ
+  third = code / 2 ^ 12 % 16
+
+  abbrev pub value : ℕ
+  value = code % 2 ^ 20
+
+  abbrev pub if_it_is : List (ℕ × Op) → (kind : ℕ) → Op
+  if_it_is [] _ = Op.exit
+  if_it_is ((number, op) ∷ others) kind = cond (eqb kind number) op (if_it_is others kind)
+
+  -- Any other number is an `exit`.
+  abbrev pub decode : Op
+  decode =
+      if_it_is
+        [
+          (0x01, Op.set first value),
+          (0x02, Op.add first second third),
+          (0x03, Op.subtract first second third),
+          (0x04, Op.copy first second),
+          (0x05, Op.jump value),
+          (0x06, Op.jump_unless_zero first value),
+          (0x07, Op.load first second third),
+          (0x08, Op.store first second third),
+          (0x10, Op.send),
+          (0x11, Op.receive),
+          (0x12, Op.close),
+          (0x13, Op.connect),
+          (0x14, Op.spawn),
+          (0x15, Op.wait),
+          (0x16, Op.allocate),
+          (0x17, Op.free),
+        ]
+        (code / 2 ^ 24)
+
 pub record Registers : Type 0 where
   -- The next instruction.
   pub at : ℕ
@@ -41,11 +85,14 @@ pub record Registers : Type 0 where
 abbrev pub Page : Type 0
 Page = ℕ → ℕ
 
+abbrev pub further : (at : ℕ) → ℕ
+further at = (at + 1) % 2 ^ 64
+
 abbrev pub no_words : ℕ → ℕ
 no_words _ = 0
 
 abbrev pub with_word : (to value : ℕ) → (ℕ → ℕ) → ℕ → ℕ
-with_word to value old other = cond (eqb other to) value (old other)
+with_word to value old other = cond (eqb to other) value (old other)
 
 abbrev pub page_or_blank : Option Page → Page
 page_or_blank none = no_words
@@ -60,7 +107,7 @@ mod _ (old : Registers) (pages : Table Page) where
   word number = old.words (number % 16)
 
   abbrev pub goes_on : (ℕ → ℕ) → (writes : ℕ → Page) → Ask Registers Page
-  goes_on words writes = Ask.compute (record { at = old.at + 1; words = words }) writes
+  goes_on words writes = Ask.compute (record { at = further old.at; words = words }) writes
 
   abbrev pub if_there : Option Page → (Page → Ask Registers Page) → Ask Registers Page
   if_there none _ = Ask.exit
@@ -75,10 +122,13 @@ mod _ (old : Registers) (pages : Table Page) where
   does (Op.add to one other) =
       goes_on (with_word (to % 16) ((word one + word other) % 2 ^ 64) old.words)
         (contents_now pages)
+  does (Op.subtract to one other) =
+      goes_on (with_word (to % 16) ((word one + 2 ^ 64 - word other) % 2 ^ 64) old.words)
+        (contents_now pages)
   does (Op.copy to from) = goes_on (with_word (to % 16) (word from) old.words) (contents_now pages)
   does (Op.jump target) = Ask.compute (record old { at = target }) (contents_now pages)
   does (Op.jump_unless_zero test target) =
-      Ask.compute (record old { at = cond (eqb (word test) 0) (old.at + 1) target })
+      Ask.compute (record old { at = cond (eqb (word test) 0) (further old.at) target })
         (contents_now pages)
   does (Op.load to page at) =
       if_there (look (word page) pages)
@@ -138,5 +188,5 @@ tiny programs = record {
   blank = no_words;
   no_registers = record { at = 0; words = no_words };
   next = λ old pages. does_that old pages (get_elem? programs old.at);
-  resume = λ old it. record { at = old.at + 1; words = answered it old.words };
+  resume = λ old it. record { at = further old.at; words = answered it old.words };
 }

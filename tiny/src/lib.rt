@@ -1,0 +1,240 @@
+//! A tiny machine, as `../../model/src/Tiny.antt` has it. Until there is ring 3, the kernel runs its
+//! programs itself.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod programs;
+
+use programs::PROGRAMS;
+use system::kernel::{Answer, Ask, Machine};
+use system::passing::PLACES;
+use system::process::{Budget, Estate};
+use system::store::{FRAMES, PROCESSES};
+use system::table::Table;
+
+/// The model says what each of these does.
+#[derive(Clone, Copy)]
+pub enum Op {
+    Set { to: usize, value: u64 },
+    Add { to: usize, one: usize, other: usize },
+    Subtract { to: usize, one: usize, other: usize },
+    Copy { to: usize, from: usize },
+    Jump { target: usize },
+    JumpUnlessZero { test: usize, target: usize },
+    Load { to: usize, page: usize, word: usize },
+    Store { from: usize, page: usize, word: usize },
+    Send,
+    Receive,
+    Close,
+    Connect,
+    Spawn,
+    Wait,
+    Allocate,
+    Free,
+    Exit,
+}
+
+impl Op {
+    fn decode(code: u32) -> Op
+        ensures { specs.to_op result ≡ specs.decode code }
+    {
+        let first = (code >> 20) as usize % 16;
+        let second = (code >> 16) as usize % 16;
+        let third = (code >> 12) as usize % 16;
+        let value = (code % (1 << 20)) as usize;
+        match code >> 24 {
+            0x01 => Op::Set { to: first, value: value as u64 },
+            0x02 => Op::Add { to: first, one: second, other: third },
+            0x03 => Op::Subtract { to: first, one: second, other: third },
+            0x04 => Op::Copy { to: first, from: second },
+            0x05 => Op::Jump { target: value },
+            0x06 => Op::JumpUnlessZero { test: first, target: value },
+            0x07 => Op::Load { to: first, page: second, word: third },
+            0x08 => Op::Store { from: first, page: second, word: third },
+            0x10 => Op::Send,
+            0x11 => Op::Receive,
+            0x12 => Op::Close,
+            0x13 => Op::Connect,
+            0x14 => Op::Spawn,
+            0x15 => Op::Wait,
+            0x16 => Op::Allocate,
+            0x17 => Op::Free,
+            _ => Op::Exit,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Registers {
+    at: usize,
+    words: [u64; 16],
+}
+
+impl Registers {
+    /// Those of the first process.
+    pub fn first() -> Registers
+        ensures { specs.seen result ≡ specs.at_first }
+    {
+        Registers { at: 0, words: [0; 16] }
+    }
+
+    fn word(&self, number: usize) -> u64
+        ensures { result ≡ specs.word (specs.seen self.now) number }
+    {
+        self.words[number % 16]
+    }
+}
+
+pub struct Tiny {
+    /// By the place where the kernel keeps the process.
+    registers: [Registers; PROCESSES],
+    memory: [[u64; 32]; FRAMES],
+}
+
+impl Tiny {
+    pub fn new() -> Tiny
+        ensures { specs.memory result ≡ λ _ _. 0 }
+    {
+        Tiny { registers: [Registers::first(); PROCESSES], memory: [[0; 32]; FRAMES] }
+    }
+
+    fn go_to(&mut self, me: usize, at: usize) -> Ask<Registers>
+        requires { me < 64 }
+        ensures { result ≡ specs.nothing }
+        ensures { specs.HasGone me at self.old self.new }
+    {
+        self.registers[me].at = at;
+        Ask::Nothing
+    }
+
+    /// Goes on to the next instruction, with this in register `to`.
+    fn put(&mut self, me: usize, to: usize, value: u64) -> Ask<Registers>
+        requires { me < 64 }
+        ensures { result ≡ specs.nothing }
+        ensures { specs.HasPut me to value self.old self.new }
+    {
+        let registers = &mut self.registers[me];
+        registers.words[to % 16] = value;
+        registers.at = registers.at.wrapping_add(1);
+        Ask::Nothing
+    }
+
+    fn does(&mut self, me: usize, pages: &Table<u32, PLACES>, op: Op) -> Ask<Registers>
+        requires { me < 64 }
+        requires { specs.ArePages pages.now }
+        ensures { specs.HasDone me pages.now (specs.to_op op) result self.old self.new }
+    {
+        let old = self.registers[me];
+        match op {
+            Op::Set { to, value } => return self.put(me, to, value),
+            Op::Add { to, one, other } => {
+                return self.put(me, to, old.word(one).wrapping_add(old.word(other)));
+            }
+            Op::Subtract { to, one, other } => {
+                return self.put(me, to, old.word(one).wrapping_sub(old.word(other)));
+            }
+            Op::Copy { to, from } => return self.put(me, to, old.word(from)),
+            Op::Jump { target } => return self.go_to(me, target),
+            Op::JumpUnlessZero { test, target } => {
+                return self.go_to(me, if old.word(test) == 0 { old.at.wrapping_add(1) } else { target });
+            }
+            Op::Load { to, page, word } => {
+                let Some(frame) = pages.look(old.word(page) as usize) else { return Ask::Exit };
+                return self.put(me, to, self.memory[frame as usize][old.word(word) as usize % 32]);
+            }
+            Op::Store { from, page, word } => {
+                let Some(frame) = pages.look(old.word(page) as usize) else { return Ask::Exit };
+                self.memory[frame as usize][old.word(word) as usize % 32] = old.word(from);
+                return self.go_to(me, old.at.wrapping_add(1));
+            }
+            Op::Send => {
+                let passed = if old.word(3) == 0 { None } else { Some(old.word(2) as usize) };
+                let words = [old.word(4), old.word(5), old.word(6), old.word(7)];
+                return Ask::Send { handle: old.word(1) as usize, words, passed };
+            }
+            Op::Receive => return Ask::Receive { handle: old.word(1) as usize },
+            Op::Close => return Ask::Close { handle: old.word(1) as usize },
+            Op::Connect => return Ask::Connect,
+            Op::Spawn => {
+                let registers = Registers { at: old.word(1) as usize, words: [0; 16] };
+                let budget = Budget { pages: old.word(4) as usize, slots: old.word(5) as usize };
+                let pages = (old.word(2) % (1 << 16)) as u16;
+                let handles = (old.word(3) % (1 << 16)) as u16;
+                let estate = Estate { pages, handles, budget };
+                return Ask::Spawn { registers, estate };
+            }
+            Op::Wait => return Ask::Wait { child: old.word(1) as usize },
+            Op::Allocate => return Ask::Allocate { place: old.word(1) as usize },
+            Op::Free => return Ask::Free { place: old.word(1) as usize },
+            Op::Exit => return Ask::Exit,
+        }
+    }
+}
+
+impl Machine for Tiny {
+    type Registers = Registers;
+
+    ghost machine = { specs.machine };
+    ghost seen = { specs.seen };
+    ghost registers = { specs.registers };
+    ghost memory = { specs.memory };
+
+    /// Runs one instruction.
+    fn run(&mut self, me: usize, pages: &Table<u32, PLACES>) -> Ask<Registers> {
+        let at = self.registers[me].at;
+        if at >= PROGRAMS.len() {
+            return Ask::Exit;
+        }
+        self.does(me, pages, Op::decode(PROGRAMS[at]))
+    }
+
+    fn resume(&mut self, me: usize, answer: Answer) {
+        let registers = &mut self.registers[me];
+        registers.words = answered(registers.words, answer);
+        registers.at = registers.at.wrapping_add(1);
+    }
+
+    fn start(&mut self, at: usize, with: Registers) {
+        self.registers[at] = with;
+    }
+
+    fn clear(&mut self, frame: usize) {
+        self.memory[frame] = [0; 32];
+    }
+}
+
+/// Puts an answer in the registers.
+fn answered(mut words: [u64; 16], answer: Answer) -> [u64; 16]
+    ensures { specs.words_of result ≡ specs.answered (specs.to_answer answer) (specs.words_of words) }
+{
+    let status = match answer {
+        Answer::Done => 0,
+        Answer::Refused => 1,
+        Answer::Closed => 2,
+        Answer::Opened { sender, receiver } => {
+            words[2] = receiver as u64;
+            words[1] = sender as u64;
+            0
+        }
+        Answer::Spawned { child } => {
+            words[1] = child as u64;
+            0
+        }
+        Answer::Received { words: message, passed } => {
+            words[7] = message[3];
+            words[6] = message[2];
+            words[5] = message[1];
+            words[4] = message[0];
+            if let Some(handle) = passed {
+                words[2] = handle as u64;
+                words[3] = 1;
+            } else {
+                words[3] = 0;
+            }
+            0
+        }
+    };
+    words[0] = status;
+    words
+}
