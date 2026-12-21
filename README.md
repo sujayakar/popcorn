@@ -123,10 +123,13 @@ By `shares_no_page`, also there, no two processes ever have the same page of the
 
 A machine in hardware is still missing: page tables, so that a process really reaches no pages but its own, and entering and leaving ring 3. That is what it takes to run real x86 code as the attacker.
 
-[`ring3/`](ring3/src/Steps.antt) has the first part of its proof. By `cycle_ok` in `Steps.antt`, one cycle of a processor in ring 3, from fetching an instruction to the traps after it, stores only to the program's own pages and leaves the kernel's registers as they are, whatever the bytes of the program. [`Stays.antt`](ring3/src/Stays.antt) says exactly what that means. What it leaves open:
+[`ring3/`](ring3/src/Together.antt) has the proof that this will rest on, for the x86 model with its store buffers, cached translations and speculation. By `run_together`, while programs run in ring 3 on all processors of a machine, no byte of the kernel's memory changes, whatever the bytes of the programs are and in whatever order things happen. By `leave_together`, when one of them takes an exception or an interrupt, the kernel begins with its memory and its registers as it left them. A program writes only to its own pages. The page tables change only where the processor marks an entry as accessed or dirty.
+
+That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.antt) says what the kernel has to see to: a page that isn't the program's belongs to the kernel alone, or is below a table that is read-only as a whole. It isn't enough for only the last entry to be read-only, as the processor may mark such an entry dirty, and then it is a shadow stack, which `call` writes to. What else is open:
 
 - It covers the integer instructions: moves, exchanges, the stack, arithmetic, shifts, bits, near branches, caches and strings. Any other instruction is refused, by a filter that the theorem takes. So x87, SSE and AVX, `syscall`, and ports aren't covered.
-- It assumes that whenever user code may write to an address, the page tables lead it to one of the program's own pages. The kernel would have to set them up so.
-- It says nothing about what a program can read, nor about delivering a fault or an interrupt, where the kernel takes over.
+- It ends where the kernel takes over. Delivering the exception, and the kernel's own code after that, aren't covered.
+- It says nothing about what a program can read.
+- Devices write only to pages that are theirs, which has to be assumed of them.
 
 A system call only needs its own process and one channel or one child, so on several cores the kernel can let the others go on meanwhile, once each has its own lock.

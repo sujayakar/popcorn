@@ -1,0 +1,213 @@
+-- What a processor caches of the tables stays good while a program runs, and all that it does to
+-- the tables is to mark their entries.
+use Ring3.Stays.{Answers, Holds, World}
+use Ring3.Tables.{Fits, Harmless, MemEvent-Fits, MemEvent-Harmless, Tables}
+use Ring3.Walking.{
+  AllGood, Good, Leads, entry_is, held_good, lands, level_of, next_good, page_of, slot_of, with_one,
+}
+use X86.Base.Address.{Loc, Loc-change, Loc-place, PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, List, Option, [], false, inl, inr, none, refl, true, if◌then◌else◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.Processor.{ProcessorEvent-ofTranslation}
+use X86.Machine.Request.{Req}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{PhysFrame, Walk, WalkResult}
+use X86.Proofs.Bytes.{Loc-oldBytes_change}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{Access, PageFaultCause, Translation}
+use X86.Std.List
+use X86.Std.List.{◌∈◌}
+use std.Bool.{false≢true}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
+  -- ## Entries that it reads
+
+  was_read : (x : Walk) {next : PhysFrame} (la : Bits 64) (e : PageEntry) {faults : Bool}
+      → Good tables x
+      → x.result ≡ WalkResult.table next
+      → MemEvent-Fits tables (Tlb.read faults (Walk.entry x next la) e)
+      → tables.entry (Walk.entryAddress x next la) e
+  unfolding MemEvent-Fits Tlb.read
+  was_read x {next} la e good reached fits =
+      fits _ e (slot_of tables x la good reached)
+        (ap (λ l. Loc-place l e) (entry_is tables x next la good))
+
+  was_marked :
+      (x : Walk) {next : PhysFrame} (la : Bits 64) (e : PageEntry) {f : PageEntry → PageEntry}
+      → Good tables x
+      → x.result ≡ WalkResult.table next
+      → MemEvent-Fits tables (Tlb.markEvent (Walk.entry x next la) e f)
+      → tables.entry (Walk.entryAddress x next la) e
+  unfolding MemEvent-Fits Tlb.markEvent
+  was_marked x {next} la e good reached fits =
+      fits _ e (slot_of tables x la good reached)
+        (Loc-oldBytes_change _ e _ ∙ ap (λ l. Loc-place l e) (entry_is tables x next la good))
+
+  only_marks :
+      (x : Walk) {next : PhysFrame} (la : Bits 64) (e : PageEntry) {f : PageEntry → PageEntry}
+      → (f e ≡ PageEntry.setAccessed e) ⊎ (f e ≡ PageEntry.setDirty e)
+      → Good tables x
+      → x.result ≡ WalkResult.table next
+      → tables.entry (Walk.entryAddress x next la) e
+      → MemEvent-Harmless tables (Tlb.markEvent (Walk.entry x next la) e f)
+  unfolding MemEvent-Harmless Tlb.markEvent
+  only_marks x {next} la e {f} which good reached known = record {
+    at_ = Walk.entryAddress x next la;
+    from_ = e;
+    to = f e;
+    place = slot_of tables x la good reached;
+    before = known;
+    flag = which;
+    bytes = ap (λ l. Loc-change l e (f e)) (entry_is tables x next la good);
+  }
+
+  -- ## Walks that it holds
+
+  each_mapped : {f : Walk → Walk} (t : Tlb)
+      → ((x : Walk) → Good tables x → Good tables (f x))
+      → AllGood tables t
+      → AllGood tables (List.map f t)
+  each_mapped [] by all = λ x m. elim m [ ]
+  each_mapped (y ∷ t) by all =
+      with_one tables (by y (all y ◌∈◌.head)) (each_mapped t by λ x m. all x (◌∈◌.tail m))
+
+  forgetting : (b : Bool) (x : Walk) {failures : List Walk.PagePart}
+      → Good tables x
+      → Good tables (if b then record x { failures = failures } else x)
+  unfolding Good Leads
+  forgetting true x good = good
+  forgetting false x good = good
+
+  noted : (t : Tlb) (la : Bits 64) (acc : Access)
+      → AllGood tables t
+      → AllGood tables (Tlb.noteFault t (Regs-paging r) la acc)
+  unfolding Tlb.noteFault
+  noted t la acc all = each_mapped t (λ x good. forgetting _ x good) all
+
+  -- ## Answers
+
+  -- What an answer to a translation leaves behind.
+  abbrev pub Fine : (la : Bits 64) (acc : Access) → Option MemEvent → Translation → Tlb → Type 0
+  Fine la acc e a t =
+      Answers w (Req.translate la acc) a
+      × AllGood tables t
+      × Harmless tables (ProcessorEvent-ofTranslation e)
+
+  refuses : {la : Bits 64} {acc : Access} {cause : PageFaultCause}
+      → Answers w (Req.translate la acc) (Translation.pageFault cause)
+  unfolding Answers
+  refuses = tt
+
+  gives_up : {la : Bits 64} {acc : Access} → Answers w (Req.translate la acc) Translation.unmodelled
+  unfolding Answers
+  gives_up = tt
+
+  quiet : Harmless tables (ProcessorEvent-ofTranslation none)
+  unfolding Harmless ProcessorEvent-ofTranslation
+  quiet = tt
+
+  reads :
+      {faults : Bool} {loc : Loc} {e : PageEntry} → MemEvent-Harmless tables (Tlb.read faults loc e)
+  unfolding MemEvent-Harmless Tlb.read
+  reads = tt
+
+  is_paged : r.cr0.pg ≡ true
+  unfolding Holds
+  is_paged = ap (λ k. k.system.cr0.pg) holds ∙ tables.paged
+
+  pub translated :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {la : Bits 64} {acc : Access}
+      {t t' : Tlb} {e : Option MemEvent} {a : Translation}
+      → AllGood tables t
+      → Tlb.Translate p cpu isRam (Regs-paging r) la acc t e a t'
+      → Fits tables (ProcessorEvent-ofTranslation e)
+      → Fine la acc e a t'
+  unfolding Fits Harmless ProcessorEvent-ofTranslation
+  translated all (Tlb.Translate.unpaged off) fits = absurd (false≢true (sym off ∙ is_paged))
+  translated all (Tlb.Translate.tableOutsideRam x next other found reached outside) fits =
+      (gives_up, all, tt)
+  translated {isRam} {la} {acc} all (Tlb.Translate.hit x page found reached kept permits marked)
+        fits =
+      (lands tables holds x isRam la acc (held_good tables la holds all found) reached permits, all,
+        tt)
+  translated {cpu} {isRam} {la} {acc} all
+        (Tlb.Translate.setDirty x last next page e found reached write clear step leaf permits)
+        fits =
+      let good = held_good tables la holds all found in
+      let known = was_marked x la e good reached fits in
+      let newer : Good tables last =
+        subst (Good tables) (sym step)
+          (next_good tables {r = r} x cpu la _ holds good reached (tables.dirty known)) in
+      (lands tables holds last isRam la acc newer leaf permits, with_one tables newer all,
+        only_marks x la e (inr refl) good reached known)
+  translated {la} {acc} {t} all (Tlb.Translate.fault x next e cause found reached refused) fits =
+      (refuses, noted t la acc all, reads)
+  translated {la} {acc} {t} all
+        (Tlb.Translate.stalePermissions x cause allowed found valid kept refused) fits =
+      (refuses, noted t la acc all, tt)
+  translated {la} {acc} {t} all (Tlb.Translate.staleFailure x cause found invalid usable refused)
+        fits =
+      (refuses, noted t la acc all, tt)
+
+  pub filled : {p : Profile} {cpu : CpuModel} {t t' : Tlb} {e : MemEvent}
+      → AllGood tables t
+      → Tlb.Fill p cpu (Regs-paging r) t e t'
+      → MemEvent-Fits tables e
+      → AllGood tables t' × MemEvent-Harmless tables e
+  filled {cpu} all (Tlb.Fill.extend x next la e found reached valid) fits =
+      let good = held_good tables la holds all found in
+      (with_one tables
+          (next_good tables {r = r} x cpu la e holds good reached
+            (was_read x la e good reached fits))
+          all,
+        reads)
+  filled {cpu} all (Tlb.Fill.setAccessed x next la e found reached valid above clear) fits =
+      let good = held_good tables la holds all found in
+      let known = was_marked x la e good reached fits in
+      (with_one tables
+          (next_good tables {r = r} x cpu la _ holds good reached (tables.accessed known)) all,
+        only_marks x la e (inl refl) good reached known)
+  filled {cpu} all (Tlb.Fill.failEarly x next la e allowed found reached invalid) fits =
+      let good = held_good tables la holds all found in
+      (with_one tables
+          (next_good tables {r = r} x cpu la e holds good reached
+            (was_read x la e good reached fits))
+          all,
+        reads)
+
+  redirtied : (b : Bool) (x : Walk) {page : Walk.Page} {t : Tlb}
+      → Good tables x
+      → x.result ≡ WalkResult.page page
+      → AllGood tables t
+      → AllGood tables (
+          if b then record x { result = WalkResult.page (record page { dirty = true }) } ∷ t else t)
+  unfolding Good Leads
+  redirtied false x good reached all = all
+  redirtied true x good reached all =
+      with_one tables (level_of tables x good, page_of tables x good reached) all
+
+  pub dirtied :
+      {p : Profile} {cpu : CpuModel} {la : Bits 64} {acc : Access} {t t' : Tlb} {e : MemEvent}
+      → AllGood tables t
+      → Tlb.SetDirty p cpu (Regs-paging r) la acc t e t'
+      → MemEvent-Fits tables e
+      → AllGood tables t' × MemEvent-Harmless tables e
+  unfolding Tlb.afterSetDirty
+  dirtied {la} all
+        (Tlb.SetDirty.dirty old x next page now e allowed oldFound oldReached write permits kept
+          unmarked found reached above leaf marks)
+        fits =
+      let good = held_good tables la holds all found in
+      (redirtied _ old (held_good tables la holds all oldFound) oldReached all,
+        only_marks x la e (inr refl) good reached (was_marked x la e good reached fits))
