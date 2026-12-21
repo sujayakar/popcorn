@@ -13,7 +13,7 @@ bazel build //spec            # check the proofs about the image
 bazel test //spec:bytes_test  # check that they are about the boot stub that is built
 ```
 
-The first build also builds Rattle's proof checker and linker, which takes a while.
+The first build also builds Rattle's proof checker and linker, which takes about 10 minutes on 4 cores.
 
 ## Parts
 
