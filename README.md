@@ -19,6 +19,7 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, QEMU, and [Bazelisk](h
 ./setup.sh         # get Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
 ./run.sh --unverified  # the same without the wait for the proofs
+./run.sh --ring3     # the kernel with x86 processes in ring 3, which isn't proved yet
 bazel build //...  # check our proofs
 bazel test //...   # check that they are about the boot stub that is built
 bazel test //klink/image:linker_proofs  # check the proofs of the compiler's linker
@@ -65,6 +66,7 @@ Any other code ends the process, and so does reading or writing a page that it d
 | `system/` | The microkernel's own code: its processes, channels and pages, all system calls, and the loop around them |
 | `tiny/` | The tiny machine, which runs the processes, and the programs that are proved |
 | `ring3/` | A proof of what x86 code in ring 3 can do to the machine, which the kernel doesn't use yet |
+| `native/`, `boot/ring3.S` | The kernel with ring 3. It takes x86 code in hex, such as `ebfe`, and isn't proved yet |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved

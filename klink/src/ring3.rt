@@ -1,0 +1,54 @@
+//! Builds the image of a kernel that runs processes in ring 3. It has stubs for that, which aren't proved
+//! yet. Once they are, they go with the others.
+
+use base::{ItemId, Name};
+use building::{Error, objects};
+use codegen::Unit;
+use limits::CompilationConfig;
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+use pool::Pool;
+
+/// What the kernel's `window.rt` calls word 0, and where `../../boot/ring3.S` has `enter`.
+const WORDS: u32 = 0x41f_ff00;
+const ENTER: u32 = 0x10_0b80;
+
+pub fn build(
+    stub: &[u8],
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<Vec<u8>, Error> {
+    let kept = building::keep(crates, main, pool)?;
+    let own = objects::definitions_of(&building::compile(&kept, limits, pool)?);
+    let mut all = objects::of_kernel(own, main, limits);
+    all.push(stubs());
+    boot_image::link(stub, &all, pool).map_err(Error::Image)
+}
+
+fn stubs() -> Object {
+    let [a, b, c, d] = WORDS.to_le_bytes();
+    // mov [8 * rdi + WORDS], rsi; mov eax, 0; ret
+    let poke = vec![0x48, 0x89, 0x34, 0xfd, a, b, c, d, 0xb8, 0, 0, 0, 0, 0xc3];
+    // mov rax, [8 * rdi + WORDS]; ret
+    let peek = vec![0x48, 0x8b, 0x04, 0xfd, a, b, c, d, 0xc3];
+    let [a, b, c, d] = ENTER.to_le_bytes();
+    // lea rcx, [rip + 7]; mov eax, ENTER; jmp rax; mov eax, 0; ret
+    let enter = vec![
+        0x48, 0x8d, 0x0d, 7, 0, 0, 0, 0xb8, a, b, c, d, 0xff, 0xe0, 0xb8, 0, 0, 0, 0, 0xc3,
+    ];
+    Object::new(
+        vec![
+            routine("ftruncate", "_poke", poke),
+            routine("syslog_size_buffer", "_peek", peek),
+            routine("sync", "_enter", enter),
+        ],
+        Vec::new(),
+    )
+}
+
+fn routine(call: &str, name: &str, bytes: Vec<u8>) -> Definition {
+    let symbol = Symbol::Runtime(Runtime::SystemCall(ItemId::root(call)));
+    let declaration = Declaration::new(symbol, Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(Code::new(bytes, Vec::new())))
+}

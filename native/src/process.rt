@@ -1,0 +1,128 @@
+//! A process in ring 3, while it isn't running, and what it asks for.
+//!
+//! It asks with `int 0x21`. As in the tiny machine, `rax` has the call's number, from 0x10 on, and then
+//! rdi, rsi, rdx, rcx, r8, r9 and r10 have the words 1 to 7. The answer is in the same registers.
+
+use crate::timer;
+use crate::window;
+use crate::window::{
+    CS, FLAGS, R8, R9, R10, RAX, RCX, RDI, RDX, REGISTERS, RIP, RSI, RSP, SS, VECTOR,
+};
+use system::kernel::Ask;
+use system::process::{Budget, Estate};
+
+const CALL: u64 = 33;
+
+/// Those that a program may change, besides 2, which is always set, and 0x200, which lets the timer in.
+const FREE_FLAGS: u64 = 0xcd5;
+
+/// The words of a call.
+const WORDS: [usize; 8] = [RAX, RDI, RSI, RDX, RCX, R8, R9, R10];
+
+#[derive(Clone, Copy)]
+pub struct Process {
+    registers: [u64; REGISTERS],
+}
+
+impl Process {
+    pub fn starting_at(address: u64) -> Process {
+        let mut registers = [0; REGISTERS];
+        registers[RIP] = address;
+        registers[RSP] = window::START + 0x2000;
+        Process { registers }
+    }
+
+    pub fn load(&self) {
+        for i in 0..REGISTERS {
+            window::set_register(i, self.allowed(i));
+        }
+    }
+
+    /// `iretq` itself would trap in ring 0 if these were anything else.
+    fn allowed(&self, i: usize) -> u64 {
+        let value = self.registers[i];
+        match i {
+            CS => window::USER_CODE,
+            SS => window::USER_DATA,
+            FLAGS => value & FREE_FLAGS | 0x202,
+            RIP => value % (1 << 47),
+            _ => value,
+        }
+    }
+
+    pub fn save(&mut self) {
+        for i in 0..REGISTERS {
+            self.registers[i] = window::register(i);
+        }
+    }
+
+    pub fn words(&self) -> [u64; 16] {
+        let mut words = [0; 16];
+        for i in 0..8 {
+            words[i] = self.registers[WORDS[i]];
+        }
+        words
+    }
+
+    pub fn set_words(&mut self, words: [u64; 16]) {
+        for i in 0..8 {
+            self.registers[WORDS[i]] = words[i];
+        }
+    }
+
+    /// If its call has no answer yet, it makes it again on its next turn.
+    pub fn repeat(&mut self) {
+        self.registers[RIP] = self.registers[RIP].wrapping_sub(2);
+    }
+
+    pub fn proceed(&mut self) {
+        self.registers[RIP] = self.registers[RIP].wrapping_add(2);
+    }
+
+    /// What it has stopped for.
+    pub fn ask(&self) -> Ask<Process> {
+        let vector = self.registers[VECTOR];
+        if vector == timer::VECTOR {
+            return Ask::Nothing;
+        }
+        if vector != CALL {
+            return Ask::Exit;
+        }
+        let words = self.words();
+        match words[0] {
+            0x10 => {
+                let passed = if words[3] == 0 { None } else { Some(words[2] as usize) };
+                let message = [words[4], words[5], words[6], words[7]];
+                Ask::Send { handle: words[1] as usize, words: message, passed }
+            }
+            0x11 => Ask::Receive { handle: words[1] as usize },
+            0x12 => Ask::Close { handle: words[1] as usize },
+            0x13 => Ask::Connect,
+            0x14 => {
+                let budget = Budget { pages: words[4] as usize, slots: words[5] as usize };
+                let pages = (words[2] % (1 << 16)) as u16;
+                let handles = (words[3] % (1 << 16)) as u16;
+                Ask::Spawn {
+                    registers: Process::starting_at(words[1]),
+                    estate: Estate { pages, handles, budget },
+                }
+            }
+            0x15 => Ask::Wait { child: words[1] as usize },
+            0x16 => Ask::Allocate { place: words[1] as usize },
+            0x17 => Ask::Free { place: words[1] as usize },
+            _ => Ask::Exit,
+        }
+    }
+
+    pub fn is_call(&self) -> bool {
+        self.registers[VECTOR] == CALL
+    }
+
+    pub fn trap(&self) -> u64 {
+        self.registers[VECTOR]
+    }
+
+    pub fn at(&self) -> u64 {
+        self.registers[RIP]
+    }
+}
