@@ -1,0 +1,240 @@
+-- What user code may do with X86.Sem.Breakpoint.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfReadWrite
+use Ring3.Stays.{Holds, Stays, World, bind_ok}
+use Ring3.Trees
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{debugTrapsInexact}
+use X86.Init.{
+  Bool, List, Nat, Option, addBits, divNat, eqBits, eqNat, none, some, subBits, subNat,
+  if◌then◌else◌, ◌&&◌,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Request.{Req}
+use X86.Sem.Breakpoint
+use X86.Sem.Breakpoint.{AccessLog, ActiveBreakpoints, Breakpoint}
+use X86.Sem.Sem.{Sem}
+use X86.State.Debug.{BreakpointKind, Debug, eqBreakpointKind, eqPendingBreakpoint}
+use X86.State.Interrupt.{DebugCause}
+use X86.State.Interrupt.DebugCause.{int1, registerAccess, taskSwitch}
+use X86.State.Regs.{Regs, eqInterruptShadow}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.Std.List
+
+module _ {world : World} where
+  pub comparedSlots_ok :
+      {p : Debug → Type 0} → ((x : Debug) → p x) → Safe world Breakpoint.comparedSlots p
+  unfolding Breakpoint.comparedSlots
+  comparedSlots_ok h = search (OfReadWrite.rules) depth 40 fits 6000
+
+  pub breakpoints_ok : {w : BreakpointKind} {p : List Breakpoint → Type 0}
+      → ((x : List Breakpoint) → p x)
+      → Safe world (Breakpoint.breakpoints w) p
+  unfolding Breakpoint.breakpoints
+  breakpoints_ok h = search (OfReadWrite.rules, comparedSlots_ok) depth 40 fits 6000
+
+  pub activeBreakpoints_ok : {p : ActiveBreakpoints → Type 0}
+      → ((x : ActiveBreakpoints) → p x)
+      → Safe world Breakpoint.activeBreakpoints p
+  unfolding Breakpoint.activeBreakpoints
+  activeBreakpoints_ok h = search (OfReadWrite.rules, breakpoints_ok) depth 40 fits 6000
+
+  pub AccessLog-shows_ok : {l : AccessLog} {d : Choice} {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Stays world (Breakpoint.AccessLog-shows l d) p
+  unfolding Breakpoint.AccessLog-shows Ring3.Stays.Stays
+  AccessLog-shows_ok {l} {d} {p} h = of (Breakpoint.AccessLog-trapFirst l d)
+    where
+      of : (first : Option Bool)
+          → Stays world
+              (elim first [
+                | some b ↦
+                    Prog.bind
+                      (Prog.shows debugTrapsInexact)
+                      λ free. if free then Prog.shows d else Prog.ret b
+                | none ↦ Prog.shows d
+              ])
+              p
+      of (some b) =
+          bind_ok _ (Trees.shows_ok _ λ free. Trees.if_fine free (λ _. Trees.shows_ok d h) λ _. h b)
+      of none = Trees.shows_ok d h
+
+  -- Watching a program changes its choices, and nothing that it stores.
+  pub Prog-watching_ok :
+      {α : Type 0} (t : Prog α) (all : ActiveBreakpoints) (l : AccessLog) {p : α → Type 0}
+      {q : α × AccessLog → Type 0}
+      → Stays world t p
+      → ((a : α) (m : AccessLog) → p a → q (a, m))
+      → Stays world (Breakpoint.Prog-watching all l t) q
+  unfolding Breakpoint.Prog-watching Ring3.Stays.Stays Ring3.Stays.Answers
+  Prog-watching_ok (Prog.ret a) all l h done = done a l h
+  Prog-watching_ok (Prog.exit e) all l h done = tt
+  Prog-watching_ok (Prog.ask (Req.choice d) k) all l h done =
+      bind_ok _ (AccessLog-shows_ok λ b. Prog-watching_ok (k b) _ _ (h.1 b tt) done)
+  Prog-watching_ok (Prog.ask (Req.any n) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.translate la acc) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.fetch loc) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.load loc) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.rmw a b c) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.store a b) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.fence f) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.persist f) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.changeTlb o) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask Req.readApic k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.writeApic f) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.platform x) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.translatePhysical a b) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+  Prog-watching_ok (Prog.ask (Req.virt x) k) all l h done =
+      (h.0, λ a fine. Prog-watching_ok (k a) _ _ (h.1 a fine) done)
+
+  pub dropUndefined_ok : {hits : Bits 4} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.dropUndefined hits) p
+  unfolding Breakpoint.dropUndefined
+  dropUndefined_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub noteHits_ok : {doubt : Choice} {found : Bits 4} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Breakpoint.noteHits doubt found) p
+  unfolding Breakpoint.noteHits X86.Sem.Breakpoint.setDue
+  noteHits_ok h = search (OfReadWrite.rules, dropUndefined_ok) depth 40 fits 6000
+
+  pub watchAsRead_ok :
+      {la : Bits 64} {p : Unit → Type 0} → p tt → Safe world (Breakpoint.watchAsRead la) p
+  unfolding Breakpoint.watchAsRead
+  watchAsRead_ok h =
+      search (OfReadWrite.rules, activeBreakpoints_ok, noteHits_ok) depth 40 fits 6000
+
+  pub rangeHits_ok : {la : Bits 64} {bytes : Nat} {kind : AccessKind} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.rangeHits la bytes kind) p
+  unfolding Breakpoint.rangeHits
+  rangeHits_ok h = search (OfReadWrite.rules, activeBreakpoints_ok) depth 40 fits 6000
+
+  pub watchRange_ok :
+      {watched : Sem Bool} {la : Bits 64} {bytes : Nat} {kind : AccessKind} {p : Unit → Type 0}
+      → ((q : Bool → Type 0) → ((x : Bool) → q x) → Safe world watched q)
+      → p tt
+      → Safe world (Breakpoint.watchRange watched la bytes kind) p
+  unfolding Breakpoint.watchRange
+  watchRange_ok h0 h = search (OfReadWrite.rules, noteHits_ok, rangeHits_ok) depth 40 fits 6000
+
+  pub watchingAccesses_ok : {doubt : Choice} {m : Sem Unit} {p : Unit → Type 0}
+      → Safe world m (λ _. Unit {0})
+      → p tt
+      → Safe world (Breakpoint.watchingAccesses doubt m) p
+  unfolding Breakpoint.watchingAccesses
+  watchingAccesses_ok {m} safe h = Acts.then_ok (
+      activeBreakpoints_ok λ all.
+        Acts.if_ok {b = List.isEmpty all.stores && List.isEmpty all.ports}
+          (λ _. Acts.weaken (λ _ _. h) safe)
+          λ _. Acts.then_ok (
+            Acts.detach_ok {q = Holds world}
+              (Acts.then_ok (Acts.weaken (λ _ _. Acts.regs_ok λ r holds. holds) safe))
+              λ tree fine. Acts.then_ok (Acts.lift_ok (
+                  Prog-watching_ok tree _ _ fine λ r log holds. Acts.then_ok (
+                    Acts.regs_ok λ now _. Acts.then_ok (
+                      Acts.startRegs_ok λ start _.
+                        Acts.then_ok (
+                          Acts.modify_ok (λ _ _. holds) (Acts.when_ok (λ _. noteHits_ok h) h))))))))
+
+  pub memoryBreakpoint_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.memoryBreakpoint p
+  unfolding Breakpoint.memoryBreakpoint X86.Sem.Breakpoint.resetDue
+  memoryBreakpoint_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub dropHeldHits_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.dropHeldHits p
+  unfolding Breakpoint.dropHeldHits X86.Sem.Breakpoint.setDue
+  dropHeldHits_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub dropHeldCauses_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.dropHeldCauses p
+  unfolding Breakpoint.dropHeldCauses X86.Sem.Breakpoint.setDue X86.Sem.Breakpoint.resetDue
+  dropHeldCauses_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub codeHits_ok : {p : Bits 4 → Type 0} → ((x : Bits 4) → p x) → Safe world Breakpoint.codeHits p
+  unfolding Breakpoint.codeHits
+  codeHits_ok h = search (OfReadWrite.rules, breakpoints_ok, dropUndefined_ok) depth 40 fits 6000
+
+  pub codeBreakpoint_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.codeBreakpoint p
+  unfolding Breakpoint.codeBreakpoint
+  codeBreakpoint_ok h = search (OfReadWrite.rules, codeHits_ok) depth 40 fits 6000
+
+  pub checkBreakpoints_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.checkBreakpoints p
+  unfolding Breakpoint.checkBreakpoints
+  checkBreakpoints_ok h =
+      search (OfReadWrite.rules, memoryBreakpoint_ok, codeBreakpoint_ok) depth 40 fits 6000
+
+  pub DebugCause-reportsCode_ok : {r : Regs} {x1 : DebugCause} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (Breakpoint.DebugCause-reportsCode r x1) p
+  unfolding Breakpoint.DebugCause-reportsCode
+  DebugCause-reportsCode_ok {r = r} {x1 = registerAccess} h =
+      search OfReadWrite.rules depth 40 fits 6000
+  DebugCause-reportsCode_ok {r = r} {x1 = cause} h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub DebugCause-heldHits_ok : {r : Regs} {cause : DebugCause} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.DebugCause-heldHits r cause) p
+  unfolding Breakpoint.DebugCause-heldHits
+  DebugCause-heldHits_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub DebugCause-mayKeep_ok : {x1 : DebugCause} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (Breakpoint.DebugCause-mayKeep x1) p
+  unfolding Breakpoint.DebugCause-mayKeep
+  DebugCause-mayKeep_ok {x1 = int1} h = search OfReadWrite.rules depth 40 fits 6000
+  DebugCause-mayKeep_ok {x1 = _} h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub DebugCause-setsBusLockBit_ok : {x1 : DebugCause} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (Breakpoint.DebugCause-setsBusLockBit x1) p
+  unfolding Breakpoint.DebugCause-setsBusLockBit
+  DebugCause-setsBusLockBit_ok {x1 = taskSwitch} h = search OfReadWrite.rules depth 40 fits 6000
+  DebugCause-setsBusLockBit_ok {x1 = _} h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub currentHits_ok : {r : Regs} {cause : DebugCause} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.currentHits r cause) p
+  unfolding Breakpoint.currentHits
+  currentHits_ok h =
+      search (OfReadWrite.rules, codeHits_ok, DebugCause-reportsCode_ok, DebugCause-heldHits_ok)
+        depth 40 fits 6000
+
+  pub reportedHits_ok : {r : Regs} {cause : DebugCause} {p : Bits 4 → Type 0}
+      → ((x : Bits 4) → p x)
+      → Safe world (Breakpoint.reportedHits r cause) p
+  unfolding Breakpoint.reportedHits
+  reportedHits_ok h = search (OfReadWrite.rules, currentHits_ok) depth 40 fits 6000
+
+  pub singleStepTrap_ok : {p : Unit → Type 0} → p tt → Safe world Breakpoint.singleStepTrap p
+  unfolding Breakpoint.singleStepTrap
+  singleStepTrap_ok h = search OfReadWrite.rules depth 40 fits 6000
+
+  pub ruleset rules = (OfReadWrite.rules, comparedSlots_ok, breakpoints_ok, activeBreakpoints_ok,
+      AccessLog-shows_ok, Prog-watching_ok, dropUndefined_ok, noteHits_ok, watchAsRead_ok,
+      rangeHits_ok, watchRange_ok, watchingAccesses_ok, memoryBreakpoint_ok, dropHeldHits_ok,
+      dropHeldCauses_ok, codeHits_ok, codeBreakpoint_ok, checkBreakpoints_ok,
+      DebugCause-reportsCode_ok, DebugCause-heldHits_ok, DebugCause-mayKeep_ok,
+      DebugCause-setsBusLockBit_ok, currentHits_ok, reportedHits_ok, singleStepTrap_ok)
+
+  pub ruleset own = (comparedSlots_ok, breakpoints_ok, activeBreakpoints_ok, AccessLog-shows_ok,
+      Prog-watching_ok, dropUndefined_ok, noteHits_ok, watchAsRead_ok, rangeHits_ok, watchRange_ok,
+      watchingAccesses_ok, memoryBreakpoint_ok, dropHeldHits_ok, dropHeldCauses_ok, codeHits_ok,
+      codeBreakpoint_ok, checkBreakpoints_ok, DebugCause-reportsCode_ok, DebugCause-heldHits_ok,
+      DebugCause-mayKeep_ok, DebugCause-setsBusLockBit_ok, currentHits_ok, reportedHits_ok,
+      singleStepTrap_ok)

@@ -1,0 +1,89 @@
+-- What user code may ask of the machine, and what it may leave behind.
+use X86.Base.Address.{Bytes-loc, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Bool, List, [], divNat, false, modNat, true, ◌%◌, ◌/◌, ◌∷◌, ◌≡◌}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{PlatformReq, Req, Req-Ans}
+use X86.State.Cet.{Tracker}
+use X86.State.Regs.{Regs, SystemRegs}
+use X86.State.Segment.{ring3}
+use X86.State.Translation.{Access-stores, Privilege, Translation}
+
+unfoldable pub Each : {A : Type 0} (P : A → Type 0) → List A → Type 0
+Each P [] = Unit {0}
+Each P (x ∷ xs) = P x × Each P xs
+
+-- What a program leaves to its kernel. The two trackers aren't in it, as branches of a program
+-- set its own and the instruction UIRET its flag.
+pub record Kept : Type 0 where
+  pub system : SystemRegs
+  pub interrupts : Bool
+  pub iopl : Bits 2
+  pub v86 : Bool
+
+abbrev pub kept : Regs → Kept
+kept r = record {
+  system = record r.system {
+    cet = record r.system.cet { user = record r.system.cet.user { tracker = Tracker.idle } };
+    uintr = record r.system.uintr { uif = false };
+  };
+  interrupts = r.systemFlags.ie;
+  iopl = r.systemFlags.iopl;
+  v86 = r.systemFlags.vm;
+}
+
+-- A program: the pages that it may write, and the registers that its kernel gave it.
+pub record World : Type 1 where
+  pub own : PAddr → Type 0
+  pub whole : (a b : PAddr) → a / 4096 ≡ b / 4096 → own a → own b
+  pub given : Kept
+  pub user : given.system.cpl ≡ ring3
+
+unfoldable pub Holds : World → Regs → Type 0
+Holds w r = kept r ≡ w.given
+
+-- What the tables answer.
+unfoldable pub Answers : (w : World) (q : Req) → Req-Ans q → Type 0
+Answers w (Req.translate la acc) (Translation.ok a) =
+    (acc.privilege ≡ Privilege.user → Access-stores acc ≡ true → w.own a)
+    × (a % 4096 ≡ Bits.toNat la % 4096)
+Answers w _ _ = Unit {0}
+
+unfoldable pub Allowed : (w : World) → Req → Type 0
+Allowed w (Req.store kind bytes) = Each w.own (Bytes-loc bytes)
+Allowed w (Req.rmw who loc f) = Each w.own loc
+Allowed w (Req.persist f) = (r : Regs) → Holds w r → Holds w (f r)
+Allowed w (Req.writeApic f) = ⊥
+Allowed w (Req.platform (PlatformReq.writeMsr _ _)) = ⊥
+Allowed w (Req.platform (PlatformReq.invlpgb _)) = ⊥
+Allowed w (Req.platform (PlatformReq.ipi _)) = ⊥
+Allowed w (Req.platform (PlatformReq.eoi _)) = ⊥
+Allowed w (Req.platform (PlatformReq.portIn _)) = ⊥
+Allowed w (Req.platform (PlatformReq.portOut _ _)) = ⊥
+Allowed w _ = Unit {0}
+
+unfoldable pub Stays : (w : World) {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
+Stays w (ret a) p = p a
+Stays w (exit x) p = Unit {0}
+Stays w (ask q k) p = Allowed w q × ((a : Req-Ans q) → Answers w q a → Stays w (k a) p)
+
+module _ {w : World} where
+  pub bind_ok : {α β : Type 0} (t : Prog α) {f : α → Prog β} {p : β → Type 0}
+      → Stays w t (λ a. Stays w (f a) p)
+      → Stays w (Prog.bind t f) p
+  unfolding Stays Prog.bind
+  bind_ok (ret a) h = h
+  bind_ok (exit x) h = tt
+  bind_ok (ask q k) h = (h.0, λ a fine. bind_ok (k a) (h.1 a fine))
+
+  pub weaker : {α : Type 0} {p q : α → Type 0} (t : Prog α)
+      → ((a : α) → p a → q a)
+      → Stays w t p
+      → Stays w t q
+  unfolding Stays
+  weaker (ret a) by h = by a h
+  weaker (exit x) by h = tt
+  weaker (ask q k) by h = (h.0, λ a fine. weaker (k a) by (h.1 a fine))

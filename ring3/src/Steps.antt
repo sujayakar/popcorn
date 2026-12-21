@@ -1,0 +1,105 @@
+-- One instruction of user code, from its bytes to its traps.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfArithmetic
+use Ring3.OfBitOps
+use Ring3.OfBranch
+use Ring3.OfBreakpoint
+use Ring3.OfCacheInstr
+use Ring3.OfControlFlow
+use Ring3.OfExchange
+use Ring3.OfFetch
+use Ring3.OfMove
+use Ring3.OfProgress
+use Ring3.OfShift
+use Ring3.OfStackInstr
+use Ring3.OfStepTrap
+use Ring3.OfStringInstr
+use Ring3.Stays.{World}
+use X86.Base.Bits.{Byte}
+use X86.Cycle
+use X86.Init.{List, eqBool, none, refl, some, true, ◌≡◌}
+use X86.Insn.ExecUnit
+use X86.Insn.Instr
+use X86.State.Regs.{Regs}
+use X86.Syntax.General
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Instr.Instr.{arithmetic, bitOps, branch, cache, exchange, move, shift, stack, string}
+
+-- The instructions that this proof covers: moves, exchanges, the stack, arithmetic, shifts, bits,
+-- near branches, caches and strings.
+pub data Covered : Instr → Type 0 where
+  move : {i : General.Move} → Covered (Instr.move i)
+  exchange : {i : General.Exchange} → Covered (Instr.exchange i)
+  stack : {i : General.StackInstr} → Covered (Instr.stack i)
+  arithmetic : {i : General.Arithmetic} → Covered (Instr.arithmetic i)
+  shift : {i : General.Shift} → Covered (Instr.shift i)
+  bitOps : {i : General.BitOps} → Covered (Instr.bitOps i)
+  branch : {i : General.Branch} → Covered (Instr.branch i)
+  cache : {i : General.CacheInstr} → Covered (Instr.cache i)
+  string : {i : General.StringInstr} → Covered (Instr.string i)
+
+module _ {w : World} where
+  exec_ok : {i : Instr} {p : Unit → Type 0} → Covered i → p tt → Safe w (Instr.dispatch i) p
+  unfolding Instr.dispatch Instr.exec ExecUnit.enter ExecUnit.Instr-unit
+  exec_ok move h = Acts.then_ok (Acts.pure_ok (OfMove.run_ok h))
+  exec_ok exchange h = Acts.then_ok (Acts.pure_ok (OfExchange.run_ok h))
+  exec_ok stack h = Acts.then_ok (Acts.pure_ok (OfStackInstr.run_ok h))
+  exec_ok arithmetic h = Acts.then_ok (Acts.pure_ok (OfArithmetic.run_ok h))
+  exec_ok shift h = Acts.then_ok (Acts.pure_ok (OfShift.run_ok h))
+  exec_ok bitOps h = Acts.then_ok (Acts.pure_ok (OfBitOps.run_ok h))
+  exec_ok branch h = Acts.then_ok (Acts.pure_ok (OfBranch.run_ok h))
+  exec_ok cache h = Acts.then_ok (Acts.pure_ok (OfCacheInstr.run_ok h))
+  exec_ok string h = Acts.then_ok (Acts.pure_ok (OfStringInstr.run_ok h))
+
+  -- Its accesses, with the check that it may stand where a branch landed.
+  pub run_ok : {i : Instr} {p : Unit → Type 0} → Covered i → p tt → Safe w (Instr.run i) p
+  unfolding Instr.run
+  run_ok covered h =
+      let rest = exec_ok covered h in
+      Acts.then_ok (
+        Acts.regs_ok
+          λ r _. Acts.then_ok (Acts.when_ok (λ _. OfControlFlow.checkEndbranch_ok rest) rest))
+
+  traps_ok :
+      {start : Regs} {i : Instr} {p : Unit → Type 0} → p tt → Safe w (Cycle.singleStep i start) p
+  unfolding Cycle.singleStep
+  traps_ok h = search (OfProgress.rules, OfStepTrap.own, h) depth 30
+
+  -- It may note breakpoints that it hits, and raise the traps of a debugger.
+  pub runWithTraps_ok : {start : Regs} {i : Instr} {p : Unit → Type 0}
+      → Covered i
+      → p tt
+      → Safe w (Cycle.Instr-runWithTraps start i) p
+  unfolding Cycle.Instr-runWithTraps Cycle.Instr-runWithTrapsAs
+  runWithTraps_ok covered h = Acts.then_ok (
+      Acts.modify_same (λ _ _. refl)
+        (Acts.then_ok (OfBreakpoint.watchingAccesses_ok (run_ok covered tt) (traps_ok h))))
+
+  before_ok : {r : Regs} {p : Unit → Type 0} → p tt → Safe w (Cycle.beforeFetch r) p
+  unfolding Cycle.beforeFetch
+  before_ok h = search (OfProgress.rules, h) depth 30
+
+  -- The code changed while it was fetched, so the next cycle fetches it again.
+  stale_ok : {start : Regs} {p : Unit → Type 0} → p tt → Safe w (Cycle.runFetched start none) p
+  unfolding Cycle.runFetched
+  stale_ok h = Acts.modify_same (λ _ _. refl) h
+
+  found_ok : {start : Regs} {i : Instr} {p : Unit → Type 0}
+      → Covered i
+      → p tt
+      → Safe w (Cycle.runFetched start (some i)) p
+  unfolding Cycle.runFetched
+  found_ok covered h = runWithTraps_ok covered h
+
+  -- A whole cycle of the processor, where only covered instructions are let through.
+  pub cycle_ok : {subset : Cycle.InstrSet} {p : Unit → Type 0}
+      → ((r : Regs) (bytes : List Byte) (i : Instr) → subset r bytes (some i) ≡ true → Covered i)
+      → p tt
+      → Safe w (Cycle.cycleWithin subset) p
+  unfolding Cycle.cycleWithin Cycle.cycleWith
+  cycle_ok {subset} covered h = Acts.then_ok (
+      Acts.regs_ok λ start _. Acts.then_ok (before_ok (Acts.then_ok (
+          OfFetch.dialectOf_ok λ d. Acts.then_ok (
+            OfFetch.fetch_ok (subset start) _ _ _ {Good = Covered} (covered start) (stale_ok h)
+              λ i good. found_ok good h)))))

@@ -64,6 +64,7 @@ Any other code ends the process, and so does reading or writing a page that it d
 | `model/` | The microkernel as its processes see it, what it keeps apart, and proofs of programs |
 | `system/` | The microkernel's own code: its processes, channels and pages, all system calls, and the loop around them |
 | `tiny/` | The tiny machine, which runs the processes, and the programs that are proved |
+| `ring3/` | A proof of what x86 code in ring 3 can do to the machine, which the kernel doesn't use yet |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -120,4 +121,12 @@ By `shares_no_page`, also there, no two processes ever have the same page of the
 
 [`tiny/`](tiny/src/lib.rt) is such a machine in software. It runs the tiny machine's instructions as [`Tiny.antt`](model/src/Tiny.antt) says, one per turn. `outcome` starts the kernel on it with the two programs and the attacker's code, and its contract says that the result is what the model gets.
 
-A machine in hardware is still missing: page tables, so that a process really reaches no pages but its own, and entering and leaving ring 3. That is what it takes to run real x86 code as the attacker. A call only needs its own process and one channel or one child, so on several cores the kernel can let the others go on meanwhile, once each has its own lock.
+A machine in hardware is still missing: page tables, so that a process really reaches no pages but its own, and entering and leaving ring 3. That is what it takes to run real x86 code as the attacker.
+
+[`ring3/`](ring3/src/Steps.antt) has the first part of its proof. By `cycle_ok` in `Steps.antt`, one cycle of a processor in ring 3, from fetching an instruction to the traps after it, stores only to the program's own pages and leaves the kernel's registers as they are, whatever the bytes of the program. [`Stays.antt`](ring3/src/Stays.antt) says exactly what that means. What it leaves open:
+
+- It covers the integer instructions: moves, exchanges, the stack, arithmetic, shifts, bits, near branches, caches and strings. Any other instruction is refused, by a filter that the theorem takes. So x87, SSE and AVX, `syscall`, and ports aren't covered.
+- It assumes that whenever user code may write to an address, the page tables lead it to one of the program's own pages. The kernel would have to set them up so.
+- It says nothing about what a program can read, nor about delivering a fault or an interrupt, where the kernel takes over.
+
+A system call only needs its own process and one channel or one child, so on several cores the kernel can let the others go on meanwhile, once each has its own lock.

@@ -1,0 +1,123 @@
+-- What user code may do with X86.Fetch.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfProgress
+use Ring3.Stays.{World}
+use X86.Base.Address.{Bytes}
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat}
+use X86.Decode.Head.{Dialect}
+use X86.Decode.Parser.{Parser}
+use X86.Decode.Parser.Parser.{invalid, mayReject, next, reserved, ret, unmodelled}
+use X86.Fetch
+use X86.Fetch.{nextByte, rejectOpcode, rejectWithin}
+use X86.Init.{
+  Bool, List, Nat, Option, addBits, addNat, eqBits, eqList, eqNat, none, some, subNat, suc, true,
+  zero, ◌≡◌,
+}
+use X86.Sem.Sem.{Sem}
+use X86.State.Regs.{Regs}
+use X86.Syntax.Instr.{Instr}
+
+module _ {world : World} where
+  pub nextByte_ok : {held : Bytes} {p : Option (Byte × Bytes) → Type 0}
+      → ((x : Option (Byte × Bytes)) → p x)
+      → Safe world (Fetch.nextByte held) p
+  unfolding Fetch.nextByte
+  nextByte_ok h = search (OfProgress.rules) depth 40 fits 6000
+
+  pub rejectOpcode_ok : {α : Type 0} {p : α → Type 0} → Safe world (Fetch.rejectOpcode {α = α}) p
+  unfolding Fetch.rejectOpcode
+  rejectOpcode_ok = search OfProgress.rules depth 40 fits 6000
+
+  pub undefinedOpcode_ok : {p : Unit → Type 0} → p tt → Safe world Fetch.undefinedOpcode p
+  unfolding Fetch.undefinedOpcode
+  undefinedOpcode_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub fetchAhead_ok : (left : Nat) {p : Unit → Type 0} → p tt → Safe world (Fetch.fetchAhead left) p
+  unfolding Fetch.fetchAhead
+  fetchAhead_ok zero h = Acts.pure_ok h
+  fetchAhead_ok (suc left) h =
+      Acts.maybe_ok (Acts.then_ok (Acts.void_ok (nextByte_ok λ _. fetchAhead_ok left h))) h
+
+  pub tooLong_ok : {α : Type 0} {p : α → Type 0} → Safe world (Fetch.tooLong {α = α}) p
+  unfolding Fetch.tooLong
+  tooLong_ok = search (OfProgress.rules, nextByte_ok, fetchAhead_ok) depth 40 fits 6000
+
+  pub rejectWithin_ok : {α : Type 0} {mayOverrun : Bool} (left : Nat) {p : α → Type 0}
+      → Safe world (Fetch.rejectWithin {α = α} mayOverrun left) p
+  unfolding Fetch.rejectWithin
+  rejectWithin_ok zero = search (OfProgress.rules, rejectOpcode_ok, tooLong_ok) depth 20
+  rejectWithin_ok (suc left) =
+      let rest = rejectWithin_ok left in
+      Acts.then_ok (
+        Acts.anyBool_ok
+          λ b. Acts.bool_ok rejectOpcode_ok (Acts.then_ok (Acts.void_ok (nextByte_ok λ _. rest))))
+
+  pub rejectAny_ok :
+      {α : Type 0} {seen : List Byte} {p : α → Type 0} → Safe world (Fetch.rejectAny {α = α} seen) p
+  unfolding Fetch.rejectAny
+  rejectAny_ok = search (OfProgress.rules, rejectWithin_ok) depth 40 fits 6000
+
+  pub rejectAfter_ok : {α : Type 0} (seen : List Byte) (parser : Parser Unit) {p : α → Type 0}
+      → Safe world (Fetch.rejectAfter {α = α} seen parser) p
+  unfolding Fetch.rejectAfter
+  rejectAfter_ok seen (ret _) = rejectOpcode_ok
+  rejectAfter_ok seen Parser.tooLong = tooLong_ok
+  rejectAfter_ok seen (next k) =
+      Acts.then_ok (nextByte_ok λ x. Acts.option_ok' rejectOpcode_ok λ x. rejectAfter_ok _ (k x.0))
+  rejectAfter_ok seen invalid = rejectAny_ok
+  rejectAfter_ok seen unmodelled = rejectAny_ok
+  rejectAfter_ok seen (mayReject _ _) = rejectAny_ok
+  rejectAfter_ok seen (reserved _ _) = rejectAny_ok
+
+  pub reject_ok :
+      {α : Type 0} {seen : List Byte} {p : α → Type 0} → Safe world (Fetch.reject {α = α} seen) p
+  unfolding Fetch.reject
+  reject_ok = search (OfProgress.rules, rejectAny_ok, rejectAfter_ok) depth 40 fits 6000
+
+  pub dialectOf_ok :
+      {r : Regs} {p : Dialect → Type 0} → ((x : Dialect) → p x) → Safe world (Fetch.dialectOf r) p
+  unfolding Fetch.dialectOf
+  dialectOf_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub within_ok : {α : Type 0} {allowed : Bool} {m : Sem α} {p : α → Type 0}
+      → ((q : α → Type 0) → ((x : α) → q x) → Safe world m q)
+      → ((x : α) → p x)
+      → Safe world (Fetch.within {α = α} allowed m) p
+  unfolding Fetch.within
+  within_ok h0 h = search OfProgress.rules depth 40 fits 6000
+
+  -- Whatever is fetched was allowed.
+  pub fetch_ok :
+      (allowed : List Byte → Option Instr → Bool) (parser : Parser Instr) (seen : List Byte)
+      (held : Bytes) {Good : Instr → Type 0} {p : Option Instr → Type 0}
+      → ((bytes : List Byte) (i : Instr) → allowed bytes (some i) ≡ true → Good i)
+      → p none
+      → ((i : Instr) → Good i → p (some i))
+      → Safe world (Fetch.fetch allowed seen held parser) p
+  unfolding Fetch.fetch Fetch.within
+  fetch_ok allowed (ret i) seen held admits stale found =
+      Acts.if_ok (λ yes_. Acts.pure_ok (found i (admits _ i yes_))) λ _. Acts.stuck_ok
+  fetch_ok allowed unmodelled seen held admits stale found = Acts.stuck_ok
+  fetch_ok allowed Parser.tooLong seen held admits stale found =
+      Acts.if_ok (λ _. tooLong_ok) λ _. Acts.stuck_ok
+  fetch_ok allowed invalid seen held admits stale found =
+      Acts.if_ok (λ _. reject_ok) λ _. Acts.stuck_ok
+  fetch_ok allowed (mayReject d rest) seen held admits stale found =
+      let on = fetch_ok allowed rest seen held admits stale found in
+      Acts.then_ok (Acts.unlessShown_ok (Acts.if_ok (λ _. reject_ok) λ _. Acts.stuck_ok) on)
+  fetch_ok allowed (reserved d rest) seen held admits stale found =
+      let on = fetch_ok allowed rest seen held admits stale found in
+      Acts.then_ok
+        (Acts.whenShown_ok (Acts.if_ok (λ _. undefinedOpcode_ok on) λ _. Acts.stuck_ok) on)
+  fetch_ok allowed (next k) seen held admits stale found = Acts.then_ok (
+      nextByte_ok λ x.
+        Acts.option_ok' (Acts.pure_ok stale) λ x. fetch_ok allowed (k x.0) _ _ admits stale found)
+
+  pub ruleset rules = (OfProgress.rules, nextByte_ok, rejectOpcode_ok, undefinedOpcode_ok,
+      fetchAhead_ok, tooLong_ok, rejectWithin_ok, rejectAny_ok, rejectAfter_ok, reject_ok,
+      dialectOf_ok, within_ok, fetch_ok)
+
+  pub ruleset own = (nextByte_ok, rejectOpcode_ok, undefinedOpcode_ok, fetchAhead_ok, tooLong_ok,
+      rejectWithin_ok, rejectAny_ok, rejectAfter_ok, reject_ok, dialectOf_ok, within_ok, fetch_ok)

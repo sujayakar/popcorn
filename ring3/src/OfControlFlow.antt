@@ -1,0 +1,111 @@
+-- What user code may do with X86.Sem.ControlFlow.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfBreakpoint
+use Ring3.OfFault.{gp_ok}
+use Ring3.Stays.{Holds, World}
+use Ring3.Using
+use Ring3.Using.{Mine}
+use Ring3.Writes
+use X86.Base.Address.{Loc}
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up}
+use X86.Init.{
+  Bool, Nat, addBits, addNat, divNat, eqBits, eqNat, modNat, refl, subBits, subNat, if◌then◌else◌,
+}
+use X86.Sem.Access
+use X86.Sem.Access.{locateLinear}
+use X86.Sem.ControlFlow
+use X86.Sem.Fault.{gp}
+use X86.State.Cet.{Tracker, eqTracker}
+use X86.State.Mode
+use X86.State.Mode.{Regs-inUserMode, Regs-withTracker}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{AccessKind, Privilege}
+
+module _ {world : World} where
+  pub setTracker_ok :
+      {t : Tracker} {p : Unit → Type 0} → p tt → Safe world (ControlFlow.setTracker t) p
+  unfolding ControlFlow.setTracker X86.State.Mode.Regs-withTracker
+  setTracker_ok h = search (OfBreakpoint.rules) depth 40 fits 6000
+
+  pub waitUnlessSuppressed_ok :
+      {p : Unit → Type 0} → p tt → Safe world ControlFlow.waitUnlessSuppressed p
+  unfolding ControlFlow.waitUnlessSuppressed
+  waitUnlessSuppressed_ok h = search (OfBreakpoint.rules, setTracker_ok) depth 40 fits 6000
+
+  pub onLegacyPage_ok :
+      {p : Bool → Type 0} → ((b : Bool) → p b) → Safe world ControlFlow.onLegacyPage p
+  unfolding ControlFlow.onLegacyPage
+  onLegacyPage_ok h = Acts.then_ok (
+      Acts.startRegs_ok λ r _. Acts.then_ok (
+        Acts.shows_ok λ _. Acts.then_ok (
+          Writes.locateLinear_ok gp_ok
+            λ loc _. Acts.then_ok (Writes.load_ok λ v. Acts.pure_ok (h _)))))
+
+  pub checkEndbranch_ok : {p : Unit → Type 0} → p tt → Safe world ControlFlow.checkEndbranch p
+  unfolding ControlFlow.checkEndbranch X86.State.Mode.Regs-withTracker
+  checkEndbranch_ok h = search (OfBreakpoint.rules, onLegacyPage_ok) depth 40 fits 6000
+
+  -- On a shadow stack a user's access is one of a user.
+  locateShadowed_ok :
+      {r : Regs} {la : Bits 64} {size : Nat} {kind : AccessKind} {width : Size32Up} {ac : Bool}
+      {p : Loc → Type 0}
+      → Holds world r
+      → ((x : Loc) → Mine world kind x → p x)
+      → Safe world
+          (Access.locateLinear r la size
+            (record {
+              kind = kind;
+              privilege = if Regs-inUserMode r then Privilege.user else Privilege.supervisor ac;
+              width = width;
+            })
+            gp)
+          p
+  locateShadowed_ok {r} {kind} holds h = Writes.locateLinear_ok gp_ok λ loc grants.
+      h loc (Using.lent {w = world} kind loc refl (rw (Using.in_user r holds) refl) grants)
+
+  pub locateShadow_ok : {la : Bits 64} {size : Nat} {kind : AccessKind} {p : Loc → Type 0}
+      → ((x : Loc) → Mine world kind x → p x)
+      → Safe world (ControlFlow.locateShadow la size kind) p
+  unfolding ControlFlow.locateShadow
+  locateShadow_ok h = search (OfBreakpoint.rules, locateShadowed_ok) depth 30
+
+  pub loadShadow_ok : {n : Nat} {la : Bits 64} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (ControlFlow.loadShadow n la) p
+  unfolding ControlFlow.loadShadow
+  loadShadow_ok h = search (OfBreakpoint.rules, locateShadow_ok) depth 40 fits 6000
+
+  pub storeShadow_ok : {n : Nat} {la : Bits 64} {v : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (ControlFlow.storeShadow {n = n} la v) p
+  unfolding ControlFlow.storeShadow
+  storeShadow_ok h = search (OfBreakpoint.rules, locateShadow_ok) depth 40 fits 6000
+
+  pub setSsp_ok : {ssp : Bits 64} {p : Unit → Type 0} → p tt → Safe world (ControlFlow.setSsp ssp) p
+  unfolding ControlFlow.setSsp
+  setSsp_ok h = search OfBreakpoint.rules depth 40 fits 6000
+
+  pub mayNarrow_ok : {ssp : Bits 64} {p : Bits 64 → Type 0}
+      → ((x : Bits 64) → p x)
+      → Safe world (ControlFlow.mayNarrow ssp) p
+  unfolding ControlFlow.mayNarrow
+  mayNarrow_ok h = search OfBreakpoint.rules depth 40 fits 6000
+
+  pub narrowSsp_ok : {p : Unit → Type 0} → p tt → Safe world ControlFlow.narrowSsp p
+  unfolding ControlFlow.narrowSsp
+  narrowSsp_ok h = search (OfBreakpoint.rules, setSsp_ok, mayNarrow_ok) depth 40 fits 6000
+
+  pub addSsp_ok :
+      {delta : Bits 64} {p : Unit → Type 0} → p tt → Safe world (ControlFlow.addSsp delta) p
+  unfolding ControlFlow.addSsp
+  addSsp_ok h = search (OfBreakpoint.rules, narrowSsp_ok) depth 40 fits 6000
+
+  pub ruleset rules = (OfBreakpoint.rules, setTracker_ok, waitUnlessSuppressed_ok, onLegacyPage_ok,
+      checkEndbranch_ok, locateShadow_ok, loadShadow_ok, storeShadow_ok, setSsp_ok, mayNarrow_ok,
+      narrowSsp_ok, addSsp_ok)
+
+  pub ruleset own = (setTracker_ok, waitUnlessSuppressed_ok, onLegacyPage_ok, checkEndbranch_ok,
+      locateShadow_ok, loadShadow_ok, storeShadow_ok, setSsp_ok, mayNarrow_ok, narrowSsp_ok,
+      addSsp_ok)

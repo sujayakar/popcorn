@@ -1,0 +1,460 @@
+-- Rules for the monad that instructions are written in.
+use Ring3.Stays.{Allowed, Answers, Each, Holds, Stays, World, bind_ok, kept, weaker}
+use Ring3.Trees
+use Ring3.Trees.{exit_ok, request_ok, ret_ok}
+use X86.Base.Bits.{Bits}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Quirk
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Init.{
+  Bool, List, Nat, Option, [], divNat, false, inl, inr, none, refl, some, true, if◌then◌else◌, ◌∷◌,
+  ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Prog.{Prog, Stop, Unmodelled}
+use X86.Machine.Prog.Prog.{ret}
+use X86.Machine.Request.{PlatformReq, Req, Req-Ans, VirtReq}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Env, Sem}
+use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{Regs}
+use std.Path.{◌∙◌}
+
+-- User code that runs `m` stores only to its own pages, and keeps the kernel's registers.
+unfoldable pub Safe : (w : World) {α : Type 0} (m : Sem α) (then_ : α → Type 0) → Type 0
+Safe w m p =
+    (env : Env) (r : Regs)
+    → Holds w env.start
+    → Holds w r
+    → Stays w (m env r) λ x. Holds w x.1 × p x.0
+
+module _ {w : World} where
+  at_ret : {α : Type 0} {a : α} {p : α → Type 0} → p a → Stays w (ret a) p
+  at_ret = ret_ok
+
+  pub pure_ok : {α : Type 0} {a : α} {p : α → Type 0} → p a → Safe w (Sem.pure a) p
+  unfolding Safe Sem.pure
+  pure_ok h env r _ holds = at_ret (holds, h)
+
+  pub then_ok : {α β : Type 0} {m : Sem α} {f : α → Sem β} {p : β → Type 0}
+      → Safe w m (λ a. Safe w (f a) p)
+      → Safe w (Sem.◌>>=◌ m f) p
+  unfolding Safe Sem.◌>>=◌
+  then_ok {m} h env r start now =
+      bind_ok (m env r)
+        (weaker (m env r) (λ x good. good.1 env x.1 start good.0) (h env r start now))
+
+  pub weaken :
+      {α : Type 0} {m : Sem α} {p q : α → Type 0} → ((a : α) → p a → q a) → Safe w m p → Safe w m q
+  unfolding Safe
+  weaken {m} by h env r start holds =
+      weaker (m env r) (λ x good. (good.0, by x.0 good.1)) (h env r start holds)
+
+  pub regs_ok : {p : Regs → Type 0} → ((r : Regs) → Holds w r → p r) → Safe w Sem.regs p
+  unfolding Safe Sem.regs
+  regs_ok h env r _ holds = at_ret (holds, h r holds)
+
+  pub startRegs_ok : {p : Regs → Type 0} → ((r : Regs) → Holds w r → p r) → Safe w Sem.startRegs p
+  unfolding Safe Sem.startRegs
+  startRegs_ok h env r start holds = at_ret (holds, h env.start start)
+
+  pub cpu_ok : {p : CpuModel → Type 0} → ((c : CpuModel) → p c) → Safe w Sem.cpu p
+  unfolding Safe Sem.cpu
+  cpu_ok h env r start holds = at_ret (holds, h env.cpu)
+
+  pub modify_ok : {f : Regs → Regs} {p : Unit → Type 0}
+      → ((r : Regs) → Holds w r → Holds w (f r))
+      → p tt
+      → Safe w (Sem.modifyRegs f) p
+  unfolding Safe Sem.modifyRegs
+  modify_ok keeps h env r _ holds = at_ret (keeps r holds, h)
+
+  -- Most changes leave the kernel's registers as they stand.
+  pub modify_same : {f : Regs → Regs} {p : Unit → Type 0}
+      → ((r : Regs) → Holds w r → kept (f r) ≡ kept r)
+      → p tt
+      → Safe w (Sem.modifyRegs f) p
+  unfolding Holds
+  modify_same same h = modify_ok (λ r holds. same r holds ∙ holds) h
+
+  pub option_ok : {A α : Type 0} {o : Option A} {x : Sem α} {f : A → Sem α} {p : α → Type 0}
+      → Safe w x p
+      → ((a : A) → Safe w (f a) p)
+      → Safe w (elim o [ none ↦ x | some a ↦ f a ]) p
+  option_ok {o = none} h _ = h
+  option_ok {o = some a} _ h = h a
+
+  pub option_ok' : {A α : Type 0} {o : Option A} {x : Sem α} {f : A → Sem α} {p : α → Type 0}
+      → Safe w x p
+      → ((a : A) → Safe w (f a) p)
+      → Safe w (elim o [ some a ↦ f a | none ↦ x ]) p
+  option_ok' {o = none} h _ = h
+  option_ok' {o = some a} _ h = h a
+
+  pub sum_ok : {A B α : Type 0} {o : A ⊎ B} {f : A → Sem α} {g : B → Sem α} {p : α → Type 0}
+      → ((a : A) → Safe w (f a) p)
+      → ((b : B) → Safe w (g b) p)
+      → Safe w (elim o [ inl a ↦ f a | inr b ↦ g b ]) p
+  sum_ok {o = inl a} h _ = h a
+  sum_ok {o = inr b} _ h = h b
+
+  pub sum_ok' : {A B α : Type 0} {o : A ⊎ B} {f : A → Sem α} {g : B → Sem α} {p : α → Type 0}
+      → ((a : A) → Safe w (f a) p)
+      → ((b : B) → Safe w (g b) p)
+      → Safe w (elim o [ inr b ↦ g b | inl a ↦ f a ]) p
+  sum_ok' {o = inl a} h _ = h a
+  sum_ok' {o = inr b} _ h = h b
+
+  pub bool_ok : {α : Type 0} {b : Bool} {x y : Sem α} {p : α → Type 0}
+      → Safe w x p
+      → Safe w y p
+      → Safe w (elim b [ false ↦ x | true ↦ y ]) p
+  bool_ok {b = false} h _ = h
+  bool_ok {b = true} _ h = h
+
+  pub bool_ok' : {α : Type 0} {b : Bool} {x y : Sem α} {p : α → Type 0}
+      → Safe w x p
+      → Safe w y p
+      → Safe w (elim b [ true ↦ y | false ↦ x ]) p
+  bool_ok' {b = false} h _ = h
+  bool_ok' {b = true} _ h = h
+
+  pub lift_ok : {α : Type 0} {t : Prog α} {p : α → Type 0} → Stays w t p → Safe w (Sem.lift t) p
+  unfolding Safe Sem.lift
+  lift_ok {t} h env r _ holds = bind_ok t (weaker t (λ a good. at_ret (holds, good)) h)
+
+  -- What runs `m` on a copy of the registers, and drops its changes.
+  pub detach_ok : {α : Type 0} {m : Sem α} {p : Prog α → Type 0} {q : α → Type 0}
+      → Safe w m q
+      → ((t : Prog α) → Stays w t q → p t)
+      → Safe w (Sem.detach m) p
+  unfolding Safe Sem.detach
+  detach_ok {m} safe h env r start holds = at_ret (holds,
+      h _ (bind_ok (m env r) (weaker (m env r) (λ x good. at_ret good.1) (safe env r start holds))))
+
+  pub ask_ok : {q : Req} {p : Req-Ans q → Type 0}
+      → Allowed w q
+      → ((a : Req-Ans q) → Answers w q a → p a)
+      → Safe w (Sem.ask q) p
+  unfolding Sem.ask
+  ask_ok {q} may h = lift_ok (request_ok {q = q} may h)
+
+  pub raise_ok : {α : Type 0} {e : Exception} {p : α → Type 0} → Safe w (Sem.raise e) p
+  unfolding Sem.raise
+  raise_ok = lift_ok exit_ok
+
+  pub stop_ok : {α : Type 0} {s : Stop} {p : α → Type 0} → Safe w (Sem.stop s) p
+  unfolding Sem.stop
+  stop_ok = lift_ok exit_ok
+
+  pub stuck_ok : {α : Type 0} {s : Unmodelled} {p : α → Type 0} → Safe w (Sem.stuck s) p
+  unfolding Sem.stuck
+  stuck_ok = lift_ok exit_ok
+
+  pub if_ok : {α : Type 0} {b : Bool} {x y : Sem α} {p : α → Type 0}
+      → (b ≡ true → Safe w x p)
+      → (b ≡ false → Safe w y p)
+      → Safe w (if b then x else y) p
+  if_ok {b = true} on off = on refl
+  if_ok {b = false} on off = off refl
+
+  pub when_ok : {b : Bool} {m : Sem Unit} {p : Unit → Type 0}
+      → (b ≡ true → Safe w m p)
+      → p tt
+      → Safe w (Sem.when b m) p
+  unfolding Sem.when
+  when_ok on h = if_ok on λ _. pure_ok h
+
+  pub shows_ok : {d : Choice} {p : Bool → Type 0} → ((b : Bool) → p b) → Safe w (Sem.shows d) p
+  unfolding Sem.shows
+  shows_ok h = lift_ok (Trees.shows_ok _ h)
+
+  pub ruleset safe = (pure_ok, then_ok, regs_ok, startRegs_ok, cpu_ok, raise_ok, stop_ok, stuck_ok,
+      if_ok, when_ok, shows_ok)
+
+  pub whenShown_ok : {d : Choice} {m : Sem Unit} {p : Unit → Type 0}
+      → Safe w m p
+      → p tt
+      → Safe w (Sem.whenShown d m) p
+  unfolding Sem.whenShown
+  whenShown_ok on h = search safe depth 20
+
+  pub unlessShown_ok : {d : Choice} {m : Sem Unit} {p : Unit → Type 0}
+      → Safe w m p
+      → p tt
+      → Safe w (Sem.unlessShown d m) p
+  unfolding Sem.unlessShown
+  unlessShown_ok on h = search safe depth 20
+
+  pub showsIf_ok :
+      {d : Choice} {b : Bool} {p : Bool → Type 0} → ((b : Bool) → p b) → Safe w (Sem.showsIf d b) p
+  unfolding Sem.showsIf
+  showsIf_ok h = search safe depth 20
+
+  pub raiseIf_ok :
+      {b : Bool} {e : Exception} {p : Unit → Type 0} → p tt → Safe w (Sem.raiseIf b e) p
+  unfolding Sem.raiseIf
+  raiseIf_ok h = search safe depth 20
+
+  -- A result that the proofs don't need.
+  pub void_ok :
+      {α : Type 0} {m : Sem α} {p : Unit → Type 0} → Safe w m (λ _. p tt) → Safe w (Sem.void m) p
+  unfolding Sem.void
+  void_ok h = then_ok (weaken (λ _. pure_ok) h)
+
+  pub anyUpTo_ok :
+      {bound : Nat} {p : Nat → Type 0} → ((n : Nat) → p n) → Safe w (Sem.anyUpTo bound) p
+  anyUpTo_ok h = lift_ok (Trees.anyUpTo_ok _ h)
+
+  pub anyBool_ok : {p : Bool → Type 0} → ((b : Bool) → p b) → Safe w Sem.anyBool p
+  unfolding Sem.anyBool
+  anyBool_ok h = lift_ok (Trees.anyBool_ok h)
+
+  pub anyBits_ok : {n : Nat} {p : Bits n → Type 0} → ((v : Bits n) → p v) → Safe w (Sem.anyBits n) p
+  unfolding Sem.anyBits
+  anyBits_ok h = then_ok (anyUpTo_ok λ x. pure_ok (h _))
+
+  pub anyOf_ok : {α : Type 0} {first : α} {rest : List α} {p : α → Type 0}
+      → ((a : α) → p a)
+      → Safe w (Sem.anyOf first rest) p
+  unfolding Sem.anyOf
+  anyOf_ok h = then_ok (anyUpTo_ok λ x. pure_ok (h _))
+
+  pub maybe_ok : {m : Sem Unit} {p : Unit → Type 0} → Safe w m p → p tt → Safe w (Sem.maybe m) p
+  unfolding Sem.maybe
+  maybe_ok on h = then_ok (anyBool_ok λ b. when_ok (λ _. on) h)
+
+  pub maySkip_ok : {m : Sem Unit} {p : Unit → Type 0} → Safe w m p → p tt → Safe w (Sem.maySkip m) p
+  unfolding Sem.maySkip
+  maySkip_ok on h = then_ok (anyBool_ok λ b. when_ok (λ _. on) h)
+
+  pub showsBare_ok :
+      {d : Choice} {p : Bool → Type 0} → ((b : Bool) → p b) → Safe w (Sem.showsBare d) p
+  unfolding Sem.showsBare
+  showsBare_ok h = search (safe, anyBool_ok) depth 20
+
+  pub usually_ok : {d : Choice} {usual : Bool} {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Safe w (Sem.usually d usual) p
+  unfolding Sem.usually
+  usually_ok h = search safe depth 20
+
+  pub usuallyIf_ok : {d : Choice} {usual matters : Bool} {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Safe w (Sem.usuallyIf d usual matters) p
+  unfolding Sem.usuallyIf
+  usuallyIf_ok h = search (safe, usually_ok) depth 20
+
+  pub quirk_ok : {q : Quirk} {p : Bool → Type 0} → ((b : Bool) → p b) → Safe w (Sem.quirk q) p
+  unfolding Sem.quirk
+  quirk_ok {q} {p} h = then_ok (cpu_ok λ c. of (Quirk.liftedBy q) (CpuModel-hasQuirk c q))
+    where
+      of : (d : Option Choice) (usual : Bool)
+          → Safe w (elim d [ some d ↦ Sem.usually d usual | none ↦ Sem.pure usual ]) p
+      of (some d) usual = usually_ok h
+      of none usual = pure_ok (h usual)
+
+  pub quirkIf_ok : {q : Quirk} {matters : Bool} {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Safe w (Sem.quirkIf q matters) p
+  unfolding Sem.quirkIf
+  quirkIf_ok h = search (safe, quirk_ok) depth 20
+
+  pub whenQuirk_ok : {q : Quirk} {m : Sem Unit} {p : Unit → Type 0}
+      → Safe w m p
+      → p tt
+      → Safe w (Sem.whenQuirk q m) p
+  unfolding Sem.whenQuirk
+  whenQuirk_ok on h = search (safe, quirk_ok) depth 20
+
+  pub undefinedResult_ok : {u : ChipResult} {n : Nat} {p : (List Nat → Bits n) → Type 0}
+      → ((f : List Nat → Bits n) → p f)
+      → Safe w (Sem.undefinedResult u n) p
+  unfolding Sem.undefinedResult
+  undefinedResult_ok h = search (safe, anyBits_ok) depth 20
+
+  pub boundedResult_ok :
+      {f : ChipResult} {inputs : List Nat} {n : Nat} {ok : Bits n → Bool} {exact : Bits n}
+      {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Safe w (Sem.boundedResult f inputs ok exact) p
+  unfolding Sem.boundedResult
+  boundedResult_ok h = search (safe, anyBits_ok) depth 20
+
+  pub persist_ok : {f : Regs → Regs} {p : Unit → Type 0}
+      → ((r : Regs) → Holds w r → Holds w (f r))
+      → p tt
+      → Safe w (Sem.persist f) p
+  unfolding Sem.persist Allowed
+  persist_ok {f} keeps h = then_ok (ask_ok {q = Req.persist f} keeps λ _ _. modify_ok keeps h)
+
+  pub persist_same : {f : Regs → Regs} {p : Unit → Type 0}
+      → ((r : Regs) → Holds w r → kept (f r) ≡ kept r)
+      → p tt
+      → Safe w (Sem.persist f) p
+  unfolding Holds
+  persist_same same h = persist_ok (λ r holds. same r holds ∙ holds) h
+
+  pub commit_ok : {p : Unit → Type 0} → p tt → Safe w Sem.commit p
+  unfolding Sem.commit
+  commit_ok h = then_ok (regs_ok λ r holds. persist_ok (λ _ _. holds) h)
+
+  pub mapM_ok :
+      {α β : Type 0} {P : α → Type 0} {Q : β → Type 0} {f : α → Sem β} (xs : List α)
+      {p : List β → Type 0}
+      → ((x : α) (q : β → Type 0) → P x → ((y : β) → Q y → q y) → Safe w (f x) q)
+      → Each P xs
+      → ((ys : List β) → Each Q ys → p ys)
+      → Safe w (Sem.mapM f xs) p
+  unfolding Sem.mapM Each
+  mapM_ok [] each h done = pure_ok (done [] tt)
+  mapM_ok (x ∷ xs) each (a, rest) done =
+      then_ok
+        (each x _ a λ y good. then_ok (mapM_ok xs each rest λ ys all. pure_ok (done _ (good, all))))
+
+  pub forM_ok : {α : Type 0} {P : α → Type 0} {f : α → Sem Unit} (xs : List α) {p : Unit → Type 0}
+      → ((x : α) (q : Unit → Type 0) → P x → q tt → Safe w (f x) q)
+      → Each P xs
+      → p tt
+      → Safe w (Sem.forM f xs) p
+  unfolding Sem.forM Each
+  forM_ok [] each h done = pure_ok done
+  forM_ok (x ∷ xs) each (a, rest) done = then_ok (each x _ a (forM_ok xs each rest done))
+
+  -- The same with nothing to know of each element.
+  pub forEach_ok : {α : Type 0} {f : α → Sem Unit} {xs : List α} {p : Unit → Type 0}
+      → ((x : α) (q : Unit → Type 0) → q tt → Safe w (f x) q)
+      → p tt
+      → Safe w (Sem.forM f xs) p
+  forEach_ok {xs} each done =
+      forM_ok {P = λ _. Unit {0}} xs (λ x q _. each x q) (Trees.every xs λ _. tt) done
+
+  pub mapM_free : {α β : Type 0} {f : α → Sem β} {xs : List α} {p : List β → Type 0}
+      → ((x : α) → Safe w (f x) λ _. Unit {0})
+      → ((ys : List β) → p ys)
+      → Safe w (Sem.mapM f xs) p
+  mapM_free {xs} each done =
+      mapM_ok {P = λ _. Unit {0}} {Q = λ _. Unit {0}} xs
+        (λ x q _ then_. weaken (λ y _. then_ y tt) (each x)) (Trees.every xs λ _. tt)
+        λ ys _. done ys
+
+  pub scratch_ok : {α : Type 0} {m : Sem α} {p : α → Type 0} → Safe w m p → Safe w (Sem.scratch m) p
+  unfolding Sem.scratch
+  scratch_ok h = then_ok (detach_ok h λ t fine. lift_ok fine)
+
+  pub withRegs_ok : {α : Type 0} {r : Regs} {m : Sem α} {p : α → Type 0}
+      → Holds w r
+      → Safe w m p
+      → Safe w (Sem.withRegs r m) p
+  unfolding Sem.withRegs
+  withRegs_ok holds h = scratch_ok (then_ok (modify_ok (λ _ _. holds) h))
+
+  pub attempt_ok : {α : Type 0} {m : Sem α} {p : Exception ⊎ α → Type 0}
+      → Safe w m (λ a. p (inr a))
+      → ((e : Exception) → p (inl e))
+      → Safe w (Sem.attempt m) p
+  unfolding Sem.attempt
+  attempt_ok h faults = then_ok (detach_ok h λ t fine. lift_ok (Trees.attempt_ok t fine faults))
+
+  pub toOption_ok : {α : Type 0} {m : Sem α} {p : Option α → Type 0}
+      → Safe w m (λ a. p (some a))
+      → p none
+      → Safe w (Sem.toOption m) p
+  toOption_ok h faults = then_ok (detach_ok h λ t fine. lift_ok (Trees.toOption_ok t fine faults))
+
+  pub parUnder_ok :
+      {α β : Type 0} {A : α → Type 0} {B : β → Type 0} {d : Choice} {x : Sem α} {y : Sem β}
+      {p : α × β → Type 0}
+      → Safe w x A
+      → Safe w y B
+      → ((a : α) (b : β) → A a → B b → p (a, b))
+      → Safe w (Sem.parUnder d x y) p
+  unfolding Sem.parUnder
+  parUnder_ok x_ok y_ok h = then_ok (
+      detach_ok x_ok
+        λ t fine. then_ok (detach_ok y_ok λ u good. lift_ok (Trees.par_ok _ t u fine good h)))
+
+  pub par_ok :
+      {α β : Type 0} {A : α → Type 0} {B : β → Type 0} {x : Sem α} {y : Sem β} {p : α × β → Type 0}
+      → Safe w x A
+      → Safe w y B
+      → ((a : α) (b : β) → A a → B b → p (a, b))
+      → Safe w (Sem.par x y) p
+  unfolding Sem.par
+  par_ok x_ok y_ok h = parUnder_ok x_ok y_ok h
+
+  pub parAllUnder_ok :
+      {α : Type 0} {A : α → Type 0} {d : Choice} (ms : List (Sem α)) {p : List α → Type 0}
+      → Each (λ m. Safe w m A) ms
+      → ((xs : List α) → Each A xs → p xs)
+      → Safe w (Sem.parAllUnder d ms) p
+  unfolding Sem.parAllUnder
+  parAllUnder_ok {A} ms each h = then_ok (
+      mapM_ok {Q = λ t. Stays w t A} ms (λ m q safe_ then_. detach_ok safe_ then_) each
+        λ ts all. lift_ok (Trees.parAll_ok _ ts all h))
+
+  pub parAll_ok : {α : Type 0} {A : α → Type 0} (ms : List (Sem α)) {p : List α → Type 0}
+      → Each (λ m. Safe w m A) ms
+      → ((xs : List α) → Each A xs → p xs)
+      → Safe w (Sem.parAll ms) p
+  unfolding Sem.parAll
+  parAll_ok ms each h = parAllUnder_ok ms each h
+
+  pub parAllUnder_free : {α : Type 0} {d : Choice} {ms : List (Sem α)} {p : List α → Type 0}
+      → Each (λ m. Safe w m λ _. Unit {0}) ms
+      → ((xs : List α) → p xs)
+      → Safe w (Sem.parAllUnder d ms) p
+  parAllUnder_free {ms} each h = parAllUnder_ok ms each λ xs _. h xs
+
+  pub parAll_free : {α : Type 0} {ms : List (Sem α)} {p : List α → Type 0}
+      → Each (λ m. Safe w m λ _. Unit {0}) ms
+      → ((xs : List α) → p xs)
+      → Safe w (Sem.parAll ms) p
+  parAll_free {ms} each h = parAll_ok ms each λ xs _. h xs
+
+  pub onFault_ok : {α : Type 0} {m : Sem α} {handler : Exception → Sem α} {p : α → Type 0}
+      → Safe w m p
+      → ((e : Exception) → Safe w (handler e) p)
+      → Safe w (Sem.onFault m handler) p
+  unfolding Sem.onFault
+  onFault_ok {m} {handler} {p} m_ok handles = then_ok (
+      attempt_ok
+        (then_ok (
+          weaken
+            (λ a good.
+              then_ok
+                (regs_ok λ r holds. pure_ok (then_ok (modify_ok (λ _ _. holds) (pure_ok good)))))
+            m_ok))
+        handles)
+
+  pub notifyHost_ok : {x : GuestNotice} {p : Unit → Type 0} → p tt → Safe w (Sem.notifyHost x) p
+  unfolding Sem.notifyHost Allowed
+  notifyHost_ok {x} h =
+      then_ok (regs_ok λ r _. when_ok (λ _. ask_ok {q = Req.virt (VirtReq.notify x)} tt λ _ _. h) h)
+
+  -- What user code may ask of the platform.
+  pub readMsr_ok : {index : Bits 32} {p : Option (Bits 64) → Type 0}
+      → ((v : Option (Bits 64)) → p v)
+      → Safe w (Sem.askPlatform (PlatformReq.readMsr index)) p
+  unfolding Sem.askPlatform Allowed
+  readMsr_ok {index} h = ask_ok {q = Req.platform (PlatformReq.readMsr index)} tt λ v _. h v
+
+  pub random_ok : {p : Option (Bits 64) → Type 0}
+      → ((v : Option (Bits 64)) → p v)
+      → Safe w (Sem.askPlatform PlatformReq.random) p
+  unfolding Sem.askPlatform Allowed
+  random_ok h = ask_ok {q = Req.platform PlatformReq.random} tt λ v _. h v
+
+  pub clock_ok :
+      {p : Nat → Type 0} → ((v : Nat) → p v) → Safe w (Sem.askPlatform PlatformReq.clock) p
+  unfolding Sem.askPlatform Allowed
+  clock_ok h = ask_ok {q = Req.platform PlatformReq.clock} tt λ v _. h v
+
+  pub ruleset acts = (safe, persist_same, persist_ok, modify_same, modify_ok, option_ok, option_ok',
+      sum_ok, sum_ok', bool_ok, bool_ok', notifyHost_ok, readMsr_ok, random_ok, clock_ok,
+      whenShown_ok, unlessShown_ok, showsIf_ok, raiseIf_ok, void_ok, anyUpTo_ok, anyBool_ok,
+      anyBits_ok, anyOf_ok, maybe_ok, maySkip_ok, showsBare_ok, usually_ok, usuallyIf_ok, quirk_ok,
+      quirkIf_ok, whenQuirk_ok, undefinedResult_ok, boundedResult_ok, commit_ok, forEach_ok,
+      scratch_ok, attempt_ok, toOption_ok, onFault_ok, mapM_free, parAllUnder_free, parAll_free)

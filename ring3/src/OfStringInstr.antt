@@ -1,0 +1,575 @@
+-- What user code may do with X86.Insn.General.StringInstr.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Locating
+use Ring3.OfOrder
+use Ring3.OfProgress
+use Ring3.OfReadWrite
+use Ring3.Stays.{Each, Stays, World, bind_ok, weaker}
+use Ring3.Trees
+use Ring3.Turns
+use Ring3.Using
+use Ring3.Using.{Mine}
+use Ring3.Writes
+use X86.Base.Address.{Loc, lineBytes}
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat}
+use X86.Base.Size.{Size16Up-bits, bits as Size-bits, eqSize, eqSize16Up}
+use X86.Base.Size.Size.{b8}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{accessesReorder, repMovsRaisesGp}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, eqBool, eqNat, false, inl, inr,
+  mulNat, none, some, subBits, subNat, if◌then◌else◌, ◌+◌, ◌==◌, ◌∷◌, ◌⊎◌,
+}
+use X86.Insn.General.StringInstr
+use X86.Insn.General.StringInstr.{
+  StringBatch, batch, compare, copy, copyLoaded, fill, loadSource, repeats, settle, source,
+  storeAll, target,
+}
+use X86.Insn.ReadWrite
+use X86.Insn.ReadWrite.{locateBoth, readGpr, writeGpr}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Sem.Order.{loadAhead, orLoad}
+use X86.Sem.Physical.{Atomicity, DataMove, MoveOrder, MoveSource, eqMoveOrder}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, par, pure, raise, shows, showsIf, void, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Flags}
+use X86.State.Interrupt.{Exception}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, boundRange, controlProtection, debug, deviceNotAvailable, divideError,
+  doubleFault, generalProtection, invalidOpcode, invalidTss, pageFault, segmentNotPresent,
+  simdError, stackFault, virtualization, x87Error, xfd,
+}
+use X86.State.Regs.{Gpr, Seg, eqGpr}
+use X86.State.Regs.Gpr.{rax}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{write}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{StringInstr, StringOp}
+use X86.Syntax.General.StringOp.{cmps, lods, movs, scas, stos}
+use X86.Syntax.Operand.{eqRep}
+
+module _ {world : World} where
+  pub pointer_ok :
+      {s : StringInstr} {g : Gpr} {k : Nat} {p : Bits (Size16Up-bits s.addressSize) → Type 0}
+      → ((x : Bits (Size16Up-bits s.addressSize)) → p x)
+      → Safe world (StringInstr.pointer s g k) p
+  unfolding StringInstr.pointer
+  pointer_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub step_ok : {s : StringInstr} {g : Gpr} {k : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.step s g k) p
+  unfolding StringInstr.step
+  step_ok h = search (OfProgress.rules, OfOrder.own, pointer_ok) depth 40 fits 6000
+
+  pub source_ok : {s : StringInstr} {seg : Seg} {k : Nat} {p : Loc → Type 0}
+      → ((x : Loc) → p x)
+      → Safe world (StringInstr.source s seg k) p
+  unfolding StringInstr.source
+  source_ok h = search (OfProgress.rules, OfOrder.own, pointer_ok) depth 40 fits 6000
+
+  pub target_ok : {s : StringInstr} {kind : AccessKind} {k : Nat} {p : Loc → Type 0}
+      → ((x : Loc) → Mine world kind x → p x)
+      → Safe world (StringInstr.target s kind k) p
+  unfolding StringInstr.target
+  target_ok h = search (OfProgress.rules, OfOrder.own, pointer_ok) depth 40 fits 6000
+
+  -- What is known of a result, if there is one.
+  abbrev Found : {α : Type 0} (A : α → Type 0) → Option α → Type 0
+  Found A none = Unit {0}
+  Found A (some a) = A a
+
+  found_all : {α : Type 0} {A : α → Type 0} (xs : List (Option α))
+      → Each (Found A) xs
+      → Each A (List.filterMap (λ x. x) (List.takeWhile Option.isSome xs))
+  unfolding Ring3.Stays.Each
+  found_all [] h = tt
+  found_all (none ∷ xs) h = tt
+  found_all (some a ∷ xs) (good, rest) = (good, found_all xs rest)
+
+  trees_ok : {α : Type 0} {A : α → Type 0} {t : Prog α} {later : List (Prog α)}
+      → Stays world t A
+      → Each (λ t. Stays world t A) later
+      → Each
+          (λ t. Stays world t (Found A))
+          (Prog.bind t (λ a. Prog.ret (some a)) ∷ List.map Prog.toOption later)
+  unfolding Ring3.Stays.Each
+  trees_ok {t} {later} fine all = (bind_ok t (weaker t (λ a h. Trees.ret_ok h) fine),
+      Trees.mapped Prog.toOption later
+        (Trees.each_by later (λ t fine. Trees.toOption_ok t fine tt) all))
+
+  pub batch_ok :
+      {α : Type 0} {A : α → Type 0} {plan : StringBatch} {element : Nat → Sem α}
+      {p : List α → Type 0}
+      → ((k : Nat) → Safe world (element k) A)
+      → ((xs : List α) → Each A xs → p xs)
+      → Safe world (StringInstr.batch plan element) p
+  unfolding StringInstr.batch
+  batch_ok {A} {plan} each h = Acts.then_ok (
+      Acts.detach_ok (each 0) λ t fine. Acts.then_ok (
+        Acts.mapM_ok {P = λ _. Unit {0}} {Q = λ t. Stays world t A} (List.range' 1 plan.ahead)
+          (λ k q _ go. Acts.detach_ok (each k) go) (Trees.every _ λ _. tt)
+          λ later all.
+            let good = trees_ok fine all in
+            Acts.then_ok (
+              Acts.if_ok
+                (λ _.
+                  Acts.mapM_ok {P = λ t. Stays world t (Found A)} {Q = Found A} _
+                    (λ t q fine go. Acts.lift_ok (weaker t go fine)) good
+                    λ xs all. Acts.pure_ok (h _ (found_all xs all)))
+                λ _.
+                  Acts.lift_ok (
+                    Trees.interleaveAll_ok _ good
+                      λ xs all. Acts.pure_ok (h _ (found_all xs all))))))
+
+  pub writesInto_ok : {loc : Loc} {la : Bits 64} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (StringInstr.writesInto loc la) p
+  unfolding StringInstr.writesInto
+  writesInto_ok h = Acts.then_ok (
+      Using.programAccess_ok λ acc _ _. Acts.then_ok (Acts.lift_ok (
+          Trees.toOption_ok _ (Locating.translate_ok _ acc λ a _ _. Acts.pure_ok (h _))
+            (Acts.pure_ok (h _)))))
+
+  pub remaining_ok : {s : StringInstr} {p : Nat → Type 0}
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.remaining s) p
+  unfolding StringInstr.remaining
+  remaining_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub isTarget_ok : {s : StringInstr} {k : Nat} {distance : Bits 64} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (StringInstr.isTarget s k distance) p
+  unfolding StringInstr.isTarget
+  isTarget_ok h = search (OfProgress.rules, OfOrder.own, remaining_ok) depth 40 fits 6000
+
+  pub aliased_ok : {s : StringInstr} {seg : Seg} {k : Nat} {loc : Loc} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (StringInstr.aliased s seg k loc) p
+  unfolding StringInstr.aliased
+  aliased_ok h =
+      search (OfProgress.rules, OfOrder.own, pointer_ok, writesInto_ok, isTarget_ok) depth 40 fits
+        6000
+
+  pub copySource_ok : {s : StringInstr} {seg : Seg} {k : Nat} {p : Loc → Type 0}
+      → ((x : Loc) → p x)
+      → Safe world (StringInstr.copySource s seg k) p
+  unfolding StringInstr.copySource
+  copySource_ok {s} {p} h =
+      Acts.then_ok (Acts.attempt_ok (source_ok λ loc. of (inr loc)) λ e. of (inl e))
+    where
+      of : (r : Exception ⊎ Loc)
+          → Safe world
+              (elim r [
+                | inr loc ↦ pure loc
+                | inl (stackFault code) ↦ do
+                  whenShownIf repMovsRaisesGp (repeats s) (raise (generalProtection code))
+                  raise (stackFault code)
+                | inl e ↦ raise e
+              ])
+              p
+      of (inl (stackFault code)) = search Acts.acts depth 20
+      of (inl divideError) = Acts.raise_ok
+      of (inl (debug c)) = Acts.raise_ok
+      of (inl boundRange) = Acts.raise_ok
+      of (inl invalidOpcode) = Acts.raise_ok
+      of (inl deviceNotAvailable) = Acts.raise_ok
+      of (inl (xfd c)) = Acts.raise_ok
+      of (inl doubleFault) = Acts.raise_ok
+      of (inl (invalidTss c)) = Acts.raise_ok
+      of (inl (segmentNotPresent c)) = Acts.raise_ok
+      of (inl (generalProtection c)) = Acts.raise_ok
+      of (inl (pageFault a b c)) = Acts.raise_ok
+      of (inl x87Error) = Acts.raise_ok
+      of (inl (alignmentCheck c)) = Acts.raise_ok
+      of (inl simdError) = Acts.raise_ok
+      of (inl virtualization) = Acts.raise_ok
+      of (inl (controlProtection c)) = Acts.raise_ok
+      of (inr loc) = Acts.pure_ok (h loc)
+
+  pub copyTarget_ok : {s : StringInstr} {seg : Seg} {k : Nat} {p : Loc → Type 0}
+      → ((x : Loc) → Each world.own x → p x)
+      → Safe world (StringInstr.copyTarget s seg k) p
+  unfolding StringInstr.copyTarget
+  copyTarget_ok h = search (OfProgress.rules, OfOrder.own, target_ok, copySource_ok, h) depth 30
+
+  pub copy_ok : {s : StringInstr} {seg : Seg} {k : Nat} {p : DataMove (Size-bits s.size) → Type 0}
+      → ((x : DataMove (Size-bits s.size)) → Each world.own x.dst → p x)
+      → Safe world (StringInstr.copy s seg k) p
+  unfolding StringInstr.copy ReadWrite.locateBoth
+  copy_ok h = Acts.then_ok (
+      Acts.weaken {p = λ x. Each world.own x.1}
+        (λ locs mine. Acts.then_ok (
+          aliased_ok λ b.
+            Acts.if_ok (λ _. Acts.then_ok (Acts.anyBits_ok λ _. Acts.pure_ok (h _ mine)))
+              λ _. Acts.pure_ok (h _ mine)))
+        (Acts.if_ok
+          (λ _.
+            Acts.parUnder_ok {A = λ _. Unit {0}} {B = Each world.own} (copySource_ok λ _. tt)
+              (target_ok λ _ mine. mine) λ _ _ _ mine. mine)
+          λ _.
+            Acts.par_ok {A = λ _. Unit {0}} {B = Each world.own} (copySource_ok λ _. tt)
+              (copyTarget_ok λ _ mine. mine) λ _ _ _ mine. mine))
+
+  pub fill_ok : {s : StringInstr} {k : Nat} {p : DataMove (Size-bits s.size) → Type 0}
+      → ((x : DataMove (Size-bits s.size)) → Each world.own x.dst → p x)
+      → Safe world (StringInstr.fill s k) p
+  unfolding StringInstr.fill
+  fill_ok h =
+      Acts.then_ok
+        (OfReadWrite.readGpr_ok λ v. Acts.then_ok (target_ok λ loc mine. Acts.pure_ok (h _ mine)))
+
+  pub atomicity_ok : {s : StringInstr} {p : Atomicity → Type 0}
+      → ((x : Atomicity) → p x)
+      → Safe world (StringInstr.atomicity s) p
+  unfolding StringInstr.atomicity
+  atomicity_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub loadSource_ok : {s : StringInstr} {seg : Seg} {k : Nat} {p : Bits (Size-bits s.size) → Type 0}
+      → ((x : Bits (Size-bits s.size)) → p x)
+      → Safe world (StringInstr.loadSource s seg k) p
+  unfolding StringInstr.loadSource
+  loadSource_ok h =
+      search (OfProgress.rules, OfOrder.own, source_ok, atomicity_ok) depth 40 fits 6000
+
+  pub loadCopied_ok :
+      {s : StringInstr} {seg : Seg} {k : Nat} {p : Loc × Bits (Size-bits s.size) → Type 0}
+      → ((x : Loc × Bits (Size-bits s.size)) → p x)
+      → Safe world (StringInstr.loadCopied s seg k) p
+  unfolding StringInstr.loadCopied
+  loadCopied_ok h = Acts.then_ok (
+      copySource_ok λ loc.
+        Acts.then_ok (atomicity_ok λ a. Acts.then_ok (Writes.loadAs_ok λ v. Acts.pure_ok (h _))))
+
+  zipped : {n : Nat} (sources : List (MoveSource n)) (targets : List Loc)
+      → Each (Each world.own) targets
+      → Each
+          (λ (m : DataMove n). Each world.own m.dst)
+          (List.map (λ x. record { src = x.0; dst = x.1 }) (List.zip sources targets))
+  unfolding Ring3.Stays.Each
+  zipped [] targets h = tt
+  zipped (x ∷ xs) [] h = tt
+  zipped (x ∷ xs) (t ∷ ts) (mine, rest) = (mine, zipped xs ts rest)
+
+  pub copyLoaded_ok :
+      {s : StringInstr} {plan : StringBatch} {seg : Seg}
+      {p : List (DataMove (Size-bits s.size)) → Type 0}
+      → ((x : List (DataMove (Size-bits s.size))) → Each (λ m. Each world.own m.dst) x → p x)
+      → Safe world (StringInstr.copyLoaded s plan seg) p
+  unfolding StringInstr.copyLoaded
+  copyLoaded_ok h = Acts.then_ok (
+      batch_ok {A = λ _. Unit {0}} (λ k. loadCopied_ok λ _. tt)
+        λ loaded _. Acts.then_ok (
+          batch_ok {A = Each world.own} (λ k. target_ok λ _ mine. mine)
+            λ targets mine. Acts.pure_ok (h _ (zipped _ targets mine))))
+
+  pub loadTarget_ok : {s : StringInstr} {k : Nat} {p : Bits (Size-bits s.size) → Type 0}
+      → ((x : Bits (Size-bits s.size)) → p x)
+      → Safe world (StringInstr.loadTarget s k) p
+  unfolding StringInstr.loadTarget
+  loadTarget_ok h =
+      search (OfProgress.rules, OfOrder.own, target_ok, atomicity_ok) depth 40 fits 6000
+
+  pub compare_ok :
+      {s : StringInstr} {left : Sem (Bits (Size-bits s.size))} {k : Nat} {p : Flags → Type 0}
+      → Safe world left (λ _. Unit {0})
+      → ((x : Flags) → p x)
+      → Safe world (StringInstr.compare s left k) p
+  unfolding StringInstr.compare
+  compare_ok {s} {k} loads h =
+      let second : Safe world (StringInstr.loadTarget s k) (λ _. Unit {0}) =
+        loadTarget_ok λ _. tt in
+      Acts.then_ok (
+        Acts.shows_ok λ b. Acts.then_ok (
+          Acts.if_ok
+            (λ _. Acts.then_ok (Acts.void_ok (
+                target_ok λ _ _. Acts.then_ok (
+                  Turns.inTurnUnder_ok second loads λ _ _ _ _.
+                    Acts.pure_ok (Acts.then_ok (Acts.regs_ok λ _ _. Acts.pure_ok (h _)))))))
+            λ _.
+              Turns.inTurnUnder_ok loads second
+                λ _ _ _ _. Acts.then_ok (Acts.regs_ok λ _ _. Acts.pure_ok (h _))))
+
+  pub resumed_ok : {p : Bool → Type 0} → ((x : Bool) → p x) → Safe world StringInstr.resumed p
+  unfolding StringInstr.resumed
+  resumed_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub uncounted_ok : {n : Nat} {moves : List (DataMove n)} {p : Nat → Type 0}
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.uncounted {n = n} moves) p
+  unfolding StringInstr.uncounted
+  uncounted_ok h = search (OfProgress.rules, OfOrder.own, resumed_ok) depth 40 fits 6000
+
+  pub abandoned_ok : {s : StringInstr} {plan : StringBatch} {found : Nat} {p : Nat → Type 0}
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.abandoned s plan found) p
+  unfolding StringInstr.abandoned
+  abandoned_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub storeAll_ok :
+      {s : StringInstr} {plan : StringBatch} {found : List (DataMove (Size-bits s.size))}
+      {p : Nat → Type 0}
+      → Each (λ m. Each world.own m.dst) found
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.storeAll s plan found) p
+  unfolding StringInstr.storeAll
+  storeAll_ok mine h = Acts.then_ok (
+      abandoned_ok λ k. Acts.then_ok (
+        atomicity_ok λ a. Acts.then_ok (
+          Writes.transfer_ok (Trees.taken _ _ mine) (
+            Acts.then_ok (
+              Acts.if_ok (λ _. uncounted_ok λ _. Acts.pure_ok (h _))
+                λ _. Acts.pure_ok (Acts.pure_ok (h _)))))))
+
+  pub settle_ok : {s : StringInstr} {results : List Flags} {p : Nat → Type 0}
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.settle s results) p
+  unfolding StringInstr.settle
+  settle_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub elements_ok : {s : StringInstr} {plan : StringBatch} {p : Nat → Type 0}
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.elements s plan) p
+  unfolding StringInstr.elements
+  elements_ok {s} {plan} {p} h = of s.op
+    where
+      of : (o : StringOp)
+          → Safe world
+              (elim o [
+                | movs seg _ ↦ do
+                  moves ←
+                      if (← shows accessesReorder)
+                      then copyLoaded s plan seg
+                      else batch plan (copy s seg)
+                  storeAll s plan moves
+                | stos _ ↦ do storeAll s plan (← batch plan (fill s))
+                | lods seg _ ↦ do
+                  xs ← batch plan (loadSource s seg)
+                  Sem.forM (writeGpr s.size rax) xs
+                  pure (List.length xs)
+                | cmps seg _ ↦ do
+                  let block = if plan.ahead == 0 then [] else List.range (plan.ahead + 1)
+                  early ← loadAhead accessesReorder (loadSource s seg) block
+                  settle s
+                      (← batch plan
+                        λ k. compare s (orLoad (loadSource s seg) (List.getD early k (k, none))) k)
+                | scas _ ↦ do settle s (← batch plan (compare s (readGpr s.size rax)))
+              ])
+              p
+      of (movs seg _) = Acts.then_ok (
+          Acts.shows_ok λ b. Acts.then_ok (
+            Acts.if_ok (λ _. copyLoaded_ok λ moves mine. storeAll_ok mine h)
+              λ _.
+                batch_ok {A = λ (m : DataMove (Size-bits s.size)). Each world.own m.dst}
+                  (λ k. copy_ok λ _ mine. mine) λ moves mine. storeAll_ok mine h))
+      of (stos _) = Acts.then_ok (
+          batch_ok {A = λ (m : DataMove (Size-bits s.size)). Each world.own m.dst}
+            (λ k. fill_ok λ _ mine. mine) λ moves mine. storeAll_ok mine h)
+      of (lods seg _) = Acts.then_ok (
+          batch_ok {A = λ _. Unit {0}} (λ k. loadSource_ok λ _. tt)
+            λ xs _. search (OfProgress.rules, OfOrder.own, h) depth 20)
+      of (cmps seg _) = Acts.then_ok (
+          OfOrder.loadAhead_ok (λ k. loadSource_ok λ _. tt)
+            λ early. Acts.then_ok (
+              batch_ok {A = λ _. Unit {0}}
+                (λ k.
+                  compare_ok (OfOrder.orLoad_ok (λ k q each. loadSource_ok each) λ _. tt) λ _. tt)
+                λ xs _. settle_ok h))
+      of (scas _) = Acts.then_ok (
+          batch_ok {A = λ _. Unit {0}} (λ k. compare_ok (OfReadWrite.readGpr_ok λ _. tt) λ _. tt)
+            λ xs _. settle_ok h)
+
+  pub advance_ok : {s : StringInstr} {k : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.advance s k) p
+  unfolding StringInstr.advance
+  advance_ok h = search (OfProgress.rules, OfOrder.own, step_ok) depth 40 fits 6000
+
+  pub stalled_ok : {s : StringInstr} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (StringInstr.stalled s) p
+  unfolding StringInstr.stalled
+  stalled_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub mayShowOldFlags_ok : {s : StringInstr} {before : Flags} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.mayShowOldFlags s before) p
+  unfolding StringInstr.mayShowOldFlags
+  mayShowOldFlags_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub suspend_ok : {s : StringInstr} {before : Flags} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.suspend s before) p
+  unfolding StringInstr.suspend
+  suspend_ok h =
+      search (OfProgress.rules, OfOrder.own, stalled_ok, mayShowOldFlags_ok) depth 40 fits 6000
+
+  pub showsIfStoring_ok : {s : StringInstr} {d : Choice} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (StringInstr.showsIfStoring s d) p
+  unfolding StringInstr.showsIfStoring
+  showsIfStoring_ok {s} {d} {p} h = of s.op
+    where
+      of : (o : StringOp)
+          → Safe world
+              (elim o [
+                | movs _ _ ↦ shows d
+                | stos _ ↦ shows d
+                | lods _ _ ↦ pure false
+                | cmps _ _ ↦ pure false
+                | scas _ ↦ pure false
+              ])
+              p
+      of (movs a t) = search (Acts.acts, h) depth 10
+      of (stos t) = search (Acts.acts, h) depth 10
+      of (lods a t) = search (Acts.acts, h) depth 10
+      of (cmps a t) = search (Acts.acts, h) depth 10
+      of (scas t) = search (Acts.acts, h) depth 10
+
+  pub chooseOrder_ok :
+      {p : MoveOrder → Type 0} → ((x : MoveOrder) → p x) → Safe world StringInstr.chooseOrder p
+  unfolding StringInstr.chooseOrder
+  chooseOrder_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub blockSize_ok : {s : StringInstr} {p : Nat → Type 0}
+      → ((x : Nat) → p x)
+      → Safe world (StringInstr.blockSize s) p
+  unfolding StringInstr.blockSize
+  blockSize_ok {s} {p} h = of s.op
+    where
+      of : (o : StringOp)
+          → Safe world
+              (elim o [
+                | cmps _ _ ↦ do
+                  pure (if (← showsIf accessesReorder (s.size == b8)) then lineBytes else 1)
+                | _ ↦ pure 1
+              ])
+              p
+      of (movs a t) = search (Acts.acts, h) depth 10
+      of (stos t) = search (Acts.acts, h) depth 10
+      of (lods a t) = search (Acts.acts, h) depth 10
+      of (cmps a t) = search (Acts.acts, h) depth 10
+      of (scas t) = search (Acts.acts, h) depth 10
+
+  pub choosePlan_ok : {s : StringInstr} {count : Nat} {p : StringBatch → Type 0}
+      → ((x : StringBatch) → p x)
+      → Safe world (StringInstr.choosePlan s count) p
+  unfolding StringInstr.choosePlan
+  choosePlan_ok h =
+      search (OfProgress.rules, OfOrder.own, showsIfStoring_ok, chooseOrder_ok, blockSize_ok) depth
+        40 fits 6000
+
+  pub writable_ok : {s : StringInstr} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (StringInstr.writable s) p
+  unfolding StringInstr.writable
+  writable_ok h = search (OfProgress.rules, OfOrder.own, target_ok) depth 40 fits 6000
+
+  pub probeNext_ok :
+      {s : StringInstr} {p : Unit → Type 0} → p tt → Safe world (StringInstr.probeNext s) p
+  unfolding StringInstr.probeNext
+  probeNext_ok h = Acts.then_ok (
+      showsIfStoring_ok λ b.
+        Acts.when_ok
+          (λ _. Acts.then_ok (
+            writable_ok λ before. Acts.then_ok (
+              Acts.attempt_ok (target_ok λ _ _. Acts.pure_ok h)
+                λ e. Acts.then_ok (writable_ok λ after. Acts.raiseIf_ok h))))
+          h)
+
+  pub recheck_ok : {s : StringInstr} {k : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.recheck s k) p
+  unfolding StringInstr.recheck
+  recheck_ok {s} {k} {p} h = of s.op
+    where
+      of : (o : StringOp)
+          → Safe world
+              (elim o [
+                | movs seg _ ↦ void (par (source s seg k) (target s write k))
+                | _ ↦ void (target s write k)
+              ])
+              p
+      of (movs a t) = search (OfProgress.rules, OfOrder.own, source_ok, target_ok, h) depth 20
+      of (stos t) = search (OfProgress.rules, OfOrder.own, target_ok, h) depth 20
+      of (lods a t) = search (OfProgress.rules, OfOrder.own, target_ok, h) depth 20
+      of (cmps a t) = search (OfProgress.rules, OfOrder.own, target_ok, h) depth 20
+      of (scas t) = search (OfProgress.rules, OfOrder.own, target_ok, h) depth 20
+
+  pub probeLast_ok : {s : StringInstr} {last : Prog Unit} {p : Unit → Type 0}
+      → Stays world last (λ _. Unit {0})
+      → p tt
+      → Safe world (StringInstr.probeLast s last) p
+  unfolding StringInstr.probeLast
+  probeLast_ok {last} fine h = Acts.then_ok (
+      showsIfStoring_ok λ _.
+        Acts.when_ok
+          (λ _. Acts.then_ok (OfProgress.commitProgress_ok (Acts.lift_ok
+              (weaker last (λ _ _. h) fine))))
+          h)
+
+  pub runBatch_ok : {s : StringInstr} {next : Flags → Sem Unit} {p : Unit → Type 0}
+      → ((before : Flags) → Safe world (next before) p)
+      → p tt
+      → Safe world (StringInstr.runBatch s next) p
+  unfolding StringInstr.runBatch
+  runBatch_ok each h = Acts.then_ok (
+      Acts.regs_ok λ r _. Acts.then_ok (
+        remaining_ok λ count. Acts.then_ok (probeNext_ok (Acts.then_ok (
+            choosePlan_ok λ plan. Acts.then_ok (
+              elements_ok λ done. Acts.then_ok (
+                Acts.detach_ok {q = λ _. Unit {0}} (recheck_ok tt) λ last fine. Acts.then_ok (
+                  advance_ok (Acts.then_ok (OfReadWrite.writeGpr_ok (Acts.then_ok (
+                    Acts.regs_ok λ now _.
+                      let after = Acts.when_ok (λ _. Acts.then_ok (probeLast_ok fine (each _))) h in
+                      Acts.then_ok (Acts.when_ok (λ _. Writes.fence_ok after) after)))))))))))))
+
+  pub iterate_ok : {s : StringInstr} (more : Nat) {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.iterate s more) p
+  unfolding StringInstr.iterate
+  iterate_ok Nat.zero h = runBatch_ok (λ before. suspend_ok h) h
+  iterate_ok (Nat.suc more) h =
+      runBatch_ok
+        (λ before. Acts.then_ok (mayShowOldFlags_ok (Acts.then_ok (OfProgress.commitProgress_ok
+            (iterate_ok more h)))))
+        h
+
+  pub mayClearUpper_ok : {d : Choice} {g : Gpr} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StringInstr.mayClearUpper d g) p
+  unfolding StringInstr.mayClearUpper
+  mayClearUpper_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
+
+  pub repeated_ok :
+      {s : StringInstr} {p : Unit → Type 0} → p tt → Safe world (StringInstr.repeated s) p
+  unfolding StringInstr.repeated
+  repeated_ok h =
+      search (OfProgress.rules, OfOrder.own, remaining_ok, iterate_ok, mayClearUpper_ok) depth 40
+        fits 6000
+
+  pub run_ok : {s : StringInstr} {p : Unit → Type 0} → p tt → Safe world (StringInstr.run s) p
+  unfolding StringInstr.run
+  run_ok h =
+      search (OfProgress.rules, OfOrder.own, elements_ok, advance_ok, repeated_ok) depth 40 fits
+        6000
+
+  pub ruleset rules = (OfProgress.rules, OfOrder.own, pointer_ok, step_ok, source_ok, target_ok,
+      batch_ok, writesInto_ok, remaining_ok, isTarget_ok, aliased_ok, copySource_ok, copyTarget_ok,
+      copy_ok, fill_ok, atomicity_ok, loadSource_ok, loadCopied_ok, copyLoaded_ok, loadTarget_ok,
+      compare_ok, resumed_ok, uncounted_ok, abandoned_ok, storeAll_ok, settle_ok, elements_ok,
+      advance_ok, stalled_ok, mayShowOldFlags_ok, suspend_ok, showsIfStoring_ok, chooseOrder_ok,
+      blockSize_ok, choosePlan_ok, writable_ok, probeNext_ok, recheck_ok, probeLast_ok, runBatch_ok,
+      iterate_ok, mayClearUpper_ok, repeated_ok, run_ok)
+
+  pub ruleset own = (pointer_ok, step_ok, source_ok, target_ok, batch_ok, writesInto_ok,
+      remaining_ok, isTarget_ok, aliased_ok, copySource_ok, copyTarget_ok, copy_ok, fill_ok,
+      atomicity_ok, loadSource_ok, loadCopied_ok, copyLoaded_ok, loadTarget_ok, compare_ok,
+      resumed_ok, uncounted_ok, abandoned_ok, storeAll_ok, settle_ok, elements_ok, advance_ok,
+      stalled_ok, mayShowOldFlags_ok, suspend_ok, showsIfStoring_ok, chooseOrder_ok, blockSize_ok,
+      choosePlan_ok, writable_ok, probeNext_ok, recheck_ok, probeLast_ok, runBatch_ok, iterate_ok,
+      mayClearUpper_ok, repeated_ok, run_ok)

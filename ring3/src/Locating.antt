@@ -1,0 +1,197 @@
+-- Addresses that a write by user code has translated lie in the program's own pages.
+use Ring3.Stays.{Allowed, Answers, Each, Stays, World, bind_ok}
+use Ring3.Trees.{
+  cons, each_by, every, exit_ok, flattened, if_fine, joined, mapped, parAll_ok, request_ok, ret_ok,
+  shows_ok,
+}
+use X86.Base.Address.{Loc, PAddr, Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{Size32Up}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  List, Nat, addBits, addNat, divNat, eqNat, false, min, modNat, mulNat, subNat, suc, true, zero,
+  ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌∷◌, ◌≡◌, ◌≤◌,
+}
+use X86.Machine.Prog.{Prog, Unmodelled}
+use X86.Machine.Prog.Exit.{raise, stuck}
+use X86.Machine.Request.{Req}
+use X86.Sem.Interleave.{Prog-parAll}
+use X86.Sem.Physical.{locate, locateInPage, locateLines, retried, translate}
+use X86.State.Interrupt.{Exception}
+use X86.State.Translation.{Access, Access-stores, Privilege, Translation}
+use X86.State.Translation.Translation.{ok, pageFault, unmodelled}
+use X86.Std.BitVec
+use X86.Std.List
+use std.Path.{subst, ◌∙◌}
+
+trimmed : (x : Nat) → x % 18446744073709551616 % 4096 ≡ x % 4096
+trimmed x = omega
+
+trimmed_plus :
+    (x k : Nat) → (x + k % 18446744073709551616) % 18446744073709551616 % 4096 ≡ (x + k) % 4096
+trimmed_plus x k = omega
+
+offset_plus :
+    (la : Bits 64) (k : Nat) → Bits.toNat (la + Bits.ofNat 64 k) % 4096 ≡ (Bits.toNat la + k) % 4096
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+offset_plus la k = trimmed_plus (Bits.toNat la) k
+
+short : (x : Nat) → x % 4294967296 % 18446744073709551616 % 4096 ≡ x % 4096
+short x = omega
+
+long : (x : Nat) → x % 18446744073709551616 % 18446744073709551616 % 4096 ≡ x % 4096
+long x = omega
+
+offset_wrap :
+    (w : Size32Up) (la : Bits 64) → Bits.toNat (Size32Up-wrap w la) % 4096 ≡ Bits.toNat la % 4096
+unfolding Size32Up-wrap Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+offset_wrap Size32Up.b32 la = short (Bits.toNat la)
+offset_wrap Size32Up.b64 la = long (Bits.toNat la)
+
+in_page :
+    {own : PAddr → Type 0} (whole : (a b : PAddr) → a / 4096 ≡ b / 4096 → own a → own b)
+    (a k size : Nat)
+    → a % 4096 + k + size ≤ 4096
+    → own a
+    → Each own (List.range' (a + k) size)
+unfolding Each
+in_page {own} whole a k zero fits h = tt
+in_page {own} whole a k (suc n) fits h = (whole a (a + k) grind h,
+    subst (λ s. Each own (List.range' s n)) omega (in_page whole a (suc k) n omega h))
+
+-- The access may store to these bytes.
+abbrev pub Grants : World → Access → Loc → Type 0
+Grants w acc loc = acc.privilege ≡ Privilege.user → Access-stores acc ≡ true → Each w.own loc
+
+module _ {w : World} where
+  abbrev Fine : {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
+  Fine = Stays w
+
+  pub translate_ok : (la : Bits 64) (acc : Access) {p : PAddr → Type 0}
+      → ((a : PAddr)
+          → (acc.privilege ≡ Privilege.user → Access-stores acc ≡ true → w.own a)
+          → a % 4096 ≡ Bits.toNat la % 4096
+          → p a)
+      → Fine (translate la acc) p
+  unfolding translate Answers Allowed
+  translate_ok la acc {p} h =
+      bind_ok _ (request_ok {q = Req.translate (Size32Up-wrap acc.width la) acc} tt answered)
+    where
+      step : Translation → Prog PAddr
+      step t = elim t [
+        | ok a ↦ Prog.ret a
+        | pageFault cause ↦
+            Prog.exit (raise (Exception.pageFault (Size32Up-wrap acc.width la) acc cause))
+        | unmodelled ↦ Prog.exit (stuck Unmodelled.memory)
+      ]
+
+      answered : (t : Translation)
+          → Answers w (Req.translate (Size32Up-wrap acc.width la) acc) t
+          → Fine (step t) p
+      answered (ok a) (mine, same) = ret_ok (h a mine (same ∙ offset_wrap acc.width la))
+      answered (pageFault cause) _ = exit_ok
+      answered unmodelled _ = exit_ok
+
+  pub locateInPage_ok : (la : Bits 64) (size : Nat) (acc : Access) {p : Loc → Type 0}
+      → Bits.toNat la % 4096 + size ≤ 4096
+      → ((loc : Loc) → Grants w acc loc → p loc)
+      → Fine (locateInPage la size acc) p
+  unfolding locateInPage
+  locateInPage_ok la size acc {p} fits h = bind_ok _ (
+      translate_ok la acc λ a mine same. ret_ok (
+        h (List.range' a size) λ user stores.
+          subst (λ s. Each w.own (List.range' s size)) omega
+            (in_page w.whole a 0 size omega (mine user stores))))
+
+  pub locateLines_ok : (la : Bits 64) (size : Nat) (acc : Access) {p : Loc → Type 0}
+      → Bits.toNat la % 4096 + size ≤ 4096
+      → ((loc : Loc) → Grants w acc loc → p loc)
+      → Fine (locateLines la size acc) p
+  unfolding locateLines
+  locateLines_ok la size acc {p} fits h =
+      if_fine (size ≤ᵇ first) (λ _. locateInPage_ok la size acc fits h)
+        λ long_. bind_ok _ (
+          shows_ok _ λ apart.
+            if_fine apart
+              (λ _. bind_ok _ (
+                locateInPage_ok la first acc (head_fits long_) λ head mine. bind_ok _ (
+                  locateInPage_ok _ _ acc (rest_fits long_) λ rest also.
+                    ret_ok (h _ λ user stores. joined head (mine user stores) (also user stores)))))
+              λ _. locateInPage_ok la size acc fits h)
+    where
+      first : Nat
+      first = 64 - Bits.toNat la % 64
+
+      head_fits : (size ≤ᵇ first) ≡ false → Bits.toNat la % 4096 + first ≤ 4096
+      head_fits long_ = grind
+
+      rest_fits :
+          (size ≤ᵇ first) ≡ false
+          → Bits.toNat (la + Bits.ofNat 64 first) % 4096 + (size - first) ≤ 4096
+      rest_fits long_ = grind (offset_plus la first)
+
+  -- Every page is translated, some twice.
+  pub locate_ok : (la : Bits 64) (size : Nat) (acc : Access) {p : Loc → Type 0}
+      → ((loc : Loc) → Grants w acc loc → p loc)
+      → Fine (locate la size acc) p
+  unfolding locate retried
+  locate_ok la size acc {p} h =
+      if_fine (first == size) (λ same. locateLines_ok la size acc (one same) h)
+        λ more. bind_ok _ (
+          bind_ok _ (
+            pages more λ locs mine. bind_ok _ (
+              shows_ok _ λ again.
+                if_fine again (λ _. pages more λ others also. done others also)
+                  λ _. ret_ok (done locs mine))))
+    where
+      first : Nat
+      first = min size (4096 - Bits.toNat la % 4096)
+
+      one : (first == size) ≡ true → Bits.toNat la % 4096 + size ≤ 4096
+      one same = grind
+
+      head_fits : (first == size) ≡ false → Bits.toNat la % 4096 + first ≤ 4096
+      head_fits more = grind
+
+      later_fits :
+          (first == size) ≡ false
+          → (x : Nat)
+          → Bits.toNat (la + Bits.ofNat 64 (first + 4096 * x)) % 4096
+              + min 4096 (size - (first + 4096 * x))
+            ≤ 4096
+      later_fits more x = grind (offset_plus la (first + 4096 * x))
+
+      done : (locs : List Loc) → Each (Grants w acc) locs → Fine (Prog.ret (List.flatten locs)) p
+      done locs mine =
+          ret_ok (
+            h _
+              λ user stores. flattened locs (each_by locs (λ loc grants. grants user stores) mine))
+
+      later : Nat → Prog Loc
+      later k = locateInPage (la + Bits.ofNat 64 k) (min 4096 (size - k)) acc
+
+      starts : List Nat
+      starts = List.range ((size - first - 1) / 4096 + 1)
+
+      each :
+          (first == size) ≡ false
+          → Each
+              (λ t. Fine t (Grants w acc))
+              (locateInPage la first acc ∷ List.map later (List.map (λ x. first + 4096 * x) starts))
+      each more = cons (locateInPage_ok la first acc (head_fits more) λ _ mine. mine) (
+          mapped later _ (
+            mapped _ starts
+              (every starts λ x. locateInPage_ok _ _ acc (later_fits more x) λ _ mine. mine)))
+
+      pages :
+          (first == size) ≡ false
+          → {d : Choice} {q : List Loc → Type 0}
+          → ((locs : List Loc) → Each (Grants w acc) locs → q locs)
+          → Fine
+              (Prog-parAll d (
+                locateInPage la first acc
+                ∷ List.map later (List.map (λ x. first + 4096 * x) starts)))
+              q
+      pages more {d} then_ = parAll_ok {P = Grants w acc} d _ (each more) then_

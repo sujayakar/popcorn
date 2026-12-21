@@ -1,0 +1,193 @@
+-- What user code writes, given that the bytes were located for a write.
+use Ring3.Acts.{
+  Safe, anyOf_ok, ask_ok, cpu_ok, forM_ok, if_ok, lift_ok, maybe_ok, parAll_ok, par_ok, pure_ok,
+  shows_ok, startRegs_ok, stuck_ok, then_ok, void_ok, weaken, when_ok,
+}
+use Ring3.Linear
+use Ring3.Locating
+use Ring3.OfAccess
+use Ring3.OfBusLock
+use Ring3.Stays.{Allowed, Each, World}
+use Ring3.Storing
+use Ring3.Trees
+use Ring3.Using
+use X86.Base.Address.{Loc}
+use X86.Base.Bits.{Bits, Byte}
+use X86.Init.{Bool, List, Nat, Option, [], divNat, id, none, some, ◌++◌, ◌∷◌}
+use X86.Machine.Memory.{Fence, StoreKind}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Machine.Request.{Req}
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, DataMove, MoveOrder, MoveSource}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{Access, TlbOp}
+use X86.Std.List
+use std.Bool.{false≢true}
+
+module _ {w : World} where
+  pub loadAs_ok : {atomicity : Atomicity} {n : Nat} {loc : Loc} {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Safe w (Access.loadAs atomicity n loc) p
+  unfolding Access.loadAs
+  loadAs_ok h = then_ok (cpu_ok λ c. lift_ok (Linear.load_ok c _ _ _ h))
+
+  pub load_ok : {n : Nat} {loc : Loc} {p : Bits n → Type 0}
+      → ((v : Bits n) → p v)
+      → Safe w (Access.load n loc) p
+  unfolding Access.load
+  load_ok h = loadAs_ok h
+
+  pub orderLoads_ok : {p : Unit → Type 0} → p tt → Safe w Access.orderLoads p
+  unfolding Access.orderLoads
+  orderLoads_ok h = void_ok (load_ok λ _. h)
+
+  pub storeAs_ok :
+      {n : Nat} {atomicity : Atomicity} {kind : StoreKind} {loc : Loc} {v : Bits n}
+      {p : Unit → Type 0}
+      → Each w.own loc
+      → p tt
+      → Safe w (Access.storeAs atomicity kind loc v) p
+  unfolding Access.storeAs
+  storeAs_ok mine h = then_ok (cpu_ok λ c. lift_ok (Storing.store_ok c _ _ _ _ mine h))
+
+  pub store_ok : {n : Nat} {loc : Loc} {v : Bits n} {p : Unit → Type 0}
+      → Each w.own loc
+      → p tt
+      → Safe w (Access.store loc v) p
+  unfolding Access.store
+  store_ok mine h = storeAs_ok mine h
+
+  pub transfer_ok :
+      {n : Nat} {atomicity : Atomicity} {kind : StoreKind} {order : MoveOrder}
+      {ms : List (DataMove n)} {p : Unit → Type 0}
+      → Each (λ m. Each w.own m.dst) ms
+      → p tt
+      → Safe w (Access.transfer atomicity kind order ms) p
+  unfolding Access.transfer
+  transfer_ok mine h = then_ok (cpu_ok λ c. lift_ok (Linear.transfer_ok c _ _ _ _ mine h))
+
+  pub implicitRmw_ok : {n : Nat} {loc : Loc} {f : Bits n → Bits n} {p : Bits n → Type 0}
+      → Each w.own loc
+      → ((old : Bits n) → p old)
+      → Safe w (Access.implicitRmw loc f) p
+  unfolding Access.implicitRmw
+  implicitRmw_ok mine h = lift_ok (Storing.rmw_ok _ _ _ mine h)
+
+  pub lockedRmw_ok : {n : Nat} {loc : Loc} {f : Bits n → Bits n} {p : Bits n → Type 0}
+      → Each w.own loc
+      → ((old : Bits n) → p old)
+      → Safe w (Access.lockedRmw loc f) p
+  unfolding Access.lockedRmw
+  lockedRmw_ok mine h =
+      let rest = lift_ok (Storing.rmw_ok _ _ _ mine h) in
+      then_ok (
+        OfBusLock.detectsBusLocks_ok
+          λ b. then_ok (when_ok (λ _. OfBusLock.noteBusLock_ok rest) rest))
+
+  pub locateLinear_ok :
+      {r : Regs} {la : Bits 64} {size : Nat} {acc : Access} {refused : Sem Unit} {p : Loc → Type 0}
+      → Safe w refused (λ _. Unit {0})
+      → ((loc : Loc) → Locating.Grants w acc loc → p loc)
+      → Safe w (Access.locateLinear r la size acc refused) p
+  unfolding Access.locateLinear
+  locateLinear_ok {size} {acc} refuses h = then_ok (
+      weaken {p = λ _. Unit {0}}
+        (λ a _.
+          let located = lift_ok (Locating.locate_ok a size acc h) in
+          let after = then_ok (when_ok (λ _. weaken (λ _ _. located) refuses) located) in
+          then_ok (when_ok (λ _. maybe_ok (weaken (λ _ _. after) refuses) after) after))
+        (if_ok (λ _. anyOf_ok λ _. tt) λ _. pure_ok tt))
+
+  pub fence_ok : {f : Fence} {p : Unit → Type 0} → p tt → Safe w (Access.fence f) p
+  unfolding Access.fence Allowed
+  fence_ok {f} h = ask_ok {q = Req.fence f} tt λ _ _. h
+
+  pub discardPrefetch_ok : {p : Unit → Type 0} → p tt → Safe w Access.discardPrefetch p
+  unfolding Access.discardPrefetch Allowed
+  discardPrefetch_ok h =
+      then_ok (fence_ok (ask_ok {q = Req.changeTlb TlbOp.dropFailedWalks} tt λ _ _. h))
+
+  -- Only a kernel's writes to CR8 wait for this.
+  pub serialize_ok : {p : Unit → Type 0} → p tt → Safe w Access.serialize p
+  unfolding Access.serialize
+  serialize_ok h = then_ok (fence_ok (then_ok (discardPrefetch_ok (then_ok (
+        startRegs_ok λ r holds.
+          when_ok (λ kernel. absurd (false≢true (rw (Using.in_user r holds) at kernel))) h)))))
+
+  pub fetchCode_ok : {loc : Loc} {p : List Byte → Type 0}
+      → ((code : List Byte) → p code)
+      → Safe w (Access.fetchCode loc) p
+  unfolding Access.fetchCode Allowed
+  fetchCode_ok {loc} {p} h = then_ok (ask_ok {q = Req.fetch loc} tt λ code _. got code)
+    where
+      got : (code : Option (List Byte))
+          → Safe w
+              (elim code [ some bytes ↦ Sem.pure bytes | none ↦ Sem.stuck Unmodelled.staleCode ])
+              p
+      got (some bytes) = pure_ok (h bytes)
+      got none = stuck_ok
+
+  pub checkFetch_ok :
+      {offset : Bits 64} {p : Unit → Type 0} → p tt → Safe w (Access.checkFetch offset) p
+  unfolding Access.checkFetch
+  checkFetch_ok h = then_ok (OfAccess.locateCode_ok λ a. void_ok (fetchCode_ok λ _. h))
+
+  pub copyFrom_ok : {n : Nat} {loc : Loc} {p : MoveSource n → Type 0}
+      → ((from_ : MoveSource n) → p from_)
+      → Safe w (Access.copyFrom n loc) p
+  unfolding Access.copyFrom
+  copyFrom_ok h =
+      then_ok (shows_ok λ b. if_ok (λ _. then_ok (load_ok λ v. pure_ok (h _))) λ _. pure_ok (h _))
+
+  -- Moves whose bytes are located for writes, and a last check.
+  pub storeFrame_ok :
+      {n : Nat} {inOrder : Bool} {moves : List (Sem (DataMove n))} {guard : Sem Unit}
+      {p : Unit → Type 0}
+      → Each (λ m. Safe w m λ x. Each w.own x.dst) moves
+      → Safe w guard (λ _. Unit {0})
+      → p tt
+      → Safe w (Access.storeFrame inOrder moves guard) p
+  unfolding Access.storeFrame Each
+  storeFrame_ok {n} {inOrder} {moves} {guard} mine check h =
+      if_ok {b = inOrder}
+        (λ _.
+          forM_ok {P = λ m. Safe w m λ _. Unit {0}} {f = id} _
+            (λ m q good then_. weaken (λ _ _. then_) good) all h)
+        λ _. then_ok (
+          shows_ok λ partial.
+            if_ok (λ _. void_ok (parAll_ok {A = λ _. Unit {0}} _ all λ _ _. h))
+              λ _. then_ok (
+                par_ok {A = λ _. Unit {0}} {B = Each λ x. Each w.own x.dst} check
+                  (parAll_ok moves mine λ _ good. good)
+                  λ _ found _ good. then_ok (shows_ok λ _. transfer_ok good h)))
+    where
+      made : (ms : List (Sem (DataMove n)))
+          → Each (λ m. Safe w m λ x. Each w.own x.dst) ms
+          → Each
+              (λ m. Safe w m λ _. Unit {0})
+              (List.map
+                (λ m.
+                  Sem.◌>>=◌ m
+                    λ x. Access.transfer Physical.ordinary StoreKind.plain MoveOrder.inOrder [ x ])
+                ms)
+      made [] good = tt
+      made (m ∷ ms) (a, rest) =
+          (then_ok (weaken (λ x lands. transfer_ok (lands, tt) tt) a), made ms rest)
+
+      all :
+          Each
+            (λ m. Safe w m λ _. Unit {0})
+            (List.map
+                (λ m.
+                  Sem.◌>>=◌ m
+                    λ x. Access.transfer Physical.ordinary StoreKind.plain MoveOrder.inOrder [ x ])
+                moves
+              ++ [ guard ])
+      all = Trees.joined _ (made moves mine) (check, tt)
+
+  pub ruleset writes = (loadAs_ok, load_ok, orderLoads_ok, storeAs_ok, store_ok, transfer_ok,
+      implicitRmw_ok, lockedRmw_ok, fence_ok, discardPrefetch_ok, serialize_ok, fetchCode_ok,
+      checkFetch_ok, copyFrom_ok, storeFrame_ok)
