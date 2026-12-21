@@ -10,7 +10,7 @@ Proved here so far, on the model of one processor:
   ring 3 with the registers and flags its frame gives.
 - `spec/src/Stub/Leaves.antt`: from any trap in ring 3, through the handler, back to the kernel.
 - `spec/src/Stub/Trip.antt`: the two together. From any later state in ring 3 that still traps
-  to the kernel and has left the kernel's memory alone, a fault or the timer brings the
+  to the kernel and has left the kernel's memory alone but for marks in the tables of pages, a fault or the timer brings the
   processor back to where the kernel called `enter`, with the registers a call keeps.
 - `spec/src/Stub/Staying.antt`: the meeting points with `ring3/`. The state that `enter` ends in
   is one that the ring 3 proof starts from: its settings, popcorn's tables of pages
