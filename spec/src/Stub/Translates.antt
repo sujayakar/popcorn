@@ -1,0 +1,262 @@
+-- However the processor walks and caches the stub's tables, it finds the stub where it is.
+
+from Microkernel.Stub.Evaluate use is_plain
+from Microkernel.Stub.Same use small_quotient
+from Microkernel.Stub.Tables use
+    Cached, HasTables, extended, field_is, frame, large_page, nothing_left, on, root, root_is,
+    table_inj, tag_is, walk, word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Contents, Contents-holds, Loc-place, PAddr, oldBytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use eqNat, ◌#◌, ◌>>>◌
+from X86.Machine.Memory use Fence, MemEvent
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageLevel
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq, mem_of_filter
+from X86.Proofs.Bytes use Contents-holds_place, Loc-oldBytes_change
+use X86.Proofs.Unfold
+from X86.State.Control use Cr0-ofBits
+from X86.State.Translation use Access, Access-needsDirty, AccessKind, Privilege, Translation
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from native.Bits use two-pow-le-two-pow
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsLow : Bits 64 → Type 0
+IsLow la = (0x10_0000 ≤ toNat la) × (toNat la < 0x10_4000)
+
+low_tag : (u s : Bits 32) (la : Bits 64) (n : ℕ)
+    → 21 ≤ n
+    → n ≤ 48
+    → IsLow la
+    → Walk.tagOf (on u s) la n ≡ 0
+low_tag u s la n a b low =
+    let big : 2 ^ 21 ≤ 2 ^ n = two-pow-le-two-pow 21 n a in
+    rw (tag_is u s la n, field_is la n (48 - n) omega,
+        small_quotient (toNat la) (2 ^ n) (omega low.1))
+      (nothing_left (48 - n))
+
+pub covers_tag : (u s : Bits 32) (la : Bits 64) (w : Walk)
+    → Walk.covers w (on u s) la ≡ true
+    → w.tag ≡ Walk.tagOf (on u s) la (Walk.shift w)
+unfolding Walk.covers
+covers_tag u s la w h = eq_of_beq w.tag _ (and_right _ _ h)
+
+allows : (u s : Bits 32) (acc : Access) (k : ℕ)
+    → is_plain acc ≡ true
+    → Walk.faultCause (walk PageLevel.pd k true (WalkResult.page (large_page k))) (on u s) acc
+      ≡ none
+unfolding X86.Proofs.Unfold.all
+allows u s (record { kind = AccessKind.read; privilege = Privilege.supervisor _; .. }) k h = refl
+allows u s (record { kind = AccessKind.read; privilege = Privilege.implicit; .. }) k h = refl
+allows u s (record { kind = AccessKind.execute; privilege = Privilege.supervisor _; .. }) k h = refl
+allows u s (record { kind = AccessKind.execute; privilege = Privilege.implicit; .. }) k h = refl
+allows u s acc k h = absurd grind_qf
+
+-- No walk that covers a low address refuses the stub's accesses.
+pub no_fault : (u s : Bits 32) (la : Bits 64) (acc : Access) {w : Walk}
+    → Cached w
+    → Walk.covers w (on u s) la ≡ true
+    → IsLow la
+    → is_plain acc ≡ true
+    → Walk.faultCause w (on u s) acc ≡ none
+unfolding Walk.faultCause Walk.shift PageEntry.PageLevel-shift
+no_fault u s la acc Cached.first c low h = refl
+no_fault u s la acc Cached.second c low h = refl
+no_fault u s la acc Cached.third c low h = refl
+no_fault u s la acc (Cached.page k _) c low h = allows u s acc k h
+no_fault u s la acc (Cached.beyond k) c low h =
+    let e : suc k ≡ 0 = covers_tag u s la _ c ∙ low_tag u s la 39 omega omega low in absurd omega
+no_fault u s la acc (Cached.between k) c low h =
+    let e : suc k ≡ 0 = covers_tag u s la _ c ∙ low_tag u s la 30 omega omega low in absurd omega
+
+passes_first : {A : Type 0} (f : A → Bool) (b : Bool) (y : A) (xs : List A)
+    → f y ≡ b
+    → {x : A} → (x ∈ xs → f x ≡ true)
+    → x ∈ elim b [ true ↦ y ∷ xs | false ↦ xs ]
+    → f x ≡ true
+passes_first f true y xs e rest ◌∈◌.head = e
+passes_first f true y xs e rest (◌∈◌.tail m) = rest m
+passes_first f false y xs e rest m = rest m
+
+mem_passes : {A : Type 0} (f : A → Bool) (xs : List A) {x : A} → x ∈ List.filter f xs → f x ≡ true
+mem_passes f [] m = elim m [ ]
+mem_passes f (y ∷ xs) m = passes_first f (f y) y (List.filter f xs) refl (mem_passes f xs) m
+
+abbrev pub AllCached : Tlb → Type 0
+AllCached t = (w : Walk) → w ∈ t → Cached w
+
+pub is_paged : (Cr0-ofBits (0x80010033 # 64)).pg ≡ true
+unfolding X86.Proofs.Unfold.all
+is_paged = refl
+
+look_up_all : (u s : Bits 32) (la : Bits 64) (t : Tlb)
+    → Tlb.lookup t (on u s) la
+      ≡ List.filter (λ x. Walk.covers x (on u s) la) (Walk.root (on u s) ∷ t)
+unfolding Tlb.lookup Cr0-ofBits Bits.bit X86.Std.BitVec.getLsbD X86.Std.BitVec.toNat ◌>>>◌
+    X86.Std.BitVec.ofNat
+look_up_all u s la t = refl
+
+held : (u s : Bits 32) (t : Tlb) (w : Walk) → AllCached t → w ∈ Walk.root (on u s) ∷ t → Cached w
+held u s t w all ◌∈◌.head = rw (root_is u s) Cached.first
+held u s t w all (◌∈◌.tail m) = all w m
+
+pub found : (u s : Bits 32) (la : Bits 64) (t : Tlb) (w : Walk)
+    → AllCached t
+    → w ∈ Tlb.lookup t (on u s) la
+    → Cached w × (Walk.covers w (on u s) la ≡ true)
+found u s la t w all m =
+    let covers = λ (x : Walk). Walk.covers x (on u s) la in
+    let in_all : w ∈ List.filter covers (Walk.root (on u s) ∷ t) =
+      subst (w ∈◌) (look_up_all u s la t) m in
+    (held u s t w all (mem_of_filter covers (Walk.root (on u s) ∷ t) in_all),
+      mem_passes covers (Walk.root (on u s) ∷ t) in_all)
+
+-- ## What memory can show
+
+abbrev pub Shows : Contents → MemEvent → Type 0
+Shows contents (MemEvent.load bytes) = Contents-holds contents bytes ≡ true
+Shows contents (MemEvent.fetch loc bytes) = bytes ≡ some (List.map (Table.get contents) loc)
+Shows contents (MemEvent.walkRead _ bytes) = Contents-holds contents bytes ≡ true
+Shows contents (MemEvent.walkUpdate changes) = Contents-holds contents (oldBytes changes) ≡ true
+Shows contents _ = Unit
+
+-- The event leaves memory and the buffers as they are.
+abbrev pub is_read : MemEvent → Bool
+is_read (MemEvent.store _ _) = false
+is_read (MemEvent.rmw _ _) = false
+is_read (MemEvent.fence (Fence.buffered _)) = false
+is_read (MemEvent.walkUpdate _) = false
+is_read _ = true
+
+pub entry_seen : (contents : Contents) {w : Walk} (table : PhysFrame) (la e : Bits 64)
+    → Cached w
+    → w.result ≡ WalkResult.table table
+    → Contents-holds contents (Loc-place (Walk.entry w table la) e) ≡ true
+    → e ≡ word contents (Walk.entryAddress w table la)
+unfolding Walk.entry PageEntry.PageLevel-entryBytes PageEntry.PageLevel-is32
+entry_seen contents table la e Cached.first r h = (Contents-holds_place contents _ refl e).0 h
+entry_seen contents table la e Cached.second r h = (Contents-holds_place contents _ refl e).0 h
+entry_seen contents table la e Cached.third r h = (Contents-holds_place contents _ refl e).0 h
+entry_seen contents table la e (Cached.page k _) r h = absurd cc
+entry_seen contents table la e (Cached.beyond k) r h = absurd cc
+entry_seen contents table la e (Cached.between k) r h = absurd cc
+
+all_marked : {w : Walk} → Cached w → Walk.Walk-failed w ≡ false → w.permissions.accessed ≡ true
+unfolding Walk.Walk-failed
+all_marked Cached.first h = refl
+all_marked Cached.second h = refl
+all_marked Cached.third h = refl
+all_marked (Cached.page _ _) h = refl
+all_marked (Cached.beyond _) h = absurd (true≢false h)
+all_marked (Cached.between _) h = absurd (true≢false h)
+
+more : (t : Tlb) (w : Walk) → AllCached t → Cached w → AllCached (w ∷ t)
+more t w all c x ◌∈◌.head = c
+more t w all c x (◌∈◌.tail m) = all x m
+
+pub needs_no_mark : (acc : Access) → is_plain acc ≡ true → Access-needsDirty acc ≡ false
+unfolding Access-needsDirty
+needs_no_mark acc h = grind_qf
+
+in_ram : (isRam : PAddr → Bool)
+    → ((x : PAddr) → 0x10_0000 ≤ x → x < 0x10_4000 → isRam x ≡ true)
+    → {w : Walk} → Cached w
+    → {table : PhysFrame} → w.result ≡ WalkResult.table table
+    → (table.writeBack && isRam table.base) ≡ true
+in_ram isRam ram Cached.first e = rw (← table_inj e) (ram 0x10_1000 omega omega)
+in_ram isRam ram Cached.second e = rw (← table_inj e) (ram 0x10_2000 omega omega)
+in_ram isRam ram Cached.third e = rw (← table_inj e) (ram 0x10_3000 omega omega)
+in_ram isRam ram (Cached.page _ _) e = absurd cc
+in_ram isRam ram (Cached.beyond _) e = absurd cc
+in_ram isRam ram (Cached.between _) e = absurd cc
+
+lands : (isRam : PAddr → Bool)
+    → ((x : PAddr) → 0x10_0000 ≤ x → x < 0x10_4000 → isRam x ≡ true)
+    → (u s : Bits 32) (la : Bits 64) {w : Walk} → Cached w
+    → {page : Page} → w.result ≡ WalkResult.page page
+    → Walk.covers w (on u s) la ≡ true
+    → IsLow la
+    → Walk.address w page isRam la ≡ Translation.ok (toNat la)
+unfolding Walk.address Walk.target Walk.shift PageEntry.PageLevel-shift
+lands isRam ram u s la Cached.first e c low = absurd cc
+lands isRam ram u s la Cached.second e c low = absurd cc
+lands isRam ram u s la Cached.third e c low = absurd cc
+lands isRam ram u s la (Cached.page k _) {page} e c low =
+    let same : large_page k ≡ page = cc in
+    let first : k ≡ 0 = covers_tag u s la _ c ∙ low_tag u s la 21 omega omega low in
+    let offset : Bits.field la 0 21 ≡ toNat la = field_is la 0 21 omega ∙ omega low.1 in
+    let there : 0x20_0000 * k + Bits.field la 0 21 ≡ toNat la = omega in
+    rw (← same, there, ram (toNat la) low.0 low.1) refl
+lands isRam ram u s la (Cached.beyond _) e c low = absurd cc
+lands isRam ram u s la (Cached.between _) e c low = absurd cc
+
+mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (u s : Bits 32) (contents : Contents)
+    (tables : HasTables contents) (t : Tlb) (all : AllCached t) where
+  -- The next walk, if `e` is what memory has.
+  next_walk : (w : Walk) (table : PhysFrame) (la e : Bits 64)
+      → w ∈ Tlb.lookup t (on u s) la
+      → w.result ≡ WalkResult.table table
+      → Contents-holds contents (Loc-place (Walk.entry w table la) e) ≡ true
+      → Cached (Walk.next w cpu (on u s) la e)
+        × (Walk.covers (Walk.next w cpu (on u s) la e) (on u s) la ≡ true)
+  next_walk w table la e m reached h =
+      let (cached, covers) = found u s la t w all m in
+      rw (entry_seen contents table la e cached reached h)
+        (extended cpu u s contents tables cached table reached la covers)
+
+  -- Walking ahead only adds walks through the tables.
+  pub filled : {e : MemEvent} {t' : Tlb}
+      → Tlb.Fill p cpu (on u s) t e t'
+      → Shows contents e
+      → (is_read e ≡ true) × AllCached t'
+  unfolding Tlb.read Tlb.markEvent
+  filled (Tlb.Fill.extend w table la e m reached valid) h =
+      (refl, more t _ all (next_walk w table la e m reached h).0)
+  filled (Tlb.Fill.failEarly w table la e allowed m reached invalid) h =
+      (refl, more t _ all (next_walk w table la e m reached h).0)
+  filled (Tlb.Fill.setAccessed w table la e m reached valid above clear) h =
+      let same =
+        rw (Loc-oldBytes_change (Walk.entry w table la) e (PageEntry.setAccessed e)) at h in
+      absurd (true≢false (sym (all_marked (next_walk w table la e m reached same).0 valid) ∙ clear))
+
+  pub translated : (la : Bits 64) (acc : Access) {e : Option MemEvent} {a : Translation} {t' : Tlb}
+      → Tlb.Translate p cpu isRam (on u s) la acc t e a t'
+      → IsLow la
+      → is_plain acc ≡ true
+      → ((x : PAddr) → 0x10_0000 ≤ x → x < 0x10_4000 → isRam x ≡ true)
+      → ((x : MemEvent) → e ≡ some x → Shows contents x)
+      → (a ≡ Translation.ok (toNat la)) × (t' ≡ t) × (e ≡ none)
+  unfolding Tlb.read
+  translated la acc (Tlb.Translate.unpaged off) low plain ram shows =
+      absurd (true≢false (sym is_paged ∙ off))
+  translated la acc (Tlb.Translate.tableOutsideRam w table other m reached outside) low plain ram
+        shows =
+      absurd (true≢false (sym (in_ram isRam ram (found u s other t w all m).0 reached) ∙ outside))
+  translated la acc (Tlb.Translate.hit w page m reached kept permits marked) low plain ram shows =
+      let (cached, covers) = found u s la t w all m in
+      (lands isRam ram u s la cached reached covers low, refl, refl)
+  translated la acc (Tlb.Translate.setDirty _ _ _ _ _ _ _ write _ _ _ _) low plain ram shows =
+      absurd (true≢false (sym write ∙ needs_no_mark acc plain))
+  translated la acc (Tlb.Translate.fault w table e cause m reached refused) low plain ram shows =
+      let (next, covers) = next_walk w table la e m reached (shows _ refl) in
+      let e = no_fault u s la acc next covers low plain in absurd cc
+  translated la acc (Tlb.Translate.stalePermissions w cause _ m _ _ refused) low plain ram shows =
+      let (cached, covers) = found u s la t w all m in
+      let e = no_fault u s la acc cached covers low plain in absurd cc
+  translated la acc (Tlb.Translate.staleFailure w cause m _ _ refused) low plain ram shows =
+      let (cached, covers) = found u s la t w all m in
+      let e = no_fault u s la acc cached covers low plain in absurd cc
