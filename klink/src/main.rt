@@ -1,10 +1,8 @@
 //! Links a kernel: Rattle crates, stubs in machine code, and a boot stub.
 //!
-//! The compiler's own linker does the work, and its theorem says that the file has every item in
-//! place. It takes the runtime as one more object, so this passes [`bare`] where a program would
-//! get the runtime for Linux.
-//!
-//! No loader reads the file here, so [`layout`] does a loader's work ahead of time.
+//! `boot_image`, in `image/`, links the objects and lays out the image, and is proved to do that
+//! right. This chooses the objects, and isn't proved. It has the runtime as one more object, so it
+//! passes [`bare`] where a program would get the runtime for Linux.
 //!
 //! The kernel can't make a system call. No object here defines one, so a kernel whose code may
 //! reach one doesn't link.
@@ -13,7 +11,6 @@
 #![targets("x86_64-linux")]
 
 mod bare;
-mod layout;
 mod stubs;
 
 use base::ItemId;
@@ -36,12 +33,28 @@ fn run(words: &[String]) -> Result<(), String> {
     };
     let pool = Pool::new(1);
 
-    let kernel = link_kernel(crate_name, paths, &pool)?;
-    let image = layout::lay_out(disk::read(boot)?, &kernel)?;
-    disk::write(output, &image)
+    let objects = kernel_objects(crate_name, paths, &pool)?;
+    match boot_image::link(&disk::read(boot)?, &objects, &pool) {
+        Ok(image) => disk::write(output, &image),
+        Err(error) => Err(message(&error, crate_name)),
+    }
 }
 
-fn link_kernel(crate_name: &str, paths: &[String], pool: &Pool) -> Result<Vec<u8>, String> {
+fn message(error: &boot_image::Error, crate_name: &str) -> String {
+    let reason = match error {
+        boot_image::Error::Link(error) => {
+            messages::link_error(error, &format!("{crate_name}::main"))
+        }
+        boot_image::Error::NotAStub => String::from("the boot stub should have 16 KiB"),
+        boot_image::Error::Misaligned => {
+            String::from("an item in the kernel asks for more alignment than 16 KiB")
+        }
+        boot_image::Error::TooLarge => String::from("the kernel would reach its stack, at 64 MiB"),
+    };
+    format!("error: {reason}")
+}
+
+fn kernel_objects(crate_name: &str, paths: &[String], pool: &Pool) -> Result<Vec<Object>, String> {
     let limits = CompilationConfig::default();
     let (mut versions, mut objects) = (Vec::new(), Vec::new());
     for path in paths {
@@ -62,13 +75,7 @@ fn link_kernel(crate_name: &str, paths: &[String], pool: &Pool) -> Result<Vec<u8
     needed.push(bare::object(crate_name));
     needed.push(tables::object(limits));
     needed.push(bare::byte_routines());
-    match link::link(&needed, pool) {
-        Ok(file) => Ok(file.to_vec()),
-        Err(error) => {
-            let main = format!("{crate_name}::main");
-            Err(format!("error: {}", messages::link_error(&error, &main)))
-        }
-    }
+    Ok(needed)
 }
 
 /// A static that holds a table needs start code to make it, which [`bare`] doesn't have yet.

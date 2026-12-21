@@ -1,0 +1,113 @@
+-- The image that klink writes boots, if the program in it is correct from the state in which the
+-- boot stub leaves the machine.
+
+from Microkernel.Boots use Boots, IsCorrectOn, IsHost
+from Microkernel.Handoff use the_processor
+from Microkernel.Ports use PortEvent
+from Microkernel.Stub.Bytes use page0, page1, page2, page3
+from Microkernel.Stub.File use kernel_follows, linked
+from Microkernel.Stub.Image use IsAt
+from Microkernel.Stub.Jump use landing, loaded_from
+from Microkernel.Stub.Theorem use IsEntered, linked_boots
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.boot_image.specs.Image use IsBootImage, filled
+from Rattle.link.specs.Loading use HasByte, Rights
+from Rattle.link.specs.Memory use HasProgram
+from Rattle.object.specs.Object use Object
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use get_or_zero
+from RattleLemmas.Widths use w32
+from RattleX86Words.Proofs.Lanes use ofBytes-to_digits
+from RattleX86Words.Proofs.Words use toNat-or, toNat-shl, toNat-zext_wider
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+from X86User.Linux.Execve.Loaded use ProcessImage
+from native.Bits use zero-bit_or
+from native.List use get_elem?, get_elem?-eq-get_or, get_or
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `boot.bin`, which `bazel test //spec:bytes_test` compares with these bytes.
+abbrev pub boot_stub : List ℕ
+boot_stub = page0 ++ page1 ++ page2 ++ page3
+
+-- The program that the linker made of `objects` is in memory, and the processor is at its start.
+-- The process has no meaning but this. Its rights and its registers other than `rip` are Linux's.
+pub record IsInMemory (objects : List Object) (contents : Contents) (s : X86Machine 1)
+    : Type 0 where
+  pub process : ProcessImage
+  pub has_program : HasProgram objects process
+  pub has_bytes : (address : ℕ) (rights : Rights) (byte : ℕ)
+      → HasByte process address rights byte
+      → toNat (Table.get contents address) ≡ byte
+  pub starts : (the_processor s).regs.rip ≡ process.regs.rip
+
+abbrev slot_of : (entry : ℕ) → ℕ → Bits 8
+slot_of entry i = Bits.ofNat 8 (get_or (to_le_bytes w32 entry) i 0)
+
+in_the_slot : (byte : ℕ) → toNat (Bits.ofNat 8 (byte % 256)) ≡ byte % 256
+in_the_slot byte = BitVec.toNat_ofNat 8 (byte % 256) ∙ omega
+
+is_linked : (stub : List ℕ) (entry : ℕ) (kernel : List ℕ)
+    → stub ≡ boot_stub
+    → filled stub entry ++ kernel ≡ linked (slot_of entry) kernel
+unfolding page0
+is_linked stub entry kernel same =
+    rw (same, in_the_slot entry, in_the_slot (entry / 256), in_the_slot (entry / 256 / 256),
+      in_the_slot (entry / 256 / 256 / 256)) refl
+
+-- The stub jumps to the entry.
+lands : (entry : ℕ) → entry < 2 ^ 32 → landing (loaded_from (slot_of entry)) ≡ Bits.ofNat 64 entry
+unfolding Bits.ofNat
+lands entry small =
+    let slot = slot_of entry in
+    let word : Bits.ofBytes 32 [ slot 0, slot 1, slot 2, slot 3 ] ≡ Bits.ofNat 32 entry =
+      ofBytes-to_digits 32 4 entry ∙ ap (Bits.ofNat 32) (mod-eq_of_lt small) in
+    BitVec.ext _ _ (
+      grind only (toNat-zext_wider {n = 64} 64, toNat-zext_wider {n = 32} 64,
+        toNat-zext_wider {n = 32} 32, toNat-or {n = 32}, toNat-shl {n = 32}, word,
+        BitVec.toNat_ofNat, zero-bit_or, small))
+
+-- So of an image that klink writes, only the program is left to prove.
+pub image_boots :
+    {stub image : List ℕ} {objects : List Object}
+    (Answers Allows Finishes : List PortEvent → Type 0)
+    → stub ≡ boot_stub
+    → IsBootImage stub objects image
+    → Allows []
+    → ((cfg : Config 1) (slot : ℕ → Bits 8) (contents : Contents) (s : X86Machine 1)
+        → IsHost cfg
+        → IsEntered slot contents s
+        → IsInMemory objects contents s
+        → IsCorrectOn Answers Allows Finishes cfg s)
+    → Boots Answers Allows Finishes image
+image_boots {stub} {image} {objects} Answers Allows Finishes same is nothing kernel =
+    let picture = is.1 in
+    let slot = slot_of picture.entry in
+    let is_the_file : image ≡ linked slot picture.kernel =
+      picture.is_image ∙ is_linked stub picture.entry picture.kernel same in
+    subst (Boots Answers Allows Finishes) (sym is_the_file)
+      (linked_boots slot picture.kernel Answers Allows Finishes (omega only picture.fits) nothing
+        λ cfg contents s host there entered. kernel cfg slot contents s host entered (record {
+          process = is.0;
+          has_program = is.2;
+          has_bytes = λ address rights byte held.
+            let (i, same, inside, is_byte) = picture.shows address rights byte held in
+            subst (λ address. toNat (Table.get contents address) ≡ byte) (omega only same)
+              (there (0x4000 + i) byte (
+                kernel_follows slot picture.kernel i
+                ∙ get_elem?-eq-get_or picture.kernel 0 inside
+                ∙ ap some is_byte));
+          starts =
+              ap (λ (r : Regs). r.rip) (sym entered.registers.registers)
+              ∙ lands picture.entry picture.fits.1
+              ∙ sym picture.starts.rip;
+        }))
