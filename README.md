@@ -67,5 +67,9 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 - **`as_if_alone`**: a new process that got no channel from its maker, with all that comes of it, does what it would do if it were the only process there is.
 - **`never_runs_out`**: the kernel needs no more memory than it had at the start, whatever processes and channels come and go. The first process is given all pages and slots there are. All pages in use never come to more than that, and nor do all processes and channel ends.
 - **`can_be_forgotten`**: once a process has ended and its maker has taken back what it had, it never does anything again. So the kernel can use its slot for another.
+- **`promises_hold`**: programs that are each proved on their own add up. One says what may be sent on each channel and proves of each program that it only sends that, supposing that it only receives that. Then it is so of the whole system, always.
+- **`beside_any_code`**: that still holds next to programs that nothing is known about, as long as they never get an end of a channel about which something was promised.
 
-The first two say nothing about time, so a program may still learn something from how long it waits.
+[`Example.antt`](model/src/Example.antt) uses the last one: a worker doubles whatever an attacker sends it, and a third program only ever hears even numbers from it, whatever code the attacker runs.
+
+`cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.

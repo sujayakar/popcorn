@@ -1,0 +1,320 @@
+-- Three programs. The first one starts an attacker and a worker, and listens. The worker doubles
+-- whatever the attacker sends it, and sends that on to the first.
+--
+-- Nothing at all is supposed of the attacker's code. Still, the first program only ever hears even
+-- numbers.
+
+from PopcornModel.Names use Name, is_same
+from PopcornModel.Promises use
+    After, AfterClosing, AfterMessage, AfterReceiving, AfterSending, AfterTaking, IsAnyone, IsKept,
+    KeepsTo, Known, MayAnyone, known
+from PopcornModel.Proofs.Lists use put_all, same_name
+from PopcornModel.System use
+    Answer, Call, End, Message, Move, Process, Processor, Resource, Side, System, no_channel,
+    nobody, only, run
+from PopcornModel.Tables use Table, add, behind, contents, look, pick, set
+from PopcornModel.Theorems use beside_any_code
+from Prim use grind_qf
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌≡◌
+
+-- Where a program is, and all that it remembers.
+pub data Place (State : Type 0) : Type 0 where
+  makes_requests : Place State
+  makes_results : Place State
+  starts_attacker : Place State
+  starts_worker : Place State
+  listens : Place State
+  heard : ℕ → Place State
+  gives_up : Place State
+  waits : Place State
+  -- Someone sent an end along. It has no use for that.
+  discards : ℕ → (handle : ℕ) → Place State
+  doubles : ℕ → Place State
+  attacks : State → Place State
+
+mod _ {State : Type 0} (attack : State → Move (Place State) ℕ ℕ)
+    (react : State → Answer ℕ → Place State) (start : State) (its_budget : Resource → ℕ) where
+  unfoldable pub code : Place State → Move (Place State) ℕ ℕ
+  code makes_requests = Move.call Call.connect
+  code makes_results = Move.call Call.connect
+  -- It can send requests.
+  code starts_attacker = Move.call (Call.spawn (record {
+    registers = attacks start;
+    pages = λ _. true;
+    handles = λ handle. eqb handle 0;
+    budget = its_budget;
+  }))
+  -- It can receive requests, and send results.
+  code starts_worker = Move.call (Call.spawn (record {
+    registers = waits;
+    pages = λ _. false;
+    handles = λ handle. eqb handle 1 || eqb handle 2;
+    budget = λ _. 0;
+  }))
+  code listens = Move.call (Call.receive 3)
+  code (heard _) = Move.compute listens λ _. 0
+  code gives_up = Move.call Call.exit
+  code waits = Move.call (Call.receive 1)
+  code (discards _ handle) = Move.call (Call.close handle)
+  code (doubles number) = Move.call (Call.send 2 (number + number) none)
+  code (attacks state) = attack state
+
+  unfoldable pub on_answer : Place State → Answer ℕ → Place State
+  on_answer makes_requests (Answer.opened _ _) = makes_results
+  on_answer makes_results (Answer.opened _ _) = starts_attacker
+  on_answer starts_attacker (Answer.spawned _) = starts_worker
+  on_answer starts_worker (Answer.spawned _) = listens
+  on_answer listens (Answer.received number _) = heard number
+  on_answer waits (Answer.received number none) = doubles number
+  on_answer waits (Answer.received number (some handle)) = discards number handle
+  on_answer (discards number _) Answer.done = doubles number
+  on_answer (doubles _) Answer.done = waits
+  on_answer (attacks state) it = react state it
+  on_answer _ _ = gives_up
+
+  abbrev pub machine : Processor
+  machine = record {
+    Registers = Place State;
+    Page = ℕ;
+    Words = ℕ;
+    blank = 0;
+    no_registers = gives_up;
+    next = λ place _. code place;
+    resume = on_answer;
+    capacity = 4;
+  }
+
+  unfoldable pub first : (budget : Resource → ℕ) (memory : Table ℕ) → Process machine
+  first budget memory = record {
+    registers = makes_requests;
+    memory = memory;
+    handles = [ none, none, none, none ];
+    budget = budget;
+    made = 0;
+    children = [];
+    is_running = true;
+    closing = [];
+  }
+
+  -- ## What is true of them
+
+  abbrev pub IsEven : ℕ → Type 0
+  IsEven number = (half : ℕ) × (number ≡ half + half)
+
+  abbrev requests : Name
+  requests = [ 0 ]
+
+  abbrev results : Name
+  results = [ 1 ]
+
+  abbrev worker : Name
+  worker = [ 3 ]
+
+  is_proved : Name → Bool
+  is_proved name = is_same [] name || is_same worker name
+
+  is_open : Name → Bool
+  is_open name = not (is_same results name)
+
+  -- This only has to say something of the results, since the attacker may use all others.
+  abbrev May : Name → Message ℕ → Type 0
+  May _ message = IsEven message.words × (message.passed ≡ none)
+
+  abbrev end : Side → Name → Option End
+  end side name = some (record { side = side; channel = name })
+
+  -- The first program: its handles, and how many things it has made.
+  abbrev FirstAt : Place State → Table End → (made : ℕ) → Type 0
+  FirstAt makes_requests handles made = (handles ≡ [ none, none, none, none ]) × (made ≡ 0)
+  FirstAt makes_results handles made =
+      (handles ≡ [ end Side.sending requests, end Side.receiving requests, none, none ])
+      × (made ≡ 1)
+  FirstAt starts_attacker handles made =
+      (handles ≡ [ end Side.sending requests, end Side.receiving requests, end Side.sending results,
+        end Side.receiving results ])
+      × (made ≡ 2)
+  FirstAt starts_worker handles made =
+      (handles ≡ [ none, end Side.receiving requests, end Side.sending results,
+        end Side.receiving results ])
+      × (made ≡ 3)
+  FirstAt listens handles _ = look 3 handles ≡ end Side.receiving results
+  FirstAt (heard number) handles _ = (look 3 handles ≡ end Side.receiving results) × IsEven number
+  FirstAt gives_up _ _ = Unit
+  FirstAt _ _ _ = ⊥
+
+  abbrev HasBoth : Table End → Type 0
+  HasBoth handles =
+      (look 1 handles ≡ end Side.receiving requests) × (look 2 handles ≡ end Side.sending results)
+
+  abbrev WorkerAt : Place State → Table End → Type 0
+  WorkerAt waits handles = HasBoth handles
+  WorkerAt (discards _ handle) handles = HasBoth (set handle none handles)
+  WorkerAt (doubles _) handles = HasBoth handles
+  WorkerAt gives_up _ = Unit
+  WorkerAt _ _ = ⊥
+
+  abbrev Is : Name → Known machine → Type 0
+  Is [] me = FirstAt me.registers me.handles me.made
+  Is (_ ∷ _) me = WorkerAt me.registers me.handles
+
+  abbrev MayBe : Name → Message ℕ → Type 0
+  MayBe = MayAnyone {cpu = machine} is_proved is_open May Is
+
+  abbrev IsNow : Name → Known machine → Type 0
+  IsNow = IsAnyone {cpu = machine} is_proved is_open May Is
+
+  -- ## Each program's own proof
+
+  -- What was added is gone again once its place is empty.
+  dropped : (it : End) (table : Table End) (place : ℕ) (after : Table End)
+      → add it table ≡ some (place, after)
+      → set place none after ≡ table
+  unfolding add behind set
+  dropped _ [] _ _ never = grind_qf only never
+  dropped it (none ∷ rest) place after same =
+      let both : (0, some it ∷ rest) ≡ (place, after) = grind_qf only same in
+      subst (λ (both : ℕ × Table End). set both.0 none both.1 ≡ none ∷ rest) both refl
+  dropped it (some one ∷ rest) place after same = later (add it rest) refl (dropped it rest) same
+    where
+      later : (found : Option (ℕ × Table End))
+          → add it rest ≡ found
+          → ((place : ℕ) (after : Table End)
+              → add it rest ≡ some (place, after)
+              → set place none after ≡ rest)
+          → behind (some one) found ≡ some (place, after)
+          → set place none after ≡ some one ∷ rest
+      later none _ _ never = grind_qf only never
+      later (some (before, others)) was further this =
+          let both : (suc before, some one ∷ others) ≡ (place, after) = grind_qf only this in
+          subst (λ (both : ℕ × Table End). set both.0 none both.1 ≡ some one ∷ rest) both
+            (ap (λ rest. some one ∷ rest) (further before others was))
+
+  mod _ (memory : Table ℕ) (handles : Table End) (made : ℕ) where
+    abbrev me : Place State → Known machine
+    me place = record { registers = place; memory = memory; handles = handles; made = made }
+
+    worker_moves : (place : Place State)
+        → IsNow worker (me place)
+        → After MayBe IsNow worker (me place) (code place)
+    unfolding is_proved is_open is_same code on_answer
+    worker_moves waits (requests_there, results_there) =
+        subst⁻¹ (AfterReceiving MayBe IsNow worker (me waits)) requests_there (tt, takes)
+      where
+        takes : (message : Message ℕ)
+            → MayBe requests message
+            → AfterMessage MayBe IsNow worker (me waits) message
+        takes (record { words = _; passed = none }) _ = (requests_there, results_there)
+        takes (record { words = words; passed = some it }) _ = by_room (add it handles) refl
+          where
+            by_room : (found : Option (ℕ × Table End))
+                → add it handles ≡ found
+                → AfterTaking MayBe IsNow worker (me waits) words found
+            by_room none _ = tt
+            by_room (some (place, after)) found =
+                subst⁻¹ HasBoth (dropped it handles place after found)
+                  (requests_there, results_there)
+    worker_moves (discards number handle) both = by_found (look handle handles)
+      where
+        by_found : (found : Option End)
+            → AfterClosing MayBe IsNow worker (me (discards number handle)) handle found
+        by_found none = tt
+        by_found (some _) = both
+    worker_moves (doubles number) (requests_there, results_there) =
+        subst⁻¹ (AfterSending MayBe IsNow worker (me (doubles number)) (number + number) none)
+          results_there (tt, ((number, refl), refl), (requests_there, results_there))
+    worker_moves gives_up _ = tt
+    worker_moves makes_requests never = absurd never
+    worker_moves makes_results never = absurd never
+    worker_moves starts_attacker never = absurd never
+    worker_moves starts_worker never = absurd never
+    worker_moves listens never = absurd never
+    worker_moves (heard _) never = absurd never
+    worker_moves (attacks _) never = absurd never
+
+  first_moves : (me : Known machine) → IsNow [] me → After MayBe IsNow [] me (code me.registers)
+  unfolding is_proved is_open is_same code on_answer add behind contents look set pick
+  first_moves (record { registers = place; memory = memory; handles = handles; made = made }) =
+      by_place place
+    where
+      by_place : (place : Place State)
+          → FirstAt place handles made
+          → After MayBe IsNow []
+              (record { registers = place; memory = memory; handles = handles; made = made })
+              (code place)
+      by_place makes_requests (has, counted) = rw (has, counted) (tt, (refl, refl))
+      by_place makes_results (has, counted) = rw (has, counted) (tt, (refl, refl))
+      by_place starts_attacker (has, counted) = rw (has, counted) (tt, ((refl, refl), (refl, tt)))
+      by_place starts_worker (has, counted) = rw (has, counted) (tt, (refl, (refl, refl)))
+      by_place listens there =
+          subst⁻¹
+            (AfterReceiving MayBe IsNow []
+              (record { registers = listens; memory = memory; handles = handles; made = made }))
+            there (tt, takes)
+        where
+          takes : (message : Message ℕ)
+              → MayBe results message
+              → AfterMessage MayBe IsNow []
+                  (record { registers = listens; memory = memory; handles = handles; made = made })
+                  message
+          takes (record { words = _; passed = none }) (even, _) = (there, even)
+          takes (record { words = _; passed = some _ }) (_, never) = grind_qf only never
+      by_place (heard _) (there, _) = there
+      by_place gives_up _ = tt
+      by_place waits never = absurd never
+      by_place (discards _ _) never = absurd never
+      by_place (doubles _) never = absurd never
+      by_place (attacks _) never = absurd never
+
+  keeps : (name : Name) → is_proved name ≡ true → KeepsTo MayBe IsNow name
+  unfolding is_proved is_same
+  keeps [] _ = first_moves
+  keeps (number ∷ maker) proved =
+      subst (KeepsTo MayBe IsNow) (same_name worker (number ∷ maker) proved)
+        λ me. worker_moves me.memory me.handles me.made me.registers
+
+  -- What the attacker makes is no more proved than it is, and is never the channel of results.
+  makes : (name : Name)
+      → is_proved name ≡ false
+      → (number : ℕ) → (is_proved (number ∷ name) ≡ false) × (is_open (number ∷ name) ≡ true)
+  unfolding is_proved is_open is_same
+  makes [] never _ = grind_qf only never
+  makes (_ ∷ _) _ number = (by_test (eqb 3 number), ap not (by_test (eqb 1 number)))
+    where
+      by_test : (test : Bool) → (test && false) ≡ false
+      by_test true = refl
+      by_test false = refl
+
+  mod _ (budget : Resource → ℕ) (memory : Table ℕ) where
+    abbrev start_of_all : System machine
+    start_of_all = only machine [] (first budget memory)
+
+    starts_right : IsKept MayBe IsNow start_of_all
+    unfolding only first nobody no_channel is_proved is_same
+    starts_right = record {
+      processes = λ name.
+          put_all (λ name (it : Process machine). it.is_running ≡ true → IsNow name (known it)) []
+            (first budget memory) (λ _. nobody machine) (λ _. (refl, refl)) name
+            λ never. grind_qf only never;
+      channels = λ _. tt;
+    }
+
+    -- Whatever the attacker does, in whatever order the processes run, and for however long.
+    pub hears_only_even : (order : List Name) (number : ℕ)
+        → ((run machine order start_of_all).processes []).registers ≡ heard number
+        → ((run machine order start_of_all).processes []).is_running ≡ true
+        → IsEven number
+    unfolding is_proved is_same
+    hears_only_even order number hears runs =
+        let kept =
+          beside_any_code machine is_proved is_open May Is makes keeps start_of_all starts_right
+            order in
+        (subst
+          (λ place.
+            FirstAt place ((run machine order start_of_all).processes []).handles
+              ((run machine order start_of_all).processes []).made)
+          hears (kept.processes [] runs)).1
