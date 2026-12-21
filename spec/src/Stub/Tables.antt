@@ -4,6 +4,7 @@ from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
 from X86.Base.Address use Contents, Contents-read, Loc, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
 from X86.Config.Config use CpuModel, CpuModel-physBits
 from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
 from X86.Init use eqBits, eqNat, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌==◌
@@ -23,10 +24,11 @@ from X86.State.Translation use Access
 use X86.Std.BitVec
 from X86.Std.List use range'
 from native.Bits use two-pow-le-two-pow
-from native.Bool use eqb, eqb-eq-true_iff
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from native.Nat use div-le_self, min-eq_left, mod-eq_of_lt
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Paging as the stub turns it on.
@@ -460,3 +462,150 @@ extended cpu u s contents tables third t e la c =
 extended cpu u s contents tables (page k l) t e la c = absurd cc
 extended cpu u s contents tables (beyond k) t e la c = absurd cc
 extended cpu u s contents tables (between k) t e la c = absurd cc
+
+-- ## Memory with the same tables
+
+pub same_entry : {before after : Contents}
+    → HasTables before
+    → HasTables after
+    → {w : Walk} → Cached w
+    → (table : PhysFrame) → w.result ≡ WalkResult.table table
+    → (la : Bits 64)
+    → word before (Walk.entryAddress w table la) ≡ word after (Walk.entryAddress w table la)
+unfolding Walk.entryAddress PageEntry.PageLevel-entryBytes PageEntry.PageLevel-is32
+    PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
+same_entry was is first t e la =
+    let small = field_lt la 39 9 in
+    rw (← table_inj e) (was.fourth_level _ small ∙ sym (is.fourth_level _ small))
+same_entry was is second t e la =
+    let small = field_lt la 30 9 in
+    rw (← table_inj e) (was.third_level _ small ∙ sym (is.third_level _ small))
+same_entry was is third t e la =
+    let small = field_lt la 21 9 in
+    rw (← table_inj e) (was.second_level _ small ∙ sym (is.second_level _ small))
+same_entry was is (page k l) t e la = absurd cc
+same_entry was is (beyond k) t e la = absurd cc
+same_entry was is (between k) t e la = absurd cc
+
+-- Where the tables are.
+abbrev pub is_table : PAddr → Bool
+is_table a = leb 0x10_1000 a && ltb a 0x10_4000
+
+pub keeps_tables : (before after : Contents)
+    → ((a : PAddr) → is_table a ≡ true → Table.get after a ≡ Table.get before a)
+    → HasTables before
+    → HasTables after
+unfolding Contents-read
+keeps_tables before after same tables = record {
+  fourth_level = λ i small. unchanged 0x10_1000 i small omega omega ∙ tables.fourth_level i small;
+  third_level = λ i small. unchanged 0x10_2000 i small omega omega ∙ tables.third_level i small;
+  second_level = λ i small. unchanged 0x10_3000 i small omega omega ∙ tables.second_level i small;
+}
+  where
+    inside : (a : PAddr) → 0x10_1000 ≤ a → a < 0x10_4000 → Table.get after a ≡ Table.get before a
+    inside a above below =
+        same a (
+          and_both _ _ ((leb-eq-true_iff 0x10_1000 a).1 above)
+            ((ltb-eq-true_iff a 0x10_4000).1 below))
+
+    bytes : (n a : ℕ)
+        → 0x10_1000 ≤ a
+        → a + n ≤ 0x10_4000
+        → map (Table.get after) (range' a n) ≡ map (Table.get before) (range' a n)
+    bytes zero a _ _ = refl
+    bytes (suc n) a low high =
+        rw (inside a low omega, bytes n (suc a) omega omega) refl
+
+    unchanged : (base i : ℕ)
+        → i < 512
+        → 0x10_1000 ≤ base
+        → base ≤ 0x10_3000
+        → word after (base + 8 * i) ≡ word before (base + 8 * i)
+    unchanged base i small low high = ap (Bits.ofBytes 64) (bytes 8 (base + 8 * i) omega omega)
+
+-- ## No page is clean
+
+marked_pages :
+    map (λ i. PageEntry.dirty (entry PageLevel.pd i)) (upto 512) ≡ map (λ _. true) (upto 512)
+unfolding X86.Proofs.Unfold.all
+marked_pages = refl
+
+marked_second : (cpu : CpuModel) (u s : Bits 32) (la : Bits 64) (leaf : Page)
+    → (Walk.next root cpu (on u s) la (PageEntry.setDirty (0x102023 # 64))).result
+      ≢ WalkResult.page leaf
+unfolding X86.Proofs.Unfold.all
+marked_second cpu u s la leaf =
+    rw (only_address cpu u s 0x102063 PageLevel.pml4 omega) λ never. cc never
+
+marked_third : (cpu : CpuModel) (u s : Bits 32) (la : Bits 64) (leaf : Page)
+    → (Walk.next
+        (walk PageLevel.pdpt 0 true (WalkResult.table (frame 0x10_2000)))
+        cpu
+        (on u s)
+        la
+        (PageEntry.setDirty (0x103023 # 64))).result
+      ≢ WalkResult.page leaf
+unfolding X86.Proofs.Unfold.all
+marked_third cpu u s la leaf =
+    rw (only_address cpu u s 0x103063 PageLevel.pdpt omega) λ never. cc never
+
+clean_third : (cpu : CpuModel) (u s : Bits 32) (la : Bits 64) (leaf : Page)
+    → (Walk.next
+        (walk PageLevel.pdpt 0 true (WalkResult.table (frame 0x10_2000)))
+        cpu
+        (on u s)
+        la
+        (PageEntry.setDirty (0 # 64))).result
+      ≢ WalkResult.page leaf
+unfolding X86.Proofs.Unfold.all
+clean_third cpu u s la leaf never = cc never
+
+clean_second : (cpu : CpuModel) (u s : Bits 32) (la : Bits 64) (leaf : Page)
+    → (Walk.next root cpu (on u s) la (PageEntry.setDirty (0 # 64))).result ≢ WalkResult.page leaf
+unfolding X86.Proofs.Unfold.all
+clean_second cpu u s la leaf never = cc never
+
+at_fourth : (cpu : CpuModel) (u s : Bits 32) (la : Bits 64) (i : ℕ) (leaf : Page)
+    → (Walk.next root cpu (on u s) la (PageEntry.setDirty (entry PageLevel.pml4 i))).result
+      ≢ WalkResult.page leaf
+at_fourth cpu u s la zero leaf = marked_second cpu u s la leaf
+at_fourth cpu u s la (suc _) leaf = clean_second cpu u s la leaf
+
+at_third : (cpu : CpuModel) (u s : Bits 32) (la : Bits 64) (i : ℕ) (leaf : Page)
+    → (Walk.next
+        (walk PageLevel.pdpt 0 true (WalkResult.table (frame 0x10_2000)))
+        cpu
+        (on u s)
+        la
+        (PageEntry.setDirty (entry PageLevel.pdpt i))).result
+      ≢ WalkResult.page leaf
+at_third cpu u s la zero leaf = marked_third cpu u s la leaf
+at_third cpu u s la (suc i) leaf = clean_third cpu u s la leaf
+
+-- So a write never has to mark one.
+pub never_clean : (cpu : CpuModel) (u s : Bits 32) (contents : Contents)
+    → HasTables contents
+    → {w : Walk} → Cached w
+    → (table : PhysFrame) → w.result ≡ WalkResult.table table
+    → (la : Bits 64) (leaf : Page)
+    → let e = word contents (Walk.entryAddress w table la) in
+      PageEntry.dirty e ≡ false
+      → (Walk.next w cpu (on u s) la (PageEntry.setDirty e)).result ≢ WalkResult.page leaf
+unfolding Walk.entryAddress PageEntry.PageLevel-entryBytes PageEntry.PageLevel-is32
+    PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
+never_clean cpu u s contents tables first t e la leaf =
+    rw (← table_inj e, tables.fourth_level (Bits.field la 39 9) (field_lt la 39 9))
+      λ _. at_fourth cpu u s la _ leaf
+never_clean cpu u s contents tables second t e la leaf =
+    rw (← table_inj e, tables.third_level (Bits.field la 30 9) (field_lt la 30 9))
+      λ _. at_third cpu u s la _ leaf
+never_clean cpu u s contents tables third t e la leaf =
+    rw (← table_inj e, tables.second_level (Bits.field la 21 9) (field_lt la 21 9))
+      λ clean.
+        absurd (false≢true (
+          sym clean
+          ∙ index (λ i. PageEntry.dirty (entry PageLevel.pd i)) (λ _. true) 512 marked_pages _
+              (field_lt la 21 9)))
+never_clean cpu u s contents tables (page k l) t e la leaf = absurd cc
+never_clean cpu u s contents tables (beyond k) t e la leaf = absurd cc
+never_clean cpu u s contents tables (between k) t e la leaf = absurd cc

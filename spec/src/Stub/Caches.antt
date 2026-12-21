@@ -1,13 +1,15 @@
 -- What a processor's caches of translations hold while the stub runs.
 
 from Microkernel.Stub.Calm use caches_on, is_bare
-from Microkernel.Stub.Evaluate use is_harmless, is_plain, still
+from Microkernel.Stub.Evaluate use is_harmless, is_ordinary, still
 from Microkernel.Stub.States use calm
 from Microkernel.Stub.Tables use Cached, HasTables, is_on, on
 from Microkernel.Stub.Translates use
-    AllCached, IsLow, Shows, filled, is_paged, is_read, needs_no_mark, translated
+    AllCached, HasRam, IsLow, ShowsEntry, filled, found, is_paged, is_read, needs_no_mark, refused,
+    translated, unnoted
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 from X86.Config.Config use CpuModel
 from X86.Config.Profile use Profile
@@ -21,19 +23,21 @@ from X86.Machine.Mmu use Mmu
 use X86.Machine.Tlb
 from X86.Machine.Tlb use Tlb
 use X86.Machine.Walk
-from X86.Machine.Walk use Walk
+from X86.Machine.Walk use Walk, WalkResult
 from X86.Proofs.Basics use by_cases, mem_of_filter, split_ne_nil
 use X86.Proofs.Unfold
 from X86.State.Mode use Regs-paging
 use X86.State.Paging
 from X86.State.Paging use Paging
 from X86.State.Regs use Regs
-from X86.State.Translation use Access, Asids-has, Lookup, TlbFlush, TlbOp, Translation
+from X86.State.Translation use
+    Access, Asids-has, Lookup, PageFaultCause, TlbFlush, TlbOp, Translation
 use X86.State.Virt
 use X86.Std.List
 from X86.Std.List use ◌∈◌
 from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -64,6 +68,21 @@ guest_stays_empty r (TlbOp.invept _) h = refl
 guest_stays_empty r TlbOp.vmEntry h = refl
 guest_stays_empty r (TlbOp.settle _) h = absurd (false≢true h)
 
+same_rereading : (w : Walk) (r : Paging)
+    → Walk.reread (unnoted w) r ≡ none
+    → Walk.reread w r ≡ none
+unfolding Walk.reread
+same_rereading w r =
+    pick (Walk.WalkResult-retyped r w.result) (w.permissions.executable || r.efer.nxe)
+  where
+    pick : {f : WalkResult → Walk} {g : WalkResult → Walk} {x y : Walk}
+        (changed : Option WalkResult) (runs : Bool)
+        → elim changed [ some x ↦ some (f x) | none ↦ cond runs none (some x) ] ≡ none
+        → elim changed [ some x ↦ some (g x) | none ↦ cond runs none (some y) ] ≡ none
+    pick (some _) _ e = absurd cc
+    pick none true e = refl
+    pick none false e = absurd cc
+
 re_read : (u s : Bits 32) {w : Walk} → Cached w → Walk.reread w (on u s) ≡ none
 unfolding X86.Proofs.Unfold.all
 re_read u s Cached.first = refl
@@ -82,7 +101,7 @@ none_added u s (w ∷ t) all =
         | none ↦ List.filterMap (λ x. Walk.reread x (on u s)) t
         | some y ↦ y ∷ List.filterMap (λ x. Walk.reread x (on u s)) t
       ])
-      (re_read u s (all w ◌∈◌.head))
+      (same_rereading w (on u s) (re_read u s (all w ◌∈◌.head)))
     ∙ none_added u s t λ x m. all x (◌∈◌.tail m)
 
 append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
@@ -232,7 +251,7 @@ mod _ {r : Regs} {m : Mmu} (is_calm : calm r ≡ r) (tidy : IsTidy r m) where
   mod _ {p : Profile} {cpu : CpuModel} (contents : Contents) (tables : HasTables contents) where
     pub fill_tidy : {e : MemEvent} {m' : Mmu}
         → Mmu.Fill p cpu (Regs-paging r) m e m'
-        → Shows contents e
+        → ShowsEntry contents e
         → (is_read e ≡ true) × IsTidy r m'
     fill_tidy {e} (Mmu.Fill.host {t} fill _) shows =
         by_cases r.cr0.pg
@@ -259,19 +278,19 @@ mod _ {r : Regs} {m : Mmu} (is_calm : calm r ≡ r) (tidy : IsTidy r m) where
     fill_tidy (Mmu.Fill.guest _ inside) shows = absurd (false≢true (sym outside ∙ inside))
 
     unpaged_at : {isRam : PAddr → Bool}
-        → ((x : PAddr) → 0x10_0000 ≤ x → x < 0x10_4000 → isRam x ≡ true)
+        → HasRam isRam
         → (la : Bits 64) → IsLow la
         → Tlb.unpagedAddress isRam (Regs-paging r) la ≡ Translation.ok (toNat la)
     unfolding Tlb.unpagedAddress
     unpaged_at ram la low = rw (caches_on r is_calm, ram (toNat la) low.0 low.1) refl
 
     pub translate_tidy : {isRam : PAddr → Bool}
-        → ((x : PAddr) → 0x10_0000 ≤ x → x < 0x10_4000 → isRam x ≡ true)
+        → HasRam isRam
         → {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {m' : Mmu}
         → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
         → IsLow la
-        → is_plain acc ≡ true
-        → ((x : MemEvent) → e ≡ some x → Shows contents x)
+        → is_ordinary acc ≡ true
+        → ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
         → (a ≡ Translation.ok (toNat la)) × (m' ≡ m) × (e ≡ none)
     unfolding Virt.inGuest X86.State.Translation.Lookup-linear?
     translate_tidy ram (Mmu.Translate.guest _ inside) low plain shows =
@@ -304,14 +323,45 @@ mod _ {r : Regs} {m : Mmu} (is_calm : calm r ≡ r) (tidy : IsTidy r m) where
         straight off (Tlb.Translate.staleFailure _ _ held _ _ _) =
             absurd (none_held r m.tlb la off held)
 
+    -- An address above all that is mapped.
+    pub refuse_tidy : {isRam : PAddr → Bool}
+        → HasRam isRam
+        → {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {m' : Mmu}
+        → r.cr0.pg ≡ true
+        → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
+        → Bits.field la 39 9 ≢ 0
+        → ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
+        → ((cause : PageFaultCause) × (a ≡ Translation.pageFault cause))
+          × ((x : MemEvent) → e ≡ some x → is_read x ≡ true)
+          × IsTidy r m'
+    unfolding Virt.inGuest X86.State.Translation.Lookup-linear?
+    refuse_tidy ram pg (Mmu.Translate.guest _ inside) high shows =
+        absurd (false≢true (sym (ap (λ b. b || false) outside) ∙ inside))
+    refuse_tidy {isRam} ram {la} {acc} {e} {a} pg (Mmu.Translate.host {t} answer _) high shows =
+        let (faults, reads, cached) =
+          refused {p = p} {cpu = cpu} r.pkru r.pkrs contents tables m.tlb tidy.cached la acc
+            (subst (λ q. Tlb.Translate p cpu isRam q la acc m.tlb e a t) (is_on r is_calm pg) answer)
+            high ram shows in
+        (faults, reads, record {
+            cached = cached;
+            before = λ off. absurd (true≢false (sym pg ∙ off));
+            no_guest = tidy.no_guest;
+          })
+
     pub no_marks : {la : Bits 64} {acc : Access} {b : Bool} {e : MemEvent} {m' : Mmu}
-        → is_plain acc ≡ true
         → Mmu.SetDirty p cpu (Regs-paging r) m (Lookup.linear la acc) b e m'
         → ⊥
-    no_marks plain
-          (Mmu.SetDirty.host (Tlb.SetDirty.dirty _ _ _ _ _ _ _ _ _ write _ _ _ _ _ _ _ _) _) =
-        true≢false (sym write ∙ needs_no_mark _ plain)
-    no_marks plain (Mmu.SetDirty.guest _ inside) = false≢true (sym outside ∙ inside)
+    no_marks {la}
+          (Mmu.SetDirty.host
+            (Tlb.SetDirty.dirty old _ _ page _ _ _ held reached _ _ _ unmarked _ _ _ _ _) _) =
+        by_cases r.cr0.pg
+          (λ pg.
+            let (cached, _) =
+              found r.pkru r.pkrs la m.tlb old tidy.cached
+                (subst (λ q. old ∈ Tlb.lookup m.tlb q la) (is_on r is_calm pg) held) in
+            true≢false (sym (needs_no_mark cached reached) ∙ unmarked))
+          λ off. none_held r m.tlb la off held
+    no_marks (Mmu.SetDirty.guest _ inside) = false≢true (sym outside ∙ inside)
 
 pub save_tidy : (r x : Regs) (m : Mmu) → still r x ≡ x → IsTidy r m → IsTidy x m
 save_tidy r x m stays tidy = record {

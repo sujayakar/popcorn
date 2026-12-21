@@ -1,10 +1,9 @@
 -- Reading ahead of a page walk never answers the stub's requests, since no entry changes.
 
 from Microkernel.Stub.Caches use IsTidy, fill_tidy, is_host, no_marks, none_held
-from Microkernel.Stub.Evaluate use is_plain
 from Microkernel.Stub.States use calm
-from Microkernel.Stub.Tables use Cached, HasTables, is_on, on, word
-from Microkernel.Stub.Translates use AllCached, Shows, entry_seen, found, is_read
+from Microkernel.Stub.Tables use Cached, HasTables, is_on, on, same_entry, word
+from Microkernel.Stub.Translates use AllCached, ShowsEntry, entry_seen, found, is_read, unnoted
 from Prim.Native.Nat use ℕ
 from X86.Base.Address use Bytes, Contents, Contents-holds, Loc-place, PAddr
 from X86.Base.Bits use Bits
@@ -47,149 +46,101 @@ abbrev pub Steady : Contents → Option ReadAhead → Type 0
 Steady contents none = Unit
 Steady contents (some x) = IsSteady contents x
 
-unchanged :
-    {contents : Contents} (x : ReadAhead) → IsSteady contents x → ReadAhead.changed x ≡ false
+unchanged : (x : ReadAhead) → x.first ≡ x.last → ReadAhead.changed x ≡ false
 unfolding ReadAhead.changed
-unchanged x steady =
-    rw (steady.first, steady.last) (ap (λ b. ! b) (beq_self ⦃i = eqBits⦄ (word _ x.entry)))
+unchanged x same = rw same (ap (λ b. ! b) (beq_self ⦃i = eqBits⦄ x.last))
 
-pub no_answer : {contents : Contents} (x : ReadAhead) (q : Req)
-    → IsSteady contents x
+pub no_answer : (x : ReadAhead) (q : Req)
+    → x.first ≡ x.last
     → ReadAhead.answer x q ≡ none
 unfolding ReadAhead.answer ReadAhead.oldest
-no_answer x (Req.fetch loc) steady = rw (unchanged x steady) (nothing (List.get? x.reads 0))
+no_answer x (Req.fetch loc) same = rw (unchanged x same) (nothing (List.get? x.reads 0))
   where
     nothing : {A B C : Type 0} {f : A → B} {g : B → C} (o : Option A)
         → Option.map g (Option.map f (Option.filter (λ _. false) o)) ≡ none
     nothing none = refl
     nothing (some _) = refl
-no_answer x (Req.load loc) steady = rw (unchanged x steady) (nothing (List.get? x.reads 0))
+no_answer x (Req.load loc) same = rw (unchanged x same) (nothing (List.get? x.reads 0))
   where
     nothing : {A B C : Type 0} {f : A → B} {g : B → C} (o : Option A)
         → Option.map g (Option.map f (Option.filter (λ _. false) o)) ≡ none
     nothing none = refl
     nothing (some _) = refl
-no_answer x (Req.any _) steady = refl
-no_answer x (Req.choice _) steady = refl
-no_answer x (Req.translate _ _) steady = refl
-no_answer x (Req.translatePhysical _ _) steady = refl
-no_answer x (Req.store _ _) steady = refl
-no_answer x (Req.rmw _ _ _) steady = refl
-no_answer x (Req.fence _) steady = refl
-no_answer x (Req.persist _) steady = refl
-no_answer x (Req.changeTlb _) steady = refl
-no_answer x Req.readApic steady = refl
-no_answer x (Req.writeApic _) steady = refl
-no_answer x (Req.platform _) steady = refl
-no_answer x (Req.virt _) steady = refl
+no_answer x (Req.any _) same = refl
+no_answer x (Req.choice _) same = refl
+no_answer x (Req.translate _ _) same = refl
+no_answer x (Req.translatePhysical _ _) same = refl
+no_answer x (Req.store _ _) same = refl
+no_answer x (Req.rmw _ _ _) same = refl
+no_answer x (Req.fence _) same = refl
+no_answer x (Req.persist _) same = refl
+no_answer x (Req.changeTlb _) same = refl
+no_answer x Req.readApic same = refl
+no_answer x (Req.writeApic _) same = refl
+no_answer x (Req.platform _) same = refl
+no_answer x (Req.virt _) same = refl
+
+-- What the read-ahead knows of the entry that it watches: where it is, and its first and last value.
+abbrev pub Watching : (PAddr → (first last : Bits 64) → Type 0) → Option ReadAhead → Type 0
+Watching Holds none = Unit
+Watching Holds (some x) = Holds x.entry x.first x.last
+
+pub after_watching : {Holds : PAddr → (first last : Bits 64) → Type 0}
+    (x : ReadAhead) (r : Paging) (marks : Bool) (q : Req)
+    → Holds x.entry x.first x.last
+    → Watching Holds (ReadAhead.after x r marks q)
+unfolding ReadAhead.after
+after_watching x r true (Req.translate _ _) held = tt
+after_watching x r false (Req.translate _ _) held = held
+after_watching x r marks (Req.any _) held = held
+after_watching x r marks (Req.choice _) held = held
+after_watching x r marks (Req.store _ _) held = held
+after_watching x r marks (Req.rmw RmwKind.lock _ _) held = held
+after_watching x r marks (Req.load (_ ∷ _)) held = held
+after_watching x r marks (Req.persist _) held = held
+after_watching x r marks (Req.changeTlb _) held = held
+after_watching x r marks Req.readApic held = held
+after_watching x r marks (Req.writeApic _) held = held
+after_watching x r marks (Req.fence Fence.lfence) held = held
+after_watching x r marks (Req.fence Fence.discardPrefetch) held = held
+after_watching x r marks (Req.fence Fence.discardRewritten) held = held
+after_watching x r marks (Req.fence (Fence.buffered BufferedFence.sfence)) held = held
+after_watching x r marks (Req.fence (Fence.buffered BufferedFence.endString)) held = held
+after_watching x r marks (Req.platform (PlatformReq.invlpgb _)) held = held
+after_watching x r marks (Req.platform (PlatformReq.readMsr _)) held = held
+after_watching x r marks (Req.platform (PlatformReq.writeMsr _ _)) held = held
+after_watching x r marks (Req.platform (PlatformReq.ipi _)) held = held
+after_watching x r marks (Req.platform (PlatformReq.eoi _)) held = held
+after_watching x r marks (Req.platform PlatformReq.random) held = held
+after_watching x r marks (Req.platform PlatformReq.clock) held = held
+after_watching x r marks (Req.virt (VirtReq.notify _)) held = held
+after_watching x r marks (Req.virt (VirtReq.isRam _)) held = held
+after_watching x r marks (Req.virt VirtReq.unflushed) held = held
+after_watching x r marks (Req.virt (VirtReq.caches _)) held = held
+after_watching x r marks (Req.virt VirtReq.logged) held = held
+after_watching x r marks (Req.translatePhysical _ _) held = tt
+after_watching x r marks (Req.fetch _) held = tt
+after_watching x r marks (Req.load []) held = tt
+after_watching x r marks (Req.rmw RmwKind.implicit _ _) held = tt
+after_watching x r marks (Req.fence Fence.drain) held = tt
+after_watching x r marks (Req.fence (Fence.buffered BufferedFence.mfence)) held = tt
+after_watching x r marks (Req.platform PlatformReq.tlbsync) held = tt
+after_watching x r marks (Req.platform (PlatformReq.portIn _)) held = tt
+after_watching x r marks (Req.platform (PlatformReq.portOut _ _)) held = tt
 
 pub after_steady : {contents : Contents} (x : ReadAhead) (r : Paging) (marks : Bool) (q : Req)
     → IsSteady contents x
     → Steady contents (ReadAhead.after x r marks q)
-unfolding ReadAhead.after
-after_steady x r true (Req.translate _ _) steady = tt
-after_steady x r false (Req.translate _ _) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.any _) steady = record { first = steady.first; last = steady.last }
-after_steady x r marks (Req.choice _) steady = record { first = steady.first; last = steady.last }
-after_steady x r marks (Req.store _ _) steady = record { first = steady.first; last = steady.last }
-after_steady x r marks (Req.rmw RmwKind.lock _ _) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.load (_ ∷ _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.persist _) steady = record { first = steady.first; last = steady.last }
-after_steady x r marks (Req.changeTlb _) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks Req.readApic steady = record { first = steady.first; last = steady.last }
-after_steady x r marks (Req.writeApic _) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.fence Fence.lfence) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.fence Fence.discardPrefetch) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.fence Fence.discardRewritten) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.fence (Fence.buffered BufferedFence.sfence)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.fence (Fence.buffered BufferedFence.endString)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform (PlatformReq.invlpgb _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform (PlatformReq.readMsr _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform (PlatformReq.writeMsr _ _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform (PlatformReq.ipi _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform (PlatformReq.eoi _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform PlatformReq.random) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.platform PlatformReq.clock) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.virt (VirtReq.notify _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.virt (VirtReq.isRam _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.virt VirtReq.unflushed) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.virt (VirtReq.caches _)) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.virt VirtReq.logged) steady = record {
-  first = steady.first;
-  last = steady.last;
-}
-after_steady x r marks (Req.translatePhysical _ _) steady = tt
-after_steady x r marks (Req.fetch _) steady = tt
-after_steady x r marks (Req.load []) steady = tt
-after_steady x r marks (Req.rmw RmwKind.implicit _ _) steady = tt
-after_steady x r marks (Req.fence Fence.drain) steady = tt
-after_steady x r marks (Req.fence (Fence.buffered BufferedFence.mfence)) steady = tt
-after_steady x r marks (Req.platform PlatformReq.tlbsync) steady = tt
-after_steady x r marks (Req.platform (PlatformReq.portIn _)) steady = tt
-after_steady x r marks (Req.platform (PlatformReq.portOut _ _)) steady = tt
+after_steady {contents} x r marks q steady =
+    both (ReadAhead.after x r marks q) (after_watching x r marks q (steady.first, steady.last))
+  where
+    both : (after : Option ReadAhead)
+        → Watching
+            (λ at first last. (first ≡ word contents at) × (last ≡ word contents at))
+            after
+        → Steady contents after
+    both none _ = tt
+    both (some x) (first, last) = record { first = first; last = last }
 
 -- ## Its steps
 
@@ -273,12 +224,32 @@ entry_steady {contents} {w} cached a level e la next shown =
     ∙ (Contents-holds_place contents (List.range' a 8) refl e).0
         (subst (λ n. Contents-holds contents (Loc-place (List.range' a n) e) ≡ true) wide.1 shown)
 
+entry_stays : {contents later : Contents}
+    → HasTables contents
+    → HasTables later
+    → {w : Walk} → Cached w
+    → (la : Bits 64) {a : PAddr} {level : PageLevel}
+    → next_entry la w ≡ some (a, level)
+    → word contents a ≡ word later a
+unfolding Walk.entryAddress
+entry_stays {contents} {later} tables still {w} cached la = go w.result refl
+  where
+    go : {a : PAddr} {level : PageLevel} (result : WalkResult)
+        → w.result ≡ result
+        → next_entry la (record w { result = result }) ≡ some (a, level)
+        → word contents a ≡ word later a
+    go (WalkResult.table table) is e =
+        subst (λ a. word contents a ≡ word later a) (ap (λ p. p.0) (some_inj e))
+          (same_entry tables still cached table is la)
+    go (WalkResult.page _) _ e = absurd cc
+    go (WalkResult.failed _) _ e = absurd cc
+
 -- A walk that the translator has, below which it may read.
 next_walk :
     {r : Regs} {m : Mmu} (is_calm : calm r ≡ r) (tidy : IsTidy r m) (cpu : CpuModel) (la : Bits 64)
     (acc : Access) {y : PAddr × PageLevel}
     → y ∈ Mmu.entries cpu (Regs-paging r) m la acc
-    → (w : Walk) × (Cached w) × (next_entry la w ≡ some y)
+    → (w : Walk) × (Cached (unnoted w)) × (next_entry la w ≡ some y)
 unfolding Mmu.entries Tlb.entries
 next_walk {r} {m} is_calm tidy cpu la acc {y} next =
     let host : Paging = record (Regs-paging r) { inGuest = false } in
@@ -315,26 +286,28 @@ unfolding ReadAhead.Bytes-read
 reads_bytes bytes true = refl
 reads_bytes bytes false = refl
 
+-- `later` is any other memory with the same tables.
 pub step_steady :
-    {contents : Contents} {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {r : Regs} {m : Mmu}
-    (is_calm : calm r ≡ r) (tidy : IsTidy r m) (tables : HasTables contents) {la : Bits 64}
-    {acc : Access} {old : Option ReadAhead} {e : MemEvent} {m' : Mmu} {x : ReadAhead}
+    {contents later : Contents} {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {r : Regs}
+    {m : Mmu} (is_calm : calm r ≡ r) (tidy : IsTidy r m) (tables : HasTables contents)
+    (still : HasTables later) {la : Bits 64} {acc : Access} {old : Option ReadAhead} {e : MemEvent}
+    {m' : Mmu} {x : ReadAhead}
     → ReadAhead.Step p cpu isRam (Regs-paging r) la acc m old e m' x
-    → is_plain acc ≡ true
-    → Shows contents e
-    → Steady contents old
-    → (is_read e ≡ true) × IsTidy r m' × IsSteady contents x
-unfolding Tlb.read ReadAhead.push
-step_steady {cpu} is_calm tidy tables {la} {acc} {old} (ReadAhead.Step.watch a level e next) plain
+    → ShowsEntry contents e
+    → Steady later old
+    → (is_read e ≡ true) × IsTidy r m' × IsSteady later x
+unfolding Tlb.read ReadAhead.push Walk.entryAddress
+step_steady {cpu} is_calm tidy tables still {la} {acc} {old} (ReadAhead.Step.watch a level e next)
       shows steady =
     let (w, cached, there) = next_walk is_calm tidy cpu la acc next in
-    (refl, tidy, see_steady a _ old steady (entry_steady cached a level e la there shows))
-step_steady is_calm tidy tables (ReadAhead.Step.fill x e m' watching fill) plain shows steady =
+    (refl, tidy, see_steady a _ old steady (
+      entry_steady cached a level e la there shows ∙ entry_stays tables still cached la there))
+step_steady is_calm tidy tables still (ReadAhead.Step.fill x e m' watching fill) shows steady =
     let (reads, tidy) = fill_tidy is_calm tidy _ tables fill shows in
     (reads, tidy, note_steady x e (subst (Steady _) watching steady) reads)
-step_steady is_calm tidy tables (ReadAhead.Step.dirty x e m' _ marked) plain shows steady =
-    absurd (no_marks is_calm tidy _ tables plain marked)
-step_steady is_calm tidy tables (ReadAhead.Step.read x w la a values missed code watching _ _) plain
+step_steady is_calm tidy tables still (ReadAhead.Step.dirty x e m' _ marked) shows steady =
+    absurd (no_marks is_calm tidy _ tables marked)
+step_steady is_calm tidy tables still (ReadAhead.Step.read x w la a values missed code watching _ _)
       shows steady =
     let steady = subst (Steady _) watching steady in
     (reads_bytes _ code, tidy, record { first = steady.first; last = steady.last })
