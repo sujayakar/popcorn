@@ -1,0 +1,214 @@
+-- Sending and receiving do to the kernel's data what they do in the model.
+
+from PopcornModel.Names use Name
+use PopcornModel.System as Model
+from PopcornModel.System use Answer, Effect, Move, Process, Processor, alone, on_channel
+from PopcornModel.Tables use Table, add, behind, look, set
+from Prim use grind_qf
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.passing.specs use
+    Outcome, Waiting, received, rest_of, sent, taken, waiting, with_end, with_room, without_first
+from Rattle.passing.types use End, Message, Received, Sent, Side
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the data stand for
+
+abbrev pub side_of : Side → Model.Side
+side_of Side.Sending = Model.Side.sending
+side_of Side.Receiving = Model.Side.receiving
+
+-- Each channel has a name in the model, which no code ever needs.
+mod _ (names : ℕ → Name) where
+  abbrev pub end_of : End → Model.End
+  end_of it = record { side = side_of it.side; channel = names it.channel }
+
+  abbrev pub end_if_any : Option End → Option Model.End
+  end_if_any none = none
+  end_if_any (some it) = some (end_of it)
+
+  abbrev pub handles_of : Table End → Table Model.End
+  handles_of [] = []
+  handles_of (it ∷ rest) = end_if_any it ∷ handles_of rest
+
+  abbrev pub message_of : Message → Model.Message (List ℕ)
+  message_of it = record { words = it.words; passed = end_if_any it.passed }
+
+  abbrev pub queue_of : List Message → List (Model.Message (List ℕ))
+  queue_of [] = []
+  queue_of (it ∷ rest) = message_of it ∷ queue_of rest
+
+  abbrev pub channel_of : Waiting → Model.Channel (List ℕ)
+  channel_of it = record {
+    queue = queue_of it.messages;
+    has_sender = it.has_sender;
+    has_receiver = it.has_receiver;
+  }
+
+  -- ## Tables and queues
+
+  pub same_look : (place : ℕ) (table : Table End)
+      → look place (handles_of table) ≡ end_if_any (look place table)
+  unfolding look
+  same_look _ [] = refl
+  same_look zero (_ ∷ _) = refl
+  same_look (suc place) (_ ∷ rest) = same_look place rest
+
+  pub same_set : (place : ℕ) (it : Option End) (table : Table End)
+      → set place (end_if_any it) (handles_of table) ≡ handles_of (set place it table)
+  unfolding set
+  same_set _ _ [] = refl
+  same_set zero _ (_ ∷ _) = refl
+  same_set (suc place) it (first ∷ rest) =
+      ap (λ rest. end_if_any first ∷ rest) (same_set place it rest)
+
+  abbrev placed : Option (ℕ × Table End) → Option (ℕ × Table Model.End)
+  placed none = none
+  placed (some (place, after)) = some (place, handles_of after)
+
+  pub same_add : (it : End) (table : Table End)
+      → add (end_of it) (handles_of table) ≡ placed (add it table)
+  unfolding add behind
+  same_add _ [] = refl
+  same_add _ (none ∷ _) = refl
+  same_add it (some first ∷ rest) =
+      ap (behind (some (end_of first))) (same_add it rest) ∙ moved (add it rest)
+    where
+      moved : (found : Option (ℕ × Table End))
+          → behind (some (end_of first)) (placed found) ≡ placed (behind (some first) found)
+      moved none = refl
+      moved (some _) = refl
+
+  as_long : (queue : List Message) → length (queue_of queue) ≡ length queue
+  as_long [] = refl
+  as_long (_ ∷ rest) = ap suc (as_long rest)
+
+  same_push : (queue : List Message) (it : Message)
+      → queue_of queue ++ [ message_of it ] ≡ queue_of (queue ++ [ it ])
+  same_push [] _ = refl
+  same_push (first ∷ rest) it = ap (λ rest. message_of first ∷ rest) (same_push rest it)
+
+  -- ## Turns
+
+  -- Any processor whose messages have as many words as they do here, and whose channels hold as many.
+  mod _ {Registers Page : Type 0} (blank : Page) (no_registers : Registers)
+      (next : Registers → Table Page → Move Registers Page (List ℕ))
+      (resume : Registers → Answer (List ℕ) → Registers) where
+    abbrev pub cpu : Processor
+    cpu = record {
+      Registers = Registers;
+      Page = Page;
+      Words = List ℕ;
+      blank = blank;
+      no_registers = no_registers;
+      next = next;
+      resume = resume;
+      capacity = 4;
+    }
+
+    abbrev pub after_sending : (me : Process cpu) (name : Name) → Outcome Sent → Effect cpu
+    after_sending me name (Sent.Done, handles, channel) =
+        on_channel (record (Model.answer cpu me Answer.done) { handles = handles_of handles }) name
+          (channel_of channel)
+    after_sending me _ (Sent.Refused, _, _) = Model.refuse cpu me
+    after_sending me _ (Sent.Closed, _, _) = alone (Model.answer cpu me Answer.closed)
+    after_sending me _ (Sent.Full, _, _) = alone me
+
+    abbrev pub after_receiving : (me : Process cpu) (name : Name) → Outcome Received → Effect cpu
+    after_receiving me name (Received.Done words passed, handles, channel) =
+        on_channel
+          (record (Model.answer cpu me (Answer.received words passed)) {
+            handles = handles_of handles;
+          })
+          name (channel_of channel)
+    after_receiving me _ (Received.Refused, _, _) = Model.refuse cpu me
+    after_receiving me _ (Received.Closed, _, _) = alone (Model.answer cpu me Answer.closed)
+    after_receiving me _ (Received.Empty, _, _) = alone me
+
+    -- The process with these handles, whatever else it has.
+    abbrev pub holder : Process cpu → Table End → Process cpu
+    holder me handles = record me { handles = handles_of handles }
+
+    mod _ (me : Process cpu) (channels : Name → Model.Channel (List ℕ)) (at : ℕ)
+        (handles : Table End) (channel : Waiting)
+        (is_this : channels (names at) ≡ channel_of channel) where
+      sends_end : (words : List ℕ) (place : ℕ) (found : Option End)
+          → Model.send_end cpu (holder me handles) (names at) (channel_of channel) words place
+              (end_if_any found)
+            ≡ after_sending (holder me handles) (names at)
+                (with_end words place found handles channel)
+      unfolding Model.send_end Model.answer Model.enqueue
+      sends_end _ _ none = refl
+      sends_end words place (some it) =
+          rw (same_set place none handles,
+              same_push channel.messages (record { words = words; passed = some it }))
+            refl
+
+      sends_some : (words : List ℕ) (passed : Option ℕ)
+          → Model.send_some cpu (holder me handles) (names at) (channel_of channel) words passed
+            ≡ after_sending (holder me handles) (names at) (with_room words passed handles channel)
+      unfolding Model.send_some Model.answer Model.enqueue
+      sends_some words none =
+          rw (same_push channel.messages (record { words = words; passed = none })) refl
+      sends_some words (some place) =
+          rw (same_look place handles) (sends_end words place (look place handles))
+
+      pub sends : (words : List ℕ) (passed : Option ℕ)
+          → Model.send_to cpu (holder me handles) channels words passed
+              (some (record { side = Model.Side.sending; channel = names at }))
+            ≡ after_sending (holder me handles) (names at) (sent handles channel words passed)
+      unfolding Model.send_to
+      sends words passed =
+          rw (is_this, as_long channel.messages)
+            (by_tests channel.has_receiver (leb 4 (length channel.messages))
+              (sends_some words passed))
+        where
+          by_tests : (is_open is_full : Bool) {done : Effect cpu} {done' : Outcome Sent}
+              → done ≡ after_sending (holder me handles) (names at) done'
+              → cond is_open (cond is_full (alone (holder me handles)) done)
+                  (alone (Model.answer cpu (holder me handles) Answer.closed))
+                ≡ after_sending (holder me handles) (names at)
+                    (cond is_open (cond is_full (Sent.Full, handles, channel) done')
+                      (Sent.Closed, handles, channel))
+          by_tests false _ _ = refl
+          by_tests true true _ = refl
+          by_tests true false same = same
+
+      receives_end : (words : List ℕ) (found : Option (ℕ × Table End))
+          → Model.take_end cpu (holder me handles) (names at) (channel_of (without_first channel))
+              words (placed found)
+            ≡ after_receiving (holder me handles) (names at) (taken words found handles channel)
+      unfolding Model.take_end Model.answer
+      receives_end _ none = refl
+      receives_end _ (some _) = refl
+
+    pub receives : (me : Process cpu) (channels : Name → Model.Channel (List ℕ)) (at : ℕ)
+        (handles : Table End) (channel : Waiting) (is_this : channels (names at) ≡ channel_of channel)
+        → Model.receive_from cpu (holder me handles) channels
+            (some (record { side = Model.Side.receiving; channel = names at }))
+          ≡ after_receiving (holder me handles) (names at)
+              (received handles channel)
+    unfolding Model.receive_from Model.take_first Model.answer
+    receives me channels at handles channel is_this =
+        rw is_this (
+          by_first channel.messages channel.has_sender channel.has_receiver is_this)
+      where
+        by_first : (messages : List Message) (has_sender has_receiver : Bool)
+            → channels (names at) ≡ channel_of (waiting messages has_sender has_receiver)
+            → Model.take_first cpu (holder me handles) (names at)
+                (channel_of (waiting messages has_sender has_receiver)) (queue_of messages)
+              ≡ after_receiving (holder me handles) (names at)
+                  (received handles (waiting messages has_sender has_receiver))
+        by_first [] true _ _ = refl
+        by_first [] false _ _ = refl
+        by_first (record { words = _; passed = none } ∷ _) _ _ _ = refl
+        by_first (record { words = words; passed = some it } ∷ rest) has_sender has_receiver is_it =
+            rw (same_add it handles) (
+              receives_end me channels at handles
+                (waiting (record { words = words; passed = some it } ∷ rest) has_sender
+                  has_receiver)
+                is_it words (add it handles))

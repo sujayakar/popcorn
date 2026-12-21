@@ -34,6 +34,7 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 | `klink/image/` | The part of the linker that makes the image of them and the boot stub, with its proof |
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
 | `model/` | The microkernel to come, as its processes will see it, and what it keeps apart. The kernel doesn't do any of this yet |
+| `passing/` | The first of the microkernel's own code: a process's handles, `send` and `receive` |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -73,3 +74,5 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 [`Example.antt`](model/src/Example.antt) uses the last one: a worker doubles whatever an attacker sends it, and a third program only ever hears even numbers from it, whatever code the attacker runs.
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
+
+[`passing/`](passing/src/lib.rt) has the first code of the microkernel: the table of the ends that a process holds, and what the kernel does when a process sends or receives. By `sends` and `receives` in [`Same.antt`](passing/lemmas/Same.antt), it does to a process and a channel just what the model says. The code only needs those two, so the kernel can let other processes and channels go on meanwhile. The hello kernel doesn't use it yet.

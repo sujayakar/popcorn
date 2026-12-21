@@ -1,0 +1,214 @@
+//! What the kernel does when a process sends or receives. Whoever calls this holds the process and the
+//! channel, and nothing else has to stand still.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+
+ghost { from native.Bool use leb };
+ghost { from native.List use take };
+
+pub const PLACES: usize = 16;
+pub const CAPACITY: usize = 4;
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    Sending,
+    Receiving,
+}
+
+/// `channel` is where the kernel keeps it.
+#[derive(Clone, Copy)]
+pub struct End {
+    pub side: Side,
+    pub channel: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Message {
+    pub words: [u64; 4],
+    pub passed: Option<End>,
+}
+
+/// The ends that a process holds.
+#[derive(Drop)]
+pub struct Handles {
+    places: [Option<End>; PLACES],
+}
+
+impl Model for Handles {
+    ghost Value = { List (Option types.End) };
+    ghost Handles = { λ places. places };
+}
+
+impl Handles {
+    pub fn new() -> Handles
+        ensures { result ≡ specs.no_handles }
+    {
+        Handles { places: [None; PLACES] }
+    }
+
+    pub fn look(&self, handle: usize) -> Option<End>
+        ensures { result ≡ specs.look handle self.now }
+    {
+        if handle < PLACES { self.places[handle] } else { None }
+    }
+
+    /// Empties that place.
+    pub fn take(&mut self, handle: usize) -> Option<End>
+        ensures { result ≡ specs.look handle self.old }
+        ensures { self.new ≡ specs.set handle None self.old }
+    {
+        if handle < PLACES {
+            let found = self.places[handle];
+            self.places[handle] = None;
+            return found;
+        }
+        None
+    }
+
+    /// Puts it in the first empty place, unless all are taken.
+    pub fn add(&mut self, end: End) -> Option<usize>
+        ensures { specs.HasAdded end self.old result self.new }
+    {
+        let mut place = 0;
+        while place < PLACES {
+            if let None = self.places[place] {
+                self.places[place] = Some(end);
+                return Some(place);
+            }
+            place += 1;
+        }
+        None
+    }
+}
+
+#[derive(Drop)]
+pub struct Channel {
+    pub has_sender: bool,
+    pub has_receiver: bool,
+    /// The oldest is first. Those from `count` on mean nothing.
+    messages: [Message; CAPACITY],
+    count: usize,
+    ghost fits: { count ≤ types.CAPACITY },
+}
+
+impl Model for Channel {
+    ghost Value = { specs.Waiting };
+    ghost Channel = {
+        λ has_sender has_receiver messages count.
+          specs.waiting (take count messages) has_sender has_receiver
+    };
+}
+
+impl Channel {
+    /// An end of it for someone to send with, and one to receive with, are about to be given out.
+    pub fn open() -> Channel
+        ensures { result ≡ specs.opened }
+    {
+        let empty = Message { words: [0; 4], passed: None };
+        Channel { messages: [empty; CAPACITY], count: 0, has_sender: true, has_receiver: true }
+    }
+
+    fn is_full(&self) -> bool
+        ensures { result ≡ leb types.CAPACITY (length (specs.Waiting.messages self.now)) }
+    {
+        self.count == CAPACITY
+    }
+
+    fn push(&mut self, message: Message)
+        requires { length (specs.Waiting.messages self.old) < types.CAPACITY }
+        ensures { self.new ≡ specs.pushed self.old message }
+    {
+        self.messages[self.count] = message;
+        self.count += 1;
+    }
+
+    fn first(&self) -> Option<Message>
+        ensures { result ≡ specs.first_of (specs.Waiting.messages self.now) }
+    {
+        if self.count == 0 { None } else { Some(self.messages[0]) }
+    }
+
+    fn drop_first(&mut self)
+        ensures { self.new ≡ specs.without_first self.old }
+    {
+        if self.count == 0 {
+            return;
+        }
+        let mut place = 1;
+        while place < self.count {
+            self.messages[place - 1] = self.messages[place];
+            place += 1;
+        }
+        self.count -= 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Sent {
+    Done,
+    /// It has no such handle to pass on.
+    Refused,
+    /// Nobody will ever receive it.
+    Closed,
+    /// It has to wait.
+    Full,
+}
+
+/// Unless it is done, nothing has changed.
+pub fn send(
+    handles: &mut Handles, channel: &mut Channel, words: [u64; 4], passed: Option<usize>,
+) -> Sent
+    ensures { specs.sent handles.old channel.old words passed ≡ (result, handles.new, channel.new) }
+{
+    if !channel.has_receiver {
+        return Sent::Closed;
+    }
+    if channel.is_full() {
+        return Sent::Full;
+    }
+    let mut end = None;
+    if let Some(handle) = passed {
+        end = handles.take(handle);
+        if let None = end {
+            return Sent::Refused;
+        }
+    }
+    channel.push(Message { words, passed: end });
+    Sent::Done
+}
+
+#[derive(Clone, Copy)]
+pub enum Received {
+    /// The words, and the handle of the end that came along.
+    Done([u64; 4], Option<usize>),
+    /// It has no room for the end that comes along.
+    Refused,
+    /// There is nothing left, and nobody can send any more.
+    Closed,
+    /// It has to wait.
+    Empty,
+}
+
+pub fn receive(handles: &mut Handles, channel: &mut Channel) -> Received
+    ensures { specs.received handles.old channel.old ≡ (result, handles.new, channel.new) }
+{
+    match channel.first() {
+        None => {
+            if channel.has_sender { Received::Empty } else { Received::Closed }
+        }
+        Some(message) => {
+            let mut place = None;
+            if let Some(end) = message.passed {
+                place = handles.add(end);
+                if let None = place {
+                    return Received::Refused;
+                }
+            }
+            channel.drop_first();
+            Received::Done(message.words, place)
+        }
+    }
+}
