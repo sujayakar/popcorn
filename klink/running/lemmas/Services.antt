@@ -2,6 +2,7 @@
 
 from KernelCalls.Rows use ends_at, in_name, in_row, out_name, out_row, port_calls
 from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.bare.specs.Lemmas.Jump use JumpsToItself
 from Rattle.bare.specs.Lemmas.PortAttempt use never_reads_port, never_writes_port
 from Rattle.bare.specs.Lemmas.PortCalls use
     PortCall, UsesPorts, byte_of, got_byte, in_call, out_call, port_of, went_to
@@ -37,19 +38,25 @@ pub record Reports (how : Ending) (port code : ℕ) : Type 0 where
 -- ## The instructions that make them
 
 mod _ (image : Image) where
+  -- After its last `out` the processor jumps to the same place forever.
+  abbrev pub Rests : (place : ℕ) → Type 0
+  Rests place = JumpsToItself image (place + 1)
+
   mod _ (registers : Registers) where
     abbrev pub is_at : (offset byte : ℕ) → Bool
     is_at offset byte = has_byte image (toNat registers.rip + offset) byte
 
-    -- `ud2` is for what the source never does.
-    abbrev pub service_by : (writes reads traps ends : Bool) → Option Service
-    service_by true _ _ true =
+    -- `ud2` is for what the source never does. So is an `out` that ends the machine with nothing to
+    -- hold the processor after it.
+    abbrev pub service_by : (writes reads traps ends rests : Bool) → Option Service
+    service_by true _ _ true true =
         some (ends_process (ending_by (port_of registers) (byte_of registers)))
-    service_by true _ _ false =
+    service_by true _ _ true false = some (ends_process panicked)
+    service_by true _ _ false _ =
         some (transfers (out_call out_name (port_of registers) (byte_of registers)))
-    service_by false true _ _ = some (transfers (in_call in_name (port_of registers)))
-    service_by false false true _ = some (ends_process panicked)
-    service_by false false false _ = none
+    service_by false true _ _ _ = some (transfers (in_call in_name (port_of registers)))
+    service_by false false true _ _ = some (ends_process panicked)
+    service_by false false false _ _ = none
 
     abbrev pub port_service : Option Service
     port_service =
@@ -57,7 +64,7 @@ mod _ (image : Image) where
           (has_byte image (toNat registers.rip) 0xEC)
           (has_byte image (toNat registers.rip) 0x0F
             && has_byte image (toNat registers.rip + 1) 0x0B)
-          (ends_at (port_of registers))
+          (ends_at (port_of registers)) (is_at 1 0xEB && is_at 2 0xFE)
 
   pub data Resumes (before : Registers) : ℤ → Registers → Type 0 where
     wrote : (next : Bits 64)
@@ -68,6 +75,13 @@ mod _ (image : Image) where
         → has_byte image (toNat before.rip) 0xEC ≡ true
         → toNat next ≡ toNat before.rip + 1
         → Resumes before (pos (toNat byte)) (got_byte (went_to before next) byte)
+
+jumps_after : (image : Image) (registers : Registers)
+    → is_at image registers 1 0xEB && is_at image registers 2 0xFE ≡ true
+    → Rests image (toNat registers.rip)
+jumps_after image registers rests =
+    let next : toNat registers.rip + 2 ≡ toNat registers.rip + 1 + 1 = omega in
+    record { jumps = grind_qf only rests; back = grind_qf only (rests, next) }
 
 -- It asks by no other instruction, so compiled code never asks.
 pub asks_nothing : (chip : Chip) (image : Image) (rights : Rights) (cpu : Cpu Registers)
@@ -120,26 +134,30 @@ mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_serv
     (same_serves : (service : Service) → setup.Serves service → Serves service) where
   abbrev Asked : (registers : Registers) (service : Service) → Type 0
   Asked registers service =
-      (wanted : Service) × PortCall setup.host.image out_name in_name ends_at Reports registers
-        wanted
+      (wanted : Service) × PortCall setup.host.image out_name in_name ends_at Reports
+        (Rests setup.host.image) registers wanted
       × ((bytes : ℕ → ℕ) → found_in bytes service ≡ wanted)
 
-  which_call : (registers : Registers) (service : Service) (writes reads traps ends : Bool)
+  which_call : (registers : Registers) (service : Service) (writes reads traps ends rests : Bool)
       → has_byte setup.host.image (toNat registers.rip) 0xEE ≡ writes
       → has_byte setup.host.image (toNat registers.rip) 0xEC ≡ reads
       → ends_at (port_of registers) ≡ ends
-      → service_by setup.host.image registers writes reads traps ends ≡ some service
+      → is_at setup.host.image registers 1 0xEB && is_at setup.host.image registers 2 0xFE ≡ rests
+      → service_by setup.host.image registers writes reads traps ends rests ≡ some service
       → Serves service
       → Asked registers service
-  which_call registers _ true _ _ true writes _ ends asks _ =
-      subst (Asked registers) (same_some asks)
-        (_, PortCall.exits writes ends (record { ends = ends; is_so = refl }), λ _. refl)
-  which_call registers _ true _ _ false writes _ ends asks _ =
+  which_call registers _ true _ _ true true writes _ ends rests asks _ =
+      subst (Asked registers) (same_some asks) (_,
+        PortCall.exits writes ends (record { ends = ends; is_so = refl })
+          (jumps_after setup.host.image registers rests),
+        λ _. refl)
+  which_call _ _ true _ _ true false _ _ _ _ asks serves = absurd (serves (sym (same_some asks)))
+  which_call registers _ true _ _ false _ writes _ ends _ asks _ =
       subst (Asked registers) (same_some asks) (_, PortCall.writes writes ends, λ _. refl)
-  which_call registers _ false true _ _ _ reads _ asks _ =
+  which_call registers _ false true _ _ _ _ reads _ _ asks _ =
       subst (Asked registers) (same_some asks) (_, PortCall.reads reads, λ _. refl)
-  which_call _ _ false false true _ _ _ _ asks serves = absurd (serves (sym (same_some asks)))
-  which_call _ _ false false false _ _ _ _ never _ = absurd (none-ne-some _ never)
+  which_call _ _ false false true _ _ _ _ _ _ asks serves = absurd (serves (sym (same_some asks)))
+  which_call _ _ false false false _ _ _ _ _ _ never _ = absurd (none-ne-some _ never)
 
   pub uses_ports : UsesPorts setup
   uses_ports = record {
@@ -147,8 +165,9 @@ mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_serv
     in_name = in_name;
     ends_at = ends_at;
     Reports = Reports;
+    Rests = Rests setup.host.image;
     is_call = λ registers service asks serves.
-        which_call registers service _ _ _ _ refl refl refl
+        which_call registers service _ _ _ _ _ refl refl refl refl
           (subst (λ it. it registers ≡ some service) same_service asks)
           (same_serves service serves);
     out_row = out_row;
@@ -176,3 +195,7 @@ mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_serv
   pub same_reports : uses_ports.Reports ≡ Reports
   unfolding uses_ports
   same_reports = refl
+
+  pub same_rests : uses_ports.Rests ≡ Rests setup.host.image
+  unfolding uses_ports
+  same_rests = refl

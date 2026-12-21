@@ -2,35 +2,43 @@
 
 from Microkernel.Boots use IsCorrectOn, IsGood, IsHost, is_trap, labels_until, quiet
 from Microkernel.Ports use PortEvent, ports_used, wrote_byte
+from Microkernel.Stub.Progress use only_one
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Prim.Native.String use String
+from Rattle.bare.specs.Lemmas.Jump use JumpsToItself
 use Rattle.bare.specs.Lemmas.Kernel as K
 from Rattle.bare.specs.Lemmas.Kernel use
     DoesAllOfSource, DoesAsSource, HasStarted, Kernel, SeenAt, does_all_of_source, does_as_source,
-    kernel_runs, source_of
+    kernel_runs
 use Rattle.bare.specs.Lemmas.Machine as Followed
 from Rattle.bare.specs.Lemmas.Machine use HasEnded, raises
 from Rattle.bare.specs.Lemmas.PortCalls use UsesPorts
+from Rattle.bare.specs.Lemmas.Ports use HasLeft, shows_as_port, tells_port
 from Rattle.bare.specs.Lemmas.Relation use processor_of
+from Rattle.bare.specs.Lemmas.Rest use is_at_rest, resting_runs, uses_none
 from Rattle.bare.specs.Lemmas.Safe use machine_is_up, never_traps
 from Rattle.bare.specs.Lemmas.Setting use Setup
 from Rattle.running.specs.Lemmas.Ports use
-    IsPorts, all_are_bytes, all_calls, all_go_on, are_bytes, ends_last, uses_append
+    IsPorts, all_are_bytes, all_calls, all_go_on, are_bytes, calls_in, ends_last, uses_append
 from Rattle.running.specs.Lemmas.Setups use chip, config, setup_of
 from Rattle.x86_processor.specs.Kernel use KernelMode
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleBehavior.Behavior use Behavior, Snapshot, Status as Ending
 from RattleDenotation.Platform use Event
 from RattleInstances.Behavior use Allows as IsAllowed, Source
+from RattleMemory.Memory use ThreadId
 from RattleThreads.Kernel use Service
 from RattleThreads.Machine use Host as Executable, Process
 from RattleThreads.Runs use IsShown
 from X86.Base.Lts use Run, Steps
+from X86.Base.Size use Size32Down
+use X86.Base.Table
 from X86.Config.Config use Config
 from X86.Machine.Fair use Fair
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Machine-NotStuck, Machine-outcome, Outcome
-from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Processor use Processor, ProcessorEvent
 from X86.State.Mode use Regs-runsPlainly
 from X86.State.Regs use Regs
 from X86.Std.Fin use Fin
@@ -38,6 +46,7 @@ from X86.Std.List use ◌∈◌
 from std.Bool use false, true
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
+from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The source
@@ -79,6 +88,16 @@ same_trap (Label.processor core (ProcessorEvent.raise it)) calm =
     calm core (ProcessorEvent.raise it) refl
 same_trap _ _ = refl
 
+-- The source would have shown each byte.
+no_calls : (out_name in_name : String) (id : ThreadId) (used : List PortEvent)
+    → calls_in out_name in_name id used ≡ []
+    → are_bytes used ≡ true
+    → used ≡ []
+no_calls _ _ _ [] _ _ = refl
+no_calls _ _ _ (PortEvent.wrote _ Size32Down.b8 _ ∷ _) never _ = absurd (cc only never)
+no_calls _ _ _ (PortEvent.read _ Size32Down.b8 _ ∷ _) never _ = absurd (cc only never)
+no_calls _ _ _ (_ ∷ _) _ never = absurd (cc only never)
+
 is_next : (time : ℕ) → time + 1 ≡ suc time
 is_next time = omega
 
@@ -106,11 +125,44 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
         → Steps (quiet cfg) there late after
         → IsDone late after
 
+    -- It then runs one instruction that leads to itself, if every last `out` is followed by that.
+    pub comes_to_rest :
+        ((slot : ℕ) (id : ThreadId) → kernel.seat slot ≡ some id → 0 ≡ id)
+        → ((core : Fin 1) (how : Ending) (c : Processor)
+            → (kernel.cores.services core).IsOver how c
+            → HasLeft uses (kernel.cores.around core) how c)
+        → ((place : ℕ) → uses.Rests place → JumpsToItself executable.image (place + 1))
+        → ComesToRest
+    comes_to_rest is_only_seat leaves jumps there after late how now ended steps =
+        let core = ended.core in
+        let is_only_core : (other : Fin 1) → core ≡ other =
+          λ other. only_one core ∙ sym (only_one other) in
+        let left = leaves core how (Table.get there.processors core) ended.is_over in
+        let runs =
+          resting_runs uses kernel.cores kernel.seat kernel.are_valid refl core is_only_core
+            (is_ports.seated core) kernel.find_seat is_only_seat jumps ended.settled left in
+        let rest =
+          is_at_rest uses kernel.cores kernel.seat kernel.are_valid refl core is_only_core
+            (is_ports.seated core) kernel.find_seat is_only_seat jumps ended.settled left steps in
+        let ports : IsPorts (uses_none uses) runs 0 = record {
+          seated = is_ports.seated;
+          tells = λ core. tells_port (uses_none uses) (runs.cores.around core);
+          shows = λ core. shows_as_port (uses_none uses) (runs.cores.around core);
+        } in
+        record {
+          is_modeled = λ core reason. (rest.up core).is_modeled reason;
+          is_up = machine_is_up after rest.up;
+          never_traps = λ label listed. same_trap label λ core event same.
+              subst (λ it. Followed.is_trap runs.cores runs.seat it ≡ false) same
+                (rest.never_traps label listed);
+          uses_nothing =
+              no_calls uses.out_name uses.in_name 0 (ports_used late)
+                (all_go_on (uses_none uses) runs 0 ports late rest.goes_on ∙ rest.shows_nothing)
+                (all_are_bytes (uses_none uses) runs 0 ports late rest.goes_on);
+        }
+
     mod _ {Answers Allows Finishes : List PortEvent → Type 0}
-        (job : DoesItsJob
-          (source_of kernel)
-          (all_calls uses 0)
-          uses.Reports Answers Allows Finishes)
+        (job : DoesItsJob kernel.source (all_calls uses 0) uses.Reports Answers Allows Finishes)
         (rests : ComesToRest) {machine : X86Machine 1} (started : HasStarted kernel machine) where
       no_traps : {labels : List (Label 1)}
           → never_traps (kernel_runs kernel) labels
