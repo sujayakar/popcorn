@@ -4,14 +4,19 @@
 #![targets("x86_64-linux")]
 #![total]
 
+pub mod outcome;
 mod programs;
 
-use programs::PROGRAMS;
+use programs::PROVED;
 use system::kernel::{Answer, Ask, Machine};
 use system::passing::PLACES;
 use system::process::{Budget, Estate};
 use system::store::{FRAMES, PROCESSES};
 use system::table::Table;
+
+/// How many instructions the attacker may have, and all together.
+pub const ATTACK: usize = 18;
+const CODE: usize = 64;
 
 /// The model says what each of these does.
 #[derive(Clone, Copy)]
@@ -69,14 +74,26 @@ impl Op {
 pub struct Registers {
     at: usize,
     words: [u64; 16],
+    /// Each process has its own copy of what it runs.
+    code: [u32; CODE],
 }
 
 impl Registers {
-    /// Those of the first process.
-    pub fn first() -> Registers
-        ensures { specs.seen result ≡ specs.at_first }
+    fn blank() -> Registers
+        ensures { specs.seen result ≡ specs.blank }
     {
-        Registers { at: 0, words: [0; 16] }
+        Registers { at: 0, words: [0; 16], code: [0; CODE] }
+    }
+
+    /// Those of the first process.
+    pub fn first(attack: &[u32; ATTACK]) -> Registers
+        ensures { specs.seen result ≡ specs.at_first attack.now }
+    {
+        let mut code = [0; CODE];
+        let (ours, theirs) = code.split_at_mut(PROVED.len());
+        ours.copy_from_slice(&PROVED);
+        theirs.copy_from_slice(attack);
+        Registers { at: 0, words: [0; 16], code }
     }
 
     fn word(&self, number: usize) -> u64
@@ -86,6 +103,7 @@ impl Registers {
     }
 }
 
+#[derive(Drop)]
 pub struct Tiny {
     /// By the place where the kernel keeps the process.
     registers: [Registers; PROCESSES],
@@ -94,9 +112,20 @@ pub struct Tiny {
 
 impl Tiny {
     pub fn new() -> Tiny
+        ensures { specs.registers result ≡ λ _. specs.blank }
         ensures { specs.memory result ≡ λ _ _. 0 }
     {
-        Tiny { registers: [Registers::first(); PROCESSES], memory: [[0; 32]; FRAMES] }
+        Tiny { registers: [Registers::blank(); PROCESSES], memory: [[0; 32]; FRAMES] }
+    }
+
+    /// Blank if there is no such page.
+    pub fn page(&self, frame: usize) -> [u64; 32]
+        ensures { specs.words_of result ≡ specs.memory self.now frame }
+    {
+        match self.memory.get(frame) {
+            Some(page) => *page,
+            None => [0; 32],
+        }
     }
 
     fn go_to(&mut self, me: usize, at: usize) -> Ask<Registers>
@@ -157,7 +186,7 @@ impl Tiny {
             Op::Close => return Ask::Close { handle: old.word(1) as usize },
             Op::Connect => return Ask::Connect,
             Op::Spawn => {
-                let registers = Registers { at: old.word(1) as usize, words: [0; 16] };
+                let registers = Registers { at: old.word(1) as usize, words: [0; 16], code: old.code };
                 let budget = Budget { pages: old.word(4) as usize, slots: old.word(5) as usize };
                 let pages = (old.word(2) % (1 << 16)) as u16;
                 let handles = (old.word(3) % (1 << 16)) as u16;
@@ -182,11 +211,10 @@ impl Machine for Tiny {
 
     /// Runs one instruction.
     fn run(&mut self, me: usize, pages: &Table<u32, PLACES>) -> Ask<Registers> {
-        let at = self.registers[me].at;
-        if at >= PROGRAMS.len() {
-            return Ask::Exit;
-        }
-        self.does(me, pages, Op::decode(PROGRAMS[at]))
+        let registers = &self.registers[me];
+        let Some(code) = registers.code.get(registers.at) else { return Ask::Exit };
+        let op = Op::decode(*code);
+        self.does(me, pages, op)
     }
 
     fn resume(&mut self, me: usize, answer: Answer) {

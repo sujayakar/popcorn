@@ -213,12 +213,15 @@ or_never (some fact) = fact
 abbrev AllEven : Table Page → Type 0
 AllEven memory = (place word : ℕ) → IsEven (contents_now memory place word)
 
+abbrev pub machine : Processor
+machine = cpu tiny
+
+abbrev now_at : Known machine → (at : ℕ) → Known machine
+now_at me at = record me { registers = record me.registers { at = at } }
+
 mod _ (attack : List Op) where
   abbrev pub programs : List Op
   programs = map (λ (it : Op × Fact). it.0) proved ++ attack
-
-  abbrev pub machine : Processor
-  machine = cpu (tiny programs)
 
   abbrev is_proved : Name → Bool
   is_proved name = is_same [] name || is_same worker name
@@ -230,15 +233,15 @@ mod _ (attack : List Op) where
   abbrev May : Name → Message (List ℕ) → Type 0
   May _ message = IsEven (or_zero (get_elem? message.words 0)) × (message.passed ≡ none)
 
-  -- What is true of the pages of each program.
-  abbrev HasPages : Name → Table Page → Type 0
-  HasPages [] memory = AllEven memory
-  HasPages (_ ∷ _) _ = Unit
+  -- They run the code above, and there is something to say of the first one's pages.
+  abbrev Holds : Name → Registers → Table Page → Type 0
+  Holds [] registers memory = (registers.code ≡ programs) × AllEven memory
+  Holds (_ ∷ _) registers _ = registers.code ≡ programs
 
   abbrev Is : Name → Known machine → Type 0
   Is self me =
       or_never (get_elem? (facts_of self) me.registers.at) me.registers.words me.handles me.made
-      × HasPages self me.memory
+      × Holds self me.registers me.memory
 
   abbrev MayBe : Name → Message (List ℕ) → Type 0
   MayBe = MayAnyone {cpu = machine} is_proved is_open May Is
@@ -293,17 +296,15 @@ mod _ (attack : List Op) where
   mod _ (self : Name) where
     abbrev Goes : Known machine → (at : ℕ) → Option Op → Type 0
     Goes me at op =
-        After MayBe IsNow self
-          (record me { registers = record { at = at; words = me.registers.words } })
-          (move_of (tiny programs)
-            (does_that (record { at = at; words = me.registers.words }) me.memory op))
+        After MayBe IsNow self (now_at me at)
+          (move_of tiny (does_that (record me.registers { at = at }) me.memory op))
 
     -- From where the fact holds, the instruction leads to where the next one's does.
     abbrev IsRight : (at : ℕ) → Op × Fact → Type 0
     IsRight at (op, fact) =
         (me : Known machine)
         → fact me.registers.words me.handles me.made
-        → HasPages self me.memory
+        → Holds self me.registers me.memory
         → Goes me at (some op)
 
     infixr 40 ◌▸◌
@@ -321,7 +322,7 @@ mod _ (attack : List Op) where
         → or_never
             (get_elem? (map (λ (it : Op × Fact). it.1) program) place)
             me.registers.words me.handles me.made
-        → HasPages self me.memory
+        → Holds self me.registers me.memory
         → Goes me
             (start + place)
             (get_elem? (map (λ (it : Op × Fact). it.0) program ++ after) place)
@@ -355,7 +356,7 @@ mod _ (attack : List Op) where
         → or_never
             (get_elem? (map (λ (it : Op × Fact). it.1) program) me.registers.at)
             me.registers.words me.handles me.made
-        → HasPages self me.memory
+        → Holds self me.registers me.memory
         → Goes me me.registers.at
             (get_elem? (map (λ (it : Op × Fact). it.0) program ++ after) me.registers.at)
     all_go_right program after right me has pages =
@@ -376,43 +377,46 @@ mod _ (attack : List Op) where
       by_test true same = is_zero (grind_qf only same)
       by_test false same = is_not λ zero. grind_qf only (same, zero)
 
-  still : (memory : Table Page)
-      → AllEven memory
-      → AllEven (rewrite machine (contents_now memory) memory)
-  still memory even = written_even (contents_now memory) memory even
+  -- What there is to say after an instruction that leaves the pages as they were.
+  abbrev StillHolds : Known machine → Type 0
+  StillHolds me =
+      (me.registers.code ≡ programs) × AllEven (rewrite machine (contents_now me.memory) me.memory)
+
+  still : (me : Known machine) → Holds [] me.registers me.memory → StillHolds me
+  still me (same, even) = (same, written_even (contents_now me.memory) me.memory even)
 
   -- Where the first program may come next.
   abbrev FirstAt : (words : ℕ → ℕ) → Known machine → (at : ℕ) → Type 0
   FirstAt words me at =
-      or_never (get_elem? (facts_of []) at) words me.handles me.made
-      × AllEven (rewrite machine (contents_now me.memory) me.memory)
+      or_never (get_elem? (facts_of []) at) words me.handles me.made × StillHolds me
 
   -- What `jump_unless_zero 0 rest` does.
   goes_on_if_done : (fact : Fact) (next : ℕ)
       → or_never (get_elem? (facts_of []) next) ≡ fact
       → (me : Known machine) → IfDone fact me.registers.words me.handles me.made
-      → AllEven me.memory
+      → Holds [] me.registers me.memory
       → FirstAt me.registers.words me (cond (eqb (me.registers.words 0) 0) next rest)
-  goes_on_if_done fact next same me has even =
+  goes_on_if_done fact next same me has kept =
       branches (FirstAt me.registers.words me) (me.registers.words 0) next rest
         (λ done.
           (subst⁻¹ (λ (fact : Fact). fact me.registers.words me.handles me.made) same (has done),
-            still me.memory even))
-        λ _. (tt, still me.memory even)
+            still me kept))
+        λ _. (tt, still me kept)
 
   allocates : IsRight [] 1 (Op.allocate, HasNone)
   unfolding is_same
-  allocates me has even = ((has, even), (has, blanked_even (me.registers.words 1) me.memory even))
+  allocates me has (same, even) =
+      ((has, (same, even)), (has, (same, blanked_even (me.registers.words 1) me.memory even)))
 
   connects : IsRight [] 3 (Op.connect, HasNone)
   unfolding is_same add behind replicate
-  connects me (has, counted) even =
-      rw (has, counted) ((λ never. grind_qf only never, even), (λ _. (refl, refl), even))
+  connects me (has, counted) kept =
+      rw (has, counted) ((λ never. grind_qf only never, kept), (λ _. (refl, refl), kept))
 
   connects_again : IsRight [] 5 (Op.connect, HasRequests)
   unfolding is_same add behind replicate
-  connects_again me (has, counted) even =
-      rw (has, counted) ((λ never. grind_qf only never, even), (λ _. (refl, refl), even))
+  connects_again me (has, counted) kept =
+      rw (has, counted) ((λ never. grind_qf only never, kept), (λ _. (refl, refl), kept))
 
   abbrev gives : Registers → Gift
   gives old = record {
@@ -425,63 +429,59 @@ mod _ (attack : List Op) where
   -- After `spawn` in the first program, whether or not there was room for the new process.
   abbrev Started : Known machine → (at : ℕ) → Option (ℕ × Table ℕ) → Type 0
   Started me at found =
-      AfterSpawning MayBe IsNow []
-        (record me { registers = record { at = at; words = me.registers.words } })
-        (estate_with (tiny programs) (record { at = me.registers.words 1; words = no_words })
+      AfterSpawning MayBe IsNow [] (now_at me at)
+        (estate_with tiny (record me.registers { at = me.registers.words 1; words = no_words })
           (gives me.registers))
         found
 
   starts_attacker : IsRight [] 12 (Op.spawn, With 1 attack_start (With 3 0b1 HasAll))
   unfolding is_same contents pick replicate
-  starts_attacker me (_, (passes, (has, counted))) even =
-      ((λ never. grind_qf only never, even), starts (add me.made me.children))
+  starts_attacker me (_, (passes, (has, counted))) (same, even) =
+      ((λ never. grind_qf only never, (same, even)), starts (add me.made me.children))
     where
       starts : (found : Option (ℕ × Table ℕ)) → Started me 12 found
-      starts none = (λ never. grind_qf only never, even)
+      starts none = (λ never. grind_qf only never, (same, even))
       starts (some _) =
-          rw (passes, has, counted) ((λ _. (refl, refl),
+          rw (passes, has, counted) ((λ _. (refl, refl), (same,
                 picked_even (λ place. not (is_chosen (me.registers.words 2 % 2 ^ 16) place))
-                  me.memory even),
+                  me.memory even)),
               (refl, tt))
 
   starts_worker : IsRight [] 19 (Op.spawn, With 1 worker_start (With 3 0b110 HasStarted))
   unfolding is_same contents pick replicate look
-  starts_worker me (at, (passes, (has, counted))) even =
-      ((λ never. grind_qf only never, even), starts (add me.made me.children))
+  starts_worker me (at, (passes, (has, counted))) (same, even) =
+      ((λ never. grind_qf only never, (same, even)), starts (add me.made me.children))
     where
       starts : (found : Option (ℕ × Table ℕ)) → Started me 19 found
-      starts none = (λ never. grind_qf only never, even)
+      starts none = (λ never. grind_qf only never, (same, even))
       starts (some _) =
-          rw (at, passes, has, counted) ((λ _. refl,
+          rw (at, passes, has, counted) ((λ _. refl, (same,
                 picked_even (λ place. not (is_chosen (me.registers.words 2 % 2 ^ 16) place))
-                  me.memory even),
-              ((refl, refl), tt))
+                  me.memory even)),
+              ((refl, refl), same))
 
   hears : IsRight [] 25 (Op.receive, With 1 3 Hears)
   unfolding is_same
-  hears me (handle, there) even =
+  hears me (handle, there) kept =
       let found : look (me.registers.words 1) me.handles ≡ end Side.receiving results =
         rw handle there in
-      subst⁻¹
-        (AfterReceiving MayBe IsNow []
-          (record me { registers = record { at = 25; words = me.registers.words } }))
-        found (((handle, λ never. grind_qf only never), even), takes)
+      subst⁻¹ (AfterReceiving MayBe IsNow [] (now_at me 25)) found
+        (((handle, λ never. grind_qf only never), kept), takes)
     where
       takes : (message : Message (List ℕ))
           → MayBe results message
-          → AfterMessage MayBe IsNow []
-              (record me { registers = record { at = 25; words = me.registers.words } })
-              message
+          → AfterMessage MayBe IsNow [] (now_at me 25) message
       takes (record { words = _; passed = none }) (even_word, _) =
-          ((handle, λ _. (even_word, there)), even)
+          ((handle, λ _. (even_word, there)), kept)
       takes (record { words = _; passed = some _ }) (_, never) = grind_qf only never
 
   writes : IsRight [] 27 (Op.store 4 8 10, With 1 3 (WithEven Hears))
   unfolding is_same
-  writes me (handle, (even_word, there)) even = by_page (look (me.registers.words 8) me.memory) refl
+  writes me (handle, (even_word, there)) (same_code, even) =
+      by_page (look (me.registers.words 8) me.memory) refl
     where
       old : Registers
-      old = record { at = 27; words = me.registers.words }
+      old = record me.registers { at = 27 }
 
       new : Page → ℕ → Page
       new page place =
@@ -511,161 +511,163 @@ mod _ (attack : List Op) where
           → look (me.registers.words 8) me.memory ≡ found
           → After MayBe IsNow []
               (record me { registers = old })
-              (move_of
-                (tiny programs)
+              (move_of tiny
                 (if_there old me.memory found λ found. goes_on old me.memory old.words (new found)))
       by_page none _ = tt
-      by_page (some page) same = ((handle, there),
+      by_page (some page) same = ((handle, there), (same_code,
           written_even (new page) me.memory (
             new_even page (
               subst (λ found. (word : ℕ) → IsEven (page_or_blank found word)) same
-                (even (me.registers.words 8)))))
+                (even (me.registers.words 8))))))
 
   first_right : AreRight [] 0 first_program
   unfolding is_same
   first_right =
-      (λ me has even. (has, still me.memory even))
+      (λ me has kept. (has, still me kept))
       ▸ allocates
-      ▸ (λ me has even. goes_on_if_done HasNone 3 refl me (λ _. has) even)
+      ▸ (λ me has kept. goes_on_if_done HasNone 3 refl me (λ _. has) kept)
       ▸ connects
       ▸ goes_on_if_done HasRequests 5 refl
       ▸ connects_again
       ▸ goes_on_if_done HasAll 7 refl
-      ▸ (λ me has even. ((refl, has), still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me (start, has) even. ((start, (refl, has)), still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
+      ▸ (λ me has kept. ((refl, has), still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me (start, has) kept. ((start, (refl, has)), still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me has kept. (has, still me kept))
       ▸ starts_attacker
       ▸ goes_on_if_done HasStarted 14 refl
-      ▸ (λ me has even. ((refl, has), still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me (start, has) even. ((start, (refl, has)), still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
+      ▸ (λ me has kept. ((refl, has), still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me (start, has) kept. ((start, (refl, has)), still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me has kept. (has, still me kept))
       ▸ starts_worker
       ▸ goes_on_if_done Hears 21 refl
-      ▸ (λ me has even. ((refl, has), still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
+      ▸ (λ me has kept. ((refl, has), still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me has kept. (has, still me kept))
       ▸ hears
-      ▸ (λ me (handle, has) even.
-          goes_on_if_done (With 1 3 (WithEven Hears)) 27 refl me (λ done. (handle, has done)) even)
+      ▸ (λ me (handle, has) kept.
+          goes_on_if_done (With 1 3 (WithEven Hears)) 27 refl me (λ done. (handle, has done)) kept)
       ▸ writes
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me has even. (has, still me.memory even))
-      ▸ (λ me has even.
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me has kept. (has, still me kept))
+      ▸ (λ me has kept.
           branches (FirstAt me.registers.words me) (me.registers.words 9) rest listen
-            (λ _. (tt, still me.memory even)) λ _. (has, still me.memory even))
-      ▸ (λ me _ even. (tt, still me.memory even))
+            (λ _. (tt, still me kept)) λ _. (has, still me kept))
+      ▸ (λ me _ kept. (tt, still me kept))
       ▸ nothing_more
 
   worker_hears : IsRight worker 33 (Op.receive, With 1 1 Works)
   unfolding is_same
-  worker_hears me (handle, (requests_there, results_there)) _ =
+  worker_hears me (handle, (requests_there, results_there)) same =
       let found : look (me.registers.words 1) me.handles ≡ end Side.receiving requests =
         rw handle requests_there in
-      subst⁻¹
-        (AfterReceiving MayBe IsNow worker
-          (record me { registers = record { at = 33; words = me.registers.words } }))
-        found ((λ never. grind_qf only never, tt), takes)
+      subst⁻¹ (AfterReceiving MayBe IsNow worker (now_at me 33)) found
+        ((λ never. grind_qf only never, same), takes)
     where
       before : Known machine
-      before = record me { registers = record { at = 33; words = me.registers.words } }
+      before = now_at me 33
 
       takes : (message : Message (List ℕ))
           → MayBe requests message
           → AfterMessage MayBe IsNow worker before message
       takes (record { words = _; passed = none }) _ =
-          (λ _. (λ _. (requests_there, results_there), λ never. absurd (never refl)), tt)
+          (λ _. (λ _. (requests_there, results_there), λ never. absurd (never refl)), same)
       takes (record { words = words; passed = some passed }) _ =
           by_room (add (sender_of passed) me.handles) refl
         where
           by_room : (found : Option (ℕ × Table End))
               → add (sender_of passed) me.handles ≡ found
               → AfterTaking MayBe IsNow worker before words found
-          by_room none _ = (λ never. grind_qf only never, tt)
+          by_room none _ = (λ never. grind_qf only never, same)
           by_room (some (place, after)) found =
               (λ _. (λ never. grind_qf only never,
                   λ _.
                     subst⁻¹ HasBoth (dropped (sender_of passed) me.handles place after found)
                       (requests_there, results_there)),
-                tt)
+                same)
 
   abbrev WorkerAt : Known machine → ℕ → Type 0
   WorkerAt me at =
-      or_never (get_elem? (facts_of worker) at) me.registers.words me.handles me.made × Unit {0}
+      or_never (get_elem? (facts_of worker) at) me.registers.words me.handles me.made
+      × (me.registers.code ≡ programs)
 
   worker_doubles_it : IsRight worker 36 (Op.add 4 4 4, Works)
   unfolding is_same
-  worker_doubles_it me has _ =
+  worker_doubles_it me has same =
       let even : ((me.registers.words 4 + me.registers.words 4) % 2 ^ 64) % 2 ≡ 0 = omega in
-      ((even, has), tt)
+      ((even, has), same)
 
   worker_sends : IsRight worker 39 (Op.send, With 1 2 (With 3 0 (WithEven Works)))
   unfolding is_same
-  worker_sends me (handle, (nothing, (even_word, (requests_there, results_there)))) _ =
+  worker_sends me (handle, (nothing, (even_word, (requests_there, results_there)))) same =
       let found : look (me.registers.words 1) me.handles ≡ end Side.sending results =
         rw handle results_there in
       subst⁻¹
-        (AfterSending MayBe IsNow worker
-          (record me { registers = record { at = 39; words = me.registers.words } })
+        (AfterSending MayBe IsNow worker (now_at me 39)
           [ me.registers.words 4, me.registers.words 5, me.registers.words 6, me.registers.words 7 ]
-          (to_pass (record { at = 39; words = me.registers.words }) me.memory
-            (eqb (me.registers.words 3) 0)))
+          (to_pass (record me.registers { at = 39 }) me.memory (eqb (me.registers.words 3) 0)))
         found
-        (rw nothing (((requests_there, results_there), tt), (even_word, refl),
-          ((requests_there, results_there), tt)))
+        (rw nothing (((requests_there, results_there), same), (even_word, refl),
+          ((requests_there, results_there), same)))
 
   worker_closes : IsRight worker 43 (Op.close, Discards 1)
   unfolding is_same
-  worker_closes me has _ = by_found (look (me.registers.words 1) me.handles)
+  worker_closes me has same = by_found (look (me.registers.words 1) me.handles)
     where
       by_found : (found : Option End)
-          → AfterClosing MayBe IsNow worker
-              (record me { registers = record { at = 43; words = me.registers.words } })
-              (me.registers.words 1)
-              found
+          → AfterClosing MayBe IsNow worker (now_at me 43) (me.registers.words 1) found
       by_found none = ((was_there 1 (me.registers.words 1) me.handles _ has.0,
             was_there 2 (me.registers.words 1) me.handles _ has.1),
-          tt)
-      by_found (some _) = (has, tt)
+          same)
+      by_found (some _) = (has, same)
 
   worker_right : AreRight worker worker_start worker_program
   unfolding is_same
   worker_right =
-      (λ me has _. ((refl, has), tt))
+      (λ me has same. ((refl, has), same))
       ▸ worker_hears
-      ▸ (λ me has _.
-          branches (WorkerAt me) (me.registers.words 0) 35 worker_ends (λ done. (has done, tt))
-            λ _. (tt, tt))
-      ▸ (λ me (without, sent) _.
-          branches (WorkerAt me) (me.registers.words 3) 36 worker_discards (λ no. (without no, tt))
-            λ yes. (sent yes, tt))
+      ▸ (λ me has same.
+          branches (WorkerAt me) (me.registers.words 0) 35 worker_ends (λ done. (has done, same))
+            λ _. (tt, same))
+      ▸ (λ me (without, sent) same.
+          branches (WorkerAt me) (me.registers.words 3) 36 worker_discards
+            (λ no. (without no, same)) λ yes. (sent yes, same))
       ▸ worker_doubles_it
-      ▸ (λ me has _. ((refl, has), tt))
-      ▸ (λ me (at, has) _. ((at, (refl, has)), tt))
+      ▸ (λ me has same. ((refl, has), same))
+      ▸ (λ me (at, has) same. ((at, (refl, has)), same))
       ▸ worker_sends
-      ▸ (λ me has _.
-          branches (WorkerAt me) (me.registers.words 0) 41 worker_ends (λ _. (has, tt))
-            λ _. (tt, tt))
-      ▸ (λ me has _. (has, tt))
-      ▸ (λ me has _. (has, tt))
+      ▸ (λ me has same.
+          branches (WorkerAt me) (me.registers.words 0) 41 worker_ends (λ _. (has, same))
+            λ _. (tt, same))
+      ▸ (λ me has same. (has, same))
+      ▸ (λ me has same. (has, same))
       ▸ worker_closes
-      ▸ (λ me has _. (has, tt))
+      ▸ (λ me has same. (has, same))
       ▸ (λ _ _ _. tt)
       ▸ nothing_more
 
+  -- What they do is what their code says.
+  runs_its_code : (self : Name) (me : Known machine)
+      → me.registers.code ≡ programs
+      → Goes self me me.registers.at (get_elem? programs me.registers.at)
+      → After MayBe IsNow self me (machine.next me.registers me.memory)
+  runs_its_code self me same =
+      subst⁻¹ (λ code. Goes self me me.registers.at (get_elem? code me.registers.at)) same
+
   keeps : (name : Name) → is_proved name ≡ true → KeepsTo MayBe IsNow name
   unfolding is_same
-  keeps [] _ = λ me (has, even).
+  keeps [] _ = λ me (has, kept). runs_its_code [] me kept.0 (
       all_go_right [] first_program (map (λ (it : Op × Fact). it.0) worker_program ++ attack)
-        first_right me has even
-  keeps (number ∷ maker) proved =
-      subst (KeepsTo MayBe IsNow) (same_name worker (number ∷ maker) proved) λ me (has, pages).
-        all_go_right worker (program_of worker) attack
-          (past_others worker first_program worker_program 0 worker_right) me has pages
+        first_right me has kept)
+  keeps (number ∷ maker) is_it =
+      subst (KeepsTo MayBe IsNow) (same_name worker (number ∷ maker) is_it) λ me (has, same).
+        runs_its_code worker me same (
+          all_go_right worker (program_of worker) attack
+            (past_others worker first_program worker_program 0 worker_right) me has same)
 
   -- What the attacker makes is no more proved than it is, and is never the channel of results.
   makes : (name : Name)
@@ -681,7 +683,7 @@ mod _ (attack : List Op) where
 
   abbrev pub first : (budget : Resource → ℕ) → Process machine
   first budget = record {
-    registers = record { at = 0; words = no_words };
+    registers = record { at = 0; words = no_words; code = programs };
     memory = replicate 16 none;
     handles = replicate 16 none;
     budget = budget;
@@ -699,7 +701,7 @@ mod _ (attack : List Op) where
   starts_right budget = record {
     processes = λ name.
         put_all (λ name (it : Process machine). it.is_running ≡ true → IsNow name (known it)) []
-          (first budget) (λ _. nobody machine) (λ _. ((refl, refl), blank_even 16)) name
+          (first budget) (λ _. nobody machine) (λ _. ((refl, refl), (refl, blank_even 16))) name
           λ never. grind_qf only never;
     channels = λ _. tt;
   }
@@ -714,4 +716,29 @@ mod _ (attack : List Op) where
       let kept =
         beside_any_code machine is_proved is_open May Is makes keeps (start_of_all budget)
           (starts_right budget) order in
-      (kept.processes [] runs).1
+      (kept.processes [] runs).1.1
+
+  -- What the first program's first page says after these turns, unless it has ended.
+  abbrev pub outcome : (budget : Resource → ℕ) (order : List Name) → Option Page
+  outcome budget order = shown ((run machine order (start_of_all budget)).processes [])
+    where
+      shown : Process machine → Option Page
+      shown it = cond it.is_running (some (contents_now it.memory 0)) none
+
+  pub shows_only_even : (budget : Resource → ℕ) (order : List Name) (page : Page) (word : ℕ)
+      → outcome budget order ≡ some page
+      → IsEven (page word)
+  shows_only_even budget order page word =
+      by_running ((run machine order (start_of_all budget)).processes []).is_running refl
+    where
+      last : Process machine
+      last = (run machine order (start_of_all budget)).processes []
+
+      by_running : (test : Bool)
+          → last.is_running ≡ test
+          → cond test (some (contents_now last.memory 0)) none ≡ some page
+          → IsEven (page word)
+      by_running true runs same =
+          let same : contents_now last.memory 0 ≡ page = cc only same in
+          subst (λ (page : Page). IsEven (page word)) same (only_even budget order runs 0 word)
+      by_running false _ never = absurd (cc only never)
