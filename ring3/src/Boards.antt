@@ -1,0 +1,252 @@
+-- What user code reads in the processor's own tables: what the kernel put there.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Fixed.{each_range, known}
+use Ring3.Settled
+use Ring3.Stays.{Allowed, Answers, Each, Holds, Shelf, Stays, World, bind_ok, entry}
+use Ring3.Trees
+use X86.Base.Address.{Contents-read, Loc, PAddr, Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size32Up}
+use X86.Config.Choice.Choice.{errorCodeFree}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, List, Nat, [], addBits, addNat, divNat, eqBits, eqNat, false, min, modNat, mulNat, refl,
+  subNat, true, if◌then◌else◌, ◌#◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌∷◌, ◌≡◌, ◌≤◌,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog, Unmodelled}
+use X86.Machine.Prog.Exit.{raise, stuck}
+use X86.Machine.Request.{Req}
+use X86.Proofs.Encode.Address.{zext_self}
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, Piece}
+use X86.Sem.SegmentLoad
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, ◌>>=◌}
+use X86.State.Interrupt.{Exception, Exception-withoutIndex}
+use X86.State.Interrupt.Exception.{invalidTss}
+use X86.State.Mode
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{SystemTable}
+use X86.State.Translation.{Access, AccessKind, Privilege, Translation}
+use X86.State.Translation.Translation.{ok, pageFault, unmodelled}
+use X86.Std.BitVec
+use X86.Std.BitVec.{◌<<<◌, ◌|||◌}
+use X86.Std.List
+use native.Bits.{zero-bit_or}
+use std.Bool.{false≢true}
+use std.Path.{subst, sym, ◌∙◌}
+
+wrap_whole : (la : Bits 64) → Size32Up-wrap Size32Up.b64 la ≡ la
+unfolding Size32Up-wrap Bits.zext BitVec.setWidth
+wrap_whole la = zext_self 64 (Bits.zext 64 la) ∙ zext_self 64 la
+
+combined : (v : Bits 64) → 0 # 64 ||| (Bits.zext 64 v <<< 0) ≡ v
+unfolding Bits.zext BitVec.setWidth BitVec.◌|||◌ BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+combined v = BitVec.ext _ _ (rw zero-bit_or (omega (BitVec.toNat_lt v)))
+
+module _ {w : World} where
+  -- An address where the kernel's memory is.
+  translate_home : (la : Bits 64) (acc : Access) {p : PAddr → Type 0}
+      → acc.width ≡ Size32Up.b64
+      → w.home (Bits.toNat la)
+      → p (Bits.toNat la)
+      → Stays w (Physical.translate la acc) p
+  unfolding Physical.translate Answers Allowed
+  translate_home la acc {p} wide home h =
+      bind_ok _ (Trees.request_ok {q = Req.translate (Size32Up-wrap acc.width la) acc} tt answered)
+    where
+      whole : Size32Up-wrap acc.width la ≡ la
+      whole = rw wide (wrap_whole la)
+
+      moved : {a : PAddr}
+          → (w.home (Bits.toNat (Size32Up-wrap acc.width la))
+              → a ≡ Bits.toNat (Size32Up-wrap acc.width la))
+          → a ≡ Bits.toNat la
+      moved there = let same = rw whole at there in same home
+
+      step : Translation → Prog PAddr
+      step t = elim t [
+        | ok a ↦ Prog.ret a
+        | pageFault cause ↦
+            Prog.exit (raise (Exception.pageFault (Size32Up-wrap acc.width la) acc cause))
+        | unmodelled ↦ Prog.exit (stuck Unmodelled.memory)
+      ]
+
+      answered : (t : Translation)
+          → Answers w (Req.translate (Size32Up-wrap acc.width la) acc) t
+          → Stays w (step t) p
+      answered (ok a) (_, _, there) = Trees.ret_ok (subst p (sym (moved there)) h)
+      answered (pageFault cause) _ = Trees.exit_ok
+      answered unmodelled _ = Trees.exit_ok
+
+  -- Eight bytes in one line, all in fixed memory.
+  one_piece : (cpu : CpuModel) (start : Nat) {p : List Piece → Type 0}
+      → start % 8 ≡ 0
+      → p [ record { offset = 0; loc = List.range' start 8 } ]
+      → Stays w
+          (Physical.split cpu Atomicity.ordinary false
+            (record { offset = 0; loc = List.range' start 8 }))
+          p
+  unfolding Physical.split Physical.tears Physical.tearing Physical.within Stays Prog.bind
+  one_piece cpu start even h = rw even h
+
+  piece_known : (start : Nat) {p : Bits 64 → Type 0}
+      → Each w.fixed (List.range' start 8)
+      → p (Contents-read w.image 64 (List.range' start 8))
+      → Stays w (Physical.loadPieces 64 [ record { offset = 0; loc = List.range' start 8 } ]) p
+  unfolding Physical.loadPieces Physical.loadPiece Allowed Answers Stays Prog.bind Prog.mapM
+      Prog.request
+  piece_known start {p} fixed h =
+      (tt, λ v each. subst p (sym (combined v ∙ known (List.range' start 8) v fixed each)) h)
+
+  load_known : (cpu : CpuModel) (start : Nat) {p : Bits 64 → Type 0}
+      → start % 8 ≡ 0
+      → Each w.fixed (List.range' start 8)
+      → p (Contents-read w.image 64 (List.range' start 8))
+      → Stays w (Physical.load cpu Atomicity.ordinary 64 (List.range' start 8)) p
+  unfolding Physical.load
+  load_known cpu start even fixed h =
+      bind_ok _ (one_piece cpu start even (piece_known start fixed h))
+
+  -- The kernel's addresses are in the lower half, so they have no tag and all are canonical.
+  same_line : (la : Bits 64) (acc : Access) {p : Loc → Type 0}
+      → Bits.toNat la % 8 ≡ 0
+      → acc.width ≡ Size32Up.b64
+      → w.home (Bits.toNat la)
+      → p (List.range' (Bits.toNat la) 8)
+      → Stays w (Physical.locate la 8 acc) p
+  unfolding Physical.locate Physical.locateLines Physical.locateInPage
+  same_line la acc {p} even wide home h =
+      Trees.if_fine _
+        (λ _.
+          Trees.if_fine _ (λ _. bind_ok _ (translate_home la acc wide home (Trees.ret_ok h)))
+            λ no. absurd (false≢true (sym no ∙ one_line)))
+        λ no. absurd (false≢true (sym no ∙ one_page))
+    where
+      one_line : (8 ≤ᵇ 64 - Bits.toNat la % 64) ≡ true
+      one_line = grind
+
+      one_page : (min 8 (4096 - Bits.toNat la % 4096) == 8) ≡ true
+      one_page = grind
+
+  -- ## Entries of a table
+
+  -- What refuses an address raises.
+  abbrev pub Refuses : Sem Unit → Type 1
+  Refuses m = (q : Unit → Type 0) → Safe w m q
+
+  pub linear_known :
+      (r : Regs) (la : Bits 64) (acc : Access) (refused : Sem Unit) {p : Loc → Type 0}
+      → Holds w r
+      → Refuses refused
+      → Bits.toNat la % 8 ≡ 0
+      → acc.width ≡ Size32Up.b64
+      → w.home (Bits.toNat la)
+      → p (List.range' (Bits.toNat la) 8)
+      → Safe w (Access.locateLinear r la 8 acc refused) p
+  unfolding Access.locateLinear Segmentation.tagged Sem.pure Sem.when
+  linear_known r la acc refused holds never even wide home h = rw (Settled.tags_off r holds) (
+      Acts.then_ok (Acts.pure_ok (Acts.then_ok (Acts.pure_ok (Acts.then_ok
+        (Acts.when_ok (λ _. never _) (Acts.lift_ok (same_line la acc even wide home h))))))))
+
+  names_ok : (whole : Bool) (e : Exception) {p : Bool → Type 0}
+      → ((b : Bool) → p b)
+      → Safe w (SegmentLoad.namesNothing whole e) p
+  unfolding SegmentLoad.namesNothing
+  names_ok whole (invalidTss _) h = Acts.quirk_ok h
+  names_ok whole _ h = Acts.then_ok (Acts.quirk_ok λ b. Acts.pure_ok (h _))
+
+  -- What the processor raises for a table at a bad address.
+  refused : (whole : Bool) (outside : Exception)
+      → Refuses do
+        unnamed ← Sem.usually errorCodeFree (← SegmentLoad.namesNothing whole outside)
+        Sem.raise (if unnamed then Exception-withoutIndex outside else outside)
+  refused whole outside q =
+      Acts.then_ok (names_ok whole outside λ a. Acts.then_ok (Acts.usually_ok λ b. Acts.raise_ok))
+
+  in_limit : (limit offset : Nat) → (limit + 1 <ᵇ offset + 64 / 8) ≡ false → offset + 8 ≤ limit + 1
+  in_limit limit offset fits = grind
+
+  -- What is past the end of a table can't be read.
+  pub past_end : {t : SystemTable} {n offset : Nat} {outside : Exception} {p : Bits n → Type 0}
+      → Bits.toNat t.limit + 1 < offset + n / 8
+      → Safe w (SegmentLoad.SystemTable-read t n offset outside) p
+  unfolding SegmentLoad.SystemTable-read SegmentLoad.SystemTable-locate Sem.raiseIf Sem.when
+  past_end {t} {n} {offset} past = Acts.then_ok (Acts.then_ok (
+        Acts.regs_ok λ r _.
+          Acts.then_ok
+            (Acts.if_ok (λ _. Acts.raise_ok) λ not. absurd (over (Bits.toNat t.limit) past not))))
+    where
+      over : (limit : Nat) → limit + 1 < offset + n / 8 → (limit + 1 <ᵇ offset + n / 8) ≡ false → ⊥
+      over limit past not = grind
+
+  module _ {t : SystemTable} (shelf : Shelf w.home w.fixed t) where
+    inside : {offset : Nat}
+        → offset + 8 ≤ Bits.toNat t.limit + 1
+        → Bits.toNat (Size32Up-wrap Size32Up.b64 (t.base + Bits.ofNat 64 offset))
+          ≡ Bits.toNat t.base + offset
+    unfolding Bits.toNat Bits.ofNat BitVec.toNat BitVec.ofNat BitVec.add
+    inside {offset} fits =
+        rw (wrap_whole (t.base + Bits.ofNat 64 offset))
+          (omega (w.low (shelf.there offset (omega fits)), BitVec.toNat_lt t.base))
+
+    start : Nat → Bits 64
+    start offset = Size32Up-wrap Size32Up.b64 (t.base + Bits.ofNat 64 offset)
+
+    loaded : {offset : Nat} {p : Bits 64 → Type 0}
+        → offset % 8 ≡ 0
+        → offset + 8 ≤ Bits.toNat t.limit + 1
+        → p (entry w.image t offset).bits
+        → Safe w (Access.load 64 (List.range' (Bits.toNat (start offset)) 8)) p
+    unfolding Access.load Access.loadAs start Contents-read entry
+    loaded {offset} even fits h = Acts.then_ok (
+        Acts.cpu_ok λ c. Acts.lift_ok (
+          rw (inside fits) (
+            load_known c (Bits.toNat t.base + offset) (omega (shelf.aligned, even))
+              (each_range _ 8
+                λ k small. subst w.fixed omega (shelf.stays (offset + k) (omega (fits, small))))
+              h)))
+
+    found : {offset : Nat} {p : Bits 64 → Type 0} (r : Regs) (refused : Sem Unit)
+        → Holds w r
+        → Refuses refused
+        → offset % 8 ≡ 0
+        → (fits : offset + 8 ≤ Bits.toNat t.limit + 1) → p (entry w.image t offset).bits
+        → Safe w
+            (Access.locateLinear r
+              (start offset)
+              8
+              (record {
+                kind = AccessKind.read;
+                privilege = Privilege.implicit;
+                width = Size32Up.b64;
+              })
+              refused)
+            λ loc. Safe w (Access.load 64 loc) p
+    unfolding start
+    found {offset} r refused holds never even fits h =
+        linear_known r (start offset) _ refused holds never
+          (rw (inside fits) (omega (shelf.aligned, even))) refl
+          (rw (inside fits) (shelf.there offset (omega fits))) (loaded even fits h)
+
+    pub entry_known : {offset : Nat} {outside : Exception} {p : Bits 64 → Type 0}
+        → offset % 8 ≡ 0
+        → (offset + 8 ≤ Bits.toNat t.limit + 1 → p (entry w.image t offset).bits)
+        → Safe w (SegmentLoad.SystemTable-read t 64 offset outside) p
+    unfolding SegmentLoad.SystemTable-read SegmentLoad.SystemTable-locate Mode.Regs-systemWidth
+        start
+    entry_known {offset} {outside} {p} even h = Acts.then_ok (Acts.then_ok (
+          Acts.regs_ok λ r holds. rw (Settled.wide_tables r holds) (
+            Acts.then_ok (
+              Acts.checked λ fits.
+                let there =
+                  found r _ holds (refused _ outside) even (in_limit _ offset fits)
+                    (h (in_limit _ offset fits)) in
+                Acts.then_ok
+                  (Acts.when_ok (λ _. Acts.whenShown_ok (refused _ outside _) there) there)))))

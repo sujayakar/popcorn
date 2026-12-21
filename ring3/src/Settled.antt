@@ -3,15 +3,20 @@ use Ring3.Acts
 use Ring3.Acts.{Safe}
 use Ring3.Stays.{Holds, World}
 use X86.Base.Bits
-use X86.Init.{Bool, false, refl, true, ◌≡◌}
+use X86.Base.Size.{Size32Up}
+use X86.Init.{Bool, false, refl, true, ◌&&◌, ◌==◌, ◌||◌, ◌≡◌}
 use X86.Sem.Fault
 use X86.Sem.Sem
 use X86.Sem.Sem.{Sem}
 use X86.State.Mode
-use X86.State.Mode.{Regs-ioPrivileged, Regs-shadowActive}
+use X86.State.Mode.{
+  Regs-ignoresTags, Regs-in8086Mode, Regs-inRealMode, Regs-inV86Mode, Regs-ioPrivileged,
+  Regs-shadowActive, eqMode,
+}
 use X86.State.Regs
 use X86.State.Regs.{Regs}
-use X86.State.Segment.{ring3}
+use X86.State.Segment
+use X86.State.Segment.{CodeSize, Selector-isNull, ring3}
 use X86.Std.BitVec
 use std.Path.{ap, ◌∙◌}
 
@@ -48,10 +53,84 @@ module _ {world : World} where
   unfolding Holds
   outer r holds = ap (λ k. k.system.cpl) holds ∙ world.user
 
+  pub in_user : (r : Regs) → Holds world r → Mode.Regs-inUserMode r ≡ true
+  unfolding Mode.Regs-inUserMode X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  in_user r holds = rw (outer r holds) refl
+
+  pub long_on : (r : Regs) → Holds world r → r.system.efer.lma ≡ true
+  unfolding Holds
+  long_on r holds = ap (λ k. k.system.efer.lma) holds ∙ world.settings.long
+
+  pub wide_tables : (r : Regs) → Holds world r → Mode.Regs-systemWidth r ≡ Size32Up.b64
+  unfolding Mode.Regs-systemWidth
+  wide_tables r holds = rw (long_on r holds) refl
+
+  pub guard_on : (r : Regs) → Holds world r → r.system.cr0.pe ≡ true
+  unfolding Holds
+  guard_on r holds = ap (λ k. k.system.cr0.pe) holds ∙ world.settings.guarded
+
+  pub fred_off : (r : Regs) → Holds world r → r.system.cr4.fred ≡ false
+  unfolding Holds
+  fred_off r holds = ap (λ k. k.system.cr4.fred) holds ∙ world.settings.no_fred
+
+  pub syscall_off : (r : Regs) → Holds world r → r.system.efer.sce ≡ false
+  unfolding Holds
+  syscall_off r holds = ap (λ k. k.system.efer.sce) holds ∙ world.settings.no_syscall
+
+  pub sysenter_off : (r : Regs) → Holds world r → Selector-isNull r.system.sysenter.cs ≡ true
+  unfolding Holds
+  sysenter_off r holds =
+      ap (λ k. Selector-isNull k.system.sysenter.cs) holds ∙ world.settings.no_sysenter
+
+  pub tags_off : (r : Regs) → Holds world r → Regs-ignoresTags r ≡ false
+  unfolding Holds Regs-ignoresTags
+  tags_off r holds =
+      ap
+        (λ k.
+          k.system.cr4.lamSup || k.system.cr3.lamU57 || k.system.cr3.lamU48 || k.system.efer.uaie)
+        holds
+      ∙ world.settings.no_tags
+
+  -- It isn't in one of the 8086 modes.
+  pub real_off : (r : Regs) → Holds world r → Regs-inRealMode r ≡ false
+  unfolding Regs-inRealMode
+  real_off r holds = rw (guard_on r holds) refl
+
+  pub long_mode : (r : Regs)
+      → Holds world r
+      → Mode.Regs-mode r ≡ Mode.CodeSize-mode true (Segment.codeSize r.cs)
+  unfolding Mode.Regs-mode
+  long_mode r holds = rw (guard_on r holds, long_on r holds, never r.systemFlags.vm) refl
+    where
+      never : (b : Bool) → (b && false) ≡ false
+      never true = refl
+      never false = refl
+
+  pub v86_off : (r : Regs) → Holds world r → Regs-inV86Mode r ≡ false
+  unfolding Regs-inV86Mode Mode.CodeSize-mode
+  v86_off r holds = rw (long_mode r holds) (of (Segment.codeSize r.cs))
+    where
+      of : (size : CodeSize)
+          → (Mode.CodeSize-mode true size == Mode.v86
+              || Mode.CodeSize-mode true size == Mode.wideV86)
+            ≡ false
+      of CodeSize.code16 = refl
+      of CodeSize.code32 = refl
+      of CodeSize.code64 = refl
+      of CodeSize.reserved = refl
+
+  pub old_modes_off : (r : Regs) → Holds world r → Regs-in8086Mode r ≡ false
+  unfolding Regs-in8086Mode
+  old_modes_off r holds = rw (real_off r holds, v86_off r holds) refl
+
   -- User code has no say over interrupts and ports.
   pub io_off : (r : Regs) → Holds world r → Regs-ioPrivileged r ≡ false
   unfolding Holds Regs-ioPrivileged Bits.ule BitVec.toNat BitVec.ofNat
   io_off r holds = rw (outer r holds) (rw (ap (λ k. k.iopl) holds ∙ world.settings.no_io) refl)
+
+  pub no_shadows : (r : Regs) → Holds world r → Mode.Regs-shadowEnabled r ≡ false
+  unfolding Mode.Regs-shadowEnabled
+  no_shadows r holds = rw (cet_off r holds) refl
 
   pub shadows_off : (r : Regs) → Holds world r → Regs-shadowActive r ≡ false
   unfolding Regs-shadowActive Mode.Regs-shadowEnabled

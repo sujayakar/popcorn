@@ -1,0 +1,222 @@
+-- What user code may do with X86.Sem.SegmentLoad.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Boards
+use Ring3.OfProgress
+use Ring3.OfStack
+use Ring3.Settled
+use Ring3.Stays.{Holds, Quiet, World, kept}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{refusedProbeFaults}
+use X86.Init.{
+  Bool, Nat, Option, addNat, eqBits, false, mulNat, none, refl, some, true, if◌then◌else◌, ◌*◌, ◌<◌,
+  ◌||◌, ◌≡◌,
+}
+use X86.Proofs.Basics.{by_cases}
+use X86.Sem.SegmentLoad
+use X86.Sem.Sem
+use X86.Sem.Sem.{◌>>◌}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Interrupt.{ErrorCode, ErrorIndex, Exception, Exception-protectionIndex}
+use X86.State.Regs
+use X86.State.Regs.{Regs, Seg}
+use X86.State.Segment.{Segment, Selector, TableRegister-table, ring3}
+use std.Path.{ap, sym}
+
+module _ {world : World} where
+  gdt : (r : Regs)
+      → Holds world r
+      → TableRegister-table r.gdtr ≡ TableRegister-table world.given.system.gdtr
+  unfolding Holds
+  gdt r holds = ap (λ k. TableRegister-table k.system.gdtr) holds
+
+  ldt : (r : Regs) → Holds world r → Bits.toNat r.ldtr.table.limit < 7
+  unfolding Holds
+  ldt r holds =
+      let same = ap (λ k. Bits.toNat k.system.ldtr.table.limit) holds in
+      omega (same, world.boards.no_local)
+
+  entry_ok : {r : Regs} {s : Selector} {i : Nat} {outside : Exception} {p : Bits 64 → Type 0}
+      → Holds world r
+      → ((d : Descriptor) → Quiet d → p d.bits)
+      → Safe world
+          (SegmentLoad.SystemTable-read (Descriptor.Selector-table s r) 64 (8 * i) outside)
+          p
+  unfolding Descriptor.Selector-table
+  entry_ok {r} {s} {i} holds h =
+      by_cases s.isLocal (λ yes. rw yes (Boards.past_end (omega (ldt r holds))))
+        λ no.
+          rw (no, gdt r holds)
+            (Boards.entry_known world.boards.segments omega λ fits. h _ (world.boards.quiet i fits))
+
+  numbered_ok :
+      {r : Regs} {s : Selector} {wraps : Bool} {i : Nat} {outside : Exception}
+      {p : Bits 64 → Type 0}
+      → Holds world r
+      → ((d : Descriptor) → Quiet d → p d.bits)
+      → Safe world
+          (SegmentLoad.SystemTable-read
+            (Descriptor.Selector-table s r)
+            64
+            (if wraps then 0 else 8 * i)
+            outside)
+          p
+  numbered_ok {wraps = true} holds h = entry_ok {i = 0} holds h
+  numbered_ok {wraps = false} holds h = entry_ok holds h
+
+  pub readDescriptor_ok : {s : Selector} {k : Nat} {external : Bool} {p : Descriptor → Type 0}
+      → ((d : Descriptor) → Quiet d → p d)
+      → Safe world (SegmentLoad.readDescriptor s k external) p
+  unfolding SegmentLoad.readDescriptor Descriptor.Selector-table
+  readDescriptor_ok h = search (OfProgress.rules, numbered_ok) depth 40 fits 6000
+
+  pub findDescriptor_ok : {s : Selector} {k : Nat} {p : Option Descriptor → Type 0}
+      → ((d : Descriptor) → Quiet d → p (some d))
+      → p none
+      → Safe world (SegmentLoad.findDescriptor s k) p
+  unfolding SegmentLoad.findDescriptor
+  findDescriptor_ok {p} h nothing =
+      Acts.onFault_ok (Acts.then_ok (readDescriptor_ok λ d quiet. Acts.pure_ok (h d quiet)))
+        λ e. unfound e (Exception-protectionIndex e)
+    where
+      unfound : (e : Exception) (index : Option ErrorIndex)
+          → Safe world
+              (elim index [
+                | none ↦ Sem.raise e
+                | some ErrorIndex.none ↦ do
+                  Sem.whenShown refusedProbeFaults (Sem.raise e)
+                  Sem.pure none
+                | some _ ↦ Sem.pure none
+              ])
+              p
+      unfound e none = Acts.raise_ok
+      unfound e (some ErrorIndex.none) =
+          Acts.then_ok (Acts.whenShown_ok Acts.raise_ok (Acts.pure_ok nothing))
+      unfound e (some _) = Acts.pure_ok nothing
+
+  -- The processor has nothing to mark in a descriptor that it accepts.
+  pub admitSegment_ok :
+      {s : Selector} {external : Bool} {valid : Segment → Bool} {absent : ErrorCode → Exception}
+      {d : Descriptor} {p : Segment → Type 0}
+      → Quiet d
+      → ((seg : Segment) → seg.selector ≡ s → p seg)
+      → Safe world (SegmentLoad.admitSegment s external valid absent d) p
+  unfolding SegmentLoad.admitSegment Quiet Descriptor.segment
+  admitSegment_ok {valid} {d} (_, ready) h = Acts.then_ok (Acts.then_ok (
+        Acts.checked λ sound. Acts.then_ok (Acts.raiseIf_ok (Acts.pure_ok (
+            rw (marked sound ready) (
+              Acts.then_ok (
+                Acts.showsIf_ok λ spares. Acts.then_ok (Acts.pure_ok (Acts.then_ok (
+                    Acts.showsIf_ok λ moved.
+                      Acts.if_ok
+                        (λ _. Acts.then_ok (Acts.raiseIf_ok (Acts.then_ok (Acts.raiseIf_ok (
+                          Acts.pure_ok (h _ refl))))))
+                        λ _. Acts.pure_ok (h _ refl)))))))))))
+    where
+      marked : {b : Bool}
+          → (Descriptor.isSystem d || b) ≡ false
+          → (Descriptor.isSystem d || Descriptor.accessed d) ≡ true
+          → Descriptor.accessed d ≡ true
+      marked sound ready = grind_qf
+
+  pub loadSegment_ok :
+      {s : Selector} {external : Bool} {valid : Segment → Bool} {absent : ErrorCode → Exception}
+      {p : Segment → Type 0}
+      → ((seg : Segment) → seg.selector ≡ s → p seg)
+      → Safe world (SegmentLoad.loadSegment s external valid absent) p
+  unfolding SegmentLoad.loadSegment
+  loadSegment_ok h = Acts.then_ok (readDescriptor_ok λ d quiet. admitSegment_ok quiet h)
+
+  pub realSegment_ok : {seg : Seg} {s : Selector} {p : Segment → Type 0}
+      → ((x : Segment) → p x)
+      → Safe world (SegmentLoad.realSegment seg s) p
+  unfolding SegmentLoad.realSegment
+  realSegment_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub loadStack_ok : {s : Selector} {p : Segment → Type 0}
+      → ((x : Segment) → p x)
+      → Safe world (SegmentLoad.loadStack s) p
+  unfolding SegmentLoad.loadStack
+  loadStack_ok h = search (OfProgress.rules, loadSegment_ok) depth 40 fits 6000
+
+  pub nullBase_ok : {d : Choice} {old usual : Bits 64} {p : Bits 64 → Type 0}
+      → ((x : Bits 64) → p x)
+      → Safe world (SegmentLoad.nullBase d old usual) p
+  unfolding SegmentLoad.nullBase
+  nullBase_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub loadData_ok : {seg : Seg} {s : Selector} {p : Segment → Type 0}
+      → ((x : Segment) → p x)
+      → Safe world (SegmentLoad.loadData seg s) p
+  unfolding SegmentLoad.loadData
+  loadData_ok h = search (OfProgress.rules, nullBase_ok, loadSegment_ok) depth 40 fits 6000
+
+  same_kept : (r : Regs) (seg : Seg) (s : Segment) → kept (Regs.setSegment r seg s) ≡ kept r
+  unfolding Regs.setSegment
+  same_kept r Seg.es s = refl
+  same_kept r Seg.cs s = refl
+  same_kept r Seg.ss s = refl
+  same_kept r Seg.ds s = refl
+  same_kept r Seg.fs s = refl
+  same_kept r Seg.gs s = refl
+
+  pub setSegment_ok : {seg : Seg} {s : Segment} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SegmentLoad.setSegment seg s) p
+  unfolding SegmentLoad.setSegment
+  setSegment_ok {seg} {s} h = Acts.modify_same (λ r _. same_kept r seg s) h
+
+  pub dropSegment_ok :
+      {seg : Seg} {p : Unit → Type 0} → p tt → Safe world (SegmentLoad.dropSegment seg) p
+  unfolding SegmentLoad.dropSegment
+  dropSegment_ok h = search (OfProgress.rules, nullBase_ok, setSegment_ok) depth 40 fits 6000
+
+  pub noteFarTransfer_ok : {p : Unit → Type 0} → p tt → Safe world SegmentLoad.noteFarTransfer p
+  unfolding SegmentLoad.noteFarTransfer
+  noteFarTransfer_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub jumpReal_ok : {cs : Selector} {rip : Bits 64} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SegmentLoad.jumpReal cs rip) p
+  unfolding SegmentLoad.jumpReal
+  jumpReal_ok h =
+      search (OfProgress.rules, OfStack.own, realSegment_ok, setSegment_ok, noteFarTransfer_ok)
+        depth 40 fits 6000
+
+  entered : {cs : Segment} {cpl : Bits 2} {p : Unit → Type 0}
+      → cpl ≡ ring3
+      → p tt
+      → Safe world (Sem.modifyRegs λ r. record r { cs = cs; cpl = cpl }) p
+  unfolding Holds
+  entered same h = Acts.modify_ok (λ r holds. rw same (at_user r holds)) h
+    where
+      at_user : (r : Regs) → Holds world r → Holds world (record r { cpl = ring3 })
+      at_user r holds = rw (sym (Settled.outer {world = world} r holds)) holds
+
+  -- User code may select only code of its own level.
+  pub selectCode_ok : {cs : Segment} {cpl : Bits 2} {p : Unit → Type 0}
+      → cpl ≡ ring3
+      → p tt
+      → Safe world (SegmentLoad.selectCode cs cpl) p
+  unfolding SegmentLoad.selectCode
+  selectCode_ok same h =
+      search (OfProgress.rules, OfStack.own, noteFarTransfer_ok, entered same) depth 40 fits 6000
+
+  pub widenFrom_ok :
+      {old : Regs} {p : Unit → Type 0} → p tt → Safe world (SegmentLoad.widenFrom old) p
+  unfolding SegmentLoad.widenFrom
+  widenFrom_ok h = search OfProgress.rules depth 40 fits 6000
+
+  pub setCode_ok : {cs : Segment} {cpl : Bits 2} {p : Unit → Type 0}
+      → cpl ≡ ring3
+      → p tt
+      → Safe world (SegmentLoad.setCode cs cpl) p
+  unfolding SegmentLoad.setCode
+  setCode_ok same h = search (OfProgress.rules, selectCode_ok same, widenFrom_ok) depth 40 fits 6000
+
+  pub ruleset own = (findDescriptor_ok, realSegment_ok, loadStack_ok, nullBase_ok, loadData_ok,
+      setSegment_ok, dropSegment_ok, noteFarTransfer_ok, jumpReal_ok, widenFrom_ok)

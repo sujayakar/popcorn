@@ -1,0 +1,187 @@
+-- What user code may do with X86.Insn.System.KernelEntry: fault, or return to its own level.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfFarTransfer
+use Ring3.OfFault
+use Ring3.OfFlagInstr
+use Ring3.OfGates
+use Ring3.OfProgress
+use Ring3.OfSegmentInstr
+use Ring3.OfStack
+use Ring3.Settled
+use Ring3.Settled.{before_never}
+use Ring3.Stays.{Each, Holds, World}
+use Ring3.Turns
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, bytes as Size-bytes}
+use X86.Init.{
+  Bool, Option, [], eqBits, false, inl, mulNat, none, refl, some, true, !◌, ◌&&◌, ◌*◌, ◌==◌, ◌≡◌,
+}
+use X86.Insn.General.SegmentInstr.{FarAddress}
+use X86.Insn.System.FarTransfer
+use X86.Insn.System.FlagInstr
+use X86.Insn.System.KernelEntry
+use X86.Insn.System.Virtual8086
+use X86.Sem.Access
+use X86.Sem.BusLock
+use X86.Sem.Sem
+use X86.Sem.Sem.{◌>>◌}
+use X86.Sem.ShadowFrame.{FarReturn}
+use X86.Sem.Stack
+use X86.State.Interrupt.{Interrupt, SoftwareKind}
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{Segment, Selector, Selector-isNull, ring0}
+
+module _ {world : World} where
+  -- There is no SYSCALL here, and no entry for SYSENTER: the kernel has set neither up.
+  pub execSyscall_never : {p : Unit → Type 0} → Safe world KernelEntry.execSyscall p
+  unfolding KernelEntry.execSyscall Sem.when
+  execSyscall_never = Acts.then_ok (
+      Acts.regs_ok λ r holds.
+        rw (Settled.syscall_off r holds, Settled.fred_off r holds) (Acts.then_ok OfFault.ud_ok))
+
+  pub execSysenter_never : {p : Unit → Type 0} → Safe world KernelEntry.execSysenter p
+  unfolding KernelEntry.execSysenter KernelEntry.sysenterWithoutFred Selector-isNull
+  execSysenter_never = Acts.then_ok (
+      Acts.regs_ok λ r holds. rw (Settled.fred_off r holds) (
+        Acts.then_ok (
+          Acts.regs_ok λ r holds. Acts.then_ok (
+            Acts.quirk_ok λ b. Acts.then_ok (OfFault.udIf_ok (before_never (Settled.gpIf_never
+                (rw (Settled.sysenter_off r holds) refl))))))))
+
+  takes_never :
+      {vector : Bits 8} {p : Bool → Type 0} → p false → Safe world (Virtual8086.Vme-takes vector) p
+  unfolding Virtual8086.Vme-takes
+  takes_never h =
+      Acts.then_ok (Acts.regs_ok λ r holds. rw (Settled.v86_off r holds) (Acts.pure_ok h))
+
+  pub execInt_never : {vector : Bits 8} {p : Unit → Type 0}
+      → Safe world (KernelEntry.execInt (Interrupt.software SoftwareKind.interrupt vector)) p
+  unfolding KernelEntry.execInt Each OfGates.Asked X86.State.Interrupt.isSoftware
+      X86.Sem.Breakpoint.reportDebug
+  execInt_never = Acts.then_ok (
+      Acts.regs_ok λ r holds. rw (Settled.v86_off r holds) (
+        Turns.readingAhead_ok {reads = []} tt (
+          Acts.then_ok (takes_never (Acts.then_ok (OfFault.gpIf_ok
+            (OfGates.softwareInterrupt_never (inl refl) λ q h. Acts.pure_ok h)))))))
+
+  unblockNmi_ok : {p : Unit → Type 0} → p tt → Safe world KernelEntry.unblockNmi p
+  unfolding KernelEntry.unblockNmi
+  unblockNmi_ok h = search OfProgress.rules depth 40 fits 6000
+
+  -- Where an IRET may lead.
+  Target : (Bits 64 × Bits 64) × (Segment × Option FarAddress) → Type 0
+  Target x = OfFarTransfer.Outer x.1.0
+
+  iretFrame_ok : {size : Size} {p : Segment × Option FarAddress → Type 0}
+      → ((cs : Segment) (outer : Option FarAddress) → OfFarTransfer.Outer cs → p (cs, outer))
+      → Safe world (KernelEntry.iretFrame size) p
+  unfolding KernelEntry.iretFrame
+  iretFrame_ok h = Acts.then_ok (
+      Acts.regs_ok λ r _.
+        Acts.if_ok
+          (λ _.
+            Turns.parLocking_ok {A = OfFarTransfer.Outer} {B = λ _. Unit {0}}
+              (Acts.then_ok (
+                OfSegmentInstr.stackSelector_ok λ s. OfFarTransfer.returnSegment_ok λ _ good. good))
+              (Acts.then_ok (OfFarTransfer.farOnStack_ok λ _. Acts.pure_ok tt))
+              λ cs outer good _. h cs outer good)
+          λ _. OfFarTransfer.farReturnFrame_ok h)
+
+  interruptedStack_ok : {size : Size} {cs : Selector} {p : Option FarAddress → Type 0}
+      → ((x : Option FarAddress) → p x)
+      → Safe world (KernelEntry.interruptedStack size cs) p
+  unfolding KernelEntry.interruptedStack
+  interruptedStack_ok h = Acts.then_ok (
+      Acts.regs_ok λ r _.
+        Acts.if_ok (λ _. Acts.then_ok (OfFarTransfer.farOnStack_ok λ _. Acts.pure_ok (h _)))
+          λ _. OfFarTransfer.callerStack_ok h)
+
+  iretProtected_ok :
+      {size : Size} {p : Unit → Type 0} → p tt → Safe world (KernelEntry.iretProtected size) p
+  unfolding KernelEntry.iretProtected Target
+  iretProtected_ok {size} {p} h = Acts.then_ok (
+      Acts.shows_ok λ b. Acts.then_ok (
+        Acts.if_ok {b = b} (λ _. free_ok)
+          λ _. Turns.faultsInOrder_ok free_ok (
+            Acts.then_ok (
+              Turns.inTurn_free (OfStack.stackWord_ok λ _. tt) (OfFarTransfer.farUnder_ok λ _. tt)
+                λ popped target. Acts.then_ok (
+                  Acts.quirk_ok λ b. Acts.then_ok (
+                    Acts.if_ok {b = b}
+                      (λ _. Acts.then_ok (
+                        Turns.inTurnLocking_ok {A = λ _. Unit {0}} {B = OfFarTransfer.Outer}
+                          (interruptedStack_ok λ _. tt)
+                          (OfFarTransfer.returnSegment_ok λ _ good. good)
+                          λ outer cs _ good. Acts.pure_ok (Acts.pure_ok
+                              (then_arrive ((popped, target.offset), (cs, outer)) good))))
+                      λ _.
+                        Turns.inTurnLocking_ok {A = OfFarTransfer.Outer} {B = λ _. Unit {0}}
+                          (OfFarTransfer.returnSegment_ok λ _ good. good)
+                          (interruptedStack_ok λ _. tt)
+                          λ cs outer good _.
+                            Acts.pure_ok
+                              (then_arrive ((popped, target.offset), (cs, outer)) good)))))))
+    where
+      Then : (Bits 64 × Bits 64) × (Segment × Option FarAddress) → Type 0
+      Then x =
+          Safe world
+            (do
+              FlagInstr.restoreFlags size x.0.0
+              elim x.1.1 [
+                | some stack ↦ FarTransfer.returnWithStack FarReturn.iret x.1.0 x.0.1 stack
+                | none ↦ FarTransfer.returnOnStack FarReturn.iret x.1.0 x.0.1 (3 * Size-bytes size)
+              ])
+            p
+
+      arrive : (cs : Segment) (outer : Option FarAddress) {rip : Bits 64}
+          → OfFarTransfer.Outer cs
+          → Safe world
+              (elim outer [
+                | some stack ↦ FarTransfer.returnWithStack FarReturn.iret cs rip stack
+                | none ↦ FarTransfer.returnOnStack FarReturn.iret cs rip (3 * Size-bytes size)
+              ])
+              p
+      arrive cs (some to) good = OfFarTransfer.returnWithStack_ok good h
+      arrive cs none good = OfFarTransfer.returnOnStack_ok h
+
+      then_arrive : (x : (Bits 64 × Bits 64) × (Segment × Option FarAddress)) → Target x → Then x
+      then_arrive x good = Acts.then_ok (OfFlagInstr.restoreFlags_ok (arrive x.1.0 x.1.1 good))
+
+      free_ok :
+          Safe world
+            (BusLock.parLocking
+              (Sem.par (Stack.stackWord size (2 * Size-bytes size)) (Stack.stackWord size 0))
+              (KernelEntry.iretFrame size))
+            Then
+      free_ok =
+          Turns.parLocking_ok {A = λ _. Unit {0}} {B = λ x. OfFarTransfer.Outer x.0}
+            (Turns.par_free (OfStack.stackWord_ok λ _. tt) (OfStack.stackWord_ok λ _. tt) λ _ _. tt)
+            (iretFrame_ok λ _ _ good. good) λ a b _ good. then_arrive (a, b) good
+
+  serialize_ok : {p : Unit → Type 0} → p tt → Safe world Access.serialize p
+  unfolding Access.serialize
+  serialize_ok h = search (OfProgress.rules) depth 40 fits 6000
+
+  iretTask_never : {p : Unit → Type 0} → Safe world KernelEntry.iretTask p
+  unfolding KernelEntry.iretTask
+  iretTask_never =
+      Acts.then_ok
+        (Acts.regs_ok λ r holds. before_never (Settled.gpIf_never (Settled.long_on r holds)))
+
+  pub execIret_ok :
+      {size : Size} {p : Unit → Type 0} → p tt → Safe world (KernelEntry.execIret size) p
+  unfolding KernelEntry.execIret
+  execIret_ok h = Acts.then_ok (unblockNmi_ok (Acts.then_ok (
+        Acts.regs_ok λ r holds. rw (Settled.old_modes_off r holds) (
+          Acts.then_ok (
+            Acts.if_ok (λ _. iretTask_never)
+              λ _.
+                Acts.if_ok (λ yes. absurd (inner r holds yes))
+                  λ _. OfFarTransfer.readingFrames_ok (iretProtected_ok (serialize_ok h)))))))
+    where
+      off : (b c : Bool) → c ≡ true → (b && ! c) ≡ true → ⊥
+      off b c on both = grind_qf
+
+      inner : (r : Regs) → Holds world r → (r.cpl == ring0 && ! r.efer.lma) ≡ true → ⊥
+      inner r holds both = off _ _ (Settled.long_on r holds) both

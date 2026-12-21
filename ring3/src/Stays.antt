@@ -1,18 +1,22 @@
 -- Trial: what an instruction tree may ask for.
-use X86.Base.Address.{Bytes-loc, Contents, Loc-place, PAddr}
+use X86.Base.Address.{Bytes-loc, Contents, Contents-read, Loc-place, PAddr}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits, Byte}
 use X86.Base.Table
 use X86.Init.{
-  Bool, List, Nat, [], divNat, false, modNat, mulNat, true, ◌#◌, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+  Bool, List, Nat, [], addNat, divNat, eqBits, false, modNat, mulNat, true, ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌,
+  ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌,
 }
 use X86.Machine.Prog
 use X86.Machine.Prog.{Prog}
 use X86.Machine.Prog.Prog.{ask, exit, ret}
 use X86.Machine.Request.{PlatformReq, Req, Req-Ans}
 use X86.State.Cet.{Tracker}
+use X86.State.Debug.{DebugCtl-ofBits, Dr6-ofBits}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
 use X86.State.Regs.{Regs, SystemRegs}
-use X86.State.Segment.{ring3}
+use X86.State.Segment.{Selector-isNull, SystemTable, TableRegister-table, ring0, ring3}
 use X86.State.Translation.{Access-stores, Privilege, TlbOp, Translation}
 use X86.Std.List
 
@@ -21,7 +25,8 @@ Each P [] = Unit {0}
 Each P (x ∷ xs) = P x × Each P xs
 
 -- What a program leaves to its kernel. The two trackers aren't in it, as branches of a program
--- set its own and the instruction UIRET its flag.
+-- set its own and the instruction UIRET its flag. Nor is what the processor notes of page faults
+-- and debug exceptions.
 pub record Kept : Type 0 where
   pub system : SystemRegs
   pub interrupts : Bool
@@ -33,6 +38,12 @@ kept r = record {
   system = record r.system {
     cet = record r.system.cet { user = record r.system.cet.user { tracker = Tracker.idle } };
     uintr = record r.system.uintr { uif = false };
+    cr2 = 0 # 64;
+    debug = record r.system.debug {
+      dr6 = Dr6-ofBits (0 # 64);
+      dr7 = record r.system.debug.dr7 { gd = false };
+      debugCtl = DebugCtl-ofBits (0 # 64);
+    };
   };
   interrupts = r.systemFlags.ie;
   iopl = r.systemFlags.iopl;
@@ -50,6 +61,54 @@ pub record Settings (k : Kept) : Type 0 where
   pub no_keys : k.system.cr4.pke ≡ false
   pub no_io : k.iopl ≡ 0 # 2
   pub no_msrs : Bits.bit k.system.userMsrCtl 0 ≡ false
+  pub guarded : k.system.cr0.pe ≡ true
+  pub long : k.system.efer.lma ≡ true
+  -- System calls are exceptions, so these ways into the kernel are closed.
+  pub no_syscall : k.system.efer.sce ≡ false
+  pub no_sysenter : Selector-isNull k.system.sysenter.cs ≡ true
+  pub no_fred : k.system.cr4.fred ≡ false
+  -- Every bit of an address counts.
+  pub no_tags :
+      (k.system.cr4.lamSup || k.system.cr3.lamU57 || k.system.cr3.lamU48 || k.system.efer.uaie)
+      ≡ false
+
+-- One of the processor's tables. Its entries are 8 bytes long.
+pub record Shelf (home : Nat → Type 0) (fixed : PAddr → Type 0) (t : SystemTable) : Type 0 where
+  pub aligned : Bits.toNat t.base % 8 ≡ 0
+  pub there : (k : Nat) → k ≤ Bits.toNat t.limit → home (Bits.toNat t.base + k)
+  pub stays : (k : Nat) → k ≤ Bits.toNat t.limit → fixed (Bits.toNat t.base + k)
+
+-- The entry that begins `offset` bytes into a table.
+unfoldable pub entry : Contents → SystemTable → Nat → Descriptor
+entry image t offset = record {
+  bits = Contents-read image 64 (List.range' (Bits.toNat t.base + offset) 8);
+}
+
+-- It leads to no other code, and the processor has nothing to mark in it.
+unfoldable pub Quiet : Descriptor → Type 0
+Quiet d =
+    ((Descriptor.type d == Descriptor.callGate) ≡ false)
+    × ((Descriptor.isSystem d || Descriptor.accessed d) ≡ true)
+
+-- The processor's own tables, which user code reads when it loads a segment or asks for an
+-- interrupt. It can enter the kernel only by a fault: no instruction may use a gate.
+pub record Boards (k : Kept) (home : Nat → Type 0) (fixed : PAddr → Type 0) (image : Contents)
+    : Type 0 where
+  pub segments : Shelf home fixed (TableRegister-table k.system.gdtr)
+  pub quiet : (i : Nat)
+      → 8 * i + 8 ≤ Bits.toNat (TableRegister-table k.system.gdtr).limit + 1
+      → Quiet (entry image (TableRegister-table k.system.gdtr) (8 * i))
+  pub gates : Shelf home fixed (TableRegister-table k.system.idtr)
+  pub closed : (vector : Nat)
+      → 16 * vector + 8 ≤ Bits.toNat (TableRegister-table k.system.idtr).limit + 1
+      → Descriptor.dpl (entry image (TableRegister-table k.system.idtr) (16 * vector)) ≡ ring0
+  -- Vector 1 has no gate, as the instruction INT1 may use one that is closed to others.
+  pub no_debug :
+      24 ≤ Bits.toNat (TableRegister-table k.system.idtr).limit + 1
+      → Descriptor.present (entry image (TableRegister-table k.system.idtr) 16) ≡ false
+  -- There is no local table, and no map of ports in the task-state segment.
+  pub no_local : Bits.toNat k.system.ldtr.table.limit < 7
+  pub no_ports : Bits.toNat k.system.tr.table.limit < 103
 
 -- A program: the pages that it may write, and the registers that its kernel gave it.
 pub record World : Type 1 where
@@ -59,13 +118,13 @@ pub record World : Type 1 where
   -- Where the kernel's memory has the same linear addresses as physical ones.
   pub home : Nat → Type 0
   pub low : {la : Nat} → home la → la < 2 ^ 47
-  -- Memory of the kernel that stays as it is while the program runs, and what is in it: the
-  -- processor's own tables, which user code reads when it loads a segment or takes an exception.
+  -- Memory of the kernel that stays as it is while the program runs, and what is in it.
   pub fixed : PAddr → Type 0
   pub image : Contents
   pub safe : {a : PAddr} → fixed a → own a → ⊥
   pub user : given.system.cpl ≡ ring3
   pub settings : Settings given
+  pub boards : Boards given home fixed image
 
 unfoldable pub Holds : World → Regs → Type 0
 Holds w r = kept r ≡ w.given
