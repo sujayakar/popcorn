@@ -34,7 +34,7 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 | `klink/image/` | The part of the linker that makes the image of them and the boot stub, with its proof |
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
 | `model/` | The microkernel to come, as its processes will see it, and what it keeps apart. The kernel doesn't do any of this yet |
-| `passing/` | The first of the microkernel's own code: a process's handles, and messages between processes |
+| `system/` | The first of the microkernel's own code: its processes and channels, and all system calls but those about pages |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -76,4 +76,4 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
 
-[`passing/`](passing/src/lib.rt) has the first code of the microkernel. It does to one process and one channel what these calls need: `send`, `receive`, making a channel, closing its ends, and giving a new process some of its maker's ends. [`Same.antt`](passing/lemmas/Same.antt) proves that this is what the model says. The code only needs that process and that channel, so the kernel can let the others go on meanwhile. The hello kernel doesn't use it yet, and nothing keeps the processes and channels themselves yet.
+[`system/`](system/src/lib.rt) has the first code of the microkernel: a store of 64 processes and 64 channels, in fixed memory, and all of the system calls but those about pages. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general. [`Same.antt`](system/lemmas/Same.antt) proves that what a call does to one process and one channel is what the model does. That the store as a whole does the model's turns isn't proved yet, and the hello kernel doesn't use it yet. A call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock.
