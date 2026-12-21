@@ -6,17 +6,17 @@
 -- receiver, and the ends that a process holds are all that it can affect.
 
 from PopcornModel.Names use Name, put
-from PopcornModel.Tables use Table, add, contents, look, pick, set
+from PopcornModel.Tables use Table, add, contents, first_in, look, pick, set
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
-from native.Bool use eqb, leb
+from native.Bool use leb
 from native.List use length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 -- ## What there is
 
--- The kernel has a fixed number of both. A slot is room for a process, or for one end of a channel.
+-- The kernel has a fixed number of both. A slot is room for a process or a channel.
 pub data Resource : Type 0 where
   page : Resource
   slot : Resource
@@ -75,6 +75,7 @@ pub data Answer (Words : Type 0) : Type 0 where
   -- The channel's other end is gone.
   closed : Answer Words
   opened : (sender receiver : ℕ) → Answer Words
+  -- The child is a place in the table of children.
   spawned : (child : ℕ) → Answer Words
   received : Words → (passed : Option ℕ) → Answer Words
 
@@ -110,8 +111,8 @@ mod _ (cpu : Processor) where
     pub budget : Resource → ℕ
     -- How many processes and channels it has made.
     pub made : ℕ
-    -- Those whose budgets it doesn't have back.
-    pub children : List ℕ
+    -- Those whose budgets it doesn't have back, by number.
+    pub children : Table ℕ
     pub is_running : Bool
     -- The kernel closes these ends before the process gets another turn.
     pub closing : List End
@@ -197,19 +198,26 @@ mod _ (cpu : Processor) where
   ends_in (record { words = _; passed = none } ∷ rest) = ends_in rest
   ends_in (record { words = _; passed = some passed } ∷ rest) = sender_of passed ∷ ends_in rest
 
-  -- Whoever closes an end gets its slot. The messages that nobody will receive are lost, and the ends in
-  -- them are closed next.
-  unfoldable pub close_one : Process → (Name → Channel cpu.Words) → End → List End → Effect
-  close_one me channels (record { side = sending; channel = name }) rest =
-      on_channel (record me { budget = gains Resource.slot 1 me.budget; closing = rest }) name
-        (record (channels name) { has_sender = false })
-  close_one me channels (record { side = receiving; channel = name }) rest =
+  unfoldable pub is_open : Channel cpu.Words → Bool
+  is_open it = it.has_sender || it.has_receiver
+
+  -- Whoever closes a channel's last end gets its slot.
+  unfoldable pub close_to : Process → Name → (before after : Channel cpu.Words) → List End → Effect
+  close_to me name before after closing =
       on_channel
         (record me {
-          budget = gains Resource.slot 1 me.budget;
-          closing = ends_in (channels name).queue ++ rest;
+          budget = gains Resource.slot (cond (is_open before && not (is_open after)) 1 0) me.budget;
+          closing = closing;
         })
-        name (record (channels name) { has_receiver = false; queue = [] })
+        name after
+
+  -- The messages that nobody will receive are lost, and the ends in them are closed next.
+  unfoldable pub close_one : Process → (Name → Channel cpu.Words) → End → List End → Effect
+  close_one me channels (record { side = sending; channel = name }) rest =
+      close_to me name (channels name) (record (channels name) { has_sender = false }) rest
+  close_one me channels (record { side = receiving; channel = name }) rest =
+      close_to me name (channels name) (record (channels name) { has_receiver = false; queue = [] })
+        (ends_in (channels name).queue ++ rest)
 
   unfoldable pub close_at : Process → ℕ → Option End → Effect
   close_at me _ none = refuse me
@@ -222,7 +230,7 @@ mod _ (cpu : Processor) where
       on_channel
         (record (answer me (opened sender receiver)) {
           handles = handles;
-          budget = pays Resource.slot 2 me.budget;
+          budget = pays Resource.slot 1 me.budget;
           made = me.made + 1;
         })
         name (record { queue = []; has_sender = true; has_receiver = true })
@@ -234,7 +242,7 @@ mod _ (cpu : Processor) where
 
   unfoldable pub open_new : Process → Name → Effect
   open_new me name =
-      cond (leb 2 (me.budget Resource.slot))
+      cond (leb 1 (me.budget Resource.slot))
         (open_one me name (add (record { side = sending; channel = name }) me.handles)) (refuse me)
 
   -- ### Processes
@@ -246,21 +254,26 @@ mod _ (cpu : Processor) where
     handles = pick estate.handles me.handles;
     budget = estate.budget;
     made = 0;
-    children = [];
+    children = pick (λ _. false) me.children;
     is_running = true;
     closing = [];
   }
 
-  unfoldable pub left_after : Process → Estate cpu.Registers → Process
-  left_after me estate = record (answer me (spawned me.made)) {
+  unfoldable pub left_after : Process → Estate cpu.Registers → (place : ℕ) → Table ℕ → Process
+  left_after me estate place children = record (answer me (spawned place)) {
     memory = pick (λ place. not (estate.pages place)) me.memory;
     handles = pick (λ place. not (estate.handles place)) me.handles;
     budget =
         pays Resource.page (estate.budget Resource.page)
           (pays Resource.slot (estate.budget Resource.slot + 1) me.budget);
     made = me.made + 1;
-    children = me.made ∷ me.children;
+    children = children;
   }
+
+  unfoldable pub spawn_at : Process → Estate cpu.Registers → Option (ℕ × Table ℕ) → Effect
+  spawn_at me _ none = refuse me
+  spawn_at me estate (some (place, children)) =
+      on_child (left_after me estate place children) me.made (child_of me estate)
 
   -- One slot is for the process itself.
   unfoldable pub spawn_new : Process → Estate cpu.Registers → Effect
@@ -268,35 +281,28 @@ mod _ (cpu : Processor) where
       cond
         (leb (estate.budget Resource.page) (me.budget Resource.page)
           && leb (estate.budget Resource.slot + 1) (me.budget Resource.slot))
-        (on_child (left_after me estate) me.made (child_of me estate)) (refuse me)
+        (spawn_at me estate (add me.made me.children)) (refuse me)
 
   unfoldable pub is_empty : {A : Type 0} → List A → Bool
   is_empty [] = true
   is_empty (_ ∷ _) = false
 
   unfoldable pub has_ended : Process → Bool
-  has_ended it = not it.is_running && (is_empty it.closing && is_empty it.children)
+  has_ended it = not it.is_running && (is_empty it.closing && is_empty (contents it.children))
 
-  unfoldable pub without : ℕ → List ℕ → List ℕ
-  without _ [] = []
-  without it (first ∷ rest) = cond (eqb it first) (without it rest) (first ∷ without it rest)
-
-  unfoldable pub take_back : Process → ℕ → Process → Process
-  take_back me child it = record me {
+  unfoldable pub take_back : Process → (place : ℕ) → Process → Process
+  take_back me place it = record me {
     budget =
         gains Resource.page (it.budget Resource.page)
           (gains Resource.slot (it.budget Resource.slot + 1) me.budget);
-    children = without child me.children;
+    children = set place none me.children;
   }
 
-  unfoldable pub is_in : ℕ → List ℕ → Bool
-  is_in _ [] = false
-  is_in it (first ∷ rest) = cond (eqb it first) true (is_in it rest)
-
-  unfoldable pub wait_for : Process → ℕ → Process → Effect
-  wait_for me child it =
-      cond (is_in child me.children)
-        (cond (has_ended it) (alone (answer (take_back me child it) done)) (alone me)) (refuse me)
+  unfoldable pub wait_for : Process → (place : ℕ) → (ℕ → Process) → Option ℕ → Effect
+  wait_for me _ _ none = refuse me
+  wait_for me place children (some child) =
+      cond (has_ended (children child)) (alone (answer (take_back me place (children child)) done))
+        (alone me)
 
   -- A process that ends gives back all that it has. Its own maker gets that with `wait`.
   unfoldable pub end_it : Process → Effect
@@ -352,7 +358,7 @@ mod _ (cpu : Processor) where
   on_call _ me _ _ (Call.close handle) = close_at me handle (look handle me.handles)
   on_call self me _ _ Call.connect = open_new me (me.made ∷ self)
   on_call _ me _ _ (Call.spawn estate) = spawn_new me estate
-  on_call _ me _ children (Call.wait child) = wait_for me child (children child)
+  on_call _ me _ children (Call.wait place) = wait_for me place children (look place me.children)
   on_call _ me _ _ (Call.allocate place) = allocate_at me place
   on_call _ me _ _ (Call.free place) = free_at me place (look place me.memory)
   on_call _ me _ _ Call.exit = end_it me
@@ -370,16 +376,16 @@ mod _ (cpu : Processor) where
   on_move _ me _ _ Move.fault = end_it me
 
   -- A process that has ended takes back what its children had, once they have ended too.
-  unfoldable pub on_end : Process → (ℕ → Process) → List ℕ → Effect
-  on_end me _ [] = alone me
-  on_end me children (child ∷ _) =
-      cond (has_ended (children child)) (alone (take_back me child (children child))) (alone me)
+  unfoldable pub on_end : Process → (ℕ → Process) → Option (ℕ × ℕ) → Effect
+  on_end me _ none = alone me
+  on_end me children (some (place, child)) =
+      cond (has_ended (children child)) (alone (take_back me place (children child))) (alone me)
 
   unfoldable pub on_turn :
       Name → Process → (Name → Channel cpu.Words) → (ℕ → Process) → List End → Effect
   on_turn self me channels children [] =
       cond me.is_running (on_move self me channels children (cpu.next me.registers me.memory))
-        (on_end me children me.children)
+        (on_end me children (first_in me.children))
   on_turn _ me channels _ (it ∷ rest) = close_one me channels it rest
 
   unfoldable pub apply : Name → Effect → System → System

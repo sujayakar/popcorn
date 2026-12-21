@@ -1,0 +1,833 @@
+-- An end of a channel is never lost: as long as a channel is open to one side, a process has the end for
+-- that, or it is on its way in a message. And what is on its way can still be received.
+
+from PopcornModel.Holdings use is_kept, pages_of, slots_in, slots_of
+from PopcornModel.Names use Name, is_same, put
+from PopcornModel.Proofs.Accounts use
+    IsAccounted, below, child_is_kept, child_is_there, does_nothing, has_stopped, kept_but_child,
+    kept_but_new, nothing_there, pages_at, same_kept, slots_at, stays_accounted, true_and_false
+from PopcornModel.Proofs.Balance use HasTakenBack, IsBalanced, IsShared, balanced
+from PopcornModel.Proofs.Children use never_there
+from PopcornModel.Proofs.Lists use
+    Any, any_added, any_back, any_emptied, any_front, any_picked, is_itself, put_all, put_here,
+    put_past, same_name
+from PopcornModel.Proofs.Sums use all_at_one
+from PopcornModel.Proofs.Tidy use IsTidy, stays_tidy
+use PopcornModel.System as Model
+from PopcornModel.System use
+    Call, Channel, Effect, End, Estate, Message, Move, Process, Processor, Side, System, alone,
+    on_channel, on_child, run, sender_of, turn
+from PopcornModel.Tables use Table, add, contents, first_in, is_in, look, set
+from Prim use grind_qf
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use leb
+from native.List use length
+from native.Nat use le_refl
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (cpu : Processor) where
+  -- This process has that end, or is about to close it.
+  abbrev pub Has : Process cpu → End → Type 0
+  Has it end =
+      Any (λ (it : End). it ≡ end) (contents it.handles) ⊎ Any (λ (it : End). it ≡ end) it.closing
+
+  abbrev pub Carries : Channel cpu.Words → End → Type 0
+  Carries it end = Any (λ (it : End). it ≡ end) (Model.ends_in cpu it.queue)
+
+  -- Whether there is still an end for this side.
+  abbrev pub is_open_to : Channel cpu.Words → Side → Bool
+  is_open_to it Side.sending = it.has_sender
+  is_open_to it Side.receiving = it.has_receiver
+
+  carried_by_both : (front back : List (Message cpu.Words)) (end : End)
+      → Any (λ (it : End). it ≡ end) (Model.ends_in cpu front)
+        ⊎ Any (λ (it : End). it ≡ end) (Model.ends_in cpu back)
+      → Any (λ (it : End). it ≡ end) (Model.ends_in cpu (front ++ back))
+  unfolding Model.ends_in
+  carried_by_both [] _ _ (inl never) = absurd never
+  carried_by_both [] _ _ (inr there) = there
+  carried_by_both (record { words = _; passed = none } ∷ front) back end there =
+      carried_by_both front back end there
+  carried_by_both (record { words = _; passed = some _ } ∷ _) _ _ (inl (inl here)) = inl here
+  carried_by_both (record { words = _; passed = some _ } ∷ front) back end (inl (inr there)) =
+      inr (carried_by_both front back end (inl there))
+  carried_by_both (record { words = _; passed = some _ } ∷ front) back end (inr there) =
+      inr (carried_by_both front back end (inr there))
+
+  -- ## One turn
+
+  mod _ (self : Name) (me : Process cpu) (channels : Name → Channel cpu.Words)
+      (kids : ℕ → Process cpu)
+      (closed : (name : Name)
+        → (channels name).has_receiver ≡ false
+        → (channels name).queue ≡ []) where
+    -- What it or the channel had, one of them still has, unless the channel is closed to that side.
+    abbrev pub KeepsEnds : Effect cpu → Type 0
+    KeepsEnds (alone it) = (end : End) → Has me end → Has it end
+    KeepsEnds (on_channel it name channel) =
+        ((end : End)
+          → (is_same name end.channel ≡ true → is_open_to channel end.side ≡ true)
+          → Has me end ⊎ Carries (channels name) end
+          → Has it end ⊎ Carries channel end)
+        × ((side : Side)
+            → is_open_to channel side ≡ true
+            → (is_open_to (channels name) side ≡ true)
+              ⊎ Has it (record { side = side; channel = name }))
+        × (channel.has_receiver ≡ false → channel.queue ≡ [])
+    KeepsEnds (on_child it _ child) = (end : End) → Has me end → Has it end ⊎ Has child end
+
+    either : (test : Bool) (one other : Effect cpu)
+        → (test ≡ true → KeepsEnds one)
+        → KeepsEnds other
+        → KeepsEnds (cond test one other)
+    either true _ _ first _ = first refl
+    either false _ _ _ second = second
+
+    closed_one : (it : End) (rest : List End)
+        → me.closing ≡ it ∷ rest
+        → KeepsEnds (Model.close_one cpu me channels it rest)
+    unfolding Model.close_one Model.close_to Model.ends_in
+    closed_one (record { side = Side.sending; channel = name }) rest was =
+        (still, λ side is_open. inl (as_before side is_open), closed name)
+      where
+        still : (end : End)
+            → (is_same name end.channel ≡ true
+                → is_open_to (record (channels name) { has_sender = false }) end.side ≡ true)
+            → Has me end ⊎ Carries (channels name) end
+            → (Any (λ (it : End). it ≡ end) (contents me.handles)
+                ⊎ Any (λ (it : End). it ≡ end) rest)
+              ⊎ Carries (channels name) end
+        still _ _ (inr there) = inr there
+        still _ _ (inl (inl held)) = inl (inl held)
+        still end is_open (inl (inr there)) = elim (subst (Any λ (it : End). it ≡ end) was there) [
+          | inl same ↦ absurd (
+              grind_qf only (
+                subst
+                  (λ (end : End).
+                    is_same name end.channel ≡ true
+                    → is_open_to (record (channels name) { has_sender = false }) end.side ≡ true)
+                  (sym same) is_open (is_itself name)))
+          | inr later ↦ inl (inr later)
+        ]
+
+        as_before : (side : Side)
+            → is_open_to (record (channels name) { has_sender = false }) side ≡ true
+            → is_open_to (channels name) side ≡ true
+        as_before Side.sending never = grind_qf only never
+        as_before Side.receiving is_open = is_open
+    closed_one (record { side = Side.receiving; channel = name }) rest was =
+        (still, λ side is_open. inl (as_before side is_open), λ _. refl)
+      where
+        still : (end : End)
+            → (is_same name end.channel ≡ true
+                → is_open_to (record (channels name) { has_receiver = false; queue = [] }) end.side
+                  ≡ true)
+            → Has me end ⊎ Carries (channels name) end
+            → (Any (λ (it : End). it ≡ end) (contents me.handles)
+                ⊎ Any (λ (it : End). it ≡ end) (Model.ends_in cpu (channels name).queue ++ rest))
+              ⊎ ⊥
+        still _ _ (inr there) =
+            inl (inr (any_front (Model.ends_in cpu (channels name).queue) rest there))
+        still _ _ (inl (inl held)) = inl (inl held)
+        still end is_open (inl (inr there)) = elim (subst (Any λ (it : End). it ≡ end) was there) [
+          | inl same ↦ absurd (
+              grind_qf only (
+                subst
+                  (λ (end : End).
+                    is_same name end.channel ≡ true
+                    → is_open_to (record (channels name) { has_receiver = false; queue = [] })
+                        end.side
+                      ≡ true)
+                  (sym same) is_open (is_itself name)))
+          | inr later ↦ inl (inr (any_back (Model.ends_in cpu (channels name).queue) rest later))
+        ]
+
+        as_before : (side : Side)
+            → is_open_to (record (channels name) { has_receiver = false; queue = [] }) side ≡ true
+            → is_open_to (channels name) side ≡ true
+        as_before Side.sending is_open = is_open
+        as_before Side.receiving never = grind_qf only never
+
+    refused : KeepsEnds (Model.refuse cpu me)
+    unfolding Model.refuse Model.answer
+    refused _ held = held
+
+    -- ### Messages
+
+    queued : (name : Name) (words : cpu.Words) (passed : Option Name) (side : Side)
+        → is_open_to (Model.enqueue cpu (channels name) words passed) side ≡ true
+        → is_open_to (channels name) side ≡ true
+    unfolding Model.enqueue
+    queued _ _ _ Side.sending is_open = is_open
+    queued _ _ _ Side.receiving is_open = is_open
+
+    mod _ (name : Name) (is_open : (channels name).has_receiver ≡ true) where
+      sent_end : (words : cpu.Words) (place : ℕ) (found : Option End)
+          → look place me.handles ≡ found
+          → KeepsEnds (Model.send_end cpu me name (channels name) words place found)
+      unfolding Model.send_end Model.answer Model.enqueue Model.ends_in
+      sent_end _ _ none _ = refused
+      sent_end _ _ (some (record { side = Side.receiving; channel = _ })) _ = refused
+      sent_end words place (some (record { side = Side.sending; channel = passed })) found = (still,
+          λ side still_open. inl (queued name words (some passed) side still_open),
+          λ never. true_and_false (channels name).has_receiver is_open never)
+        where
+          last : List (Message cpu.Words)
+          last = [ record { words = words; passed = some passed } ]
+
+          in_queue : (end : End)
+              → Carries (channels name) end ⊎ (sender_of passed ≡ end)
+              → Any (λ (it : End). it ≡ end) (Model.ends_in cpu ((channels name).queue ++ last))
+          in_queue end (inl there) = carried_by_both (channels name).queue last end (inl there)
+          in_queue end (inr it) = carried_by_both (channels name).queue last end (inr (inl it))
+
+          still : (end : End)
+              → (is_same name end.channel ≡ true
+                  → is_open_to
+                      (record (channels name) { queue = (channels name).queue ++ last })
+                      end.side
+                    ≡ true)
+              → Has me end ⊎ Carries (channels name) end
+              → (Any (λ (it : End). it ≡ end) (contents (set place none me.handles))
+                  ⊎ Any (λ (it : End). it ≡ end) me.closing)
+                ⊎ Any (λ (it : End). it ≡ end) (Model.ends_in cpu ((channels name).queue ++ last))
+          still end _ (inr there) = inr (in_queue end (inl there))
+          still _ _ (inl (inr there)) = inl (inr there)
+          still end _ (inl (inl there)) =
+              elim (any_emptied place me.handles (sender_of passed) found there) [
+                | inl it ↦ inr (in_queue end (inr it))
+                | inr later ↦ inl (inl later)
+              ]
+
+      sent_some : (words : cpu.Words) (passed : Option ℕ)
+          → KeepsEnds (Model.send_some cpu me name (channels name) words passed)
+      unfolding Model.send_some Model.answer Model.enqueue
+      sent_some words none =
+          (λ end _ had. elim had [
+            | inl held ↦ inl held
+            | inr there ↦ inr (
+                carried_by_both (channels name).queue [ record { words = words; passed = none } ]
+                  end (inl there))
+          ],
+            λ side still_open. inl (queued name words none side still_open),
+            λ never. true_and_false (channels name).has_receiver is_open never)
+      sent_some words (some place) = sent_end words place _ refl
+
+    sent_to : (words : cpu.Words) (passed : Option ℕ) (found : Option End)
+        → KeepsEnds (Model.send_to cpu me channels words passed found)
+    unfolding Model.send_to
+    sent_to _ _ none = refused
+    sent_to _ _ (some (record { side = Side.receiving; channel = _ })) = refused
+    sent_to words passed (some (record { side = Side.sending; channel = name })) =
+        either (channels name).has_receiver _ _
+          (λ is_open.
+            either (leb cpu.capacity (length (channels name).queue)) _ _ (λ _ _ held. held)
+              (sent_some name is_open words passed))
+          unfold Model.answer in λ _ held. held
+
+    left : (name : Name) (rest : List (Message cpu.Words)) (side : Side)
+        → is_open_to (record (channels name) { queue = rest }) side ≡ true
+        → is_open_to (channels name) side ≡ true
+    left _ _ Side.sending is_open = is_open
+    left _ _ Side.receiving is_open = is_open
+
+    took_first : (name : Name) (queue : List (Message cpu.Words))
+        → (channels name).queue ≡ queue
+        → KeepsEnds (Model.take_first cpu me name (channels name) queue)
+    unfolding Model.take_first Model.take_end Model.answer Model.ends_in
+    took_first name [] _ = either (channels name).has_sender _ _ (λ _ _ held. held) λ _ held. held
+    took_first name (record { words = _; passed = none } ∷ rest) was =
+        (λ end _ had. elim had [
+          | inl held ↦ inl held
+          | inr there ↦
+              inr
+                (subst (λ queue. Any (λ (it : End). it ≡ end) (Model.ends_in cpu queue)) was there)
+        ],
+          λ side is_open. inl (left name rest side is_open),
+          λ gone. absurd (grind_qf only (closed name gone, was)))
+    took_first name (record { words = words; passed = some passed } ∷ rest) was =
+        by_room (add (sender_of passed) me.handles) refl
+      where
+        by_room : (found : Option (ℕ × Table End))
+            → add (sender_of passed) me.handles ≡ found
+            → KeepsEnds
+                (Model.take_end cpu me name (record (channels name) { queue = rest }) words found)
+        by_room none _ = refused
+        by_room (some (place, handles)) found = (still,
+            λ side is_open. inl (left name rest side is_open),
+            λ gone. absurd (grind_qf only (closed name gone, was)))
+          where
+            still : (end : End)
+                → (is_same name end.channel ≡ true
+                    → is_open_to (record (channels name) { queue = rest }) end.side ≡ true)
+                → Has me end ⊎ Carries (channels name) end
+                → (Any (λ (it : End). it ≡ end) (contents handles)
+                    ⊎ Any (λ (it : End). it ≡ end) me.closing)
+                  ⊎ Any (λ (it : End). it ≡ end) (Model.ends_in cpu rest)
+            still _ _ (inl (inr there)) = inl (inr there)
+            still _ _ (inl (inl there)) =
+                inl (inl (any_added _ me.handles place handles found (inr there)))
+            still end _ (inr there) =
+                elim (subst (λ queue. Any (λ (it : End). it ≡ end) (Model.ends_in cpu queue)) was
+                  there) [
+                    | inl it ↦ inl (inl (any_added _ me.handles place handles found (inl it)))
+                    | inr later ↦ inr later
+                  ]
+
+    received_from : (found : Option End) → KeepsEnds (Model.receive_from cpu me channels found)
+    unfolding Model.receive_from
+    received_from none = refused
+    received_from (some (record { side = Side.sending; channel = _ })) = refused
+    received_from (some (record { side = Side.receiving; channel = name })) =
+        took_first name (channels name).queue refl
+
+    -- ### Channels
+
+    mod _ (idle : me.closing ≡ []) where
+      in_table : (end : End) → Has me end → Any (λ (it : End). it ≡ end) (contents me.handles)
+      in_table _ (inl there) = there
+      in_table end (inr there) = absurd (subst (Any λ (it : End). it ≡ end) idle there)
+
+      closed_at : (place : ℕ) (found : Option End)
+          → look place me.handles ≡ found
+          → KeepsEnds (Model.close_at cpu me place found)
+      unfolding Model.close_at Model.answer Model.refuse
+      closed_at _ none _ = λ _ held. held
+      closed_at place (some it) found = λ end held.
+          elim (any_emptied place me.handles it found (in_table end held)) [
+            | inl same ↦ inr (inl same)
+            | inr later ↦ inl later
+          ]
+
+      mod _ (name : Name) (is_new : (channels name).queue ≡ []) where
+        opened_with : (sender : ℕ) (between : Table End)
+            → ((end : End)
+                → Has me end ⊎ (sender_of name ≡ end)
+                → Any (λ (it : End). it ≡ end) (contents between))
+            → (found : Option (ℕ × Table End))
+            → add (record { side = Side.receiving; channel = name }) between ≡ found
+            → KeepsEnds (Model.open_with cpu me name sender found)
+        unfolding Model.open_with Model.answer Model.ends_in
+        opened_with _ _ _ none _ = refused
+        opened_with _ between still (some (receiver, handles)) found =
+            (λ end _ had. elim had [
+              | inl held ↦ inl (inl
+                    (any_added _ between receiver handles found (inr (still end (inl held)))))
+              | inr there ↦ absurd (
+                  subst (λ queue. Any (λ (it : End). it ≡ end) (Model.ends_in cpu queue)) is_new
+                    there)
+            ],
+              λ side _. inr (inl (given side)), λ never. absurd (grind_qf only never))
+          where
+            given : (side : Side)
+                → Any (λ (it : End). it ≡ record { side = side; channel = name }) (contents handles)
+            given Side.sending =
+                any_added _ between receiver handles found (inr (still _ (inr refl)))
+            given Side.receiving = any_added _ between receiver handles found (inl refl)
+
+        opened_one : (found : Option (ℕ × Table End))
+            → add (sender_of name) me.handles ≡ found
+            → KeepsEnds (Model.open_one cpu me name found)
+        unfolding Model.open_one
+        opened_one none _ = refused
+        opened_one (some (sender, handles)) found =
+            opened_with sender handles
+              (λ end had. elim had [
+                | inl held ↦ any_added _ me.handles sender handles found (inr (in_table end held))
+                | inr it ↦ any_added _ me.handles sender handles found (inl it)
+              ])
+              _ refl
+
+        opened_new : KeepsEnds (Model.open_new cpu me name)
+        unfolding Model.open_new
+        opened_new =
+            either (leb 1 (me.budget Model.Resource.slot)) _ _ (λ _. opened_one _ refl) refused
+
+      -- ### Processes
+
+      spawned_at : (estate : Estate cpu.Registers) (found : Option (ℕ × Table ℕ))
+          → KeepsEnds (Model.spawn_at cpu me estate found)
+      unfolding Model.spawn_at Model.left_after Model.child_of Model.answer
+      spawned_at _ none = refused
+      spawned_at estate (some _) = λ end held.
+          elim (any_picked estate.handles me.handles (in_table end held)) [
+            | inl left ↦ inl (inl left)
+            | inr given ↦ inr (inl given)
+          ]
+
+      spawned : (estate : Estate cpu.Registers) → KeepsEnds (Model.spawn_new cpu me estate)
+      unfolding Model.spawn_new
+      spawned estate =
+          either
+            (leb (estate.budget Model.Resource.page) (me.budget Model.Resource.page)
+              && leb (estate.budget Model.Resource.slot + 1) (me.budget Model.Resource.slot))
+            _ _ (λ _. spawned_at estate _) refused
+
+      ended : KeepsEnds (Model.end_it cpu me)
+      unfolding Model.end_it
+      ended end held = inr (in_table end held)
+
+    waited_for : (place : ℕ) (found : Option ℕ) → KeepsEnds (Model.wait_for cpu me place kids found)
+    unfolding Model.wait_for Model.take_back Model.answer
+    waited_for _ none = refused
+    waited_for _ (some child) =
+        either (Model.has_ended cpu (kids child)) _ _ (λ _ _ held. held) λ _ held. held
+
+    ended_for_good : (found : Option (ℕ × ℕ)) → KeepsEnds (Model.on_end cpu me kids found)
+    unfolding Model.on_end Model.take_back
+    ended_for_good none = λ _ held. held
+    ended_for_good (some (_, child)) =
+        either (Model.has_ended cpu (kids child)) _ _ (λ _ _ held. held) λ _ held. held
+
+    allocated : (place : ℕ) → KeepsEnds (Model.allocate_at cpu me place)
+    unfolding Model.allocate_at Model.answer
+    allocated place =
+        either (leb 1 (me.budget Model.Resource.page) && Model.is_empty_place cpu place me.memory) _
+          _ (λ _ _ held. held) refused
+
+    freed : (place : ℕ) (found : Option cpu.Page) → KeepsEnds (Model.free_at cpu me place found)
+    unfolding Model.free_at Model.answer
+    freed _ none = refused
+    freed _ (some _) = λ _ held. held
+
+    mod _ (is_new : (channels (me.made ∷ self)).queue ≡ []) where
+      called :
+          me.closing ≡ []
+          → (it : Call cpu.Registers cpu.Words)
+          → KeepsEnds (Model.on_call cpu self me channels kids it)
+      unfolding Model.on_call
+      called _ (Call.send _ words passed) = sent_to words passed _
+      called _ (Call.receive _) = received_from _
+      called idle (Call.close handle) = closed_at idle handle _ refl
+      called idle Call.connect = opened_new idle _ is_new
+      called idle (Call.spawn estate) = spawned idle estate
+      called _ (Call.wait place) = waited_for place _
+      called _ (Call.allocate place) = allocated place
+      called _ (Call.free place) = freed place _
+      called idle Call.exit = ended idle
+
+      moved :
+          me.closing ≡ []
+          → (it : Move cpu.Registers cpu.Page cpu.Words)
+          → KeepsEnds (Model.on_move cpu self me channels kids it)
+      unfolding Model.on_move
+      moved _ (Move.compute _ _) = λ _ held. held
+      moved idle (Move.call it) = called idle it
+      moved idle Move.fault = ended idle
+
+      pub keeps_ends : (closing : List End)
+          → me.closing ≡ closing
+          → KeepsEnds (Model.on_turn cpu self me channels kids closing)
+      unfolding Model.on_turn
+      keeps_ends (it ∷ rest) was = closed_one it rest was
+      keeps_ends [] was =
+          either me.is_running _ _ (λ _. moved was _) (ended_for_good (first_in me.children))
+
+  -- ## The whole system
+
+  -- One that the kernel keeps has this end.
+  abbrev pub Someone : (Name → Process cpu) → End → Type 0
+  Someone processes end =
+      (holder : Name) × (is_kept cpu processes holder ≡ true) × Has (processes holder) end
+
+  pub record HasAllEnds (system : System cpu) : Type 0 where
+    pub none_left : (name : Name)
+        → (system.channels name).has_receiver ≡ false
+        → (system.channels name).queue ≡ []
+    pub somewhere : (end : End)
+        → is_open_to (system.channels end.channel) end.side ≡ true
+        → Someone system.processes end ⊎ ((at : Name) × Carries (system.channels at) end)
+
+  pub has_none :
+      (it : Process cpu) (end : End) → contents it.handles ≡ [] → it.closing ≡ [] → ¬ (Has it end)
+  has_none _ end no_handles _ (inl held) = subst (Any λ (it : End). it ≡ end) no_handles held
+  has_none _ end _ no_closing (inr held) = subst (Any λ (it : End). it ≡ end) no_closing held
+
+  -- The processes are as before but for this one, which still has the end if it had it.
+  carried : (self : Name) (it : Process cpu) (old : Name → Process cpu) (end : End)
+      → ((holder : Name)
+          → is_kept cpu old holder ≡ true
+          → Has (old holder) end
+          → is_kept cpu (put self it old) holder ≡ true)
+      → (Has (old self) end → Has it end)
+      → Someone old end
+      → Someone (put self it old) end
+  carried self it old end still_kept still (holder, kept, held) = by_test (is_same self holder) refl
+    where
+      by_test : (test : Bool) → is_same self holder ≡ test → Someone (put self it old) end
+      by_test true same = (holder, still_kept holder kept held,
+          subst (λ holder. Has (old holder) end → Has (put self it old holder) end)
+            (same_name self holder same)
+            (λ held.
+              subst (λ (it : Process cpu). Has it end) (sym (put_here self it old)) (still held))
+            held)
+      by_test false differ = (holder, still_kept holder kept held,
+          subst (λ (it : Process cpu). Has it end) (sym (put_past self it old holder differ)) held)
+
+  mod _ (pages slots : ℕ) (self : Name) (old : System cpu) (tidy : IsTidy cpu old)
+      (good : IsAccounted cpu pages slots old) (all : HasAllEnds old)
+      (kept : is_kept cpu old.processes self ≡ true) where
+    abbrev its : Process cpu
+    its = old.processes self
+
+    abbrev kids : ℕ → Process cpu
+    kids child = old.processes (child ∷ self)
+
+    -- One that has ended has no end.
+    ended_has_none : (holder : Name) (end : End)
+        → Model.has_ended cpu (old.processes holder) ≡ true
+        → ¬ (Has (old.processes holder) end)
+    ended_has_none holder end ended =
+        let stopped = has_stopped cpu (old.processes holder) ended in
+        has_none (old.processes holder) end (good.quiet holder stopped.runs_no_more).1
+          stopped.closes_none
+
+    goes_on : (it : Process cpu)
+        → it.children ≡ its.children
+        → (end : End) → (Has its end → Has it end)
+        → Someone old.processes end
+        → Someone (put self it old.processes) end
+    goes_on it children end =
+        carried self it old.processes end
+          λ holder is_kept _. same_kept cpu old.processes self it kept children holder ∙ is_kept
+
+    takes_back : (it : Process cpu)
+        → HasTakenBack cpu self its old.channels kids it
+        → (end : End) → (Has its end → Has it end)
+        → Someone old.processes end
+        → Someone (put self it old.processes) end
+    takes_back it more end = carried self it old.processes end λ holder is_kept held.
+        kept_but_child cpu old.processes self it kept more.place more.child more.is_there
+          more.children holder (not_the_child holder held)
+        ∙ is_kept
+      where
+        not_the_child : (holder : Name)
+            → Has (old.processes holder) end
+            → is_same (more.child ∷ self) holder ≡ false
+        not_the_child holder held = by_test (is_same (more.child ∷ self) holder) refl
+          where
+            by_test : (test : Bool) → is_same (more.child ∷ self) holder ≡ test → test ≡ false
+            by_test true same = absurd (
+                ended_has_none (more.child ∷ self) end more.has_ended (
+                  subst (λ holder. Has (old.processes holder) end)
+                    (sym (same_name (more.child ∷ self) holder same)) held))
+            by_test false _ = refl
+
+    shares : (it : Process cpu) (number : ℕ) (child : Process cpu)
+        → IsShared cpu self its old.channels kids it number child
+        → (end : End) → (Has its end → Has it end ⊎ Has child end)
+        → Someone old.processes end
+        → Someone (put self it (put (number ∷ self) child old.processes)) end
+    shares it number child shared end still (holder, was_kept, held) =
+        by_test (is_same self holder) refl
+      where
+        after : Name → Process cpu
+        after = put self it (put (number ∷ self) child old.processes)
+
+        was_nobody : old.processes (number ∷ self) ≡ Model.nobody cpu
+        was_nobody = tidy.unmade_process number self (omega shared.is_next)
+
+        was_unkept : is_in number (contents its.children) ≡ false
+        was_unkept =
+            never_there number its.made (contents its.children) (omega shared.is_next)
+              (tidy.processes self).children
+
+        still_kept : (holder : Name)
+            → is_same (number ∷ self) holder ≡ false
+            → is_kept cpu after holder ≡ is_kept cpu old.processes holder
+        still_kept =
+            kept_but_new cpu old.processes self it kept number child was_nobody was_unkept
+              shared.child_has_none shared.place shared.is_added
+
+        not_new : is_same (number ∷ self) holder ≡ false
+        not_new = by_new (is_same (number ∷ self) holder) refl
+          where
+            by_new : (test : Bool) → is_same (number ∷ self) holder ≡ test → test ≡ false
+            by_new true same =
+                absurd
+                  unfold Model.nobody contents in
+                    has_none (Model.nobody cpu) end refl refl (
+                      subst (λ (it : Process cpu). Has it end)
+                        (ap old.processes (sym (same_name (number ∷ self) holder same))
+                          ∙ was_nobody)
+                        held)
+            by_new false _ = refl
+
+        by_test : (test : Bool) → is_same self holder ≡ test → Someone after end
+        by_test true same =
+            elim (still (
+              subst (λ holder. Has (old.processes holder) end) (sym (same_name self holder same))
+                held)) [
+                  | inl own ↦ (self, still_kept self (below number self) ∙ kept,
+                      subst (λ (it : Process cpu). Has it end)
+                        (sym (put_here self it (put (number ∷ self) child old.processes))) own)
+                  | inr given ↦ (number ∷ self,
+                      child_is_kept cpu old.processes self it kept number child was_nobody
+                        was_unkept shared.child_has_none shared.place shared.is_added,
+                      subst (λ (it : Process cpu). Has it end)
+                        (sym (
+                          child_is_there cpu old.processes self it kept number child was_nobody
+                            was_unkept shared.child_has_none shared.place shared.is_added))
+                        given)
+                ]
+        by_test false differ = (holder, still_kept holder not_new ∙ was_kept,
+            subst (λ (it : Process cpu). Has it end)
+              (sym (
+                put_past self it (put (number ∷ self) child old.processes) holder differ
+                ∙ put_past (number ∷ self) child old.processes holder not_new))
+              held)
+
+    after_effect : (effect : Effect cpu)
+        → IsBalanced cpu self its old.channels kids effect
+        → KeepsEnds self its old.channels kids all.none_left effect
+        → HasAllEnds (Model.apply cpu self effect old)
+    unfolding Model.apply
+    after_effect (alone it) (_, inl as_before) still = record {
+      none_left = all.none_left;
+      somewhere = λ end is_open. elim (all.somewhere end is_open) [
+        | inl held ↦ inl (goes_on it as_before.children end (still end) held)
+        | inr carried ↦ inr carried
+      ];
+    }
+    after_effect (alone it) (_, inr more) still = record {
+      none_left = all.none_left;
+      somewhere = λ end is_open. elim (all.somewhere end is_open) [
+        | inl held ↦ inl (takes_back it more end (still end) held)
+        | inr carried ↦ inr carried
+      ];
+    }
+    after_effect (on_child it number child) shared still = record {
+      none_left = all.none_left;
+      somewhere = λ end is_open. elim (all.somewhere end is_open) [
+        | inl held ↦ inl (shares it number child shared end (still end) held)
+        | inr carried ↦ inr carried
+      ];
+    }
+    after_effect (on_channel it name channel) used (still, still_open, emptied) = record {
+      none_left = λ other.
+          put_all
+            (λ _ (channel : Channel cpu.Words). channel.has_receiver ≡ false → channel.queue ≡ [])
+            name channel old.channels emptied other (all.none_left other);
+      somewhere = after_open;
+    }
+      where
+        after : Name → Process cpu
+        after = put self it old.processes
+
+        later : Name → Channel cpu.Words
+        later = put name channel old.channels
+
+        self_kept : is_kept cpu after self ≡ true
+        self_kept = same_kept cpu old.processes self it kept used.children self ∙ kept
+
+        now_there : (end : End)
+            → Has it end ⊎ Carries channel end
+            → Someone after end ⊎ ((at : Name) × Carries (later at) end)
+        now_there end (inl held) = inl (self, self_kept,
+            subst (λ (it : Process cpu). Has it end) (sym (put_here self it old.processes)) held)
+        now_there end (inr there) = inr (name,
+            subst (λ (it : Channel cpu.Words). Carries it end)
+              (sym (put_here name channel old.channels)) there)
+
+        open_here : (end : End)
+            → is_open_to (later end.channel) end.side ≡ true
+            → is_same name end.channel ≡ true
+            → is_open_to channel end.side ≡ true
+        open_here end is_open same =
+            subst (λ (it : Channel cpu.Words). is_open_to it end.side ≡ true)
+              (ap later (sym (same_name name end.channel same))
+                ∙ put_here name channel old.channels)
+              is_open
+
+        from_before : (end : End)
+            → is_open_to (later end.channel) end.side ≡ true
+            → Someone old.processes end ⊎ ((at : Name) × Carries (old.channels at) end)
+            → Someone after end ⊎ ((at : Name) × Carries (later at) end)
+        from_before end is_open (inl (holder, was_kept, held)) = by_test (is_same self holder) refl
+          where
+            by_test : (test : Bool)
+                → is_same self holder ≡ test
+                → Someone after end ⊎ ((at : Name) × Carries (later at) end)
+            by_test true same = now_there end (
+                still end (open_here end is_open) (
+                  inl (
+                    subst (λ holder. Has (old.processes holder) end)
+                      (sym (same_name self holder same)) held)))
+            by_test false differ = inl (holder,
+                same_kept cpu old.processes self it kept used.children holder ∙ was_kept,
+                subst (λ (it : Process cpu). Has it end)
+                  (sym (put_past self it old.processes holder differ)) held)
+        from_before end is_open (inr (at, there)) = by_test (is_same name at) refl
+          where
+            by_test : (test : Bool)
+                → is_same name at ≡ test
+                → Someone after end ⊎ ((at : Name) × Carries (later at) end)
+            by_test true same = now_there end (
+                still end (open_here end is_open) (
+                  inr (
+                    subst (λ at. Carries (old.channels at) end) (sym (same_name name at same))
+                      there)))
+            by_test false differ = inr (at,
+                subst (λ (it : Channel cpu.Words). Carries it end)
+                  (sym (put_past name channel old.channels at differ)) there)
+
+        after_open : (end : End)
+            → is_open_to (later end.channel) end.side ≡ true
+            → Someone after end ⊎ ((at : Name) × Carries (later at) end)
+        after_open end is_open = by_test (is_same name end.channel) refl
+          where
+            by_test : (test : Bool)
+                → is_same name end.channel ≡ test
+                → Someone after end ⊎ ((at : Name) × Carries (later at) end)
+            by_test true same = elim (still_open end.side (open_here end is_open same)) [
+              | inl was_open ↦ from_before end is_open (
+                  all.somewhere end (
+                    subst (λ at. is_open_to (old.channels at) end.side ≡ true)
+                      (same_name name end.channel same) was_open))
+              | inr held ↦ now_there end (
+                  inl (
+                    subst (λ at. Has it (record { side = end.side; channel = at }))
+                      (same_name name end.channel same) held))
+            ]
+            by_test false differ = from_before end is_open (
+                all.somewhere end (
+                  subst (λ (it : Channel cpu.Words). is_open_to it end.side ≡ true)
+                    (put_past name channel old.channels end.channel differ) is_open))
+
+  pub keeps_all_ends : (pages slots : ℕ) (self : Name) (old : System cpu)
+      → IsTidy cpu old
+      → IsAccounted cpu pages slots old
+      → HasAllEnds old
+      → HasAllEnds (turn cpu self old)
+  keeps_all_ends pages slots self old tidy good all = by_test (is_kept cpu old.processes self) refl
+    where
+      is_new : (old.channels ((old.processes self).made ∷ self)).queue ≡ []
+      is_new =
+          ap (λ (it : Channel cpu.Words). it.queue)
+            (tidy.unmade_channel (old.processes self).made self (le_refl _))
+          ∙ unfold Model.no_channel in refl
+
+      by_test :
+          (test : Bool) → is_kept cpu old.processes self ≡ test → HasAllEnds (turn cpu self old)
+      by_test false gone =
+          subst HasAllEnds (sym (does_nothing cpu pages slots self old tidy good gone)) all
+      by_test true kept =
+          unfold turn in
+          after_effect pages slots self old tidy good all kept _
+            (balanced cpu self (old.processes self) old.channels
+              (λ child. old.processes (child ∷ self)) (old.processes self).closing (good.quiet self)
+              (nothing_there cpu pages slots self old tidy good))
+            (keeps_ends self (old.processes self) old.channels
+              (λ child. old.processes (child ∷ self)) all.none_left is_new
+              (old.processes self).closing refl)
+
+  pub always_all_ends : (pages slots : ℕ) (order : List Name) (old : System cpu)
+      → IsTidy cpu old
+      → IsAccounted cpu pages slots old
+      → HasAllEnds old
+      → HasAllEnds (run cpu order old)
+  unfolding run
+  always_all_ends _ _ [] _ _ _ all = all
+  always_all_ends pages slots (self ∷ later) old tidy good all =
+      always_all_ends pages slots later (turn cpu self old) (stays_tidy cpu self old tidy)
+        (stays_accounted cpu pages slots self old tidy good)
+        (keeps_all_ends pages slots self old tidy good all)
+
+  pub starts_with_all : (it : Process cpu) → HasAllEnds (Model.only cpu [] it)
+  unfolding Model.only Model.no_channel
+  starts_with_all it = record {
+    none_left = λ _ _. refl;
+    somewhere = λ end never. absurd (none_open end.side never);
+  }
+    where
+      none_open : (side : Side) → ¬ (is_open_to (Model.no_channel cpu) side ≡ true)
+      none_open Side.sending never = grind_qf only never
+      none_open Side.receiving never = grind_qf only never
+
+  -- ## When the first process is all that is left
+
+  -- Only ends to send with travel.
+  none_to_receive : (queue : List (Message cpu.Words)) (name : Name)
+      → ¬ (
+          Any
+            (λ (it : End). it ≡ record { side = Side.receiving; channel = name })
+            (Model.ends_in cpu queue))
+  unfolding Model.ends_in
+  none_to_receive [] _ never = never
+  none_to_receive (record { words = _; passed = none } ∷ rest) name there =
+      none_to_receive rest name there
+  none_to_receive (record { words = _; passed = some _ } ∷ _) _ (inl never) = grind_qf only never
+  none_to_receive (record { words = _; passed = some _ } ∷ rest) name (inr there) =
+      none_to_receive rest name there
+
+  mod _ (pages slots : ℕ) (system : System cpu) (good : IsAccounted cpu pages slots system)
+      (is_last : contents (system.processes []).children ≡ []) where
+    abbrev first : Process cpu
+    first = system.processes []
+
+    no_other : (name : Name) → is_same [] name ≡ false → is_kept cpu system.processes name ≡ false
+    unfolding is_kept is_same is_in
+    no_other [] never = grind_qf only never
+    no_other [ number ] _ = ap (is_in number) is_last
+    no_other (number ∷ other ∷ maker) _ =
+        let maker_is_gone = good.gone (other ∷ maker) (no_other (other ∷ maker) refl) in
+        ap (is_in number)
+          (has_stopped cpu (system.processes (other ∷ maker)) maker_is_gone).no_children
+
+    pub all_pages_back : pages_of cpu first ≡ pages
+    all_pages_back =
+        let all =
+          all_at_one pages [] (pages_at cpu system) (λ name other. rw (no_other name other) refl)
+            good.all_pages in
+        unfold is_kept in omega all
+
+    mod _ (all : HasAllEnds system) (no_handles : contents first.handles ≡ [])
+        (no_closing : first.closing ≡ []) where
+      nobody_has : (end : End) → ¬ (Someone system.processes end)
+      nobody_has end (holder, kept, held) = has_none first end no_handles no_closing (
+          subst (λ holder. Has (system.processes holder) end) (first_is_it (is_same [] holder) refl)
+            held)
+        where
+          first_is_it : (test : Bool) → is_same [] holder ≡ test → holder ≡ []
+          first_is_it true same = sym (same_name [] holder same)
+          first_is_it false other = true_and_false _ kept (no_other holder other)
+
+      no_receiver : (name : Name) → (system.channels name).has_receiver ≡ false
+      no_receiver name = by_test (system.channels name).has_receiver refl
+        where
+          by_test : (test : Bool) → (system.channels name).has_receiver ≡ test → test ≡ false
+          by_test false _ = refl
+          by_test true is_open =
+              absurd
+                (elim (all.somewhere (record { side = Side.receiving; channel = name }) is_open) [
+                  | inl held ↦ nobody_has _ held
+                  | inr (at, there) ↦ none_to_receive (system.channels at).queue name there
+                ])
+
+      no_sender : (name : Name) → (system.channels name).has_sender ≡ false
+      no_sender name = by_test (system.channels name).has_sender refl
+        where
+          by_test : (test : Bool) → (system.channels name).has_sender ≡ test → test ≡ false
+          by_test false _ = refl
+          by_test true is_open = absurd (elim (all.somewhere (sender_of name) is_open) [
+            | inl held ↦ nobody_has _ held
+            | inr (at, there) ↦
+                unfold Model.ends_in in
+                subst (λ queue. Any (λ (it : End). it ≡ sender_of name) (Model.ends_in cpu queue))
+                  (all.none_left at (no_receiver at)) there
+          ])
+
+      none_open : (name : Name) → slots_in cpu (system.channels name) ≡ 0
+      unfolding slots_in Model.is_open
+      none_open name = rw (no_sender name, no_receiver name) refl
+
+      pub all_slots_back : slots_of cpu first + 1 ≡ slots
+      all_slots_back =
+          let all =
+            all_at_one slots [] (slots_at cpu system)
+              (λ name other. rw (no_other name other) (omega (none_open name))) good.all_slots in
+          unfold is_kept in omega (all, none_open [])

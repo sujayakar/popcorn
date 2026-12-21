@@ -7,13 +7,13 @@ from PopcornModel.Tables use Table, add, behind, look, pick, set
 from Prim use grind_qf
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 from Rattle.passing.specs use
-    Connected, Outcome, Waiting, connected, opened, passed_in, received, rest_of, sent, taken,
-    waiting, with_end, with_receiver, with_room, with_sender, without_first, without_receiver,
-    without_sender
+    Connected, Outcome, Waiting, connected, is_open, opened, passed_in, received, rest_of, sent,
+    taken, waiting, with_end, with_receiver, with_room, with_sender, without_first,
+    without_receiver, without_sender
 from Rattle.passing.types use End, Message, Received, Sent, Side
 from native.Bool use leb
 from native.List use length
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -272,11 +272,11 @@ mod _ (names : ℕ → Name) where
           name (channel_of opened)
 
     mod _ (me : Process cpu) (at : ℕ) (handles : Table End) where
-      two_less :
-          Model.pays cpu Resource.slot 2 me.budget
-          ≡ with_slots (me.budget Resource.slot - 2) me.budget
+      one_less :
+          Model.pays cpu Resource.slot 1 me.budget
+          ≡ with_slots (me.budget Resource.slot - 1) me.budget
       unfolding Model.pays
-      two_less = fun_ext λ it. elim it [ Resource.page ↦ refl | Resource.slot ↦ refl ]
+      one_less = fun_ext λ it. elim it [ Resource.page ↦ refl | Resource.slot ↦ refl ]
 
       connects_receiver : (sender : ℕ) (found : Option (ℕ × Table End))
           → Model.open_with cpu (holder me handles) (names at) sender (placed found)
@@ -286,7 +286,7 @@ mod _ (names : ℕ → Name) where
                 (with_receiver sender found handles (me.budget Resource.slot))
       unfolding Model.open_with Model.answer
       connects_receiver _ none = refl
-      connects_receiver _ (some _) = rw two_less refl
+      connects_receiver _ (some _) = rw one_less refl
 
       connects_sender : (found : Option (ℕ × Table End))
           → Model.open_one cpu (holder me handles) (names at) (placed found)
@@ -308,7 +308,7 @@ mod _ (names : ℕ → Name) where
               (connected handles (me.budget Resource.slot) at)
       unfolding Model.open_new
       connects = rw (same_add (record { side = Side.Sending; channel = at }) handles) (
-          by_test (leb 2 (me.budget Resource.slot))
+          by_test (leb 1 (me.budget Resource.slot))
             (connects_sender (add (record { side = Side.Sending; channel = at }) handles)))
         where
           by_test : (is_enough : Bool) {done : Effect cpu} {done' : Connected}
@@ -363,24 +363,33 @@ mod _ (names : ℕ → Name) where
 
     mod _ (me : Process cpu) (channels : Name → Model.Channel (List ℕ)) (at : ℕ) (channel : Waiting)
         (is_this : channels (names at) ≡ channel_of channel) (rest : List Model.End) where
-      -- Whoever closes an end gets its slot.
-      abbrev one_more : Resource → ℕ
-      one_more = with_slots (me.budget Resource.slot + 1) me.budget
+      -- Whoever closes a channel's last end gets its slot.
+      abbrev pub after_closing : Waiting → Resource → ℕ
+      after_closing left =
+          with_slots (me.budget Resource.slot + cond (is_open channel && not (is_open left)) 1 0)
+            me.budget
 
-      is_one_more : Model.gains cpu Resource.slot 1 me.budget ≡ one_more
-      unfolding Model.gains
-      is_one_more = fun_ext λ it. elim it [ Resource.page ↦ refl | Resource.slot ↦ refl ]
+      is_after : (left : Waiting)
+          → Model.gains cpu Resource.slot
+              (cond
+                (Model.is_open cpu (channel_of channel)
+                  && not (Model.is_open cpu (channel_of left)))
+                1 0)
+              me.budget
+            ≡ after_closing left
+      unfolding Model.gains Model.is_open
+      is_after _ = fun_ext λ it. elim it [ Resource.page ↦ refl | Resource.slot ↦ refl ]
 
       pub closes_sender :
           Model.close_one cpu me channels
             (record { side = Model.Side.sending; channel = names at })
             rest
           ≡ on_channel
-              (record me { budget = one_more; closing = rest })
+              (record me { budget = after_closing (without_sender channel); closing = rest })
               (names at)
               (channel_of (without_sender channel))
-      unfolding Model.close_one
-      closes_sender = rw (is_this, is_one_more) refl
+      unfolding Model.close_one Model.close_to
+      closes_sender = rw (is_this, sym (is_after (without_sender channel))) refl
 
       -- The ends in the messages that nobody will receive are closed next.
       pub closes_receiver :
@@ -389,22 +398,26 @@ mod _ (names : ℕ → Name) where
             rest
           ≡ on_channel
               (record me {
-                budget = one_more;
+                budget = after_closing (without_receiver channel);
                 closing = senders_of (passed_in channel.messages) ++ rest;
               })
               (names at)
               (channel_of (without_receiver channel))
-      unfolding Model.close_one
-      closes_receiver = rw (is_this, is_one_more, same_ends channel.messages) refl
+      unfolding Model.close_one Model.close_to
+      closes_receiver =
+          rw (is_this, sym (is_after (without_receiver channel)), sym (same_ends channel.messages))
+            refl
 
     -- ## Making a process
 
     -- What a new process gets, and what its maker keeps.
-    pub gives : (me : Process cpu) (estate : Model.Estate Registers) (handles : Table End)
+    pub gives :
+        (me : Process cpu) (estate : Model.Estate Registers) (handles : Table End) (place : ℕ)
+        (children : Table ℕ)
         → ((Model.child_of cpu (holder me handles) estate).handles
             ≡ handles_of (pick estate.handles handles))
-          × ((Model.left_after cpu (holder me handles) estate).handles
+          × ((Model.left_after cpu (holder me handles) estate place children).handles
               ≡ handles_of (pick (λ place. not (estate.handles place)) handles))
     unfolding Model.child_of Model.left_after
-    gives _ estate handles =
+    gives _ estate handles _ _ =
         (same_pick estate.handles handles, same_pick (λ place. not (estate.handles place)) handles)

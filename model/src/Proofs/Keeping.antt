@@ -4,14 +4,14 @@ from PopcornModel.Isolation use Each
 from PopcornModel.Names use Name, put
 from PopcornModel.Promises use
     After, AfterCall, AfterClosing, AfterConnecting, AfterFreeing, AfterMessage, AfterOpening,
-    AfterPassing, AfterReceiving, AfterSending, AfterTaking, IsAnyone, IsKept, KeepsTo, Known,
-    MayAnyone, PassesOpen, When, known
+    AfterPassing, AfterReceiving, AfterSending, AfterSpawning, AfterTaking, AfterWaiting, IsAnyone,
+    IsKept, KeepsTo, Known, MayAnyone, PassesOpen, When, known
 from PopcornModel.Proofs.Lists use added, each_both, emptied, looked_up, picked, put_all
 use PopcornModel.System as Model
 from PopcornModel.System use
-    Answer, Call, Channel, Effect, End, Message, Move, Process, Processor, Side, System, alone,
-    on_channel, on_child, run, sender_of, turn
-from PopcornModel.Tables use Table, add, contents, look, set
+    Answer, Call, Channel, Effect, End, Estate, Message, Move, Process, Processor, Side, System,
+    alone, on_channel, on_child, run, sender_of, turn
+from PopcornModel.Tables use Table, add, contents, first_in, look, set
 from Prim use grind_qf
 from Prim.Native.Nat use ℕ
 from native.Bool use leb
@@ -42,15 +42,17 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
 
   mod _ (me : Process cpu) (fits : Fits self me) where
     closed_one : (it : End) (rest : List End) → IsFine (Model.close_one cpu me channels it rest)
-    unfolding Model.close_one
+    unfolding Model.close_one Model.close_to
     closed_one (record { side = Side.sending; channel = name }) _ = (fits, all_may name)
     closed_one (record { side = Side.receiving; channel = _ }) _ = (fits, tt)
 
     ended_for_good :
-        me.is_running ≡ false → (children : List ℕ) → IsFine (Model.on_end cpu me kids children)
+        me.is_running ≡ false → (found : Option (ℕ × ℕ)) → IsFine (Model.on_end cpu me kids found)
     unfolding Model.on_end Model.take_back
-    ended_for_good _ [] = fits
-    ended_for_good _ (child ∷ _) = either (Model.has_ended cpu (kids child)) _ _ fits fits
+    ended_for_good _ none = fits
+    ended_for_good stopped (some (_, child)) =
+        either (Model.has_ended cpu (kids child)) _ _
+          (λ runs. absurd (grind_qf only (runs, stopped))) fits
 
     mod _ (runs : me.is_running ≡ true) where
       refused : Is self (known (Model.answer cpu me Answer.refused)) → IsFine (Model.refuse cpu me)
@@ -157,23 +159,33 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
       unfolding Model.end_it
       ended never = grind_qf only never
 
+      spawned_at : (estate : Estate cpu.Registers) (found : Option (ℕ × Table ℕ))
+          → AfterSpawning May Is self (known me) estate found
+          → IsFine (Model.spawn_at cpu me estate found)
+      unfolding Model.spawn_at Model.left_after Model.child_of Model.answer
+      spawned_at _ none fine = refused fine
+      spawned_at _ (some _) fine = (λ _. fine.0, λ _. fine.1)
+
+      waited_for : (place : ℕ) (found : Option ℕ)
+          → AfterWaiting May Is self (known me) place found
+          → IsFine (Model.wait_for cpu me place kids found)
+      unfolding Model.wait_for Model.take_back Model.answer
+      waited_for _ none fine = refused fine
+      waited_for _ (some child) fine =
+          either (Model.has_ended cpu (kids child)) _ _ (λ _. fine) fits
+
       called : (it : Call cpu.Registers cpu.Words)
           → AfterCall May Is self (known me) it
           → IsFine (Model.on_call cpu self me channels kids it)
-      unfolding Model.on_call Model.open_new Model.spawn_new Model.left_after Model.child_of
-          Model.wait_for Model.take_back Model.allocate_at Model.answer
+      unfolding Model.on_call Model.open_new Model.spawn_new Model.allocate_at Model.answer
       called (Call.send _ words passed) fine = sent_to words passed _ fine
       called (Call.receive _) fine = received_from _ fine
       called (Call.close place) fine = closed_at place _ fine
       called Call.connect (not_now, fine) =
-          either (leb 2 (me.budget Model.Resource.slot)) _ _ (opened_one _ fine) (refused not_now)
+          either (leb 1 (me.budget Model.Resource.slot)) _ _ (opened_one _ fine) (refused not_now)
       called (Call.spawn estate) (not_now, fine) =
-          either _
-            (on_child (Model.left_after cpu me estate) me.made (Model.child_of cpu me estate)) _
-            (λ _. fine.0, λ _. fine.1) (refused not_now)
-      called (Call.wait child) (not_now, fine) =
-          either (Model.is_in cpu child me.children) _ _
-            (either (Model.has_ended cpu (kids child)) _ _ (λ _. fine) fits) (refused not_now)
+          either _ _ _ (spawned_at estate _ fine) (refused not_now)
+      called (Call.wait place) fine = waited_for place _ fine
       called (Call.allocate place) (not_now, fine) =
           either _
             (alone (record (Model.answer cpu me Answer.done) {
@@ -204,9 +216,9 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
             → IsFine (
                 cond test
                   (Model.on_move cpu self me channels kids (cpu.next me.registers me.memory))
-                  (Model.on_end cpu me kids me.children))
+                  (Model.on_end cpu me kids (first_in me.children)))
         by_test true runs = moved runs _ (keeps (known me) (fits runs))
-        by_test false stopped = ended_for_good stopped me.children
+        by_test false stopped = ended_for_good stopped (first_in me.children)
 
 mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name → Known cpu → Type 0)
     (keeps : (self : Name) → KeepsTo May Is self) where
@@ -354,6 +366,17 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
     frees _ none = fine all
     frees _ (some _) = fine all
 
+    spawns : (estate : Estate cpu.Registers) (found : Option (ℕ × Table ℕ))
+        → AfterSpawning MayAny IsAny self me estate found
+    spawns _ none = fine all
+    spawns estate (some _) = (fine (picked (λ place. not (estate.handles place)) me.handles all),
+        to_other (is_proved (me.made ∷ self)) (makes me.made).0
+          (picked estate.handles me.handles all))
+
+    waits : (place : ℕ) (found : Option ℕ) → AfterWaiting MayAny IsAny self me place found
+    waits _ none = fine all
+    waits _ (some _) = fine all
+
     held : (place : ℕ) (it : End) → look place me.handles ≡ some it → is_open it.channel ≡ true
     held place it found = looked_up place me.handles it found all
 
@@ -363,11 +386,8 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
     calls (Call.receive handle) = receives (look handle me.handles) (held handle)
     calls (Call.close handle) = closes handle (look handle me.handles)
     calls Call.connect = (fine all, opens _ refl)
-    calls (Call.spawn estate) = (fine all,
-        (fine (picked (λ place. not (estate.handles place)) me.handles all),
-        to_other (is_proved (me.made ∷ self)) (makes me.made).0
-          (picked estate.handles me.handles all)))
-    calls (Call.wait _) = (fine all, fine all)
+    calls (Call.spawn estate) = (fine all, spawns estate (add me.made me.children))
+    calls (Call.wait place) = waits place (look place me.children)
     calls (Call.allocate _) = (fine all, fine all)
     calls (Call.free place) = frees place (look place me.memory)
     calls Call.exit = tt
