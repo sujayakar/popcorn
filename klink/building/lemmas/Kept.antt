@@ -1,0 +1,167 @@
+-- The two passes that drop what `main` can't reach stand for the program that they were given, and
+-- leave it closed. The compiler proves this of programs with Linux's calls, but neither pass looks
+-- at a call, so it carries over to a kernel's ports.
+
+from KernelCalls.Rows use port_calls
+from Prim.Native.Nat use ℕ
+from Rattle.building.specs.Internal use IsKept
+from Rattle.codegen.specs.Closed use IsClosed
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of, program_of
+from Rattle.pruned.specs.Hollowed use Hollows
+use Rattle.pruned.specs.Lemmas.Closed as Pruning
+use Rattle.pruned.specs.Lemmas.Hollowed as Hollowing
+from Rattle.pruned.specs.Lemmas.Crates use are_pruned
+from Rattle.pruned.specs.Pruned use Prunes
+from RattleBehavior.Behavior use Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use link
+from RattleDenotation.Program use no_foreign_code
+from RattleInstances.Program use no_instances
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleMirOptimizer.Foreign use no_code_is_tame
+from RattlePruning.Proofs.Theorem use hollowing_composes, pruning_composes
+from RattlePruning.Pruned use IsPruned, MayReplace, items_of, starting_at
+from RattlePruning.Hollowed use IsHollowed
+use RattlePruning.Reaching
+from RattlePruning.Reaching use Reaches
+from std.List use List, [], map
+from std.Option use none-ne-some
+from std.Path use subst, sym
+
+abbrev pub ported : Program → Program
+ported program = record program { system_calls = port_calls }
+
+abbrev pub kernel_of : CompilationConfig → List Crate → Program
+kernel_of limits crates = link x86_64 limits port_calls (map code_of crates)
+
+abbrev pub starts_main : RuntimeConfig → Program → (main : FunctionId) → Source
+starts_main config program main = starting_at config program main (scalar (Ty.int u8))
+
+pub is_closed_ported : (program : Program) → IsClosed program → IsClosed (ported program)
+is_closed_ported _ it = record {
+  terms = it.terms;
+  methods = it.methods;
+  bodies = it.bodies;
+  static_terms = it.static_terms;
+  static_functions = it.static_functions;
+  static_values = it.static_values;
+}
+
+pub was_closed : (limits : CompilationConfig) (crates : List Crate)
+    → IsClosed (kernel_of limits crates)
+    → IsClosed (program_of limits (map code_of crates))
+was_closed _ _ it = record {
+  terms = it.terms;
+  methods = it.methods;
+  bodies = it.bodies;
+  static_terms = it.static_terms;
+  static_functions = it.static_functions;
+  static_values = it.static_values;
+}
+
+reached_too : {program : Program} {main name : FunctionId}
+    → Reaches (ported program) main name
+    → Reaches program main name
+reached_too Reaching.is_main = Reaching.is_main
+reached_too (Reaching.from_static it listed named) = Reaching.from_static it listed named
+reached_too (Reaching.from_function id it reached found named) =
+    Reaching.from_function id it (reached_too reached) found named
+reached_too (Reaching.from_type id it reached found named) =
+    Reaching.from_type id it (reached_too reached) found named
+reached_too (Reaching.from_impl id it reached found named) =
+    Reaching.from_impl id it (reached_too reached) found named
+reached_too (Reaching.from_thread_local id it reached found named) =
+    Reaching.from_thread_local id it (reached_too reached) found named
+
+replaces_all : {A B C : Source} → MayReplace B A → MayReplace C B → MayReplace C A
+replaces_all first second safe =
+    let (safe_first, back_first) = first safe in
+    let (safe_second, back_second) = second safe_first in
+    (safe_second, λ may_hang behavior allowed.
+        back_first may_hang behavior (back_second may_hang behavior allowed))
+
+mod _ (config : RuntimeConfig) (limits : CompilationConfig) {old new : List Crate} {main : ℕ} where
+  hollowed : (it : Hollows old main [] new)
+      → IsHollowed (kernel_of limits old) no_instances main (kernel_of limits new).functions
+  hollowed it =
+      let was =
+        Hollowing.is_hollowed no_foreign_code limits it no_instances
+          (λ _ id never. absurd (none-ne-some id never.1)) no_code_is_tame in
+      record {
+        is_tame = no_code_is_tame;
+        used = was.used;
+        selected = was.selected;
+        covers = record {
+          has_main = was.covers.has_main;
+          of_instance = was.covers.of_instance;
+          of_static = was.covers.of_static;
+          of_function = was.covers.of_function;
+          of_call = was.covers.of_call;
+          of_type = was.covers.of_type;
+          of_impl = was.covers.of_impl;
+          of_method = was.covers.of_method;
+          of_thread_local = was.covers.of_thread_local;
+        };
+        keeps = was.keeps;
+      }
+
+  hollowing_stands : Hollows old main [] new
+      → MayReplace (starts_main config (kernel_of limits new) main)
+          (starts_main config (kernel_of limits old) main)
+  hollowing_stands it =
+      subst
+        (λ (p : Program). MayReplace (starts_main config (ported p) main)
+          (starts_main config (kernel_of limits old) main))
+        (sym (Hollowing.same_rest no_foreign_code limits it))
+        (hollowing_composes config (kernel_of limits old) main (kernel_of limits new).functions
+          (scalar (Ty.int u8)) (hollowed it))
+
+  pruned : (it : Prunes old main new)
+      → IsPruned (kernel_of limits old) main (items_of (kernel_of limits new))
+  pruned it =
+      let was =
+        Pruning.keeps_main limits (map code_of old) (map code_of new) main
+          (Pruning.from_main limits (map code_of old) (map code_of new) main
+            (are_pruned limits old new main it)) in
+      record {
+        is_tame = no_code_is_tame;
+        keeps = λ id reached.
+            was.keeps id (reached_too {program = program_of limits (map code_of old)} reached);
+      }
+
+  pruning_stands : Prunes old main new
+      → MayReplace (starts_main config (kernel_of limits new) main)
+          (starts_main config (kernel_of limits old) main)
+  pruning_stands it =
+      subst
+        (λ (p : Program). MayReplace (starts_main config (ported p) main)
+          (starts_main config (kernel_of limits old) main))
+        (sym (Pruning.has_same_rest limits (map code_of old) (map code_of new) main
+          (Pruning.from_main limits (map code_of old) (map code_of new) main
+            (are_pruned limits old new main it))))
+        (pruning_composes config (kernel_of limits old) main (items_of (kernel_of limits new))
+          (scalar (Ty.int u8)) (pruned it))
+
+mod _ {old new : List Crate} {main : ℕ} (it : IsKept old main new) (limits : CompilationConfig)
+    where
+  -- What is proved of the crates' code holds of the code that is left.
+  pub still_stands : (config : RuntimeConfig)
+      → MayReplace (starts_main config (kernel_of limits new) main)
+          (starts_main config (kernel_of limits old) main)
+  still_stands config =
+      replaces_all (hollowing_stands config limits it.hollows)
+        (pruning_stands config limits it.prunes)
+
+  pub still_closed : IsClosed (kernel_of limits old) → IsClosed (kernel_of limits new)
+  still_closed closed =
+      is_closed_ported (program_of limits (map code_of new))
+        (Pruning.is_still_closed limits (map code_of it.hollowed) (map code_of new) main
+          (Pruning.from_main limits (map code_of it.hollowed) (map code_of new) main
+            (are_pruned limits it.hollowed new main it.prunes))
+          (Hollowing.stays_closed no_foreign_code limits it.hollows
+            (was_closed limits old closed)))

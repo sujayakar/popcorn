@@ -1,96 +1,90 @@
-//! Links a kernel: Rattle crates, stubs in machine code, and a boot stub.
+//! Writes a kernel's boot image, from a boot stub in machine code and the MIR of the kernel's crates.
 //!
-//! `boot_image`, in `image/`, links the objects and lays out the image, and is proved to do that
-//! right. `stubs`, in `stubs/`, has what a program would get from the runtime for Linux, and is
-//! proved too. This chooses the objects, and isn't proved.
+//! `building`, in `building/`, does the work, and is proved to do it right for MIR that is verified.
+//! This only reads and writes files. It takes the file that `//verdict` writes once it has verified
+//! the kernel, or with `--unverified` what the compiler writes for each crate, which is quicker.
 
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-mod bare;
-
-use base::ItemId;
+use base::{IdVec, ItemId};
+use building::Error;
+use cli::header::Kind;
+use cli::mir_file::MirFile;
 use cli::{disk, messages, steps};
+use codegen::Unit;
 use limits::CompilationConfig;
-use object::{Object, Symbol};
+use mir_library::Foreign;
+use object::Rope;
 use pool::Pool;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: klink BOOT CRATE OUTPUT OBJECT...";
+const USAGE: &str = "\
+usage: klink BOOT OUTPUT MIR
+       klink --unverified CRATE BOOT OUTPUT MIR...";
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
     cli::finish(run(&words))
 }
 
-fn run(words: &[String]) -> Result<(), String> {
-    let [boot, crate_name, output, paths @ ..] = words else {
-        return Err(String::from(USAGE));
+fn run(words: &[&str]) -> Result<(), String> {
+    let (boot, output, file) = match words {
+        ["--unverified", name, boot, output, paths @ ..] => (boot, output, read_crates(name, paths)?),
+        [boot, output, path] => (boot, output, read_verified(path)?),
+        _ => return Err(String::from(USAGE)),
     };
-    let pool = Pool::new(1);
 
-    let objects = kernel_objects(crate_name, paths, &pool)?;
-    match boot_image::link(&disk::read(boot)?, &objects, &pool) {
+    let ((limits, main), (crates, _hints)) = file;
+    match building::build(&disk::read(boot)?, crates.as_slice(), main, limits, &Pool::new(1)) {
         Ok(image) => disk::write(output, &image),
-        Err(error) => Err(message(&error, crate_name)),
+        Err(error) => Err(format!("error: {}", message(&error))),
     }
 }
 
-fn message(error: &boot_image::Error, crate_name: &str) -> String {
-    let reason = match error {
-        boot_image::Error::Link(error) => {
-            messages::link_error(error, &format!("{crate_name}::main"))
+fn read_verified(path: &str) -> Result<MirFile, String> {
+    encoding::from_bytes::<MirFile>(&disk::read(path)?).map_err(|_| disk::damaged(path))
+}
+
+fn read_crates(name: &str, paths: &[&str]) -> Result<MirFile, String> {
+    let limits = CompilationConfig::default();
+    let mut crates = Vec::new();
+    for path in paths {
+        let (_, (unit, _foreign)) =
+            disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)?;
+        crates.push(unit);
+    }
+    steps::check_ids(&crates, name)?;
+
+    let main = ItemId::root(name).child("main");
+    Ok(((limits, main), (IdVec::from_vec(crates), Rope::from_vec(Vec::new()))))
+}
+
+fn message(error: &Error) -> String {
+    match error {
+        Error::Build(error) => messages::build_error(error, "main"),
+        Error::Image(boot_image::Error::Link(error)) => messages::link_error(error, "main"),
+        Error::Image(boot_image::Error::NotAStub) => {
+            String::from("the boot stub should have 16 KiB")
         }
-        boot_image::Error::NotAStub => String::from("the boot stub should have 16 KiB"),
-        boot_image::Error::Misaligned => {
+        Error::Image(boot_image::Error::Misaligned) => {
             String::from("an item in the kernel asks for more alignment than 16 KiB")
         }
-        boot_image::Error::TooLarge => String::from("the kernel would reach its stack, at 64 MiB"),
-    };
-    format!("error: {reason}")
-}
-
-fn kernel_objects(crate_name: &str, paths: &[String], pool: &Pool) -> Result<Vec<Object>, String> {
-    let limits = CompilationConfig::default();
-    let (mut versions, mut objects) = (Vec::new(), Vec::new());
-    for path in paths {
-        let (version, object) = disk::read_object(path, limits, pool)?;
-        versions.push(version);
-        objects.push(object);
-    }
-    steps::check_versions(&versions)?;
-
-    let objects = adapters::add(objects, limits).map_err(
-        |error| format!("error: {}", messages::adapter_error(&error)),
-    )?;
-    let roots = vec![ItemId::root(crate_name).child("main")];
-    let mut needed = link_prune::without_pointees(&link_prune::prune(&objects, roots, pool), pool);
-    check_statics(&needed)?;
-
-    needed.push(bare::stubs(crate_name));
-    needed.push(bare::enter());
-    needed.push(tables::object(limits));
-    needed.push(bare::byte_routines());
-    Ok(needed)
-}
-
-/// A static that holds a table needs start code to make it, which the stubs don't have yet.
-fn check_statics(objects: &[Object]) -> Result<(), String> {
-    for object in objects {
-        for batch in object.batches() {
-            for definition in batch.definitions() {
-                let pointers = definition.contents().pointers();
-                if pointers
-                    .iter()
-                    .any(|it| matches!(it.target(), Symbol::Shortcut(_)))
-                {
-                    let name = definition.declaration().name().as_str();
-                    return Err(format!(
-                        "error: the static `{name}` holds a table, which klink can't make yet"
-                    ));
-                }
-            }
+        Error::Image(boot_image::Error::TooLarge) => {
+            String::from("the kernel would reach its stack, at 64 MiB")
         }
+        Error::AsksForMore(name) => format!(
+            "`{}` asks for threads or pages, which a kernel can't, or names a function that isn't in the MIR",
+            name.as_str()
+        ),
+        Error::HasInputs(name) => {
+            format!("`{}` holds a program's arguments, and a kernel has none", name.as_str())
+        }
+        Error::TableInStatic(name) => format!(
+            "the static `{}` holds a `dyn` or a generic function, which klink can't set up yet",
+            name.as_str()
+        ),
+        Error::Incomplete => String::from("the MIR lacks an item that it names"),
     }
-    Ok(())
 }

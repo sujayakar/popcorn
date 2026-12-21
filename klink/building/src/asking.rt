@@ -1,0 +1,145 @@
+//! Checks what the code asks for. A kernel has one core, and all of its memory from the start, so it
+//! can't ask its machine for threads or pages. It can ask for its ports.
+//!
+//! This also checks that each function that the code names is there. The compiler does that too, but
+//! its linker reports it only for Linux's own executables.
+
+ghost {
+  from Rattle.building.specs.Internal use
+    AreThere, IsNoInput, IsThere, Suits, SuitsBody, SuitsFunction, SuitsUnit, asks_little, ids_in,
+    named_by
+};
+ghost { from Rattle.codegen.specs.Internal.Index use Every };
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.codegen.specs.Program use as_static };
+ghost { from Rattle.codegen.types use unit-Named as Named };
+ghost { from Rattle.linked.specs.Kernel use may_call };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, intrinsic_of };
+ghost { from Rattle.mir.specs.Types.Items.ItemFunction use Function };
+ghost { from RattleLemmas.Results use OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLinuxInputs.Inputs use input_bounds_id };
+ghost { from RattleTables.Table use IsIn };
+ghost { from std.Bool use not };
+ghost { from std.Option use some };
+
+use crate::Error;
+use base::ItemId;
+use codegen::{Named, Unit};
+use mir::{
+    AllStatements, Body, Declaration, FunctionRef, Intrinsic, PackedDeclaration, PackedFunction, Rvalue,
+    Statement,
+};
+
+pub(crate) fn check(units: &[Unit]) -> Result<(), Error>
+    ensures { OnOk result (Every (SuitsUnit units.now) units.now) }
+{
+    for unit in units {
+        check_functions(units, unit.functions())?;
+        check_declarations(unit.declarations())?;
+    }
+    Ok(())
+}
+
+fn check_functions(units: &[Unit], functions: &[Named<PackedFunction>]) -> Result<(), Error>
+    ensures { OnOk result (Every (SuitsFunction units.now) functions.now) }
+{
+    for function in functions {
+        if !body_suits(units, function.item().get().body) {
+            return Err(Error::AsksForMore(function.name().clone()));
+        }
+    }
+    Ok(())
+}
+
+fn body_suits(units: &[Unit], body: Body<'_>) -> bool
+    ensures { IsTrue result → SuitsBody units.now (body_of body) }
+{
+    for statement in AllStatements::new(body) {
+        if !statement_suits(units, statement) {
+            return false;
+        }
+    }
+    true
+}
+
+fn statement_suits(units: &[Unit], statement: Statement<'_>) -> bool
+    ensures { IsTrue result → Suits units.now (statement_of statement) }
+{
+    match statement {
+        Statement::Assign(_, Rvalue::Intrinsic(it, _)) => may_ask(it),
+        Statement::Assign(_, Rvalue::FunctionPointer(callee)) => is_there(units, callee),
+        Statement::Call(_, callee, _) => is_there(units, callee),
+        _ => true,
+    }
+}
+
+fn may_ask(it: Intrinsic<'_>) -> bool
+    ensures { IsTrue result → may_call (intrinsic_of it) ≡ true }
+{
+    match it {
+        Intrinsic::Spawn => false,
+        Intrinsic::Wait => false,
+        Intrinsic::Wake => false,
+        Intrinsic::MapPages => false,
+        Intrinsic::UnmapPages => false,
+        Intrinsic::RemapPages => false,
+        _ => true,
+    }
+}
+
+fn is_there(units: &[Unit], callee: FunctionRef<'_>) -> bool
+    ensures { IsTrue result → AreThere units.now (ids_in (function_ref_of callee)) }
+{
+    match callee {
+        FunctionRef::Function(id, _) => has_function(units, id),
+        _ => true,
+    }
+}
+
+fn has_function(units: &[Unit], id: ItemId) -> bool
+    ensures { IsTrue result → IsThere units.now id }
+{
+    for unit in units {
+        if has_one(unit.functions(), id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_one(functions: &[Named<PackedFunction>], id: ItemId) -> bool
+    ensures { IsTrue result → (it : Named Function) × IsIn it functions.now × (it.id ≡ id) }
+{
+    for function in functions {
+        if function.id().to_bits() == id.to_bits() {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_declarations(declarations: &[Named<PackedDeclaration>]) -> Result<(), Error>
+    ensures { OnOk result (Every IsNoInput declarations.now) }
+{
+    for declaration in declarations {
+        if holds_inputs(&declaration.item().get()) {
+            return Err(Error::HasInputs(declaration.name().clone()));
+        }
+    }
+    Ok(())
+}
+
+fn holds_inputs(declaration: &Declaration<'_>) -> bool
+    ensures {
+        IsTrue (not result)
+        → (item : Mir.Static) → as_static declaration.now ≡ some item
+        → ¬ (item.id ≡ input_bounds_id)
+    }
+{
+    match declaration {
+        Declaration::Static(it) => it.id.to_bits() == ItemId::input_bounds().to_bits(),
+        _ => false,
+    }
+}

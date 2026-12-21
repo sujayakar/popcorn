@@ -1,0 +1,126 @@
+//! Builds a kernel's boot image from the MIR of its crates. All of klink that has a theorem is here.
+//!
+//! If that MIR is proved to keep `main`'s contract, the image boots into it and does only what the
+//! contract allows. `verdict/` writes the MIR that it has checked, so nothing between the two needs
+//! to be trusted. `specs/Building.antt` has the statement.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.building.specs.Building use Boots };
+ghost { from Rattle.building.specs.Internal use AreCovered, HasObjects, IsKept };
+ghost { from Rattle.codegen.specs.Internal.Index use Every };
+ghost { from Rattle.codegen.specs.Internal.Pieces use IsPiece };
+ghost { from RattleLemmas.Lists use flat_map };
+ghost { from RattleLemmas.Results use IfOk };
+
+mod asking;
+mod objects;
+
+use base::{ItemId, Name};
+use codegen::{BuildError, NoBackend, Piece, Unit};
+use limits::CompilationConfig;
+use pool::Pool;
+
+#[derive(Drop)]
+pub enum Error {
+    Build(BuildError),
+    Image(boot_image::Error),
+    /// This function asks for threads or pages, which a kernel can't.
+    AsksForMore(Name),
+    /// This static is where a program finds its arguments.
+    HasInputs(Name),
+    /// This static holds a table. Something has to make that at the start, and the stubs don't yet.
+    TableInStatic(Name),
+    /// Some item names another that isn't there.
+    Incomplete,
+}
+
+/// The baseline generator compiles the code. The optimizers aren't used yet.
+pub fn build<level l>(
+    stub: &[u8],
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<Vec<u8>, Error>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (Boots stub.now limits crates.now main) }
+{
+    let kept = keep(crates, main, pool)?;
+    asking::check(&kept)?;
+
+    let pieces = compile(&kept, limits, pool)?;
+    let own = objects::definitions_of(&pieces);
+    compare(&kept, pieces, main, limits, pool)?;
+
+    let all = objects::of_kernel(own, main, limits);
+    objects::check_no_tables(&all)?;
+    match boot_image::link(stub, &all, pool) {
+        Ok(image) => Ok(image),
+        Err(error) => Err(Error::Image(error)),
+    }
+}
+
+/// Drops what `main` can't reach, such as most of the library.
+fn keep(crates: &[Unit], main: ItemId, pool: &Pool) -> Result<Vec<Unit>, Error>
+    ensures { IfOk result (IsKept crates.now main) }
+{
+    let Some(hollowed) = pruning::hollow(crates, main, &[], pool) else {
+        return Err(Error::Incomplete);
+    };
+    match pruning::prune(&hollowed, main, pool) {
+        Ok(kept) => Ok(kept),
+        Err(same) => Err(Error::Build(BuildError::SameId(same.0))),
+    }
+}
+
+fn compile<level l>(
+    crates: &[Unit],
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<Vec<Piece>, Error>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (Every IsPiece) }
+{
+    let context = lanes::context::of_units(crates, limits, pool);
+    let parts = lanes::parts_of(crates);
+    let mut backends: Vec<NoBackend> = Vec::new();
+    match lanes::whole_program(&parts, &[], &context, &mut backends, pool) {
+        Ok(pieces) => Ok(pieces),
+        Err(error) => Err(Error::Build(error)),
+    }
+}
+
+/// Fails unless the pieces have the code of the crates. The compiler compares them once they are
+/// linked for Linux, so this does that too, and drops the file.
+fn compare<level l>(
+    crates: &[Unit],
+    pieces: Vec<Piece>,
+    main: ItemId,
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<(), Error>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result λ _.
+          Every IsPiece pieces
+          → AreCovered limits crates.now main (flat_map (λ piece. piece.definitions) pieces)
+    }
+{
+    let config = codegen::runtime_config();
+    let linked = match codegen::link_with(pieces, Vec::new(), &[], main, limits, config, pool) {
+        Ok(linked) => linked,
+        Err(error) => return Err(Error::Build(error)),
+    };
+    match codegen::check_origins(crates, main, &linked, &[], &[]) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Error::Build(error)),
+    }
+}

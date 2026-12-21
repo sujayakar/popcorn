@@ -1,0 +1,133 @@
+//! What klink links: the kernel's code, and all that this calls but no crate has.
+
+ghost {
+  from Rattle.building.specs.Internal use
+    AreStubs, HasNoTables, HasObjects, IsRoutineFrom, PointsToNoTable
+};
+ghost { from Rattle.codegen.specs.Internal.Definitions use HasByteRoutines };
+ghost { from Rattle.codegen.specs.Internal.Index use Every };
+ghost { from Rattle.link.specs.Link use definitions_of };
+ghost { from RattleLemmas.Lists use flat_map };
+ghost { from RattleLemmas.Results use OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from Prim.Native.Nat use ◌^◌, ◌<◌ };
+ghost { from std.Bool use not };
+
+use crate::Error;
+use base::{ItemId, Name};
+use codegen::Piece;
+use limits::{CompilationConfig, DEFAULT_STACK_BYTES};
+use object::{Code, Contents, Declaration, Definition, Object, Pointer, Runtime, Symbol};
+
+/// Room for the tables that generic code builds as it runs. A program for Linux has 256 MiB.
+const TABLE_BYTES: u64 = 64 << 10;
+
+pub(crate) fn definitions_of(pieces: &[Piece]) -> Vec<Definition>
+    ensures { result ≡ flat_map (λ piece. piece.definitions) pieces.now }
+{
+    let mut all = Vec::new();
+    for piece in pieces {
+        add_all(piece.definitions(), &mut all);
+    }
+    all
+}
+
+fn add_all(more: &[Definition], all: &mut Vec<Definition>)
+    ensures { all.new ≡ all.old ++ more.now }
+{
+    for it in more {
+        all.push(it.clone());
+    }
+}
+
+pub(crate) fn of_kernel(own: Vec<Definition>, main: ItemId, limits: CompilationConfig) -> Vec<Object>
+    ensures { HasObjects limits own main result }
+{
+    depth_fits(limits);
+    let mut all = Vec::new();
+    all.push(stubs(main, name_of(&own, main)));
+    all.push(Object::new(own, Vec::new()));
+    all.push(tables::object(limits));
+    all.push(byte_routines());
+    all
+}
+
+/// Every `u32` does.
+fn depth_fits(limits: CompilationConfig)
+    ensures { limits.max_type_depth < 2 ^ 32 }
+{
+    let _depth = limits.max_type_depth();
+}
+
+/// The link fails if this isn't the name that the code has. Without any code, it fails anyway.
+fn name_of(own: &[Definition], main: ItemId) -> Name {
+    for it in own {
+        if let Symbol::Function(id) = it.declaration().symbol()
+            && id.to_bits() == main.to_bits()
+        {
+            return it.declaration().name().clone();
+        }
+    }
+    Name::new("main")
+}
+
+fn stubs(main: ItemId, name: Name) -> Object
+    ensures { AreStubs main result }
+{
+    // The code generator keeps no interfaces, since the comparison covers them.
+    let declared = Declaration::new(Symbol::Function(main), name, Vec::new());
+    let reserve = tables::stack_reserve() as i32;
+    stubs::object(declared, DEFAULT_STACK_BYTES, TABLE_BYTES, reserve)
+}
+
+fn byte_routines() -> Object
+    ensures { HasByteRoutines result.definitions }
+{
+    let mut all = Vec::new();
+    all.push(routine(Runtime::Copy, "rattle_copy", x64_backend::copy_routine()));
+    all.push(routine(Runtime::Fill, "rattle_fill", x64_backend::fill_routine()));
+    all.push(routine(Runtime::Compare, "rattle_compare", x64_backend::compare_routine()));
+    all.push(routine(Runtime::Remainder, "rattle_remainder", x64_backend::remainder_routine()));
+    Object::new(all, Vec::new())
+}
+
+fn routine(symbol: Runtime, name: &str, code: Code) -> Definition
+    ensures { IsRoutineFrom symbol code result }
+{
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+/// A static's pointer to a table is empty until some code at the start fills it in.
+pub(crate) fn check_no_tables(objects: &[Object]) -> Result<(), Error>
+    ensures { OnOk result (HasNoTables (definitions_of objects.now)) }
+{
+    for object in objects {
+        for batch in object.batches() {
+            check_definitions(batch.definitions())?;
+        }
+    }
+    Ok(())
+}
+
+fn check_definitions(definitions: &[Definition]) -> Result<(), Error>
+    ensures { OnOk result (HasNoTables definitions.now) }
+{
+    for definition in definitions {
+        if points_to_table(definition.contents().pointers()) {
+            return Err(Error::TableInStatic(definition.declaration().name().clone()));
+        }
+    }
+    Ok(())
+}
+
+fn points_to_table(pointers: &[Pointer]) -> bool
+    ensures { IsTrue (not result) → Every PointsToNoTable pointers.now }
+{
+    for pointer in pointers {
+        if let Symbol::Shortcut(_) = pointer.target() {
+            return true;
+        }
+    }
+    false
+}

@@ -1,0 +1,219 @@
+-- What `asking.rt` finds of each statement holds of whole bodies.
+
+from Prim use grind_qf
+from Prim.Native.Nat use ℕ
+from Rattle.building.specs.Internal use asks_little, ids_in, named_by
+from Rattle.codegen.specs.Internal.Scopes use
+    Mention, arms_mentions, head_mentions, is_wanted, mentions_in, mentions_of, name_mentions,
+    statement_mentions
+from Rattle.codegen.specs.Lemmas.Lists use in_either
+from Rattle.linked.specs.Kernel use may_call
+from Rattle.mir.specs.Walks use all_in_arms, all_in_body, all_in_statement
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Meaning use term_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.recipes.types use data-Reference as Reference
+from RattleInstances.Calls use arms_use_only, statement_uses_only, uses_only
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, FunctionRef, Statement, Term, skip, ◌⨾◌
+from RattleTables.Table use IsIn, gather
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some as Some
+from std.Path use refl, ◌≡◌
+
+-- ## All of a body's statements
+
+mod _ (it : Statement) where
+  mutual
+    later_too : (body : Body) (after : List Statement)
+        → IsIn it after
+        → IsIn it (all_in_body body after)
+    later_too skip _ listed = listed
+    later_too (first ⨾ rest) after listed =
+        inr (later_than first (all_in_body rest after) (later_too rest after listed))
+
+    later_than : (first : Statement) (after : List Statement)
+        → IsIn it after
+        → IsIn it (all_in_statement first after)
+    later_than (Mir.with_storage _ _ body) = later_too body
+    later_than (Mir.with_witness _ _ _ _ body) = later_too body
+    later_than (Statement.cond _ on_true on_false) = λ after listed.
+        later_too on_true (all_in_body on_false after) (later_too on_false after listed)
+    later_than (Mir.switch _ arms) = later_than_arms arms
+    later_than (Mir.block body) = later_too body
+    later_than (Mir.loop body) = later_too body
+    later_than _ = λ _ listed. listed
+
+    later_than_arms : (arms : Arms) (after : List Statement)
+        → IsIn it after
+        → IsIn it (all_in_arms arms after)
+    later_than_arms (Mir.arm _ body rest) after listed =
+        later_too body (all_in_arms rest after) (later_than_arms rest after listed)
+    later_than_arms (Mir.otherwise body) after listed = later_too body after listed
+
+-- ## What it asks of the machine
+
+abbrev AskLittle : List Statement → Type 0
+AskLittle all = (it : Statement) → IsIn it all → asks_little it ≡ true
+
+mutual
+  pub body_asks_little : (body : Body) (after : List Statement)
+      → AskLittle (all_in_body body after)
+      → uses_only may_call body ≡ true
+  body_asks_little skip _ _ = refl
+  body_asks_little (first ⨾ rest) after each =
+      let own = asks_there first (all_in_body rest after) each in
+      let others = body_asks_little rest after λ it listed.
+        each it (inr (later_than it first (all_in_body rest after) listed)) in
+      rw (own, others) refl
+
+  asks_there : (first : Statement) (after : List Statement)
+      → AskLittle (first ∷ all_in_statement first after)
+      → statement_uses_only may_call first ≡ true
+  asks_there (Mir.assign local rvalue) _ each = each (Mir.assign local rvalue) (inl refl)
+  asks_there (Mir.with_storage _ _ body) after each =
+      body_asks_little body after λ it listed. each it (inr listed)
+  asks_there (Mir.with_witness _ _ _ _ body) after each =
+      body_asks_little body after λ it listed. each it (inr listed)
+  asks_there (Statement.cond _ on_true on_false) after each =
+      let one = body_asks_little on_true (all_in_body on_false after) λ it listed.
+        each it (inr listed) in
+      let other = body_asks_little on_false after λ it listed.
+        each it (inr (later_too it on_true (all_in_body on_false after) listed)) in
+      rw (one, other) refl
+  asks_there (Mir.switch _ arms) after each =
+      arms_ask_little arms after λ it listed. each it (inr listed)
+  asks_there (Mir.block body) after each =
+      body_asks_little body after λ it listed. each it (inr listed)
+  asks_there (Mir.loop body) after each =
+      body_asks_little body after λ it listed. each it (inr listed)
+  asks_there _ _ _ = refl
+
+  arms_ask_little : (arms : Arms) (after : List Statement)
+      → AskLittle (all_in_arms arms after)
+      → arms_use_only may_call arms ≡ true
+  arms_ask_little (Mir.arm _ body rest) after each =
+      let one = body_asks_little body (all_in_arms rest after) each in
+      let others = arms_ask_little rest after λ it listed.
+        each it (later_too it body (all_in_arms rest after) listed) in
+      rw (one, others) refl
+  arms_ask_little (Mir.otherwise body) after each = body_asks_little body after each
+
+-- ## The functions that its scopes name
+
+mod _ (id : ℕ) where
+  abbrev the_mention : Mention
+  the_mention = Some (Reference.Function id)
+
+  abbrev IsNamedIn : List Statement → Type 0
+  IsNamedIn all = (it : Statement) × IsIn it all × IsIn id (named_by it)
+
+  not_a_head : (terms : List Term) → ¬ (IsIn the_mention (gather head_mentions terms))
+  not_a_head [] never = never
+  not_a_head (term ∷ rest) found = elim (in_either the_mention (head_mentions term) _ found) [
+    | inl here ↦ no_mention term here
+    | inr later ↦ not_a_head rest later
+  ]
+    where
+      no_mention : (term : Term) → ¬ (IsIn the_mention (head_mentions term))
+      no_mention (Mir.named_term _ _) (inl never) = grind_qf only never
+      no_mention (Mir.impl_term _ _) (inl never) = grind_qf only never
+      no_mention (Mir.named_term _ _) (inr never) = never
+      no_mention (Mir.impl_term _ _) (inr never) = never
+      no_mention _ never = absurd never
+
+  has_name : (is_inside is_pointer : Bool) (callee : FunctionRef)
+      → IsIn the_mention (name_mentions is_inside is_pointer callee)
+      → IsIn id (ids_in callee)
+  has_name is_inside is_pointer (FunctionRef.function own arguments) =
+      by_test (is_wanted is_inside is_pointer (length arguments))
+    where
+      by_test : (test : Bool)
+          → IsIn the_mention (cond test [ Some (Reference.Function own) ] [])
+          → IsIn id [ own ]
+      by_test true (inl same) = inl (grind_qf only same)
+      by_test true (inr never) = absurd never
+      by_test false never = absurd never
+  has_name _ _ _ = λ never. absurd never
+
+  inside_it : {first : Statement} {all : List Statement} → IsNamedIn all → IsNamedIn (first ∷ all)
+  inside_it (it, listed, named) = (it, inr listed, named)
+
+  mutual
+    pub named_in_body : (is_inside : Bool) (body : Body) (after : List Statement)
+        → IsIn the_mention (mentions_in is_inside body)
+        → IsNamedIn (all_in_body body after)
+    named_in_body _ skip _ never = absurd never
+    named_in_body is_inside (first ⨾ rest) after found =
+        elim (in_either the_mention (statement_mentions is_inside first) _ found) [
+          | inl here ↦ named_there is_inside first (all_in_body rest after) here
+          | inr later ↦
+              let (it, listed, named) = named_in_body is_inside rest after later in
+              (it, inr (later_than it first (all_in_body rest after) listed), named)
+        ]
+
+    named_there : (is_inside : Bool) (first : Statement) (after : List Statement)
+        → IsIn the_mention (statement_mentions is_inside first)
+        → IsNamedIn (first ∷ all_in_statement first after)
+    named_there is_inside (Mir.assign local (Mir.function_pointer callee)) _ found =
+        (Mir.assign local (Mir.function_pointer callee), inl refl, has_name is_inside true callee found)
+    named_there is_inside (Mir.call local callee arguments) _ found =
+        (Mir.call local callee arguments, inl refl, has_name is_inside false callee found)
+    named_there _ (Mir.with_witness _ _ _ _ _) _ (inl never) = grind_qf only never
+    named_there _ (Mir.with_witness _ _ terms _ body) after (inr found) =
+        elim (in_either the_mention (gather head_mentions terms) _ found) [
+          | inl head ↦ absurd (not_a_head terms head)
+          | inr named ↦ inside_it (named_in_body true body after named)
+        ]
+    named_there is_inside (Mir.with_storage _ _ body) after found =
+        inside_it (named_in_body is_inside body after found)
+    named_there is_inside (Statement.cond _ on_true on_false) after found =
+        elim (in_either the_mention (mentions_in is_inside on_true) _ found) [
+          | inl here ↦ inside_it (named_in_body is_inside on_true (all_in_body on_false after) here)
+          | inr there ↦
+              let (it, listed, named) = named_in_body is_inside on_false after there in
+              (it, inr (later_too it on_true (all_in_body on_false after) listed), named)
+        ]
+    named_there is_inside (Mir.switch _ arms) after found =
+        inside_it (named_in_arms is_inside arms after found)
+    named_there is_inside (Mir.block body) after found =
+        inside_it (named_in_body is_inside body after found)
+    named_there is_inside (Mir.loop body) after found =
+        inside_it (named_in_body is_inside body after found)
+    named_there _ _ _ never = absurd never
+
+    named_in_arms : (is_inside : Bool) (arms : Arms) (after : List Statement)
+        → IsIn the_mention (arms_mentions is_inside arms)
+        → IsNamedIn (all_in_arms arms after)
+    named_in_arms is_inside (Mir.arm _ body rest) after found =
+        elim (in_either the_mention (mentions_in is_inside body) _ found) [
+          | inl here ↦ named_in_body is_inside body (all_in_arms rest after) here
+          | inr there ↦
+              let (it, listed, named) = named_in_arms is_inside rest after there in
+              (it, later_too it body (all_in_arms rest after) listed, named)
+        ]
+    named_in_arms is_inside (Mir.otherwise body) after found =
+        named_in_body is_inside body after found
+
+pub named_by_one : (id : ℕ) (it : Function)
+    → IsIn (Some (Reference.Function id)) (mentions_of it)
+    → IsNamedIn id (all_in_body (body_of it.body) [])
+named_by_one id it =
+    by_test (eqb (length own) 0)
+  where
+    own : List Mention
+    own = mentions_in false (body_of it.body)
+
+    by_test : (test : Bool)
+        → IsIn (Some (Reference.Function id))
+            (cond test own (own ++ gather head_mentions (map term_of it.generics.terms)))
+        → IsNamedIn id (all_in_body (body_of it.body) [])
+    by_test true found = named_in_body id false (body_of it.body) [] found
+    by_test false found = elim (in_either _ own _ found) [
+      | inl here ↦ named_in_body id false (body_of it.body) [] here
+      | inr head ↦ absurd (not_a_head id (map term_of it.generics.terms) head)
+    ]
