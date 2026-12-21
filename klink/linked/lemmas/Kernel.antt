@@ -1,0 +1,143 @@
+-- The image that klink writes boots into the kernel, and never does what the kernel's contract
+-- doesn't allow. All that this asks for is a property of the objects.
+
+from Microkernel.Boots use IsHost
+from Microkernel.Hello use Allows, NeverStrays
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.types use Rbx, Rsp
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.boot_image.specs.Image use IsBootImage
+from Rattle.boot_image.specs.Lemmas.Boots use boot_stub, image_boots
+from Rattle.link.specs.Link use CanLink
+from Rattle.link.specs.Memory use HasProgram
+from Rattle.link.specs.Stubs use as_linked
+from Rattle.linked.specs.Kernel use HoldsKernel
+from Rattle.linked.specs.Lemmas.Holds use backed, build, has_routine, is_linked, is_wired, placed
+from Rattle.linked.specs.Lemmas.Placed use
+    HoldsProcess, Placed, has_code, in_place, is_space, linked, mapped_of, space
+from Rattle.linked.specs.Lemmas.Starts use
+    executable, first_memory, is_steady, leads, own, own_statics, place, processor_abi, symbol_for
+from Rattle.linked.specs.Lemmas.Stubbed use still_holds_kernel
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use Start, symbol-Symbol as Symbols
+from Rattle.running.specs.Lemmas.Setups use chip
+from Rattle.running.specs.Lemmas.Started use Layout, in_ram
+from Rattle.running.specs.Lemmas.Whole use IsBuilt, StartsUp, is_correct_there
+from Rattle.runtime_theory.specs.Built use entry_of
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use IsBacked
+from Rattle.runtime_theory.specs.Lemmas.Runs use symbol_is_low
+use Rattle.x86_processor.specs.Instruction as Processor
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Processor use Abi
+use X86.Base.Table
+from X86.Base.Bits use toNat
+from X86.Config.Config use Config
+from X86.Init use ◌#◌
+from X86.State.Regs use Gpr
+from X86User.Linux.Execve.Loaded use ProcessImage
+from X86.Std.BitVec use toNat_lt
+use X86.Std.BitVec
+from std.List use List, []
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What the start code finds.
+pub record IsHandedOver (process : ProcessImage) (registers : Registers) : Type 0 where
+  pub starts : registers.rip ≡ process.regs.rip
+  pub stack_bottom : Table.get registers.gpr Gpr.rbx ≡ 0x400_0000 # 64
+  pub stack_top : Table.get registers.gpr Gpr.rsp ≡ 0x410_0000 # 64
+
+mod _ (host : Processor.Host) (registers : Registers) where
+  bottom_is : toNat (Table.get registers.gpr Gpr.rbx) ≡ (x86_chip host).register registers Rbx
+  unfolding X86.Proofs.Unfold.all
+  bottom_is = refl
+
+  top_is : toNat (Table.get registers.gpr Gpr.rsp) ≡ (x86_chip host).register registers Rsp
+  unfolding X86.Proofs.Unfold.all
+  top_is = refl
+
+mod _ {objects : List Object} (kernel : HoldsKernel objects) (can_link : CanLink objects)
+    {process : ProcessImage} (program : HasProgram objects process) {ram : ℕ → ℕ}
+    (held : HoldsProcess process ram) (cfg : Config 1) (host : IsHost cfg) where
+  abbrev there : Placed
+  there = placed kernel can_link program held
+
+  abbrev compiled :
+      IsBacked kernel.source (chip cfg host) (mapped_of there) kernel.main
+        (entry_of kernel.by_thunk kernel.main) [] []
+  compiled = backed kernel can_link program held cfg host
+
+  abbrev abi : Abi
+  abi = processor_abi there compiled
+
+  abbrev layout : Layout
+  layout = place there compiled
+
+  abbrev is_built : IsBuilt cfg host abi layout kernel.settings kernel.program kernel.correct_main
+  is_built = record {
+    build = build kernel can_link program held cfg host;
+    same_host = λ i. record (executable there compiled) { system_calls = kernel.has_calls i };
+    is_linked = is_linked kernel can_link program held cfg host;
+    stands = kernel.stands;
+  }
+
+  abbrev none_started :
+      compiled.Started (space there) (is_space there) (own there compiled).cache.empty
+  none_started = λ _ never. absurd never
+
+  starts_up : (registers : Registers)
+      → IsHandedOver process registers
+      → StartsUp cfg host abi layout is_built.build registers ram
+  starts_up registers found =
+      let memory =
+        first_memory there compiled none_started kernel.no_inputs kernel.inputs_are_free λ _. 0 in
+      let is_at : toNat registers.rip ≡ (linked there).address (Symbols.Runtime Start) =
+        rw (found.starts, there.program.starts.rip, BitVec.toNat_ofNat)
+          (omega only (symbol_is_low (linked there) (Symbols.Runtime Start))) in
+      record {
+        is_steady = is_steady there compiled;
+        has_code = (held.are_bytes, has_code there (symbol_for there compiled));
+        statics = memory.0;
+        placement = (own_statics there compiled none_started kernel.no_inputs
+          kernel.inputs_are_free).placement;
+        is_initial = memory.1;
+        leads =
+            leads there compiled none_started kernel.no_inputs kernel.inputs_are_free
+              (is_wired kernel can_link program held cfg host) kernel.has_main kernel.reserve_fits
+              registers
+              (rw is_at (has_routine kernel can_link program held kernel.stubs.start))
+              (sym (bottom_is (chip cfg host) registers)
+                  ∙ ap toNat found.stack_bottom
+                  ∙ BitVec.toNat_ofNat 64 0x400_0000,
+                sym (top_is (chip cfg host) registers)
+                ∙ ap toNat found.stack_top
+                ∙ BitVec.toNat_ofNat 64 0x410_0000);
+      }
+
+-- From the loader's handoff on, a machine with this image does only what `Hello.antt` allows,
+-- whatever its devices do.
+pub kernel_boots : {stub image : List ℕ} {objects : List Object}
+    → stub ≡ boot_stub
+    → IsBootImage stub (as_linked objects) image
+    → HoldsKernel objects
+    → NeverStrays image
+kernel_boots same is was =
+    image_boots (λ _. ⊥) Allows (λ _. ⊥) same is (Allows.goes_on (_, refl))
+      λ cfg slot contents s host entered found.
+        let kernel = still_holds_kernel was in
+        let held : HoldsProcess found.process (in_ram contents) = record {
+          are_bytes = λ address. toNat_lt (Table.get contents address);
+          holds = λ held. found.has_bytes _ _ _ held;
+          is_inside = λ held. found.is_inside _ _ _ held;
+        } in
+        let program = found.has_program in
+        let there = placed kernel found.can_link program held in
+        let compiled = backed kernel found.can_link program held cfg host in
+        is_correct_there cfg host (processor_abi there compiled) (place there compiled)
+          (is_built kernel found.can_link program held cfg host) kernel.correct
+          (in_place there (symbol_for there compiled)) entered
+          (starts_up kernel found.can_link program held cfg host _ (record {
+            starts = found.starts;
+            stack_bottom = entered.registers.stack_bottom;
+            stack_top = entered.registers.stack_top;
+          }))
+          found.has_tables (has_code there (symbol_for there compiled))
