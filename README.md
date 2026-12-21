@@ -1,6 +1,15 @@
 # Popcorn
 
-A microkernel in [Rattle](https://github.com/sujayakar/rattle), to be proved correct down to the bytes of its boot image. So far it prints a line and stops.
+A microkernel in [Rattle](https://github.com/sujayakar/rattle), proved correct down to the bytes of its boot image. It asks you for the code of a process, runs that next to two processes that are proved, and shows that you couldn't harm them.
+
+```
+Two proved processes are ready. Type the code of a third, in hex:
+01100000 01500001 02445000 10000000 05000030
+The first process wrote:
+2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62 64
+```
+
+It isn't a whole microkernel yet. There is no ring 3, so processes run on a tiny machine that the kernel plays in software, with its own instructions. There is one core, the programs are built into the kernel, and nothing is proved about whether it ever finishes.
 
 ## Running it
 
@@ -17,12 +26,31 @@ bazel test //klink/image:linker_proofs  # check the proofs of the compiler's lin
 
 The first build also builds Rattle's proof checker and linker, and checks the logic that the proofs are in. That takes far longer than any later build. If it runs out of memory, add `--jobs=2` to `bazel`.
 
+## Breaking it
+
+Your process is the attacker. The first process starts it, and a worker. Whatever number you send, the worker doubles and sends on to the first process, which writes it to its page. When all have had 1000 turns, the kernel prints that page. You win if there is an odd number in it. It is proved that there never is.
+
+Type up to 18 instructions of 8 hex digits each, and then Enter. What isn't a digit shows as a space and is left out. `r`, `s` and `t` stand for registers, of which there are 16, each with 64 bits.
+
+| | | | |
+|---|---|---|---|
+| `01rvvvvv` | r = v | `10000000` | send on the channel with handle r1 |
+| `02rst000` | r = s + t | `11000000` | receive |
+| `03rst000` | r = s - t | `12000000` | close |
+| `04rs0000` | r = s | `13000000` | make a channel |
+| `05vvvvvv` | go to v | `14000000` | start a process |
+| `06rvvvvv` | go to v unless r = 0 | `15000000` | wait for a child to end, and take back what it had |
+| `07rst000` | r = word t of page s | `16000000` | get a page |
+| `08rst000` | word t of page s = r | `17000000` | give a page back |
+
+Any other code ends the process, and so does reading or writing a page that it doesn't have. A call says in r0 if it worked, which is 0. Your code starts at 46, after that of the other two, with 0 in all registers. The handle of your channel to the worker is 0, and a number to send goes in r4. So the code above counts up in r4: set r1 to 0 and r5 to 1, add r5 to r4, send, and go to 48. [`Tiny.antt`](model/src/Tiny.antt) says what each call takes from the registers and what it leaves there.
+
 ## Parts
 
 | | |
 |---|---|
 | `boot/` | The boot stub: from a Multiboot loader's 32-bit entry to 64-bit code |
-| `kernel/` | The kernel, as a Rattle library. Building it proves that it has no undefined behavior, never panics, and uses the machine's ports only to do what [`Hello.antt`](spec/src/Hello.antt) asks |
+| `kernel/` | The kernel, as a Rattle library. Building it proves that it has no undefined behavior, never panics, and uses the machine's ports only to do what [`Session.antt`](spec/src/Session.antt) asks |
 | `os/` | Reading and writing ports, which take the place of system calls |
 | `calls/` | What the ports do, as Rattle's logic describes system calls |
 | `verdict/` | A check of the whole program: the kernel with every Rattle function it reaches, down to the ports |
@@ -33,8 +61,9 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 | `klink/stubs/` | The start code and the other machine code that a kernel needs, proved to be the instructions that `running/` and `linked/` are about |
 | `klink/image/` | The part of the linker that makes the image of them and the boot stub, with its proof |
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
-| `model/` | The microkernel to come, as its processes will see it, and what it keeps apart. The kernel doesn't do any of this yet |
-| `system/` | The first of the microkernel's own code: its processes, channels and pages, and all system calls |
+| `model/` | The microkernel as its processes see it, what it keeps apart, and proofs of programs |
+| `system/` | The microkernel's own code: its processes, channels and pages, all system calls, and the loop around them |
+| `tiny/` | The tiny machine, which runs the processes, and the programs that are proved |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -43,9 +72,9 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 
 - **Proved: the boot stub.** By `linked_boots` in [`Theorem.antt`](spec/src/Stub/Theorem.antt), the image boots if its kernel is correct from the state in which the stub leaves the machine. That is for every order in which the processor may run ahead, cache translations or evict them.
 - **Proved: the linking.** If `boot_image::link` returns an image, then by `image_boots` in [`Boots.antt`](klink/image/lemmas/Boots.antt) that image boots, if the program is correct from the state where every item of its objects is in memory at its address, with its code relocated, and the processor is at its first instruction.
-- **Proved: the kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are the ports: it is safe, never panics, and does to its ports only what `Hello.antt` allows. That doesn't say that it finishes, which Rattle's contracts can't express here.
+- **Proved: the kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are the ports: it is safe, never panics, and does to its ports only what `Session.antt` allows. That doesn't say that it finishes, which Rattle's contracts can't express here.
 - **Proved: from the source to the ports.** By `is_correct` in [`Correct.antt`](klink/running/lemmas/Correct.antt), a machine that runs a compiled kernel does to its ports what the source does. [`Claimed.antt`](klink/running/lemmas/Claimed.antt) gets what that needs of the source from the check above. It assumes that the code is a correct compilation in place.
-- **Proved: all of it put together.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), the image that `boot_image::link` returns has `NeverStrays image`: from the loader's handoff on, the machine uses its ports only as `Hello.antt` allows. That is `Boots` without the part about finishing. The proof covers our start code, our other stubs, and how the compiled code uses them, on a machine without Linux.
+- **Proved: all of it put together.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), the image that `boot_image::link` returns has `NeverStrays image`: from the loader's handoff on, the machine uses its ports only as `Session.antt` allows. That is `Boots` without the part about finishing. The proof covers our start code, our other stubs, and how the compiled code uses them, on a machine without Linux.
 - **Proved: from the verified code to the image.** The contract of `building::build` in [`klink/building`](klink/building/src/lib.rt) is that the image it returns `Boots` the kernel, as [`Building.antt`](klink/building/specs/Building.antt) has it: if the boot stub is ours, and the code it was given is verified as `bazel build //verdict` does, then `NeverStrays image`. So nothing that the compiler or the linker does on the way has to be trusted.
 - **Not proved:** the few lines of klink's `main` that read the two files and write what `build` returns. Bazel gives it the file that `//verdict` writes, and a test compares the boot stub's bytes with the proved ones.
 - **Not proved:** that the kernel ever finishes, which is the rest of `Boots`.
@@ -58,9 +87,9 @@ The linker's part rests on two promises that [our fork of Rattle](third_party/ra
 
 [`Handoff.antt`](spec/src/Handoff.antt) and `IsHost` in `Boots.antt` say what is assumed of the loader and the processor.
 
-## The microkernel to come
+## The microkernel
 
-[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. The plan is to have the whole kernel do what the model says, and to prove programs against the model.
+[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. The kernel does what the model says, and programs are proved against the model.
 
 These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the model, for every program and every order in which several cores may run them:
 
@@ -73,7 +102,9 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 - **`promises_hold`**: programs that are each proved on their own add up. One says what may be sent on each channel and proves of each program that it only sends that, supposing that it only receives that. Then it is so of the whole system, always.
 - **`beside_any_code`**: that still holds next to programs that nothing is known about, as long as they never get an end of a channel about which something was promised.
 
-[`Programs.antt`](model/src/Programs.antt) uses the last one for programs of a [tiny machine](model/src/Tiny.antt), which has 16 registers and 16 instructions. The first program starts an attacker and a worker. The worker doubles whatever the attacker sends it, and sends that on to the first program, which writes it down. By `only_even`, there are never any but even numbers in the first program's pages, whatever code the attacker runs. The two proofs have a line for each instruction, and nothing is known about the attacker but that it is a list of instructions.
+[`Programs.antt`](model/src/Programs.antt) uses the last one for programs of a [tiny machine](model/src/Tiny.antt), which has 16 registers and 17 instructions. The first program starts an attacker and a worker. The worker doubles whatever the attacker sends it, and sends that on to the first program, which writes it down. Each process runs its own copy of the code. By `only_even`, there are never any but even numbers in the first program's pages, whatever code the attacker runs. The two proofs have a line for each instruction, and nothing is known about the attacker but that it is a list of instructions.
+
+That carries through to the image. [`Session.antt`](spec/src/Session.antt) says that what the kernel prints is what the model has in the first program's page, for the code that was typed and for some order in which the processes had turns. The kernel may choose the order. So by `all_are_even`, also there, the numbers are even, whatever was typed.
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
 
@@ -85,4 +116,6 @@ By `shares_no_page`, also there, no two processes ever have the same page of the
 
 [`kernel.rt`](system/src/kernel.rt) is the loop around the store. `turn` lets a process run until it asks for something, carries that out and gives it the answer, and is proved to be a `turned`. `round` gives every process one turn. By `IsReached`, whatever the kernel does after `start` is one of the runs that the theorems are about. What runs the processes is a trait, `Machine`, whose contract says what the hardware has to do: run a process on its own registers and pages, set its registers, and blank a page. It only has to do so for page frames that exist and that no two of a process's pages share, which the kernel's own proof provides.
 
-What is missing from that is such a machine: page tables, so that a process really reaches no pages but its own, and entering and leaving ring 3. The hello kernel doesn't use any of this yet. A call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock.
+[`tiny/`](tiny/src/lib.rt) is such a machine in software. It runs the tiny machine's instructions as [`Tiny.antt`](model/src/Tiny.antt) says, one per turn. `outcome` starts the kernel on it with the two programs and the attacker's code, and its contract says that the result is what the model gets.
+
+A machine in hardware is still missing: page tables, so that a process really reaches no pages but its own, and entering and leaving ring 3. That is what it takes to run real x86 code as the attacker. A call only needs its own process and one channel or one child, so on several cores the kernel can let the others go on meanwhile, once each has its own lock.
