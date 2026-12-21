@@ -1,0 +1,166 @@
+-- What a kernel asks of its machine: a byte through a port. Two of the ports end the machine.
+
+from KernelCalls.Rows use ends_at, in_name, in_row, out_name, out_row, port_calls
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.bare.specs.Lemmas.PortAttempt use never_reads_port, never_writes_port
+from Rattle.bare.specs.Lemmas.PortCalls use
+    PortCall, UsesPorts, byte_of, got_byte, in_call, out_call, port_of, went_to
+from Rattle.bare.specs.Lemmas.Setting use Setup
+from Rattle.x86_processor.specs.Instruction use Host as Chip, MayRun, Registers, has_byte
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use
+    Status as Ending, crashed, deadlocked, exited, overflowed, panicked, running
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Range
+from RattleLists.Cases use same_some
+from RattleThreads.Kernel use Service, ends_process, found_in, maps, transfers, unmaps
+from RattleThreads.Machine use Host as Executable
+from X86.Base.Bits use Bits, toNat
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- ## The ports that end the machine
+
+abbrev pub ending_by : (port code : ℕ) → Ending
+ending_by port code = cond (eqb port 0xf4) (exited code) overflowed
+
+pub record Reports (how : Ending) (port code : ℕ) : Type 0 where
+  pub ends : ends_at port ≡ true
+  pub is_so : how ≡ ending_by port code
+
+-- ## The instructions that make them
+
+mod _ (image : Image) where
+  mod _ (registers : Registers) where
+    abbrev pub is_at : (offset byte : ℕ) → Bool
+    is_at offset byte = has_byte image (toNat registers.rip + offset) byte
+
+    -- `ud2` is for what the source never does.
+    abbrev pub service_by : (writes reads traps ends : Bool) → Option Service
+    service_by true _ _ true =
+        some (ends_process (ending_by (port_of registers) (byte_of registers)))
+    service_by true _ _ false =
+        some (transfers (out_call out_name (port_of registers) (byte_of registers)))
+    service_by false true _ _ = some (transfers (in_call in_name (port_of registers)))
+    service_by false false true _ = some (ends_process panicked)
+    service_by false false false _ = none
+
+    abbrev pub port_service : Option Service
+    port_service =
+        service_by (has_byte image (toNat registers.rip) 0xEE)
+          (has_byte image (toNat registers.rip) 0xEC)
+          (has_byte image (toNat registers.rip) 0x0F
+            && has_byte image (toNat registers.rip + 1) 0x0B)
+          (ends_at (port_of registers))
+
+  pub data Resumes (before : Registers) : ℤ → Registers → Type 0 where
+    wrote : (next : Bits 64)
+        → has_byte image (toNat before.rip) 0xEE ≡ true
+        → toNat next ≡ toNat before.rip + 1
+        → Resumes before (pos 0) (went_to before next)
+    read : (next : Bits 64) (byte : Bits 8)
+        → has_byte image (toNat before.rip) 0xEC ≡ true
+        → toNat next ≡ toNat before.rip + 1
+        → Resumes before (pos (toNat byte)) (got_byte (went_to before next) byte)
+
+-- It asks by no other instruction, so compiled code never asks.
+pub asks_nothing : (chip : Chip) (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun chip image rights cpu
+    → port_service image cpu.registers ≡ none
+unfolding MayRun
+asks_nothing chip image rights cpu may =
+    let not_trap : has_byte image (toNat cpu.registers.rip) 0x0F
+          && has_byte image (toNat cpu.registers.rip + 1) 0x0B
+        ≡ false =
+      grind_qf only may.0 in
+    rw (never_writes_port chip image rights cpu may, never_reads_port chip image rights cpu may,
+        not_trap)
+      refl
+
+-- The kernel, as a program that asks its machine for these. No memory comes later.
+abbrev pub program_of :
+    (chip : Chip) (abi : Abi) (image : Image) (is_loaded is_loaded_writable : ℕ → Bool)
+    (stack_room : Range)
+    → Executable (x86 chip abi)
+program_of chip abi image is_loaded is_loaded_writable stack_room = record {
+  kernel = record { service_at = port_service image; Resumes = Resumes image; Forks = λ _ _. ⊥ };
+  image = image;
+  system_calls = port_calls;
+  is_loaded = is_loaded;
+  is_loaded_writable = is_loaded_writable;
+  stack_limit = stack_room.size;
+  stack_room = stack_room;
+}
+
+-- A panic is not a service of the machine. The source is to have none.
+abbrev pub Serves : Service → Type 0
+Serves service = service ≢ ends_process panicked
+
+pub serves_or_panics : (service : Service) → Serves service ⊎ (service ≡ ends_process panicked)
+serves_or_panics (ends_process panicked) = inr refl
+serves_or_panics (ends_process (exited _)) = inl λ never. cc only never
+serves_or_panics (ends_process overflowed) = inl λ never. cc only never
+serves_or_panics (ends_process crashed) = inl λ never. cc only never
+serves_or_panics (ends_process running) = inl λ never. cc only never
+serves_or_panics (ends_process deadlocked) = inl λ never. cc only never
+serves_or_panics (transfers _) = inl λ never. cc only never
+serves_or_panics (maps _) = inl λ never. cc only never
+serves_or_panics (unmaps _) = inl λ never. cc only never
+serves_or_panics _ = inl λ never. cc only never
+
+mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_service setup.host.image)
+    (same_resumes : setup.host.kernel.Resumes ≡ Resumes setup.host.image)
+    (same_calls : setup.host.system_calls ≡ port_calls)
+    (same_serves : (service : Service) → setup.Serves service → Serves service) where
+  abbrev Asked : (registers : Registers) (service : Service) → Type 0
+  Asked registers service =
+      (wanted : Service) × PortCall setup.host.image out_name in_name ends_at Reports registers
+        wanted
+      × ((bytes : ℕ → ℕ) → found_in bytes service ≡ wanted)
+
+  which_call : (registers : Registers) (service : Service) (writes reads traps ends : Bool)
+      → has_byte setup.host.image (toNat registers.rip) 0xEE ≡ writes
+      → has_byte setup.host.image (toNat registers.rip) 0xEC ≡ reads
+      → ends_at (port_of registers) ≡ ends
+      → service_by setup.host.image registers writes reads traps ends ≡ some service
+      → Serves service
+      → Asked registers service
+  which_call registers _ true _ _ true writes _ ends asks _ =
+      subst (Asked registers) (same_some asks)
+        (_, PortCall.exits writes ends (record { ends = ends; is_so = refl }), λ _. refl)
+  which_call registers _ true _ _ false writes _ ends asks _ =
+      subst (Asked registers) (same_some asks) (_, PortCall.writes writes ends, λ _. refl)
+  which_call registers _ false true _ _ _ reads _ asks _ =
+      subst (Asked registers) (same_some asks) (_, PortCall.reads reads, λ _. refl)
+  which_call _ _ false false true _ _ _ _ asks serves = absurd (serves (sym (same_some asks)))
+  which_call _ _ false false false _ _ _ _ never _ = absurd (none-ne-some _ never)
+
+  pub uses_ports : UsesPorts setup
+  uses_ports = record {
+    out_name = out_name;
+    in_name = in_name;
+    ends_at = ends_at;
+    Reports = Reports;
+    is_call = λ registers service asks serves.
+        which_call registers service _ _ _ _ refl refl refl
+          (subst (λ it. it registers ≡ some service) same_service asks)
+          (same_serves service serves);
+    out_row = out_row;
+    in_row = in_row;
+    has_out = ap (λ it. it out_name) same_calls;
+    has_in = ap (λ it. it in_name) same_calls;
+    allows_out = λ _ _ _. refl;
+    allows_in = λ _ _ byte. grind_qf only (toNat_lt byte);
+    resumes_out = λ registers next has ends.
+        subst (λ it. it registers (pos 0) (went_to registers next)) (sym same_resumes)
+          (Resumes.wrote next has ends);
+    resumes_in = λ registers next byte has ends.
+        subst (λ it. it registers (pos (toNat byte)) (got_byte (went_to registers next) byte))
+          (sym same_resumes) (Resumes.read next byte has ends);
+  }

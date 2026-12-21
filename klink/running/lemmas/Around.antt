@@ -1,0 +1,194 @@
+-- What a processor caches and is sent while the kernel runs, as the compiler's theorem asks for it.
+
+from Microkernel.Around use
+    IsCalm, answered, drops_failed, evicts, finds, hears_timer, never_early, never_marks,
+    reads_ahead, refuses, ticks, walks
+from Microkernel.Stub.Evaluate use is_ordinary
+from Microkernel.Stub.States use calm
+from Microkernel.Stub.Steps use no_interrupt
+from Microkernel.Stub.Tables use HasTables, field_is, is_table, keeps_tables
+from Microkernel.Stub.Translates use HasRam, IsLow, ShowsEntry
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.bare.specs.Lemmas.Setting use
+    IsRight, IsShown, IsShownIfAny, MayTranslate, Setup, Surroundings, count_of, only_reads,
+    pages_in
+from Rattle.x86_processor.specs.Instruction use ReadsGate, control_state
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages, has_right, place_of
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Config.Config
+from X86.Init use eqNat
+from X86.Machine.Memory use MemEvent
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+from X86.Machine.ReadAhead use ReadAhead
+from X86.Proofs.Basics use and_right, eq_of_beq
+from X86.State.Apic use Apic, ApicSignal
+from X86.State.Mode use Regs-paging
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Access-isUser, AccessKind, Lookup, Translation
+from X86.Std.Fin use Fin
+from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
+from X86User.Machine.UserConfig use idtBase
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The kernel is mapped where it is, by the stub's tables.
+pub record IsMapped (setup : Setup) : Type 0 where
+  pub is_calm : calm setup.boot ≡ setup.boot
+  pub paged : setup.boot.cr0.pg ≡ true
+  pub same_place : (page : ℕ) → setup.frame_of page ≡ page
+  pub is_kernels : (kind : AccessKind) (address : ℕ)
+      → has_right (pages_in setup) kind address ≡ true
+      → 0x10_4000 ≤ address × address < 0x410_0000
+  pub has_ram : HasRam (Config.isRam setup.chip.config.cfg)
+
+shows_entry :
+    (contents : Contents) (event : MemEvent) → IsShown contents event → ShowsEntry contents event
+shows_entry contents (MemEvent.fetch _ _) _ = tt
+shows_entry contents (MemEvent.load _) shown = shown
+shows_entry contents (MemEvent.walkRead _ _) shown = shown
+shows_entry contents (MemEvent.walkUpdate _) shown = shown
+shows_entry contents (MemEvent.store _ _) _ = tt
+shows_entry contents (MemEvent.rmw _ _) _ = tt
+shows_entry contents (MemEvent.fence _) _ = tt
+shows_entry contents (MemEvent.prefetch _) _ = tt
+
+shows_entries : (contents : Contents) {event : Option MemEvent}
+    → IsShownIfAny contents event
+    → (it : MemEvent) → event ≡ some it
+    → ShowsEntry contents it
+shows_entries contents {event = some shown_event} shown it same =
+    shows_entry contents it (subst (IsShown contents) (cc only same) shown)
+shows_entries contents {event = none} _ it never = absurd (cc only never)
+
+-- What instructions may change does not matter to the stub's settings.
+working_as : Regs → Regs → Regs
+working_as r x = record x {
+  user = record x.user {
+    gpr = r.gpr;
+    rip = r.rip;
+    vec = r.vec;
+    mask = r.mask;
+    flags = record x.flags {
+      cf = r.flags.cf;
+      pf = r.flags.pf;
+      af = r.flags.af;
+      zf = r.flags.zf;
+      sf = r.flags.sf;
+      of = r.flags.of;
+    };
+    mxcsr = record x.mxcsr { raised = r.mxcsr.raised };
+    systemFlags = record x.systemFlags { rf = r.systemFlags.rf };
+  };
+}
+
+stays_calm : (r boot : Regs)
+    → control_state r ≡ control_state boot
+    → boot.cr0.pg ≡ true
+    → calm boot ≡ boot
+    → calm r ≡ r
+unfolding control_state working_as
+stays_calm r boot same paged is_calm =
+    let as_boot : r ≡ working_as r boot = ap (working_as r) same in
+    let commutes : calm (working_as r boot) ≡ working_as r (calm boot) = rw paged refl in
+    ap calm as_boot ∙ commutes ∙ ap (working_as r) is_calm ∙ sym as_boot
+
+is_ordinary_access : (pages : Pages) (access : Access) (address : ℕ)
+    → Access-isUser access ≡ false
+    → has_right pages access.kind address ≡ true
+    → is_ordinary access ≡ true
+unfolding Access-isUser
+is_ordinary_access pages access address never_user right = grind_qf only (never_user, right)
+
+mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
+  stays_put : (address : ℕ) → place_of (pages_in setup) address ≡ address
+  stays_put address = rw (is.same_place (address / 4096)) omega
+
+  has_low : (address : Bits 64) (kind : AccessKind)
+      → has_right (pages_in setup) kind (toNat address) ≡ true
+      → IsLow address
+  has_low address kind right = let inside = is.is_kernels kind _ right in (omega, inside.1)
+
+  gate_is_high :
+      {address : Bits 64} {access : Access} → ReadsGate address access → Bits.field address 39 9 ≢ 0
+  unfolding readsBreakpointGate inBreakpointGate idtBase
+  gate_is_high {address} reads never =
+      let there : toNat address / 16 ≡ 0xffff_fe00_0000_0000 / 16 + 3 =
+        eq_of_beq _ _ (and_right _ _ reads.0) in
+      omega (there, field_is address 39 9 omega, never)
+
+  translates :
+      {seen : Contents} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+      {address : Bits 64} {access : Access} {event : Option MemEvent} {found : Translation}
+      → HasTables seen
+      → IsCalm setup.boot mmu ahead apic
+      → Mmu.Translate setup.chip.config.cfg.profile
+          (setup.chip.config.cfg.cpu core)
+          (Config.isRam setup.chip.config.cfg)
+          (Regs-paging setup.boot)
+          mmu
+          (Lookup.linear address access)
+          event found after
+      → MayTranslate setup address access
+      → IsShownIfAny seen event
+      → (only_reads event ≡ true)
+        × IsCalm setup.boot after ahead apic
+        × IsRight setup address access found
+  translates {address} {access} tables calm looked_up (inl (never_user, _, right)) shown =
+      let (reads, calm, finds) =
+        finds is.is_calm calm tables is.has_ram looked_up (shows_entries _ shown)
+          (has_low address access.kind right)
+          (is_ordinary_access (pages_in setup) access _ never_user right) in
+      (reads, calm, (λ _. finds ∙ ap Translation.ok (sym (stays_put (toNat address))),
+        λ never. absurd (cc only (finds, never)),
+        λ gate. absurd (low_is_low (has_low address access.kind right) (gate_is_high gate))))
+    where
+      low_is_low : IsLow address → Bits.field address 39 9 ≢ 0 → ⊥
+      low_is_low low high = high (field_is address 39 9 omega ∙ omega)
+  translates {address} {access} tables calm looked_up (inr gate) shown =
+      let (reads, calm, (cause, faults)) =
+        refuses is.is_calm calm tables is.has_ram looked_up (shows_entries _ shown) is.paged
+          (gate_is_high gate) in
+      (reads, calm,
+        (λ right. absurd (
+          gate_is_high gate
+            let low = has_low address access.kind right in field_is address 39 9 omega ∙ omega),
+        λ never. absurd (cc only (faults, never)), λ _. (cause, faults)))
+
+  above_tables :
+      (address : ℕ) → (pages_in setup).is_writable address ≡ true → is_table address ≡ false
+  above_tables address writable =
+      let (above, _) = is.is_kernels AccessKind.write address writable in grind_qf only above
+
+  pub surroundings : Surroundings setup core
+  surroundings = record {
+    is_table = is_table;
+    HasTables = HasTables;
+    is_apart = λ address writable. rw (stays_put address) (above_tables address writable);
+    keeps_tables = keeps_tables;
+    IsCalm = IsCalm setup.boot;
+    translates = translates;
+    flushes = λ calm. drops_failed is.is_calm calm;
+    answers = λ request calm. record {
+      tidy = calm.tidy;
+      settled = answered _ request calm.settled;
+      silent = calm.silent;
+    };
+    never_early = λ request calm. never_early _ request calm.settled;
+    walks = λ tables calm fill shown. walks is.is_calm calm tables fill (shows_entry _ _ shown);
+    marks_nothing = λ tables calm marked _. never_marks is.is_calm calm tables marked;
+    reads_ahead =
+        λ tables calm step _ shown. reads_ahead is.is_calm calm tables step (shows_entry _ _ shown);
+    evicts = λ calm evicted. evicts is.is_calm calm evicted;
+    MayArrive = λ signal. signal ≡ ApicSignal.timer;
+    no_startup = λ page never. absurd (cc only never);
+    arrives = λ calm same. rw same (hears_timer is.is_calm calm);
+    pulses = λ {r = r} time which _ calm. ticks is.is_calm calm r time which;
+    no_interrupt = λ c it kept calm admitted up accepted.
+        no_interrupt _ c it _ (stays_calm c.regs setup.boot kept is.paged is.is_calm) calm.silent
+          admitted up accepted;
+  }

@@ -1,0 +1,221 @@
+-- From the compiler's theorem to the statement about the machine's ports.
+
+from Microkernel.Boots use IsCorrectOn, IsGood, IsHost, is_trap, labels_until, quiet
+from Microkernel.Ports use PortEvent, ports_used, wrote_byte
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+use Rattle.bare.specs.Lemmas.Kernel as K
+from Rattle.bare.specs.Lemmas.Kernel use
+    DoesAllOfSource, DoesAsSource, HasStarted, Kernel, SeenAt, does_all_of_source, does_as_source,
+    kernel_runs, source_of
+use Rattle.bare.specs.Lemmas.Machine as Followed
+from Rattle.bare.specs.Lemmas.Machine use HasEnded, raises
+from Rattle.bare.specs.Lemmas.PortCalls use UsesPorts
+from Rattle.bare.specs.Lemmas.Relation use processor_of
+from Rattle.bare.specs.Lemmas.Safe use machine_is_up, never_traps
+from Rattle.bare.specs.Lemmas.Setting use Setup
+from Rattle.running.specs.Lemmas.Ports use IsPorts, all_calls, all_go_on, ends_last, uses_append
+from Rattle.running.specs.Lemmas.Setups use chip, config, setup_of
+from Rattle.x86_processor.specs.Kernel use KernelMode
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use Behavior, Snapshot, Status as Ending
+from RattleDenotation.Platform use Event
+from RattleInstances.Behavior use Allows as IsAllowed, Source
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Host as Executable, Process
+from RattleThreads.Runs use IsShown
+from X86.Base.Lts use Run, Steps
+from X86.Config.Config use Config
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-NotStuck, Machine-outcome, Outcome
+from X86.Machine.Processor use ProcessorEvent
+from X86.State.Mode use Regs-runsPlainly
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from std.Bool use false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The source
+
+-- What is to be proved of the kernel's source, by its ports. `calls` is what they are to the source. A stack overflow is an end that the
+-- compiler may add at any call, and so one that `Allows` has to admit.
+pub record DoesItsJob (source : Source) (calls : List PortEvent → List Event)
+    (Reports : Ending → (port code : ℕ) → Type 0)
+    (Answers Allows Finishes : List PortEvent → Type 0) : Type 0 where
+  pub starts_well : (seen : Snapshot) (used : List PortEvent)
+      → IsShown source seen
+      → calls used ≡ seen.trace
+      → seen.status ≡ Ending.running
+      → Allows used
+  pub ends_well : (seen : Snapshot) (used : List PortEvent) (port code : ℕ)
+      → IsShown source seen
+      → calls used ≡ seen.trace
+      → Reports seen.status port code
+      → Allows (used ++ [ wrote_byte port code ])
+  pub answers_early : (early late : List PortEvent) → Answers (early ++ late) → Answers early
+  -- All calls return, as an instruction does.
+  pub finishes : (behavior : Behavior) (used : ℕ → List PortEvent)
+      → IsAllowed source (λ _ _. false) behavior
+      → ((time : ℕ) → calls (used time) ≡ (behavior time).trace)
+      → ((time : ℕ) → Answers (used time))
+      → (time : ℕ) × ((behavior time).status ≢ Ending.running)
+        × ((port code : ℕ)
+            → Reports (behavior time).status port code
+            → Finishes (used time ++ [ wrote_byte port code ]))
+
+same_trap : (label : Label 1)
+    → ((core : Fin 1) (event : ProcessorEvent)
+        → label ≡ Label.processor core event
+        → raises event ≡ false)
+    → is_trap label ≡ false
+same_trap (Label.processor core (ProcessorEvent.raise it)) calm =
+    calm core (ProcessorEvent.raise it) refl
+same_trap _ _ = refl
+
+is_next : (time : ℕ) → time + 1 ≡ suc time
+is_next time = omega
+
+mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
+    (executable : Executable (x86 (chip cfg host) abi)) (boot : Regs)
+    (is_set_up : KernelMode (config cfg host) boot) (runs_plainly : Regs-runsPlainly boot ≡ true)
+    (Serves : Service → Type 0) where
+  abbrev the_setup : Setup
+  the_setup = setup_of cfg host abi executable boot is_set_up runs_plainly Serves
+
+  -- Once the kernel has ended, the machine does nothing more that anyone sees.
+  pub record IsDone (late : List (Label 1)) (after : X86Machine 1) : Type 0 where
+    pub is_modeled : Machine-NotStuck after
+    pub is_up : Machine-outcome after ≢ Outcome.shutdown
+    pub never_traps : (label : Label 1) → label ∈ late → is_trap label ≡ false
+    pub uses_nothing : ports_used late ≡ []
+
+  mod _ (kernel : Kernel the_setup) (uses : UsesPorts the_setup)
+      (is_ports : IsPorts uses (kernel_runs kernel) 0) where
+    abbrev pub ComesToRest : Type 0
+    ComesToRest =
+        (there after : X86Machine 1) (late : List (Label 1)) (how : Ending)
+        (now : Process (processor_of the_setup))
+        → HasEnded kernel.cores kernel.seat there now how
+        → Steps (quiet cfg) there late after
+        → IsDone late after
+
+    mod _ {Answers Allows Finishes : List PortEvent → Type 0}
+        (job : DoesItsJob
+          (source_of kernel)
+          (all_calls uses 0)
+          uses.Reports Answers Allows Finishes)
+        (rests : ComesToRest) {machine : X86Machine 1} (started : HasStarted kernel machine) where
+      no_traps : {labels : List (Label 1)}
+          → never_traps (kernel_runs kernel) labels
+          → (label : Label 1) → label ∈ labels
+          → is_trap label ≡ false
+      no_traps never label listed = same_trap label λ core event same.
+          subst (λ it. Followed.is_trap kernel.cores kernel.seat it ≡ false) same
+            (never label listed)
+
+      no_trap_in : (early : List (Label 1)) {late : List (Label 1)}
+          → ((label : Label 1) → label ∈ early → is_trap label ≡ false)
+          → ((label : Label 1) → label ∈ late → is_trap label ≡ false)
+          → (label : Label 1) → label ∈ early ++ late
+          → is_trap label ≡ false
+      no_trap_in [] _ then label listed = then label listed
+      no_trap_in (_ ∷ _) first _ label ◌∈◌.head = first label ◌∈◌.head
+      no_trap_in (_ ∷ early) first then label (◌∈◌.tail listed) =
+          no_trap_in early (λ label listed. first label (◌∈◌.tail listed)) then label listed
+
+      stays_good : {labels : List (Label 1)} {after : X86Machine 1}
+          → DoesAsSource kernel labels after
+          → IsGood Allows labels after
+      stays_good {labels} {after} (DoesAsSource.runs_on ledger shown quiet all up) = record {
+        is_modeled = λ core reason. (up core).is_modeled reason;
+        is_up = machine_is_up after up;
+        never_traps = no_traps quiet;
+        ports =
+            job.starts_well _ (ports_used labels) shown
+              (all_go_on uses (kernel_runs kernel) 0 is_ports labels all) refl;
+      }
+      stays_good (DoesAsSource.has_ended {early} {late} how now shown quiet left last rest) =
+          let done = rests _ _ _ how now left rest in
+          let it = ends_last uses (kernel_runs kernel) 0 is_ports last in
+          record {
+            is_modeled = done.is_modeled;
+            is_up = done.is_up;
+            never_traps = no_trap_in early (no_traps quiet) done.never_traps;
+            ports =
+                subst Allows
+                  (sym it.all_used
+                    ∙ sym (append-nil _)
+                    ∙ ap (ports_used early ++◌) (sym done.uses_nothing)
+                    ∙ sym (uses_append early late))
+                  (job.ends_well _ it.used it.port it.code shown it.shows it.reports);
+          }
+
+      mod _ (run : Run (quiet cfg)) (begins : run.state 0 ≡ machine)
+          (fair : Fair run.state run.label)
+          (answers : (n : ℕ) → Answers (ports_used (labels_until run.label n))) where
+        same_labels :
+            (label : ℕ → Label 1) (n : ℕ) → K.labels_until kernel label n ≡ labels_until label n
+        same_labels _ zero = refl
+        same_labels label (suc n) = ap (label 0 ∷◌) (same_labels (λ t. label (suc t)) n)
+
+        does_all : DoesAllOfSource kernel run.state run.label λ _ _. false
+        does_all =
+            does_all_of_source kernel run.state run.label
+              (λ time.
+                subst (λ next. quiet cfg (run.state time) (run.label time) (run.state next))
+                  (is_next time) (run.step time))
+              (subst (HasStarted kernel) (sym begins) started) fair λ _ _. false
+
+        -- By this time the source has used these ports, and if it has ended, so has the machine.
+        record HasUsed (time : ℕ) (seen : Snapshot) : Type 0 where
+          used : List PortEvent
+          shows : all_calls uses 0 used ≡ seen.trace
+          answered : Answers used
+          had_ended :
+              seen.status ≢ Ending.running
+              → (n : ℕ) × (port : ℕ) × (code : ℕ) × uses.Reports seen.status port code
+                × (used ++ [ wrote_byte port code ] ≡ ports_used (labels_until run.label n))
+
+        has_used : {time : ℕ} {seen : Snapshot}
+            → SeenAt kernel run.state run.label time seen
+            → HasUsed time seen
+        has_used {time} (SeenAt.still_runs all) = record {
+          used = ports_used (labels_until run.label time);
+          shows =
+              subst
+                (λ it.
+                  all_calls uses 0 (ports_used it)
+                  ≡ K.shown kernel (K.labels_until kernel run.label time))
+                (same_labels run.label time) (all_go_on uses (kernel_runs kernel) 0 is_ports _ all);
+          answered = answers time;
+          had_ended = λ never. absurd (never refl);
+        }
+        has_used (SeenAt.had_ended there how now _ left last) =
+            let it = ends_last uses (kernel_runs kernel) 0 is_ports last in
+            let same = sym it.all_used ∙ ap ports_used (same_labels run.label there) in
+            record {
+              used = it.used;
+              shows = it.shows;
+              answered = job.answers_early it.used _ (subst Answers (sym same) (answers there));
+              had_ended = λ _. (there, it.port, it.code, it.reports, same);
+            }
+
+        finishes : (n : ℕ) × Finishes (ports_used (labels_until run.label n))
+        finishes =
+            let at : (time : ℕ) → HasUsed time (does_all.behavior time) =
+              λ time. has_used (does_all.is_seen time) in
+            let (time, has_ended, done) =
+              job.finishes does_all.behavior (λ time. (at time).used) does_all.is_allowed
+                (λ time. (at time).shows) λ time. (at time).answered in
+            let (n, port, code, reports, same) = (at time).had_ended has_ended in
+            (n, subst Finishes same (done port code reports))
+
+      pub is_correct : IsCorrectOn Answers Allows Finishes cfg machine
+      is_correct = record {
+        is_safe = λ labels t path. stays_good (does_as_source kernel started path);
+        finishes = finishes;
+      }

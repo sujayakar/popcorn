@@ -1,0 +1,134 @@
+-- What one use of a port does to what is left to do.
+
+from KernelCalls.Events use byte_in, event_of, uses_append
+from Microkernel.Hello use Action, after, after_all, can_send, has_bit, hello, line_status
+from Microkernel.Ports use PortEvent
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.kernel.specs use Does, IsLeft, ports_used_by, print_byte, print_bytes
+from Rattle.os.specs.Ports use Adds, reading, writing
+from RattleDenotation.Platform use Exchange
+from RattleGenerated.Prelude use bit_and
+from native.Bool use eqb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+eqb_self : (n : ℕ) → eqb n n ≡ true
+eqb_self n = grind
+
+abbrev after_that : Option (List Action) → List PortEvent → Option (List Action)
+after_that first events = elim first [ some rest ↦ after_all rest events | none ↦ none ]
+
+goes_on : (actions : List Action) (early late : List PortEvent) (rest : List Action)
+    → after_all actions early ≡ some rest
+    → after_all actions (early ++ late) ≡ after_all rest late
+goes_on actions [] late rest same = ap (λ it. after_that it late) same
+goes_on actions (event ∷ early) late rest same =
+    elim (after actions event)
+        as (λ first.
+          after_that first early ≡ some rest
+          → after_that first (early ++ late) ≡ after_all rest late) [
+            | some next ↦ goes_on next early late rest
+            | none ↦ λ never. absurd (cc only never)
+          ]
+      same
+
+mod _ {before now : List Exchange} {rest : List Action} (left : IsLeft rest before) where
+  adds_one : (call : Exchange)
+      → before ++ [ call ] ≡ now
+      → after_all hello (ports_used_by now) ≡ after_all rest (event_of call ++ [])
+  adds_one call same =
+      subst (λ now. after_all hello (ports_used_by now) ≡ after_all rest (event_of call ++ [])) same
+        (ap (after_all hello) (uses_append before [ call ])
+          ∙ goes_on hello (ports_used_by before) _ rest left)
+
+pub wrote : {before now : List Exchange} (port value : ℕ)
+    → Adds (writing port value) before now
+    → Does [ Action.send port value ] before now
+wrote port value it rest left =
+    adds_one left it.call it.is_next
+    ∙ subst
+        (λ asked.
+          after_all (Action.send port value ∷ rest)
+            (event_of (record it.call { request = asked }) ++ [])
+          ≡ some rest)
+        (sym it.is_asked) (rw (eqb_self port, eqb_self value) refl)
+
+pub awaited :
+    {before now : List Exchange} (port weight : ℕ) (rest : List Action)
+    (it : Adds (reading port) before now)
+    → IsLeft (Action.await port weight ∷ rest) before
+    → IsLeft
+        (cond (has_bit (byte_in it.call.result) weight) rest (Action.await port weight ∷ rest))
+        now
+awaited port weight rest it left =
+    adds_one left it.call it.is_next
+    ∙ subst
+        (λ asked.
+          after_all (Action.await port weight ∷ rest)
+            (event_of (record it.call { request = asked }) ++ [])
+          ≡ some (
+              cond (has_bit (byte_in it.call.result) weight) rest
+                (Action.await port weight ∷ rest)))
+        (sym it.is_asked) (rw (eqb_self port) refl)
+
+abbrev same_answer : ℕ → Bool
+same_answer value = eqb (cond (has_bit value can_send) 1 0) (cond (eqb (bit_and value 0x20) 0) 0 1)
+
+abbrev all_below : (test : ℕ → Bool) → ℕ → Bool
+all_below _ zero = true
+all_below test (suc n) = test n && all_below test n
+
+one_below : (test : ℕ → Bool) (n k : ℕ) → all_below test n ≡ true → k < n → test k ≡ true
+one_below _ zero _ _ never = absurd (omega only never)
+one_below test (suc n) k all less = elim (decides_eq k n) [
+  | inl same ↦ subst (λ k. test k ≡ true) (sym same) (grind_qf only all)
+  | inr differs ↦ one_below test n k (grind_qf only all) (omega only (differs, less))
+]
+  where
+    decides_eq : (a b : ℕ) → (a ≡ b) ⊎ ◌≢◌ a b
+    decides_eq a b = grind
+
+-- The kernel's test of the byte that it reads.
+has_room : (value : ℕ)
+    → value < 256
+    → (bit_and value 0x20 ≡ 0 → has_bit value can_send ≡ false)
+      × (◌≢◌ (bit_and value 0x20) 0 → has_bit value can_send ≡ true)
+has_room value small =
+    let same : same_answer value ≡ true = one_below same_answer 256 value refl small in
+    (λ unset. grind only (same, unset), λ is_set. grind only (same, is_set))
+
+-- It waits on, or it goes on to the next action.
+mod _ {before now : List Exchange} {rest : List Action} {value : ℕ}
+    (it : (it : Adds (reading line_status) before now) × (byte_in it.call.result ≡ value))
+    (small : value < 256) (left : IsLeft (Action.await line_status can_send ∷ rest) before) where
+  read : (bit : Bool)
+      → has_bit value can_send ≡ bit
+      → IsLeft (cond bit rest (Action.await line_status can_send ∷ rest)) now
+  read bit same =
+      subst (λ bit. IsLeft (cond bit rest (Action.await line_status can_send ∷ rest)) now)
+        (ap (λ value. has_bit value can_send) it.1 ∙ same)
+        (awaited line_status can_send rest it.0 left)
+
+  pub is_full : bit_and value 0x20 ≡ 0 → IsLeft (Action.await line_status can_send ∷ rest) now
+  is_full unset = read false ((has_room value small).0 unset)
+
+  pub is_ready : ◌≢◌ (bit_and value 0x20) 0 → IsLeft rest now
+  is_ready is_set = read true ((has_room value small).1 is_set)
+
+-- ## The bytes left to print
+
+pub first_of : (bytes : List ℕ) (byte : ℕ) (rest : List Action)
+    → get_elem? bytes 0 ≡ some byte
+    → print_bytes bytes ++ rest ≡ print_byte byte ++ (print_bytes (drop 1 bytes) ++ rest)
+first_of [] _ _ never = absurd (cc only never)
+first_of (first ∷ bytes) byte rest same =
+    let is_first : first ≡ byte = cc only same in
+    ap (λ it. print_byte it ++ (print_bytes bytes ++ rest)) is_first
+
+pub none_left : (bytes : List ℕ) → length bytes ≤ 0 → [] ≡ bytes
+none_left [] _ = refl
+none_left (_ ∷ _) never = absurd (omega only never)

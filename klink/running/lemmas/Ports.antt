@@ -1,0 +1,159 @@
+-- The machine's use of its ports, as the calls that the kernel's source makes.
+
+from Microkernel.Ports use PortEvent, before, ports_used, wrote_byte
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.bare.specs.Lemmas.Machine use AllGoOn, EndsLast, TellsOf, shown_in
+from Rattle.bare.specs.Lemmas.PortCalls use UsesPorts, in_call, out_call, shown_as
+from Rattle.bare.specs.Lemmas.Ports use TellsPort, shown_by
+from Rattle.bare.specs.Lemmas.Runs use Running
+from Rattle.bare.specs.Lemmas.Safe use shown_along, shown_append
+from Rattle.bare.specs.Lemmas.Setting use Setup, count_of
+from Rattle.bare.specs.Lemmas.Steps use asks_platform, events_of, silent_shows_nothing
+from RattleBehavior.Behavior use Status as Ending
+from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use pos
+from RattleMemory.Memory use ThreadId
+from X86.Base.Bits use toNat
+from X86.Base.Size use Size32Down
+from X86.Machine.Label use Label
+from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Request use PlatformReq
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from std.Bool use false, false≢true, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (out_name in_name : String) (id : ThreadId) where
+  -- What the source's trace shows of a byte that goes through a port.
+  abbrev pub calls_of : PortEvent → List Event
+  calls_of (PortEvent.wrote port Size32Down.b8 byte) =
+      shown_as id (out_call out_name port byte) (pos 0)
+  calls_of (PortEvent.read port Size32Down.b8 byte) = shown_as id (in_call in_name port) (pos byte)
+  calls_of _ = []
+
+  abbrev pub calls_in : List PortEvent → List Event
+  calls_in [] = []
+  calls_in (event ∷ events) = calls_of event ++ calls_in events
+
+-- A step shows its event before what follows.
+before_append : {n : ℕ} (label : Label n) (early late : List PortEvent)
+    → before label (early ++ late) ≡ before label early ++ late
+before_append (Label.processor _ (ProcessorEvent.platform (PlatformReq.portOut _ _) _)) _ _ = refl
+before_append (Label.processor _ (ProcessorEvent.platform (PlatformReq.portIn _) _)) _ _ = refl
+before_append _ _ _ = refl
+
+silent_uses_nothing : {n : ℕ} (core : Fin n) (event : ProcessorEvent) (later : List PortEvent)
+    → asks_platform event ≡ false
+    → before (Label.processor core event) later ≡ later
+silent_uses_nothing _ (ProcessorEvent.platform _ _) _ never = absurd (false≢true (sym never))
+silent_uses_nothing _ _ _ _ = refl
+
+pub uses_append : {n : ℕ} (early late : List (Label n))
+    → ports_used (early ++ late) ≡ ports_used early ++ ports_used late
+uses_append [] _ = refl
+uses_append (label ∷ early) late =
+    ap (before label) (uses_append early late) ∙ before_append label (ports_used early) _
+
+abbrev pub all_calls : {setup : Setup} → UsesPorts setup → ThreadId → List PortEvent → List Event
+all_calls uses = calls_in uses.out_name uses.in_name
+
+mod _ {setup : Setup} (uses : UsesPorts setup) (run : Running setup) (id : ThreadId) where
+  event_goes_on :
+      {n : ℕ} (core : Fin n) (event : ProcessorEvent) (later : List PortEvent)
+      {ended : Option Ending}
+      → TellsPort uses event ended
+      → ended ≡ none
+      → all_calls uses id (before (Label.processor core event) later)
+        ≡ events_of (shown_by uses) id event ++ all_calls uses id later
+  event_goes_on core event later (TellsPort.asks_nothing silent) _ =
+      ap (all_calls uses id) (silent_uses_nothing core event later silent)
+      ∙ ap (◌++ all_calls uses id later)
+          (sym (silent_shows_nothing (shown_by uses) id event silent))
+  event_goes_on _ _ _ (TellsPort.wrote_byte port byte no_end) _ = rw no_end refl
+  event_goes_on _ _ _ (TellsPort.read_byte port byte) _ = refl
+  event_goes_on _ _ _ (TellsPort.wrote_last port byte _ _) never = absurd (cc only never)
+
+  -- All of its processors run the same task, whose services are ports. So there is only one.
+  pub record IsPorts : Type 0 where
+    pub seated : (core : Fin (count_of setup)) → run.seat core.val ≡ some id
+    pub tells : (core : Fin (count_of setup)) (event : ProcessorEvent) (ended : Option Ending)
+        → (run.cores.services core).Tells event ended
+        → TellsPort uses event ended
+    pub shows : (core : Fin (count_of setup)) → (run.cores.services core).shown_by ≡ shown_by uses
+
+  mod _ (is : IsPorts) where
+    seated_tells : (core : Fin (count_of setup)) (event : ProcessorEvent) (ended : Option Ending)
+        → TellsOf run.cores run.seat (Label.processor core event) ended
+        → (run.cores.services core).Tells event ended
+    seated_tells core event ended =
+        subst
+          (λ seated. elim seated [
+            | some _ ↦ (run.cores.services core).Tells event ended
+            | none ↦ (asks_platform event ≡ false) × (ended ≡ none)
+          ])
+          (is.seated core)
+
+    -- What one step adds.
+    one_goes_on : (label : Label (count_of setup)) (later : List PortEvent)
+        → TellsOf run.cores run.seat label none
+        → all_calls uses id (before label later)
+          ≡ shown_in run.cores run.seat label ++ all_calls uses id later
+    one_goes_on (Label.processor core event) later goes_on =
+        rw (is.seated core) (step (is.tells core event none (seated_tells core event none goes_on)))
+      where
+        step :
+            TellsPort uses event none
+            → all_calls uses id (before (Label.processor core event) later)
+              ≡ events_of ((run.cores.services core).shown_by) id event ++ all_calls uses id later
+        step tells = rw (is.shows core) (event_goes_on core event later tells refl)
+    one_goes_on _ _ _ = refl
+
+    pub all_go_on : (labels : List (Label (count_of setup)))
+        → AllGoOn run.cores run.seat labels
+        → all_calls uses id (ports_used labels) ≡ shown_along run labels
+    all_go_on [] _ = refl
+    all_go_on (label ∷ labels) goes_on =
+        one_goes_on label (ports_used labels) (goes_on label ◌∈◌.head)
+        ∙ ap (shown_in run.cores run.seat label ++◌)
+            (all_go_on labels λ later listed. goes_on later (◌∈◌.tail listed))
+
+    -- The last use of a port is a write that ends the machine, and the source doesn't show it.
+    pub record UsesLast (how : Ending) (labels : List (Label (count_of setup))) : Type 0 where
+      pub used : List PortEvent
+      pub port : ℕ
+      pub code : ℕ
+      pub all_used : ports_used labels ≡ used ++ [ wrote_byte port code ]
+      pub shows : all_calls uses id used ≡ shown_along run labels
+      pub reports : uses.Reports how port code
+
+    pub ends_last : {how : Ending} {labels : List (Label (count_of setup))}
+        → EndsLast run.cores run.seat how labels
+        → UsesLast how labels
+    ends_last {how} (EndsLast.ends_last early last goes_on ends) = by_label last ends
+      where
+        by_label : (last : Label (count_of setup))
+            → TellsOf run.cores run.seat last (some how)
+            → UsesLast how (early ++ [ last ])
+        by_label (Label.processor core event) ends =
+            by_event event
+              (is.tells core event (some how) (seated_tells core event (some how) ends))
+          where
+            by_event : (event : ProcessorEvent)
+                → TellsPort uses event (some how)
+                → UsesLast how (early ++ [ Label.processor core event ])
+            by_event _ (TellsPort.wrote_last port byte is_end reports) = record {
+              used = ports_used early;
+              port = toNat port;
+              code = toNat byte;
+              all_used = uses_append early _;
+              shows =
+                  all_go_on early goes_on
+                  ∙ sym (append-nil _)
+                  ∙ ap (shown_along run early ++◌) (rw (is.seated core, is.shows core, is_end) refl)
+                  ∙ sym (shown_append run early [ _ ]);
+              reports = reports;
+            }
+        by_label _ never = absurd (none-ne-some how (sym never))
