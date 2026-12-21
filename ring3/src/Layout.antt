@@ -6,7 +6,7 @@ use Ring3.Space.{At, Mine, Space, Starts, slot_page, tables, want, world}
 use Ring3.Stays.{Kept}
 use X86.Base.Address.{Contents, Contents-read, PAddr}
 use X86.Base.Table
-use X86.Init.{Fin, Nat, addNat, divNat, eqFin, some, ◌/◌, ◌≡◌}
+use X86.Init.{Fin, Nat, addNat, divNat, eqFin, some, ◌+◌, ◌/◌, ◌<◌, ◌≡◌}
 use X86.Machine.Memory
 use X86.Machine.Memory.{Agent}
 use X86.Machine.Memory.Agent.{device, processor}
@@ -29,6 +29,13 @@ pub record Layout (n : Nat) : Type 1 where
       → device d a
       → a / 4096 ≡ (space j).spot level
       → ⊥
+  -- And none of them is fixed memory of a kernel.
+  pub kept : (i j : Fin n) {a k : Nat} → (space i).fixed a → (space j).frame k ≡ some (a / 4096) → ⊥
+  pub kept_table : (i j : Fin n) (level : PageLevel) {a : PAddr}
+      → (space i).fixed a
+      → a / 4096 ≡ (space j).spot level
+      → ⊥
+  pub kept_away : (i : Fin n) {d : Nat} {a : PAddr} → (space i).fixed a → device d a → ⊥
 
 module _ {n : Nat} (l : Layout n) where
   unfoldable pub programs : Programs n
@@ -40,10 +47,29 @@ module _ {n : Nat} (l : Layout n) where
 
   pub all_apart : Apart programs
   unfolding programs world tables Mine
-  all_apart j (processor i) a k slot inside (at_, mine) =
-      let (level, same) = slot_page (l.space j) slot inside in l.apart i j level mine same
-  all_apart j (device d) a k slot inside mine =
-      let (level, same) = slot_page (l.space j) slot inside in l.away j level mine same
+  all_apart = record {
+    entries = no_entry;
+    fixed = never;
+    loose = λ i j a k slot inside fixed.
+        let (level, same) = slot_page (l.space j) slot inside in l.kept_table i j level fixed same;
+  }
+    where
+      no_entry : (j : Fin n) (who : Agent (Fin n)) (a k : Nat)
+          → (programs.tables j).slot a
+          → k < 8
+          → owns programs who (a + k)
+          → ⊥
+      no_entry j (processor i) a k slot inside (at_, mine) =
+          let (level, same) = slot_page (l.space j) slot inside in l.apart i j level mine same
+      no_entry j (device d) a k slot inside mine =
+          let (level, same) = slot_page (l.space j) slot inside in l.away j level mine same
+
+      never : (i : Fin n) (who : Agent (Fin n)) (a : PAddr)
+          → (programs.world i).fixed a
+          → owns programs who a
+          → ⊥
+      never i (processor j) a fixed (at_, mine) = l.kept i j fixed mine
+      never i (device d) a fixed mine = l.kept_away i fixed mine
 
   -- A page is the kernel's alone if it isn't a page of a program or of a device, nor a table.
   pub kernel_page : (a : PAddr)
@@ -63,16 +89,21 @@ module _ {n : Nat} (l : Layout n) where
       nobody (processor i) (k, mine) = unmapped i k mine
       nobody (device d) mine = no_device d mine
 
-  -- The kernel has written the tables.
+  -- The kernel has written the tables, and what stays as it is.
   unfoldable pub Written : Contents → Type 0
   Written t =
-      (i : Fin n) (level : PageLevel) (k : Nat) (a : PAddr)
-      → At (l.space i) level k a
-      → Contents-read t 64 (List.range' a 8) ≡ want (l.space i) level k
+      ((i : Fin n) (a : PAddr)
+        → (l.space i).fixed a
+        → Table.get t a ≡ Table.get (l.space i).image a)
+      × ((i : Fin n) (level : PageLevel) (k : Nat) (a : PAddr)
+          → At (l.space i) level k a
+          → Contents-read t 64 (List.range' a 8) ≡ want (l.space i) level k)
 
   pub sound : (t : Contents) → Written t → Sound programs (Memory.initial t)
-  unfolding programs tables Space.Entry Space.Slot Written Memory.initial Same Table.const Table.get
+  unfolding programs tables world Space.Entry Space.Slot Written Memory.initial Same Table.const
+      Table.get
   sound t written = record {
-    entries = λ i a slot level k at_. ap PageEntry.setDirty (written i level k a at_);
+    entries = λ i a slot level k at_. ap PageEntry.setDirty (written.1 i level k a at_);
+    image = written.0;
     queued = λ who e m. elim m [ ];
   }

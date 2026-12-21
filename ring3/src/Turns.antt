@@ -5,70 +5,154 @@ use Ring3.Acts.{
   parUnder_ok, par_ok, pure_ok, raise_ok, regs_ok, showsIf_ok, shows_ok, then_ok, toOption_ok,
   void_ok, weaken, when_ok,
 }
-use Ring3.Stays.{Answers, Each, Stays, World, bind_ok}
+use Ring3.Fixed.{covered, filtered}
+use Ring3.Stays.{Answers, As-Is, Each, Stays, World, bind_ok}
 use Ring3.Trees
-use X86.Base.Address.{Loc}
+use X86.Base.Address.{Bytes, Bytes-loc, Loc, Loc-place, byteAfter, overlap}
+use X86.Base.Bits
 use X86.Config.Choice.{Choice}
-use X86.Init.{Bool, List, Option, [], eqNat, inl, inr, none, some, ◌∷◌, ◌⊎◌}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqNat, false, inl, inr, mulNat, none, some, true, !◌, if◌then◌else◌,
+  ◌#◌, ◌&&◌, ◌*◌, ◌∷◌, ◌⊎◌,
+}
 use X86.Machine.Memory.{Fence}
 use X86.Machine.Memory.RmwKind.{implicit, lock}
 use X86.Machine.Prog.{Prog}
 use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{Req, Req-Ans}
 use X86.Machine.Request.Req.{fence, load, rmw, store}
+use X86.Proofs.Basics.{by_cases}
 use X86.Sem.BusLock
 use X86.Sem.Order
 use X86.Sem.Order.{Early}
 use X86.Sem.Sem
 use X86.Sem.Sem.{Sem}
 use X86.State.Interrupt.{Exception}
+use X86.State.Translation.{Access-isShadow, Access-isUser, Translation}
 use X86.Std.List
+use X86.Std.Option
 
 module _ {w : World} where
   -- ## Reading ahead
 
+  -- What was loaded early.
+  unfoldable Kept : Early → Type 0
+  Kept none = Unit {0}
+  Kept (some loads) = Each (Each (As-Is w)) loads
+
+  kept_if : (b : Bool) {x y : Early} → Kept x → Kept y → Kept (if b then x else y)
+  kept_if true h _ = h
+  kept_if false _ h = h
+
+  started : (x : Early) → Kept x → Kept (some (Option.getD x []))
+  unfolding Kept Each
+  started none h = tt
+  started (some loads) h = h
+
+  kept_after : (x : Early) (q : Req) (a : Req-Ans q)
+      → Kept x
+      → Answers w q a
+      → Kept (Order.Early-after x q a)
+  unfolding Kept Order.Early-after Answers
+  kept_after x (Req.translate _ acc) (Translation.ok _) h fine =
+      kept_if (Access-isUser acc && ! Access-isShadow acc) h (started x h)
+  kept_after x (Req.translate _ acc) (Translation.pageFault _) h fine = h
+  kept_after x (Req.translate _ acc) Translation.unmodelled h fine = h
+  kept_after none (Req.load loc) v h fine = tt
+  kept_after (some loads) (Req.load loc) v h fine = Trees.cons fine h
+  kept_after x (Req.any _) a h fine = h
+  kept_after x (Req.choice _) a h fine = h
+  kept_after x (Req.translatePhysical _ _) a h fine = h
+  kept_after x (Req.fetch _) a h fine = h
+  kept_after x (Req.store _ _) a h fine = h
+  kept_after x (Req.rmw _ _ _) a h fine = h
+  kept_after x (Req.fence _) a h fine = h
+  kept_after x (Req.persist _) a h fine = h
+  kept_after x (Req.changeTlb _) a h fine = h
+  kept_after x Req.readApic a h fine = h
+  kept_after x (Req.writeApic _) a h fine = h
+  kept_after x (Req.platform _) a h fine = h
+  kept_after x (Req.virt _) a h fine = h
+
+  dropped : (x : Early) (f : Bytes → Bool) → Kept x → Kept (Option.map (List.filter f) x)
+  unfolding Kept
+  dropped none f h = tt
+  dropped (some loads) f h = filtered f loads h
+
   advance_ok :
       {α β : Type 0} {Q : β → Type 0} (t : Prog β) (x : Early) {resume : Early → Prog β → Prog α}
       {p : α → Type 0}
-      → ((y : Early) (rest : Prog β) → Stays w rest Q → Stays w (resume y rest) p)
+      → ((y : Early) (rest : Prog β) → Kept y → Stays w rest Q → Stays w (resume y rest) p)
+      → Kept x
       → Stays w t Q
       → Stays w (Order.Prog-advance x t resume) p
   unfolding Order.Prog-advance
-  advance_ok (ret b) x go h = go x (ret b) h
-  advance_ok (exit e) x go h = go x (exit e) h
-  advance_ok (ask q k) x go h = bind_ok _ (
+  advance_ok (ret b) x go kept h = go x (ret b) kept h
+  advance_ok (exit e) x go kept h = go x (exit e) kept h
+  advance_ok (ask q k) x go kept h = bind_ok _ (
       Trees.anyBool_ok λ b.
-        Trees.either_ok b (λ _. go x (ask q k) h)
-          λ _. Trees.ask_ok (Trees.may h) λ a fine. advance_ok (k a) _ go (Trees.after h a fine))
+        Trees.either_ok b (λ _. go x (ask q k) kept h)
+          λ _.
+            Trees.ask_ok (Trees.may h)
+              λ a fine. advance_ok (k a) _ go (kept_after x q a kept fine) (Trees.after h a fine))
 
-  tree_option_ok : {A α : Type 0} (o : Option A) {f : A → Prog α} {t : Prog α} {p : α → Type 0}
-      → ((a : A) → Stays w (f a) p)
+  -- An early load that covers `loc` tells what is there.
+  found_ok : {α : Type 0} (y : Early) (loc : Loc) {f : Bytes → Prog α} {t : Prog α} {p : α → Type 0}
+      → Kept y
+      → ((b : Bytes)
+          → Each (As-Is w) (
+              Loc-place loc
+                (Bits.ofBytes (8 * List.length loc) (List.map (λ z. byteAfter z (0 # 8) b) loc)))
+          → Stays w (f b) p)
       → Stays w t p
-      → Stays w (elim o [ some a ↦ f a | none ↦ t ]) p
-  tree_option_ok (some a) h _ = h a
-  tree_option_ok none _ h = h
+      → Stays w
+          (elim (Option.filter
+            (λ z. List.all loc (List.contains (Bytes-loc z)))
+            (Option.bind y (List.find? λ z. overlap loc (Bytes-loc z)))) [
+              | some b ↦ f b
+              | none ↦ t
+            ])
+          p
+  unfolding Kept
+  found_ok none loc kept h other = other
+  found_ok (some []) loc kept h other = other
+  found_ok (some (z ∷ loads)) loc {f} {t} {p} kept h other =
+      by_cases (overlap loc (Bytes-loc z))
+        (λ yes. rw yes (
+          by_cases (List.all loc (List.contains (Bytes-loc z)))
+            (λ covers. rw covers (h z (covered z loc (Trees.first kept) covers)))
+            λ not. rw not other))
+        λ no. rw no (found_ok (some loads) loc {f = f} {t = t} (Trees.others kept) h other)
+
+  none_kept : Kept none
+  unfolding Kept
+  none_kept = tt
 
   reusing_tree :
       {α β : Type 0} {Q : β → Type 0} (t : Prog α) (x : Early) (ahead : Prog β) {p : α → Type 0}
+      → Kept x
       → Stays w ahead Q
       → Stays w t p
       → Stays w (Order.Prog-reusing x ahead t) p
   unfolding Order.Prog-reusing Answers
-  reusing_tree (ask (load loc) k) x ahead fine h =
+  reusing_tree (ask (load loc) k) x ahead kept fine h =
       advance_ok ahead x
-        (λ y rest good.
-          tree_option_ok _ (λ b. reusing_tree (k _) y rest good (Trees.after h _ tt))
+        (λ y rest held good.
+          found_ok y loc held
+            (λ b first. reusing_tree (k _) y rest held good (Trees.after h _ first))
             (Trees.ask_ok (Trees.may h)
-              λ a ans. reusing_tree (k a) _ rest good (Trees.after h a ans)))
-        fine
-  reusing_tree (ask (rmw implicit loc f) k) x ahead fine h =
-      Trees.ask_ok (Trees.may h) λ a ans. reusing_tree (k a) _ ahead fine (Trees.after h a ans)
-  reusing_tree (ask (rmw lock loc f) k) x ahead fine h = h
-  reusing_tree (ask (store kind bytes) k) x ahead fine h = h
-  reusing_tree (ask (fence Fence.drain) k) x ahead fine h = h
-  reusing_tree (ask q k) x ahead fine h =
-      Trees.ask_ok (Trees.may h) λ a ans. reusing_tree (k a) x ahead fine (Trees.after h a ans)
-  reusing_tree (ret a) x ahead fine h = h
-  reusing_tree (exit e) x ahead fine h = h
+              λ a ans. reusing_tree (k a) _ rest (dropped y _ held) good (Trees.after h a ans)))
+        kept fine
+  reusing_tree (ask (rmw implicit loc f) k) x ahead kept fine h =
+      Trees.ask_ok (Trees.may h)
+        λ a ans. reusing_tree (k a) _ ahead (dropped x _ kept) fine (Trees.after h a ans)
+  reusing_tree (ask (rmw lock loc f) k) x ahead kept fine h = h
+  reusing_tree (ask (store kind bytes) k) x ahead kept fine h = h
+  reusing_tree (ask (fence Fence.drain) k) x ahead kept fine h = h
+  reusing_tree (ask q k) x ahead kept fine h =
+      Trees.ask_ok (Trees.may h) λ a ans. reusing_tree (k a) x ahead kept fine (Trees.after h a ans)
+  reusing_tree (ret a) x ahead kept fine h = h
+  reusing_tree (exit e) x ahead kept fine h = h
 
   pub reusing_ok : {ahead m : Sem Unit} {p : Unit → Type 0}
       → Safe w ahead (λ _. Unit {0})
@@ -76,7 +160,8 @@ module _ {w : World} where
       → Safe w (Order.reusing ahead m) p
   unfolding Order.reusing Safe
   reusing_ok {ahead} {m} first h env r start holds =
-      reusing_tree (m env r) none (ahead env r) (first env r start holds) (h env r start holds)
+      reusing_tree (m env r) none (ahead env r) none_kept (first env r start holds)
+        (h env r start holds)
 
   toOptions : (reads : List (Sem Unit))
       → Each (λ m. Safe w m λ _. Unit {0}) reads

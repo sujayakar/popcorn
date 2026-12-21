@@ -1,0 +1,126 @@
+-- The kernel's fixed memory, and what is known of bytes that were read there.
+use Ring3.Stays.{As-Is, Each, World}
+use Ring3.Trees
+use X86.Base.Address.{
+  Bytes, Bytes-loc, Contents-holds, Contents-read, Loc, Loc-place, PAddr, byteAfter,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, eqNat, false, mulNat, none, refl, some, suc, true, zero, ◌#◌,
+  ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, beq_self, by_cases, eq_of_beq}
+use X86.Proofs.Bytes.{Contents-holds_place, Loc-place_loc, place_values, written_outside}
+use X86.Std.List
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- ## Lists of addresses
+
+pub filtered : {A : Type 0} {P : A → Type 0} (f : A → Bool) (xs : List A)
+    → Each P xs
+    → Each P (List.filter f xs)
+unfolding Each
+filtered f [] h = tt
+filtered f (x ∷ xs) (a, rest) =
+    by_cases (f x) (λ yes. rw yes (a, filtered f xs rest)) λ no. rw no (filtered f xs rest)
+
+pub not_first :
+    {a start : Nat} {rest : Bool} → (a == start || rest) ≡ true → (a == start) ≡ false → rest ≡ true
+not_first h other = grind_qf
+
+pub each_at :
+    {P : PAddr → Type 0} (loc : Loc) (a : PAddr) → List.contains loc a ≡ true → Each P loc → P a
+unfolding Each
+each_at [] a h each = absurd cc
+each_at {P} (b ∷ loc) a h each =
+    by_cases (a == b) (λ same. subst P (sym (eq_of_beq a b same)) each.0)
+      λ other. each_at loc a (not_first h other) each.1
+
+-- What was read where, from what was read.
+placed : (f : PAddr → Byte) (loc : Loc)
+    → Loc-place loc (Bits.ofBytes (8 * List.length loc) (List.map f loc))
+      ≡ List.map (λ a. (a, f a)) loc
+unfolding Bytes-loc
+placed f loc = rw (at_loc loc, at_values loc) at (place_values (List.map (λ a. (a, f a)) loc))
+  where
+    at_loc : (loc : Loc) → Bytes-loc (List.map (λ a. (a, f a)) loc) ≡ loc
+    at_loc [] = refl
+    at_loc (a ∷ loc) = ap (a ∷◌) (at_loc loc)
+
+    at_values : (loc : Loc)
+        → List.map (λ (x : PAddr × Byte). x.1) (List.map (λ a. (a, f a)) loc) ≡ List.map f loc
+    at_values [] = refl
+    at_values (a ∷ loc) = ap (f a ∷◌) (at_values loc)
+
+pub each_range : {P : PAddr → Type 0} (start count : Nat)
+    → ((k : Nat) → k < count → P (start + k))
+    → Each P (List.range' start count)
+unfolding Each
+each_range start zero h = tt
+each_range {P} start (suc count) h = (subst P omega (h 0 omega),
+    each_range (suc start) count λ k small. subst P omega (h (suc k) omega))
+
+-- What nobody may write.
+pub not_written : {P : PAddr → Type 0} (bytes : Bytes) (a : PAddr) (b : Byte)
+    → Each P (Bytes-loc bytes)
+    → (P a → ⊥)
+    → byteAfter a b bytes ≡ b
+not_written bytes a b each never =
+    by_cases (List.contains (Bytes-loc bytes) a)
+      (λ inside. absurd (never (each_at (Bytes-loc bytes) a inside each)))
+      λ outside. written_outside bytes a b outside
+
+module _ {w : World} where
+  -- The last of some bytes at an address.
+  pub newest : (bytes : Bytes) (a : PAddr) (b : Byte)
+      → Each (As-Is w) bytes
+      → List.contains (Bytes-loc bytes) a ≡ true
+      → As-Is w (a, byteAfter a b bytes)
+  unfolding Each Bytes-loc byteAfter
+  newest [] a b each inside = absurd cc
+  newest ((c, x) ∷ bytes) a b (first, each) inside =
+      by_cases (List.contains (Bytes-loc bytes) a) (λ later. newest bytes a _ each later)
+        λ last.
+          let same : (a == c) ≡ true = first_is inside last in
+          subst (λ y. As-Is w (a, y)) (sym (written_outside bytes a _ last))
+            (rw same (subst (λ d. As-Is w (d, x)) (sym (eq_of_beq a c same)) first))
+    where
+      first_is : {p q : Bool} → (p || q) ≡ true → q ≡ false → p ≡ true
+      first_is h other = grind_qf
+
+  -- Bytes for `loc`, taken from others that cover it.
+  pub covered : (bytes : Bytes) (loc : Loc)
+      → Each (As-Is w) bytes
+      → List.all loc (List.contains (Bytes-loc bytes)) ≡ true
+      → Each (As-Is w) (
+          Loc-place loc
+            (Bits.ofBytes (8 * List.length loc) (List.map (λ a. byteAfter a (0 # 8) bytes) loc)))
+  covered bytes loc each inside =
+      subst (Each (As-Is w)) (sym (placed (λ a. byteAfter a (0 # 8) bytes) loc)) (go loc inside)
+    where
+      go : (loc : Loc)
+          → List.all loc (List.contains (Bytes-loc bytes)) ≡ true
+          → Each (As-Is w) (List.map (λ a. (a, byteAfter a (0 # 8) bytes)) loc)
+      go [] inside = Trees.nil
+      go (a ∷ loc) inside =
+          Trees.cons (newest bytes a _ each (and_left _ _ inside)) (go loc (and_right _ _ inside))
+
+  holds_image : (bytes : Bytes)
+      → Each w.fixed (Bytes-loc bytes)
+      → Each (As-Is w) bytes
+      → Contents-holds w.image bytes ≡ true
+  unfolding Each Contents-holds Bytes-loc As-Is
+  holds_image [] fixed each = refl
+  holds_image ((a, b) ∷ bytes) (here, fixed) (same, each) =
+      rw (sym (same here), beq_self b, holds_image bytes fixed each) refl
+
+  -- What a load of fixed memory answers is known.
+  pub known : (loc : Loc) (v : Bits (8 * List.length loc))
+      → Each w.fixed loc
+      → Each (As-Is w) (Loc-place loc v)
+      → v ≡ Contents-read w.image (8 * List.length loc) loc
+  known loc v fixed each =
+      (Contents-holds_place w.image loc refl v).0 (
+        holds_image (Loc-place loc v) (subst (Each w.fixed) (sym (Loc-place_loc loc v)) fixed) each)

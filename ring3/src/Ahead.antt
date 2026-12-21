@@ -1,0 +1,249 @@
+-- What a processor read ahead of a page walk: bytes of fixed memory are as they were.
+use Ring3.Fixed.{filtered, not_written}
+use Ring3.Stays.{Allowed, Answers, As-Is, Each, World}
+use Ring3.Trees
+use X86.Base.Address.{ByteUpdate, Bytes, Bytes-loc, Loc, Loc-place, PAddr, byteAfter, newBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBits, eqBool, eqList, eqNat, false, mulNat, none, refl, some, true,
+  !◌, ◌!=◌, ◌&&◌, ◌*◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Memory
+use X86.Machine.Memory.{BufferedFence, Fence, MemEvent, RmwKind}
+use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{EarlyRead, ReadAhead}
+use X86.Machine.Request.{PlatformReq, Req, Req-Ans, VirtReq}
+use X86.Proofs.Basics.{by_cases, eq_of_beq}
+use X86.Proofs.Bytes.{place_values}
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{Access}
+use X86.Std.List
+use X86.Std.Option
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+module _ {w : World} where
+  -- It is not in fixed memory.
+  unfoldable pub Marked : ByteUpdate → Type 0
+  Marked y = w.fixed y.addr → ⊥
+
+  unfoldable pub Good-Read : EarlyRead → Type 0
+  Good-Read y = y.code ≡ false → Each (As-Is w) y.bytes
+
+  -- Loads that it read ahead saw fixed memory as it was, and page walks marked none of it.
+  pub record Ahead (x : ReadAhead) : Type 0 where
+    pub marks : Each Marked x.marked
+    pub reads : Each Good-Read x.reads
+
+  unfoldable pub Held : Option ReadAhead → Type 0
+  Held none = Unit {0}
+  Held (some x) = Ahead x
+
+  -- ## Reads
+
+  -- A store to the program's pages changes nothing of what was read of fixed memory.
+  forwarded : (bytes stored : Bytes)
+      → Each w.own (Bytes-loc stored)
+      → Each (As-Is w) bytes
+      → Each (As-Is w) (List.map (λ y. (y.0, byteAfter y.0 y.1 stored)) bytes)
+  unfolding Each As-Is
+  forwarded [] stored mine each = tt
+  forwarded ((a, b) ∷ bytes) stored mine (first, each) =
+      (λ fixed. not_written stored a b mine (w.safe fixed) ∙ first fixed,
+        forwarded bytes stored mine each)
+
+  -- Nor does it matter to it which marks the read missed.
+  none_there : (a : PAddr) (missed : List ByteUpdate)
+      → w.fixed a
+      → Each Marked missed
+      → List.filter (λ z. z.addr == a) missed ≡ []
+  unfolding Each Marked
+  none_there a [] fixed each = refl
+  none_there a (z ∷ missed) fixed (first, each) =
+      by_cases (z.addr == a)
+        (λ same. absurd (first (subst w.fixed (sym (eq_of_beq z.addr a same)) fixed)))
+        λ other. rw other (none_there a missed fixed each)
+
+  unmarked : (bytes : Bytes) (missed : List ByteUpdate)
+      → Each Marked missed
+      → Each (As-Is w) bytes
+      → Each (As-Is w) (ReadAhead.Bytes-unmark bytes missed)
+  unfolding Each As-Is ReadAhead.Bytes-unmark
+  unmarked [] missed clear each = tt
+  unmarked ((a, b) ∷ bytes) missed clear (first, each) =
+      (λ fixed. rw (none_there a missed fixed clear) (first fixed),
+        unmarked bytes missed clear each)
+
+  -- ## Requests
+
+  same_reads : {x : ReadAhead} {f : EarlyRead → EarlyRead}
+      → ((y : EarlyRead) → Good-Read y → Good-Read (f y))
+      → Ahead x
+      → Ahead (record x { reads = List.map f x.reads })
+  same_reads {x} {f} by good = record {
+    marks = good.marks;
+    reads = Trees.mapped f x.reads (Trees.each_by x.reads by good.reads);
+  }
+
+  unread_ok : {x : ReadAhead} → Ahead x → Ahead (ReadAhead.unread x)
+  unread_ok good = record { marks = good.marks; reads = Trees.nil }
+
+  wrote_ok : {x : ReadAhead} (loc : Loc) → Ahead x → Ahead (ReadAhead.wrote x loc)
+  wrote_ok loc good = record { marks = filtered _ _ good.marks; reads = good.reads }
+
+  stays : (stored : Bytes)
+      → Each w.own (Bytes-loc stored)
+      → (y : EarlyRead) → Good-Read y
+      → Good-Read (ReadAhead.EarlyRead-forward y stored)
+  unfolding Good-Read ReadAhead.EarlyRead-forward
+  stays stored mine y h loaded = forwarded y.bytes stored mine (h loaded)
+
+  controlled :
+      {a : PAddr} (y : EarlyRead) → Good-Read y → Good-Read (ReadAhead.EarlyRead-claimControl y a)
+  unfolding Good-Read ReadAhead.EarlyRead-claimControl
+  controlled y h = h
+
+  claimed : {r : Paging} {la : Bits 64} {acc : Access} (y : EarlyRead)
+      → Good-Read y
+      → Good-Read (ReadAhead.EarlyRead-claim y r la acc)
+  unfolding Good-Read ReadAhead.EarlyRead-claim
+  claimed y h = h
+
+  -- What is left after a request that was answered in the ordinary way.
+  pub after_ok : {x : ReadAhead} {r : Paging} {marks : Bool} (q : Req)
+      → Ahead x
+      → Allowed w q
+      → Held (ReadAhead.after x r marks q)
+  unfolding ReadAhead.after Held Allowed Each
+  after_ok {marks = true} (Req.translate la acc) good may = tt
+  after_ok {marks = false} (Req.translate la acc) good may = same_reads claimed good
+  after_ok {x} (Req.store _ stored) good may =
+      let after = wrote_ok (Bytes-loc stored) good in
+      record { marks = after.marks; reads = (same_reads (stays stored may) good).reads }
+  after_ok (Req.rmw RmwKind.lock loc _) good may = unread_ok (wrote_ok loc good)
+  after_ok (Req.rmw RmwKind.implicit loc _) good may = tt
+  after_ok (Req.load []) good may = tt
+  after_ok (Req.load (_ ∷ _)) good may = unread_ok good
+  after_ok (Req.virt (VirtReq.isRam a)) good may = same_reads controlled good
+  after_ok (Req.virt (VirtReq.notify _)) good may = good
+  after_ok (Req.virt VirtReq.unflushed) good may = good
+  after_ok (Req.virt (VirtReq.caches _)) good may = good
+  after_ok (Req.virt VirtReq.logged) good may = good
+  after_ok Req.readApic good may = good
+  after_ok (Req.writeApic _) good may = good
+  after_ok (Req.any _) good may = good
+  after_ok (Req.choice _) good may = good
+  after_ok (Req.persist _) good may = good
+  after_ok (Req.changeTlb _) good may = good
+  after_ok (Req.fetch _) good may = tt
+  after_ok (Req.translatePhysical _ _) good may = tt
+  after_ok (Req.fence Fence.lfence) good may = good
+  after_ok (Req.fence Fence.discardPrefetch) good may = good
+  after_ok (Req.fence Fence.discardRewritten) good may = good
+  after_ok (Req.fence (Fence.buffered BufferedFence.sfence)) good may = good
+  after_ok (Req.fence (Fence.buffered BufferedFence.endString)) good may = good
+  after_ok (Req.fence _) good may = tt
+  after_ok (Req.platform (PlatformReq.ipi _)) good may = good
+  after_ok (Req.platform (PlatformReq.eoi _)) good may = good
+  after_ok (Req.platform PlatformReq.clock) good may = good
+  after_ok (Req.platform PlatformReq.random) good may = good
+  after_ok (Req.platform (PlatformReq.invlpgb _)) good may = good
+  after_ok (Req.platform (PlatformReq.readMsr _)) good may = good
+  after_ok (Req.platform (PlatformReq.writeMsr _ _)) good may = good
+  after_ok (Req.platform _) good may = tt
+
+  -- ## Steps
+
+  pub popped : {x : ReadAhead} → Ahead x → Ahead (ReadAhead.pop x)
+  unfolding ReadAhead.pop
+  popped {x} good = record { marks = good.marks; reads = Trees.dropped 1 x.reads good.reads }
+
+  pub seen_ok : {a : PAddr} {e : PageEntry} (old : Option ReadAhead)
+      → Held old
+      → Ahead (ReadAhead.see a e old)
+  unfolding ReadAhead.see Held
+  seen_ok none good = record { marks = Trees.nil; reads = Trees.nil }
+  seen_ok {a} (some x) good =
+      by_cases (x.entry == a) (λ same. rw same (record { marks = good.marks; reads = good.reads }))
+        λ other. rw other (record { marks = Trees.nil; reads = Trees.nil })
+
+  pub noted : {x : ReadAhead} (changes : List ByteUpdate)
+      → Ahead x
+      → Each (λ a. w.fixed a → ⊥) (Bytes-loc (newBytes changes))
+      → Ahead (ReadAhead.note x (MemEvent.walkUpdate changes))
+  unfolding ReadAhead.note Each Bytes-loc newBytes Marked
+  noted changes good clear = record {
+    marks = Trees.joined _ (filtered _ changes (go changes clear)) good.marks;
+    reads = good.reads;
+  }
+    where
+      go : (changes : List ByteUpdate)
+          → Each (λ a. w.fixed a → ⊥) (Bytes-loc (newBytes changes))
+          → Each Marked changes
+      go [] clear = tt
+      go (c ∷ changes) (first, clear) = (first, go changes clear)
+
+  pub pushed : {x : ReadAhead} {y : EarlyRead} {missed : Nat}
+      → Ahead x
+      → (y.code ≡ false → Each (As-Is w) y.bytes)
+      → Ahead (ReadAhead.push x y missed)
+  unfolding ReadAhead.push Good-Read
+  pushed {x} {y} {missed} good reads = record {
+    marks = good.marks;
+    reads = Trees.joined x.reads good.reads (
+        Trees.cons
+          (λ loaded. unmarked y.bytes _ (Trees.taken missed x.marked good.marks) (reads loaded))
+          Trees.nil);
+  }
+
+  -- ## Answers
+
+  pub oldest_ok : {x : ReadAhead} {loc : Loc} {bytes : List Byte}
+      → Ahead x
+      → ReadAhead.oldest x false loc ≡ some bytes
+      → Each (As-Is w) (Loc-place loc (Bits.ofBytes (8 * List.length loc) bytes))
+  unfolding ReadAhead.oldest Good-Read Each
+  oldest_ok {x} {loc} good found = go x.reads good.reads found
+    where
+      take_it : (y : EarlyRead) {bytes : List Byte}
+          → Good-Read y
+          → (go_on : Bool) → (go_on ≡ true → (y.code ≡ false) × (Bytes-loc y.bytes ≡ loc))
+          → Option.map
+              (λ (y : EarlyRead). List.map (λ z. z.1) y.bytes)
+              (elim go_on [ true ↦ some y | false ↦ none ])
+            ≡ some bytes
+          → Each (As-Is w) (Loc-place loc (Bits.ofBytes (8 * List.length loc) bytes))
+      take_it y h false fits found = absurd cc
+      take_it y {bytes} h true fits found =
+          let (data_, same) = fits refl in
+          let values : List.map (λ (z : PAddr × Byte). z.1) y.bytes ≡ bytes = cc in
+          subst (λ v. Each (As-Is w) (Loc-place loc (Bits.ofBytes (8 * List.length loc) v))) values
+            (subst
+              (λ l. Each (As-Is w) (
+                Loc-place l (
+                  Bits.ofBytes (8 * List.length l) (List.map (λ (z : PAddr × Byte). z.1) y.bytes))))
+              same (subst (Each (As-Is w)) (sym (place_values y.bytes)) (h data_)))
+
+      facts : (a b c d : Bool) → (a && b && c && d) ≡ true → (c ≡ true) × (d ≡ true)
+      facts a b c d h = (grind_qf, grind_qf)
+
+      go : (reads : List EarlyRead) {bytes : List Byte}
+          → Each Good-Read reads
+          → Option.map
+              (λ (y : EarlyRead). List.map (λ z. z.1) y.bytes)
+              (Option.filter
+                (λ (y : EarlyRead).
+                  ReadAhead.changed x && y.claimed && y.code == false && Bytes-loc y.bytes == loc)
+                (List.get? reads 0))
+            ≡ some bytes
+          → Each (As-Is w) (Loc-place loc (Bits.ofBytes (8 * List.length loc) bytes))
+      go [] good found = absurd cc
+      go (y ∷ reads) (first, good) found =
+          take_it y first _
+            (λ yes.
+              let (data_, same) =
+                facts (ReadAhead.changed x) y.claimed (y.code == false) (Bytes-loc y.bytes == loc)
+                  yes in
+              (eq_of_beq y.code false data_, eq_of_beq (Bytes-loc y.bytes) loc same))
+            found

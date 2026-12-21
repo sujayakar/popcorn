@@ -1,6 +1,7 @@
 -- Memory while programs run: each writes to its own pages, the processors mark entries of the
 -- tables, and nothing else in memory changes.
-use Ring3.Stays.{Each, World}
+use Ring3.Fixed.{each_at, not_first}
+use Ring3.Stays.{As-Is, Each, World}
 use Ring3.Tables.{Marks, MemEvent-Fits, MemEvent-Harmless, Tables}
 use X86.Base.Address.{
   ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Contents-read, Contents-write, Loc,
@@ -11,7 +12,7 @@ use X86.Base.Table
 use X86.Base.Table.{Table}
 use X86.Config.Profile.{Profile}
 use X86.Init.{
-  Bool, DecidableEq, Fin, List, Nat, [], addNat, eqFin, eqNat, false, inl, inr, modNat, mulNat,
+  Bool, DecidableEq, Fin, List, Nat, [], addNat, eqFin, eqNat, eqBits, false, inl, inr, modNat, mulNat,
   refl, suc, true, zero, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌,
 }
 use X86.Machine.Memory
@@ -21,7 +22,9 @@ use X86.Machine.Memory.{
 use X86.Machine.Memory.Agent.{device, processor}
 use X86.Machine.PageEntry
 use X86.Machine.PageEntry.{PageEntry}
-use X86.Proofs.Basics.{beq_false_of_ne, beq_self, by_cases, eq_of_beq, mem_append_mono, mem_split}
+use X86.Proofs.Basics.{
+  and_left, and_right, beq_false_of_ne, beq_self, by_cases, eq_of_beq, mem_append_mono, mem_split,
+}
 use X86.Proofs.Bytes.{
   Contents-get_write, Contents-holds_place, Contents-read_congr, Contents-read_write_place,
   Loc-newBytes_change, Loc-oldBytes_change, Loc-place_loc, nodup, written_outside,
@@ -43,14 +46,18 @@ owns all (processor i) = (all.world i).own
 owns all (device d) = all.device d
 
 module _ {n : Nat} (all : Programs n) where
-  -- No program or device can write to the tables of a program.
-  abbrev pub Apart : Type 0
-  Apart =
-      (i : Fin n) (who : Agent (Fin n)) (a k : Nat)
-      → (all.tables i).slot a
-      → k < 8
-      → owns all who (a + k)
-      → ⊥
+  pub record Apart : Type 0 where
+    -- No program or device can write to the tables of a program, nor to its kernel's fixed memory.
+    pub entries : (i : Fin n) (who : Agent (Fin n)) (a k : Nat)
+        → (all.tables i).slot a
+        → k < 8
+        → owns all who (a + k)
+        → ⊥
+    pub fixed :
+        (i : Fin n) (who : Agent (Fin n)) (a : PAddr) → (all.world i).fixed a → owns all who a → ⊥
+    -- That memory has no tables, as the processors mark them.
+    pub loose :
+        (i j : Fin n) (a k : Nat) → (all.tables j).slot a → k < 8 → (all.world i).fixed (a + k) → ⊥
 
   -- A byte that belongs to the kernel alone.
   pub record Kernel (a : PAddr) : Type 0 where
@@ -64,8 +71,16 @@ module _ {n : Nat} (all : Programs n) where
       → (all.tables i).slot a
       → (all.tables i).entry a (Contents-read t 64 (List.range' a 8))
 
+  -- And their fixed memory is as it was.
+  abbrev pub Image : Contents → Type 0
+  Image t =
+      (i : Fin n) (a : PAddr)
+      → (all.world i).fixed a
+      → Table.get t a ≡ Table.get (all.world i).image a
+
   pub record Sound (m : Memory (Fin n)) : Type 0 where
     pub entries : Entries m.contents
+    pub image : Image m.contents
     -- Every write that is still on its way goes to a page of the program that made it.
     pub queued : (who : Agent (Fin n)) (e : BufferEntry)
         → e ∈ Table.get m.buffer who
@@ -86,18 +101,6 @@ module _ {n : Nat} (all : Programs n) where
 
 -- ## Bytes
 
-missed :
-    {a start : Nat} {rest : Bool} → (a == start || rest) ≡ true → (a == start) ≡ false → rest ≡ true
-missed h other = grind_qf
-
-each_at :
-    {P : PAddr → Type 0} (loc : Loc) (a : PAddr) → List.contains loc a ≡ true → Each P loc → P a
-unfolding Each
-each_at [] a h each = absurd cc
-each_at {P} (b ∷ loc) a h each =
-    by_cases (a == b) (λ same. subst P (sym (eq_of_beq a b same)) each.0)
-      λ other. each_at loc a (missed h other) each.1
-
 in_range : (start count a : Nat)
     → List.contains (List.range' start count) a ≡ true
     → (k : Nat) × (k < count) × (a ≡ start + k)
@@ -105,7 +108,7 @@ in_range start zero a h = absurd cc
 in_range start (suc count) a h =
     by_cases (a == start) (λ same. (0, omega, omega (eq_of_beq a start same)))
       λ other.
-        let (k, small, same) = in_range (suc start) count a (missed h other) in
+        let (k, small, same) = in_range (suc start) count a (not_first h other) in
         (suc k, omega small, omega same)
 
 not_above :
@@ -174,7 +177,7 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) (t : Contents) where
           Contents-read_congr _ t (List.range' a 8) 64 λ b inside.
             let (k, small, same) = in_range a 8 b inside in
             left_alone t bytes b each
-              λ owned. apart i who a k slot small (subst (owns all who) same owned)))
+              λ owned. apart.entries i who a k slot small (subst (owns all who) same owned)))
         (entries i a slot)
 
   module _ {j : Fin n} {changes : List ByteUpdate} (marks : Marks (all.tables j) changes)
@@ -303,6 +306,10 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
         entries =
             subst (Entries all) (sym same)
               (still_there all apart m.contents who bytes each sound.entries);
+        image = λ i a fixed.
+            ap (λ t. Table.get t a) same
+            ∙ left_alone m.contents bytes a each (apart.fixed i who a fixed)
+            ∙ sound.image i a fixed;
         queued = λ who e inside. sound.queued who e (fewer who e inside);
       },
         λ a kernel.
@@ -317,6 +324,7 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
   joined who e each sound =
       (record {
         entries = sound.entries;
+        image = sound.image;
         queued = λ other.
             set_one m.buffer who _
               (λ other q.
@@ -356,7 +364,7 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
   served {who} (Memory.Serve.store kind bytes) may sound =
       let (after, same) =
         joined who (BufferEntry.write kind bytes) (waits (stores_own may)) sound in
-      (record { entries = after.entries; queued = after.queued }, same)
+      (record { entries = after.entries; image = after.image; queued = after.queued }, same)
   served {who} (Memory.Serve.rmw kind changes ready current) may sound =
       landed who (newBytes changes) refl (updates_own may) (λ who e inside. inside) sound
   served {who} (Memory.Serve.buffered k) may sound =
@@ -364,19 +372,24 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
   served (Memory.Serve.lfence ready) may sound = (sound, λ a kernel. refl)
   served (Memory.Serve.drain ready) may sound = (sound, λ a kernel. refl)
   served Memory.Serve.discardPrefetch may sound =
-      (record { entries = sound.entries; queued = sound.queued }, λ a kernel. refl)
+      (record { entries = sound.entries; image = sound.image; queued = sound.queued },
+        λ a kernel. refl)
   served Memory.Serve.discardRewritten may sound =
-      (record { entries = sound.entries; queued = sound.queued }, λ a kernel. refl)
+      (record { entries = sound.entries; image = sound.image; queued = sound.queued },
+        λ a kernel. refl)
   served (Memory.Serve.fetch loc) may sound =
-      (record { entries = sound.entries; queued = sound.queued }, λ a kernel. refl)
+      (record { entries = sound.entries; image = sound.image; queued = sound.queued },
+        λ a kernel. refl)
   served (Memory.Serve.fetchEarly newer x older bytes found fresh first) may sound =
-      (record { entries = sound.entries; queued = sound.queued }, λ a kernel. refl)
+      (record { entries = sound.entries; image = sound.image; queued = sound.queued },
+        λ a kernel. refl)
   served (Memory.Serve.fetchKeeping loc allowed) may sound = (sound, λ a kernel. refl)
   served (Memory.Serve.fetchPatched loc allowed kept) may sound = (sound, λ a kernel. refl)
   served (Memory.Serve.fetchRewritten loc allowed kept) may sound = (sound, λ a kernel. refl)
   served (Memory.Serve.fetchUnsettled loc allowed kept) may sound = (sound, λ a kernel. refl)
   served (Memory.Serve.prefetch a) may sound =
-      (record { entries = sound.entries; queued = sound.queued }, λ a kernel. refl)
+      (record { entries = sound.entries; image = sound.image; queued = sound.queued },
+        λ a kernel. refl)
   served (Memory.Serve.walkRead bytes current) may sound = (sound, λ a kernel. refl)
   served (Memory.Serve.walkReadPastBuffer bytes allowed current) may sound =
       (sound, λ a kernel. refl)
@@ -386,6 +399,10 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
       let marks : Marks (all.tables i) changes = are_marks may in
       (record {
         entries = still_marked all apart m.contents marks current sound.entries;
+        image = λ j a fixed.
+            outside_mark all apart m.contents marks current a (λ k small same.
+              apart.loose j i marks.at_ k marks.place small (subst (all.world j).fixed same fixed))
+            ∙ sound.image j a fixed;
         queued = sound.queued;
       },
         λ a kernel.
@@ -453,10 +470,24 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
                 let (k, small, same) = in_range a 8 b inside in
                 through (processor i) b
                   (λ owned.
-                    apart i (processor i) a k slot small
+                    apart.entries i (processor i) a k slot small
                       (subst (owns all (processor i)) same owned))
                   sound))
         (sound.entries i a slot)
+
+  -- It also sees the fixed memory as it is.
+  loaded : (i : Fin n) (bytes : Bytes)
+      → Contents-holds (Memory.view m (processor i)) bytes ≡ true
+      → Sound all m
+      → Each (As-Is (all.world i)) bytes
+  unfolding Each Contents-holds As-Is
+  loaded i [] current sound = tt
+  loaded i ((a, b) ∷ bytes) current sound =
+      (λ fixed.
+          sym (eq_of_beq _ b (and_left _ _ current))
+          ∙ through (processor i) a (apart.fixed i (processor i) a fixed) sound
+          ∙ sound.image i a fixed,
+        loaded i bytes (and_right _ _ current) sound)
 
   -- So what it reads there fits.
   pub seen : {i : Fin n} {e : MemEvent} {m' : Memory (Fin n)}
@@ -471,7 +502,7 @@ module _ {n : Nat} (all : Programs n) (apart : Apart all) {p : Profile} {m : Mem
       entry_read i a e slot (subst (λ b. Contents-holds m.contents b ≡ true) same current) sound
   seen {i} (Memory.Serve.walkUpdate changes ready current) sound = λ a e slot same.
       entry_read i a e slot (subst (λ b. Contents-holds m.contents b ≡ true) same current) sound
-  seen (Memory.Serve.load _ _ _) sound = tt
+  seen {i} (Memory.Serve.load bytes ready current) sound = loaded i bytes current sound
   seen (Memory.Serve.store _ _) sound = tt
   seen (Memory.Serve.rmw _ _ _ _) sound = tt
   seen (Memory.Serve.buffered _) sound = tt
