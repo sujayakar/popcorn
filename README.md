@@ -106,6 +106,8 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 
 That carries through to the image. [`Session.antt`](spec/src/Session.antt) says that what the kernel prints is what the model has in the first program's page, for the code that was typed and for some order in which the processes had turns. The kernel may choose the order. So by `all_are_even`, also there, the numbers are even, whatever was typed.
 
+By `never_shows_odd` in [`Screen.antt`](spec/src/Screen.antt), an image that `NeverStrays` has this property: once the machine has written to its exit port, all that it has shown is the greeting, the digits and spaces of what was typed, and then nothing but 32 even numbers. If the first process had ended, it would show a line that says so in place of the numbers.
+
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
 
 [`system/`](system/src/lib.rt) has the first code of the microkernel: a store of 64 processes, 64 channels and 256 pages, in fixed memory, and all of the system calls. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general.
