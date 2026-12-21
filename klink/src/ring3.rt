@@ -8,9 +8,10 @@ use limits::CompilationConfig;
 use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
 use pool::Pool;
 
-/// What the kernel's `window.rt` calls word 0, and where `../../boot/ring3.S` has `enter`.
-const WORDS: u32 = 0x41f_ff00;
-const ENTER: u32 = 0x10_0b80;
+/// Where `../../boot/ring3.S` has these.
+const POKE: u32 = 0x10_0b80;
+const PEEK: u32 = 0x10_0ba0;
+const ENTER: u32 = 0x10_0bc0;
 
 pub fn build(
     stub: &[u8],
@@ -27,24 +28,30 @@ pub fn build(
 }
 
 fn stubs() -> Object {
-    let [a, b, c, d] = WORDS.to_le_bytes();
-    // mov [8 * rdi + WORDS], rsi; mov eax, 0; ret
-    let poke = vec![0x48, 0x89, 0x34, 0xfd, a, b, c, d, 0xb8, 0, 0, 0, 0, 0xc3];
-    // mov rax, [8 * rdi + WORDS]; ret
-    let peek = vec![0x48, 0x8b, 0x04, 0xfd, a, b, c, d, 0xc3];
-    let [a, b, c, d] = ENTER.to_le_bytes();
-    // lea rcx, [rip + 7]; mov eax, ENTER; jmp rax; mov eax, 0; ret
-    let enter = vec![
-        0x48, 0x8d, 0x0d, 7, 0, 0, 0, 0xb8, a, b, c, d, 0xff, 0xe0, 0xb8, 0, 0, 0, 0, 0xc3,
-    ];
     Object::new(
         vec![
-            routine("ftruncate", "_poke", poke),
-            routine("syslog_size_buffer", "_peek", peek),
-            routine("sync", "_enter", enter),
+            routine("ftruncate", "_poke", through(POKE, true)),
+            routine("syslog_size_buffer", "_peek", through(PEEK, false)),
+            routine("sync", "_enter", through(ENTER, true)),
         ],
         Vec::new(),
     )
+}
+
+/// Goes through one of the gates and comes back.
+fn through(gate: u32, answers_zero: bool) -> Vec<u8> {
+    let [a, b, c, d] = gate.to_le_bytes();
+    let mut code = vec![0xb8, a, b, c, d]; // mov eax, gate
+    // Interrupts are off already. Compiled code never has a `cli`, so this one says that the kernel now
+    // does what its source can't.
+    code.push(0xfa);
+    code.extend([0x48, 0x8d, 0x0d, 2, 0, 0, 0]); // lea rcx, [rip + 2]
+    code.extend([0xff, 0xe0]); // jmp rax
+    if answers_zero {
+        code.extend([0xb8, 0, 0, 0, 0]); // mov eax, 0
+    }
+    code.push(0xc3); // ret
+    code
 }
 
 fn routine(call: &str, name: &str, bytes: Vec<u8>) -> Definition {

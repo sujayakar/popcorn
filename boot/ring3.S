@@ -15,17 +15,19 @@
 .set LONG_MODE, 0x80
 .set IDT, 0x600
 .set TRAPS, 0x820
-.set ENTER, 0xb80                      # The stub for `run` knows this.
+.set GATES, 0xb80                       # klink's stubs know the three below.
+.set POKE, GATES
+.set PEEK, GATES + 0x20
+.set ENTER, GATES + 0x40
 .set TABLES, 0x1000
 .set PAYLOAD, 0x4000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
 .set STACK_BOTTOM, 0x4000000
 .set STACK_TOP, 0x41f0000
 .set WINDOW, 0x4200000                  # Ring 3 has these 2 MiB, and nothing else.
-.set PROCESS_TOP, WINDOW                # Its registers go right below that, at the end of a page that
-.set PROCESS, PROCESS_TOP - 22 * 8      # the processor writes to when it leaves ring 3.
-.set KERNEL_STACK, WINDOW - 0x1000 - 8  # The kernel's own are on the page before.
-.set KERNEL, KERNEL_STACK - 16 * 8
+.set WINDOW_END, 0x4400000
+.set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
+.set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
 .set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
@@ -89,6 +91,8 @@ long_mode:
 
 .balign 8, 0
 default_mxcsr: .long 0x1f80             # Mask every exception, and round to nearest.
+.balign 8, 0
+default_flags: .quad 2                  # None. That bit is always set.
 .org ENTRY_SLOT
 entry_slot: .long 0                     # klink puts the kernel's entry here.
 
@@ -120,7 +124,7 @@ idt_pointer:
     .long 0
 task:
     .long 0
-    .quad PROCESS_TOP
+    .quad WINDOW_END
     .fill 0x66 - 12, 1, 0                # It ends before the map of IO ports, so ring 3 has none.
 
 # An interrupt gate for each vector, which ring 3 can't ask for with an instruction. There is none for
@@ -218,73 +222,98 @@ at_text: .asciz " at "
 end_text: .asciz "\n"
 digits: .ascii "0123456789abcdef"
 
-.macro push_all
-    pushq %rax
-    pushq %rbx
-    pushq %rcx
-    pushq %rdx
-    pushq %rsi
-    pushq %rdi
-    pushq %rbp
-    pushq %r8
-    pushq %r9
-    pushq %r10
-    pushq %r11
-    pushq %r12
-    pushq %r13
-    pushq %r14
-    pushq %r15
-.endm
+# The kernel's own code comes here by a jump, with the place to go on at in rcx. That code is compiled, and
+# it is proved to keep to memory of its own. The window isn't, so these are its only ways to use that.
 
-.macro pop_all
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %r11
-    popq %r10
-    popq %r9
-    popq %r8
-    popq %rbp
-    popq %rdi
-    popq %rsi
-    popq %rdx
-    popq %rcx
-    popq %rbx
-    popq %rax
-.endm
+# Puts rsi into the word with the number edi of the window.
+.org POKE
+poke:
+    andl $0x3ffff, %edi                 # So it is in the window, whatever the number.
+    xchgq %rsi, WINDOW(, %rdi, 8)       # A `mov` would leave the word in the processor's store buffer.
+    jmp *%rcx
 
-# Runs the process whose registers are below PROCESS_TOP until it traps, and then goes on at rcx. All of
-# the kernel's registers are as they were. The kernel's own code may use SSE, so a process gets none: it
-# traps at its first instruction that would touch those registers.
+# Leaves the word with the number edi in rax.
+.org PEEK
+peek:
+    andl $0x3ffff, %edi
+    movq WINDOW(, %rdi, 8), %rax
+    jmp *%rcx
+
+# Runs the process whose registers are at the end of the window until it traps. The registers that a
+# function must keep are then as they were.
+#
+# A process gets no SSE, which the kernel's own code may use: it traps at its first instruction that would
+# touch those registers. Its registers may hold anything here. What `iretq` would trap on is replaced.
 .org ENTER
 enter:
-    movq %rsp, KERNEL_STACK
-    movl $KERNEL_STACK, %esp
-    push_all
-    pushfq
-    movl $0x8001003b, %eax              # As above, and TS
+    movl $0x8001003b, %eax              # As above, and TS. This waits for the kernel's own stores, too.
     movq %rax, %cr0
-    movl $PROCESS, %esp
-    pop_all
-    addq $16, %rsp                      # The vector, and the error code
+    movq %rcx, KERNEL
+    movq %rsp, KERNEL + 8
+    movq %rbx, KERNEL + 16
+    movq %rbp, KERNEL + 24
+    movq %r12, KERNEL + 32
+    movq %r13, KERNEL + 40
+    movq %r14, KERNEL + 48
+    movq %r15, KERNEL + 56
+
+    movl PROCESS + 17 * 8, %eax         # So its code is below 4 GiB.
+    movq %rax, PROCESS + 17 * 8
+    movq $USER_CODE, PROCESS + 18 * 8
+    movl PROCESS + 19 * 8, %eax
+    andl $0xcd5, %eax                   # The flags that a program may change
+    orl $0x202, %eax                    # The timer may interrupt it.
+    movq %rax, PROCESS + 19 * 8
+    movq $USER_DATA, PROCESS + 21 * 8
+
+    movq PROCESS + 0 * 8, %r15
+    movq PROCESS + 1 * 8, %r14
+    movq PROCESS + 2 * 8, %r13
+    movq PROCESS + 3 * 8, %r12
+    movq PROCESS + 4 * 8, %r11
+    movq PROCESS + 5 * 8, %r10
+    movq PROCESS + 6 * 8, %r9
+    movq PROCESS + 7 * 8, %r8
+    movq PROCESS + 8 * 8, %rbp
+    movq PROCESS + 9 * 8, %rdi
+    movq PROCESS + 10 * 8, %rsi
+    movq PROCESS + 11 * 8, %rdx
+    movq PROCESS + 12 * 8, %rcx
+    movq PROCESS + 13 * 8, %rbx
+    movq PROCESS + 14 * 8, %rax
+    movl $PROCESS + 17 * 8, %esp
     iretq
 
 # The trap's entry has pushed all but these registers already.
 leave:
-    push_all
-    clts
-    movl $16, %eax
-    movl %eax, %ds
-    movl %eax, %es
-    movl %eax, %ss
-    movl $0, %eax
-    movl %eax, %fs
-    movl %eax, %gs
-    movl $KERNEL, %esp
+    movq %r15, PROCESS + 0 * 8
+    movq %r14, PROCESS + 1 * 8
+    movq %r13, PROCESS + 2 * 8
+    movq %r12, PROCESS + 3 * 8
+    movq %r11, PROCESS + 4 * 8
+    movq %r10, PROCESS + 5 * 8
+    movq %r9, PROCESS + 6 * 8
+    movq %r8, PROCESS + 7 * 8
+    movq %rbp, PROCESS + 8 * 8
+    movq %rdi, PROCESS + 9 * 8
+    movq %rsi, PROCESS + 10 * 8
+    movq %rdx, PROCESS + 11 * 8
+    movq %rcx, PROCESS + 12 * 8
+    movq %rbx, PROCESS + 13 * 8
+    movq %rax, PROCESS + 14 * 8
+
+    clts                                # This waits for those stores.
+    ldmxcsr default_mxcsr(%rip)
+    movl $default_flags, %esp
     popfq
-    pop_all
-    movq KERNEL_STACK, %rsp
+    movq KERNEL, %rcx
+    movq KERNEL + 8, %rsp
+    movq KERNEL + 16, %rbx
+    movq KERNEL + 24, %rbp
+    movq KERNEL + 32, %r12
+    movq KERNEL + 40, %r13
+    movq KERNEL + 48, %r14
+    movq KERNEL + 56, %r15
     jmp *%rcx
 
 # The first GiB in pages of 2 MiB, all for ring 0 but one. Every entry is marked as accessed, and as dirty where it maps a
