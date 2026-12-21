@@ -18,11 +18,14 @@ from std.Path use ◌≡◌
 pub record Store : Type 0 where
   pub processes : Table Process
   pub channels : Table Waiting
+  -- The page frames that some process has.
+  pub frames : Table Unit
 
 abbrev pub start : Budget → Store
 start budget = record {
   processes = set 0 (some (Process.first budget)) (replicate 64 none);
   channels = replicate 64 none;
+  frames = replicate 256 none;
 }
 
 -- So that no count is too large for a word.
@@ -39,12 +42,13 @@ is_ready me it =
 
 -- ## What a call changes
 
--- The process that makes it, and at most one channel or a new child. Channels and processes are where the
+-- The process that makes it, and at most one channel, a new child, or which frames are in use. Channels and processes are where the
 -- kernel keeps them.
 pub data Effect : Type 0 where
   alone : Process → Effect
   on_channel : Process → (channel : ℕ) → Option Waiting → Effect
   on_child : Process → (child : ℕ) → Process → Effect
+  on_frames : Process → Table Unit → Effect
 
 -- Nobody has an end of a closed channel, so its place is free.
 abbrev pub if_open : Waiting → Option Waiting
@@ -52,12 +56,16 @@ if_open it = cond (is_open it) (some it) none
 
 abbrev pub apply : (me : ℕ) → Effect → Store → Store
 apply me (alone it) old = record old { processes = set me (some it) old.processes }
-apply me (on_channel it place channel) old = record {
+apply me (on_channel it place channel) old = record old {
   processes = set me (some it) old.processes;
   channels = set place channel old.channels;
 }
 apply me (on_child it place child) old = record old {
   processes = set place (some child) (set me (some it) old.processes);
+}
+apply me (on_frames it frames) old = record old {
+  processes = set me (some it) old.processes;
+  frames = frames;
 }
 
 -- What it answers, and what that leaves.
@@ -159,9 +167,41 @@ waited me old child = by_process (look me old.processes)
     by_process none = (Waited.Refused, old)
     by_process (some it) = by_place (look child it.children)
 
-abbrev pub exited : (me : ℕ) → Store → Option (Table ℕ) × Store
-exited me old =
-    done_by me old none λ it. let after = Process.ended it in (some after.0, alone after.1)
+-- ## Pages
+
+abbrev pub allocated_to : (frame : ℕ) → Table Unit → Bool × Process → Option ℕ × Effect
+allocated_to _ _ (false, after) = (none, alone after)
+allocated_to frame frames (true, after) = (some frame, on_frames after (set frame (some tt) frames))
+
+abbrev pub allocated_at : Process → (place : ℕ) → Table Unit → Option ℕ → Option ℕ × Effect
+allocated_at it _ _ none = (none, alone it)
+allocated_at it place frames (some frame) =
+    allocated_to frame frames (Process.allocated it place frame)
+
+abbrev pub allocated : (me : ℕ) → Store → (place : ℕ) → Option ℕ × Store
+allocated me old place =
+    done_by me old none λ it. allocated_at it place old.frames (free_in old.frames)
+
+abbrev pub freed_from : Table Unit → Option ℕ × Process → Option ℕ × Effect
+freed_from _ (none, after) = (none, alone after)
+freed_from frames (some frame, after) = (some frame, on_frames after (set frame none frames))
+
+abbrev pub freed : (me : ℕ) → Store → (place : ℕ) → Option ℕ × Store
+freed me old place = done_by me old none λ it. freed_from old.frames (Process.freed it place)
+
+-- These pages are free.
+unfoldable pub released : (pages : Table ℕ) (frames : Table Unit) → Table Unit
+released [] frames = frames
+released (none ∷ rest) frames = released rest frames
+released (some frame ∷ rest) frames = released rest (set frame none frames)
+
+abbrev pub exited : (me : ℕ) → Store → Store
+exited me old = by_process (look me old.processes)
+  where
+    by_process : Option Process → Store
+    by_process none = old
+    by_process (some it) =
+        apply me (on_frames (Process.ended it).1 (released it.pages old.frames)) old
 
 -- ## The kernel's own turns
 

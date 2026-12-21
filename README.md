@@ -34,7 +34,7 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 | `klink/image/` | The part of the linker that makes the image of them and the boot stub, with its proof |
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
 | `model/` | The microkernel to come, as its processes will see it, and what it keeps apart. The kernel doesn't do any of this yet |
-| `system/` | The first of the microkernel's own code: its processes and channels, and all system calls but those about pages |
+| `system/` | The first of the microkernel's own code: its processes, channels and pages, and all system calls |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -77,8 +77,10 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
 
-[`system/`](system/src/lib.rt) has the first code of the microkernel: a store of 64 processes and 64 channels, in fixed memory, and all of the system calls but those about pages. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general.
+[`system/`](system/src/lib.rt) has the first code of the microkernel: a store of 64 processes, 64 channels and 256 pages, in fixed memory, and all of the system calls. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general.
 
-By `does_the_model` in [`Turns.antt`](system/lemmas/Turns.antt), the store does what the model does: whichever processes have turns, and in whatever order, there is a run of the model that ends in the same state. So every theorem above that is about all runs holds of the store too. A turn is `turned` in [`Turn.antt`](system/specs/Turn.antt): the kernel first closes the ends that the process gave up, and only then carries out what it asks for. By `always_has_room` in `Turns.antt`, no count ever gets too large on the way, which is what the store's functions ask of whoever calls them.
+By `does_the_model` in [`Turns.antt`](system/lemmas/Turns.antt), the store does what the model does: whichever processes have turns, and in whatever order, there is a run of the model that ends in the same state. So every theorem above that is about all runs holds of the store too. A turn is `turned` in [`Turn.antt`](system/specs/Turn.antt): the kernel first closes the ends that the process gave up, and only then lets it compute on its own pages, or carries out the system call that it asks for. By `always_has_room` in `Turns.antt`, no count ever gets too large on the way, which is what the store's functions ask of whoever calls them.
 
-What is missing from that: pages, which the store doesn't hand out yet, and the loop that gives the processes their turns. The hello kernel doesn't use the store yet either. A call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock.
+By `shares_no_page`, also there, no two processes ever have the same page of the machine's memory. The model has no such theorem, as its processes simply have pages of their own. The store has to choose a free one for each page that a process asks for. It always finds one if the process may still have more, since the budgets never add up to more than there are. A process that ends gives all its pages back.
+
+What is missing from that: the loop that gives the processes their turns, blanking a page before a process gets it, and page tables, so that a process really reaches no pages but its own. So far, `turned` says what those have to do. The hello kernel doesn't use the store yet either. A call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock.

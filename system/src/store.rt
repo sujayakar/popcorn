@@ -1,4 +1,4 @@
-//! All the processes and channels that there are.
+//! All the processes, channels and pages that there are.
 
 use crate::channel::{Channel, End, Side};
 use crate::passing::{PLACES, Received, Sent};
@@ -8,16 +8,23 @@ use core::marker::Model;
 
 pub const PROCESSES: usize = 64;
 pub const CHANNELS: usize = 64;
+/// How many page frames there are for processes.
+pub const FRAMES: usize = 256;
 
 #[derive(Drop)]
 pub struct Store {
     processes: Table<Process, PROCESSES>,
     channels: Table<Channel, CHANNELS>,
+    /// Those that some process has.
+    frames: Table<(), FRAMES>,
 }
 
 impl Model for Store {
     ghost Value = { specs.store.Store };
-    ghost Store = { λ processes channels. record { processes = processes; channels = channels } };
+    ghost Store = {
+        λ processes channels frames.
+          record { processes = processes; channels = channels; frames = frames }
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +42,7 @@ impl Store {
     {
         let mut processes = Table::new();
         processes.put(0, Some(Process::first(budget)));
-        Store { processes, channels: Table::new() }
+        Store { processes, channels: Table::new(), frames: Table::new() }
     }
 
     /// Whether this process may go on. If not, this was a turn of the kernel's own on its behalf: it closed
@@ -129,13 +136,41 @@ impl Store {
         if self.take_back(me, child, place as usize) { Waited::Done } else { Waited::NotYet }
     }
 
-    /// The process has ended. These are the pages that it had.
-    pub fn exit(&mut self, me: usize) -> Option<Table<u32, PLACES>>
+    /// The frame that is now its page at `place`. Whoever calls this clears it first of what another
+    /// process may have left there.
+    pub fn allocate(&mut self, me: usize, place: usize) -> Option<usize>
+        requires { specs.store.is_ready me self.old }
+        ensures { specs.store.allocated me self.old place ≡ (result, self.new) }
+    {
+        let frame = self.frames.free_place()?;
+        let process = self.processes.at(me)?;
+        if !process.allocate(place, frame as u32) {
+            return None;
+        }
+        self.frames.put(frame, Some(()));
+        Some(frame)
+    }
+
+    /// The frame that was its page at `place`.
+    pub fn free(&mut self, me: usize, place: usize) -> Option<usize>
         requires { specs.store.is_ready me self.old }
         requires { specs.store.has_room self.old }
-        ensures { specs.store.exited me self.old ≡ (result, self.new) }
+        ensures { specs.store.freed me self.old place ≡ (result, self.new) }
     {
-        Some(self.processes.at(me)?.end())
+        let frame = self.processes.at(me)?.free(place)? as usize;
+        self.frames.put(frame, None);
+        Some(frame)
+    }
+
+    /// The process has ended.
+    pub fn exit(&mut self, me: usize)
+        requires { specs.store.is_ready me self.old }
+        requires { specs.store.has_room self.old }
+        ensures { self.new ≡ specs.store.exited me self.old }
+    {
+        let Some(process) = self.processes.at(me) else { return };
+        let pages = process.end();
+        release(&mut self.frames, pages);
     }
 
     /// If the process at `place` has ended and nothing of it is left, `me` takes back what it had. It is
@@ -150,5 +185,15 @@ impl Store {
         process.take_back(child, budget);
         self.processes.put(place, None);
         true
+    }
+}
+
+/// These pages are free.
+fn release(frames: &mut Table<(), FRAMES>, mut pages: Table<u32, PLACES>)
+    ensures { frames.new ≡ specs.store.released pages frames.old }
+{
+    while let Some((place, frame)) = pages.first() {
+        pages.take(place);
+        frames.put(frame as usize, None);
     }
 }

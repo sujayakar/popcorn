@@ -3,10 +3,11 @@
 
 from PopcornModel.System use Answer
 from PopcornModel.Tables use Table, look
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.system.specs.Process use Process
 from Rattle.system.specs.Store use
-    Store, closed, connected, exited, received, sent, settled, spawned, start, waited
+    Store, allocated, closed, connected, exited, freed, received, sent, settled, spawned, start,
+    waited
 from Rattle.system.specs.Table use mapped
 from Rattle.system.types use
     passing-Received as Received, passing-Sent as Sent, process-Budget as Budget,
@@ -17,26 +18,37 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
 -- What a process does next. The words of a message are numbers.
-pub data Ask (Registers : Type 0) : Type 0 where
-  send : (handle : ℕ) → List ℕ → (passed : Option ℕ) → Ask Registers
-  receive : (handle : ℕ) → Ask Registers
-  close : (handle : ℕ) → Ask Registers
-  connect : Ask Registers
-  spawn : Registers → Estate → Ask Registers
-  wait : (child : ℕ) → Ask Registers
+pub data Ask (Registers Page : Type 0) : Type 0 where
+  -- It runs on by itself for a while. Then it has these registers, and this in its pages.
+  compute : Registers → (writes : ℕ → Page) → Ask Registers Page
+  send : (handle : ℕ) → List ℕ → (passed : Option ℕ) → Ask Registers Page
+  receive : (handle : ℕ) → Ask Registers Page
+  close : (handle : ℕ) → Ask Registers Page
+  connect : Ask Registers Page
+  spawn : Registers → Estate → Ask Registers Page
+  wait : (child : ℕ) → Ask Registers Page
+  allocate : (place : ℕ) → Ask Registers Page
+  free : (place : ℕ) → Ask Registers Page
   -- It asks to, or did something that it may not.
-  exit : Ask Registers
+  exit : Ask Registers Page
 
 pub record Machine : Type 1 where
   pub Registers : Type 0
   pub Page : Type 0
   pub blank : Page
   pub no_registers : Registers
-  pub next : Registers → Table Page → Ask Registers
+  pub next : Registers → Table Page → Ask Registers Page
   pub resume : Registers → Answer (List ℕ) → Registers
 
 abbrev pub in_place : {A : Type 0} → ℕ → A → (ℕ → A) → ℕ → A
 in_place at new map other = cond (eqb at other) new (map other)
+
+-- What a process writes ends up in its own page frames.
+unfoldable pub written : {A : Type 0} → (ℕ → A) → (pages : Table ℕ) → (ℕ → A) → ℕ → A
+written _ [] old = old
+written writes (none ∷ rest) old = written (λ place. writes (place + 1)) rest old
+written writes (some frame ∷ rest) old =
+    written (λ place. writes (place + 1)) rest (in_place frame (writes 0) old)
 
 mod _ (machine : Machine) where
   pub record State : Type 0 where
@@ -79,6 +91,10 @@ mod _ (machine : Machine) where
   to_waited Waited.Refused = some Answer.refused
   to_waited Waited.NotYet = none
 
+  abbrev pub to_done : {A : Type 0} → Option A → Option (Answer (List ℕ))
+  to_done none = some Answer.refused
+  to_done (some _) = some Answer.done
+
   abbrev pub went_on : {A : Type 0} → ℕ → State → (A → Option (Answer (List ℕ))) → A × Store → State
   went_on me old answer (it, store) = record {
     store = store;
@@ -94,21 +110,35 @@ mod _ (machine : Machine) where
     memory = old.memory;
   }
 
-  abbrev pub asked : ℕ → State → Ask machine.Registers → State
-  asked me old (Ask.send handle words passed) =
+  -- A new page is blank, whatever another process left there.
+  abbrev pub cleared : Option ℕ → (ℕ → machine.Page) → ℕ → machine.Page
+  cleared none old = old
+  cleared (some frame) old = in_place frame machine.blank old
+
+  abbrev pub asked : (me : ℕ) (pages : Table ℕ) → State → Ask machine.Registers machine.Page → State
+  asked me pages old (Ask.compute registers writes) = record {
+    store = old.store;
+    registers = in_place me registers old.registers;
+    memory = written writes pages old.memory;
+  }
+  asked me _ old (Ask.send handle words passed) =
       went_on me old to_sent (sent me old.store handle words passed)
-  asked me old (Ask.receive handle) = went_on me old to_received (received me old.store handle)
-  asked me old (Ask.close handle) = went_on me old to_closed (closed me old.store handle)
-  asked me old Ask.connect = went_on me old to_connected (connected me old.store)
-  asked me old (Ask.spawn registers estate) =
+  asked me _ old (Ask.receive handle) = went_on me old to_received (received me old.store handle)
+  asked me _ old (Ask.close handle) = went_on me old to_closed (closed me old.store handle)
+  asked me _ old Ask.connect = went_on me old to_connected (connected me old.store)
+  asked me _ old (Ask.spawn registers estate) =
       made_one me registers old (spawned me old.store estate)
-  asked me old (Ask.wait child) = went_on me old to_waited (waited me old.store child)
-  asked me old Ask.exit = record old { store = (exited me old.store).1 }
+  asked me _ old (Ask.wait child) = went_on me old to_waited (waited me old.store child)
+  asked me _ old Ask.exit = record old { store = exited me old.store }
+  asked me _ old (Ask.allocate place) =
+      let after = allocated me old.store place in
+      record (went_on me old to_done after) { memory = cleared after.0 old.memory }
+  asked me _ old (Ask.free place) = went_on me old to_done (freed me old.store place)
 
   -- `Store::settle` has said whether the process may go on. If so, it has its turn.
   abbrev pub after_settling : (me : ℕ) → State → Bool × Store → Option Process → State
   after_settling me old (true, _) (some it) =
-      asked me old (machine.next (old.registers me) (mapped old.memory it.pages))
+      asked me it.pages old (machine.next (old.registers me) (mapped old.memory it.pages))
   after_settling _ old (_, store) _ = record old { store = store }
 
   -- The kernel first closes what is left to close. Only when that is done may the process go on.
