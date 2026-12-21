@@ -9,7 +9,14 @@ Proved here so far, on the model of one processor:
 - `spec/src/Stub/Entered.antt`: `enter`, from its first instruction to the process's first, in
   ring 3 with the registers and flags its frame gives.
 - `spec/src/Stub/Leaves.antt`: from any trap in ring 3, through the handler, back to the kernel.
+- `spec/src/Stub/Trip.antt`: the two together. From any later state in ring 3 that still traps
+  to the kernel and has left the kernel's memory alone, a fault or the timer brings the
+  processor back to where the kernel called `enter`, with the registers a call keeps.
+- `spec/src/Stub/Staying.antt`: the meeting points with `ring3/`. The state that `enter` ends in
+  has the settings that the ring 3 proof asks for, and any state in which ring 3 keeps the kernel's
+  registers still traps to the kernel.
 - `ring3/src`: what a process in ring 3 can do to the machine.
 
-Still to do: join these with each other and with the kernel's theorem, and adapt the modules of
+Still to do: carry the ring 3 proof's memory over to this one's, join the result with the kernel's
+theorem, and adapt the modules of
 `spec/src` that the old top-level theorem uses (`Around`, `Cases`, `Theorem` and others).
