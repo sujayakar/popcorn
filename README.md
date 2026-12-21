@@ -63,7 +63,9 @@ The linker's part rests on two promises that [our fork of Rattle](third_party/ra
 
 These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the model, for every program and every order in which several cores may run them:
 
-- **`cut_off`**: if no channel leads from some processes to the others, then neither side can harm or spy on the other. Those inside go through the same states whether the others run or not, and whatever the others hold.
+- **`cut_off`**: if no channel leads from some processes to the others, then those inside go through the same states whether the others run or not, and whatever the others hold. So the others can't harm them, and they can't find out anything about the others.
 - **`as_if_alone`**: a new process that got no channel from its maker, with all that comes of it, does what it would do if it were the only process there is.
+- **`never_runs_out`**: the kernel needs no more memory than it had at the start, whatever processes and channels come and go. The first process is given all pages and slots there are. All pages in use never come to more than that, and nor do all processes and channel ends.
+- **`can_be_forgotten`**: once a process has ended and its maker has taken back what it had, it never does anything again. So the kernel can use its slot for another.
 
-Neither says anything about time, so a program may still learn something from how long it waits.
+The first two say nothing about time, so a program may still learn something from how long it waits.
