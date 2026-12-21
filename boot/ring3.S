@@ -22,12 +22,11 @@
 .set STACK_BOTTOM, 0x4000000
 .set STACK_TOP, 0x41f0000
 .set WINDOW, 0x4200000                  # Ring 3 has these 2 MiB, and nothing else.
-.set PROCESS_TOP, WINDOW                # Its registers go right below that,
-.set PROCESS, PROCESS_TOP - 22 * 8
-.set KERNEL_TOP, WINDOW - 32 * 8        # and the kernel's below those.
-.set KERNEL, KERNEL_TOP - 16 * 8
-.set KERNEL_STACK, KERNEL_TOP
-.set VECTORS, 34                        # The processor's own, the timer's, and the one for calls
+.set PROCESS_TOP, WINDOW                # Its registers go right below that, at the end of a page that
+.set PROCESS, PROCESS_TOP - 22 * 8      # the processor writes to when it leaves ring 3.
+.set KERNEL_STACK, WINDOW - 0x1000 - 8  # The kernel's own are on the page before.
+.set KERNEL, KERNEL_STACK - 16 * 8
+.set VECTORS, 33                        # The processor's own, and the timer's
 .set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
 .set TRAP_STATUS, 0x7f
@@ -81,6 +80,8 @@ long_mode:
 
     movl $STACK_BOTTOM, %ebx
     movl $STACK_TOP, %esp
+    movl $0, %eax                       # No local descriptors
+    lldt %ax
     movl $TASK, %eax
     ltr %ax
     movl entry_slot(%rip), %ebp
@@ -98,7 +99,7 @@ gdt:                                    # Both are marked as accessed, so loadin
     .quad 0x00cf93000000ffff            # Ring 0 data
     .quad 0x00cff3000000ffff            # Ring 3 data
     .quad 0x00affb000000ffff            # Ring 3 code, 64-bit
-    .quad 0x0000890000000067 + ((task - header) << 16) + ((BASE >> 16) << 32)
+    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16) << 32)
     .quad 0
 .set USER_DATA, 0x1b
 .set USER_CODE, 0x23
@@ -120,16 +121,16 @@ idt_pointer:
 task:
     .long 0
     .quad PROCESS_TOP
-    .fill 0x66 - 12, 1, 0
-    .word 0x68                          # No map of IO ports, so ring 3 has none.
+    .fill 0x66 - 12, 1, 0                # It ends before the map of IO ports, so ring 3 has none.
 
-# An interrupt gate for each vector. Ring 3 may use only the last one by itself.
+# An interrupt gate for each vector, which ring 3 can't ask for with an instruction. There is none for
+# vector 1, as `int1` could use one all the same. So what would trap there traps at vector 13.
 .org IDT
 idt:
 .set i, 0
 .rept VECTORS
-    .if i == VECTORS - 1
-    .word TRAPS + 16 * i, 8, 0xee00, BASE >> 16
+    .if i == 1
+    .quad 0
     .else
     .word TRAPS + 16 * i, 8, 0x8e00, BASE >> 16
     .endif
@@ -158,8 +159,8 @@ idt:
 .noaltmacro
 
 trapped:
-    testb $3, 24(%rsp)
-    jnz leave
+    cmpq $PROCESS + 15 * 8, %rsp        # Only a trap from ring 3 leaves it there.
+    je leave
 
 report_trap:
     leaq trap_text(%rip), %rsi
@@ -259,7 +260,7 @@ digits: .ascii "0123456789abcdef"
 .org ENTER
 enter:
     movq %rsp, KERNEL_STACK
-    movl $KERNEL_TOP, %esp
+    movl $KERNEL_STACK, %esp
     push_all
     pushfq
     movl $0x8001003b, %eax              # As above, and TS
