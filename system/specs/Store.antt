@@ -1,0 +1,188 @@
+-- All the processes and channels, in terms of the kernel's own data.
+
+from PopcornModel.Tables use Table, contents, first_in, look, set
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.system.specs.Channel use Waiting, is_open, opened
+use Rattle.system.specs.Process as Process
+from Rattle.system.specs.Process use Process, left_over, with_back
+from Rattle.system.specs.Table use free_in
+from Rattle.system.types use
+    channel-End as End, channel-Side as Side, passing-Received as Received, passing-Sent as Sent,
+    process-Budget as Budget, process-Estate as Estate, store-Waited as Waited
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Store : Type 0 where
+  pub processes : Table Process
+  pub channels : Table Waiting
+
+abbrev pub start : Budget → Store
+start budget = record {
+  processes = set 0 (some (Process.first budget)) (replicate 64 none);
+  channels = replicate 64 none;
+}
+
+-- So that no count is too large for a word.
+abbrev pub has_room : Store → Type 0
+has_room it =
+    (place : ℕ) (process : Process)
+    → look place it.processes ≡ some process
+    → (process.budget.pages + length (contents process.pages) < 2 ^ 63)
+      × (process.budget.slots + 1 < 2 ^ 63)
+
+abbrev pub is_ready : (me : ℕ) → Store → Type 0
+is_ready me it =
+    (process : Process) → look me it.processes ≡ some process → Process.is_ready process
+
+-- ## What a call changes
+
+-- The process that makes it, and at most one channel or a new child. Channels and processes are where the
+-- kernel keeps them.
+pub data Effect : Type 0 where
+  alone : Process → Effect
+  on_channel : Process → (channel : ℕ) → Option Waiting → Effect
+  on_child : Process → (child : ℕ) → Process → Effect
+
+-- Nobody has an end of a closed channel, so its place is free.
+abbrev pub if_open : Waiting → Option Waiting
+if_open it = cond (is_open it) (some it) none
+
+abbrev pub apply : (me : ℕ) → Effect → Store → Store
+apply me (alone it) old = record old { processes = set me (some it) old.processes }
+apply me (on_channel it place channel) old = record {
+  processes = set me (some it) old.processes;
+  channels = set place channel old.channels;
+}
+apply me (on_child it place child) old = record old {
+  processes = set place (some child) (set me (some it) old.processes);
+}
+
+-- What it answers, and what that leaves.
+abbrev pub done_by : {A : Type 0} (me : ℕ) → Store → A → (Process → A × Effect) → A × Store
+done_by {A = A} me old nobody does = by_place (look me old.processes)
+  where
+    by_place : Option Process → A × Store
+    by_place none = (nobody, old)
+    by_place (some it) = ((does it).0, apply me (does it).1 old)
+
+-- ## Channels
+
+abbrev pub send_to : Process → Table Waiting → List ℕ → Option ℕ → Option End → Sent × Effect
+send_to it channels words passed (some (record { side = Side.Sending; channel = place })) =
+    at_that (look place channels)
+  where
+    at_that : Option Waiting → Sent × Effect
+    at_that none = (Sent.Refused, alone it)
+    at_that (some channel) =
+        let after = Process.sent it channel words passed in
+        (after.0, on_channel after.1 place (some after.2))
+send_to it _ _ _ _ = (Sent.Refused, alone it)
+
+abbrev pub sent : (me : ℕ) → Store → (handle : ℕ) → List ℕ → Option ℕ → Sent × Store
+sent me old handle words passed =
+    done_by me old Sent.Refused λ it. send_to it old.channels words passed (look handle it.handles)
+
+abbrev pub receive_from : Process → Table Waiting → Option End → Received × Effect
+receive_from it channels (some (record { side = Side.Receiving; channel = place })) =
+    at_that (look place channels)
+  where
+    at_that : Option Waiting → Received × Effect
+    at_that none = (Received.Refused, alone it)
+    at_that (some channel) =
+        let after = Process.received it channel in
+        (after.0, on_channel after.1 place (some after.2))
+receive_from it _ _ = (Received.Refused, alone it)
+
+abbrev pub received : (me : ℕ) → Store → (handle : ℕ) → Received × Store
+received me old handle =
+    done_by me old Received.Refused λ it. receive_from it old.channels (look handle it.handles)
+
+abbrev pub closed : (me : ℕ) → Store → (handle : ℕ) → Bool × Store
+closed me old handle =
+    done_by me old false
+      λ it. let after = Process.with_closing it handle in (after.0, alone after.1)
+
+abbrev pub connected_at : Process → Option ℕ → Option (ℕ × ℕ) × Effect
+connected_at it none = (none, alone it)
+connected_at it (some place) = by_handles (Process.connected it place)
+  where
+    by_handles : Option (ℕ × ℕ) × Process → Option (ℕ × ℕ) × Effect
+    by_handles (none, after) = (none, alone after)
+    by_handles (some handles, after) = (some handles, on_channel after place (some opened))
+
+abbrev pub connected : (me : ℕ) → Store → Option (ℕ × ℕ) × Store
+connected me old = done_by me old none λ it. connected_at it (free_in old.channels)
+
+-- ## Processes
+
+abbrev pub spawned_at : Process → Estate → Option ℕ → Option (ℕ × ℕ) × Effect
+spawned_at it _ none = (none, alone it)
+spawned_at it estate (some place) = by_child (Process.spawned it estate place)
+  where
+    by_child : Option (ℕ × Process) × Process → Option (ℕ × ℕ) × Effect
+    by_child (none, after) = (none, alone after)
+    by_child (some (child, made), after) = (some (child, place), on_child after place made)
+
+abbrev pub spawned : (me : ℕ) → Store → Estate → Option (ℕ × ℕ) × Store
+spawned me old estate = done_by me old none λ it. spawned_at it estate (free_in old.processes)
+
+-- `me` takes back what the process at `place` had, if it is over. It is this child of `me`.
+abbrev pub taken_back : (me child place : ℕ) → Store → Bool × Store
+taken_back me child place old = by_child (look place old.processes)
+  where
+    by_budget : Option Budget → Option Process → Bool × Store
+    by_budget (some budget) (some it) = (true,
+        record old {
+          processes = set place none (set me (some (with_back it child budget)) old.processes);
+        })
+    by_budget _ _ = (false, old)
+
+    by_child : Option Process → Bool × Store
+    by_child none = (false, old)
+    by_child (some it) = by_budget (left_over it) (look me old.processes)
+
+abbrev pub waited : (me : ℕ) → Store → (child : ℕ) → Waited × Store
+waited me old child = by_process (look me old.processes)
+  where
+    by_answer : Bool × Store → Waited × Store
+    by_answer (true, after) = (Waited.Done, after)
+    by_answer (false, after) = (Waited.NotYet, after)
+
+    by_place : Option ℕ → Waited × Store
+    by_place none = (Waited.Refused, old)
+    by_place (some place) = by_answer (taken_back me child place old)
+
+    by_process : Option Process → Waited × Store
+    by_process none = (Waited.Refused, old)
+    by_process (some it) = by_place (look child it.children)
+
+abbrev pub exited : (me : ℕ) → Store → Option (Table ℕ) × Store
+exited me old =
+    done_by me old none λ it. let after = Process.ended it in (some after.0, alone after.1)
+
+-- ## The kernel's own turns
+
+-- It closes an end of the channel at `place`.
+unfoldable pub closed_at : (me : ℕ) → Process → (place : ℕ) → Option Waiting → Store → Bool × Store
+closed_at _ _ _ none old = (false, old)
+closed_at me it place (some channel) old =
+    let after = Process.closed it channel in
+    (false, apply me (on_channel after.0 place (if_open after.1)) old)
+
+abbrev pub settled : (me : ℕ) → Store → Bool × Store
+settled me old = by_process (look me old.processes)
+  where
+    by_child : Option (ℕ × ℕ) → Bool × Store
+    by_child none = (false, old)
+    by_child (some (child, place)) = (false, (taken_back me child place old).1)
+
+    by_closing : Process → List End → Bool × Store
+    by_closing it [] = cond it.is_running (true, old) (by_child (first_in it.children))
+    by_closing it (end ∷ _) = closed_at me it end.channel (look end.channel old.channels) old
+
+    by_process : Option Process → Bool × Store
+    by_process none = (false, old)
+    by_process (some it) = by_closing it it.closing

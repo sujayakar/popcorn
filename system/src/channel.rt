@@ -1,0 +1,130 @@
+//! A channel, and the messages that wait in it.
+
+use crate::table::Table;
+use core::marker::Model;
+
+ghost { from PopcornModel.Tables use contents };
+ghost { from native.Bool use leb };
+ghost { from native.List use take };
+
+pub const CAPACITY: usize = 4;
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    Sending,
+    Receiving,
+}
+
+/// `channel` is where the kernel keeps it.
+#[derive(Clone, Copy)]
+pub struct End {
+    pub side: Side,
+    pub channel: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Message {
+    pub words: [u64; 4],
+    /// An end of this channel to send with. Ends to receive with never travel in a message.
+    pub passed: Option<u32>,
+}
+
+#[derive(Drop)]
+pub struct Channel {
+    pub has_sender: bool,
+    pub has_receiver: bool,
+    /// The oldest is first. Those from `count` on mean nothing.
+    messages: [Message; CAPACITY],
+    count: usize,
+    ghost fits: { count ≤ types.channel-CAPACITY },
+}
+
+impl Model for Channel {
+    ghost Value = { specs.channel.Waiting };
+    ghost Channel = {
+        λ has_sender has_receiver messages count.
+          specs.channel.waiting (take count messages) has_sender has_receiver
+    };
+}
+
+impl Channel {
+    /// An end of it for someone to send with, and one to receive with, are about to be given out.
+    pub fn open() -> Channel
+        ensures { result ≡ specs.channel.opened }
+    {
+        let empty = Message { words: [0; 4], passed: None };
+        Channel { messages: [empty; CAPACITY], count: 0, has_sender: true, has_receiver: true }
+    }
+
+    /// Whether anyone still has an end of it. If not, its place is free for a new channel.
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ specs.channel.is_open self.now }
+    {
+        self.has_sender || self.has_receiver
+    }
+
+    pub(crate) fn is_full(&self) -> bool
+        ensures { result ≡ leb types.channel-CAPACITY (length (specs.channel.Waiting.messages self.now)) }
+    {
+        self.count == CAPACITY
+    }
+
+    pub(crate) fn push(&mut self, message: Message)
+        requires { length (specs.channel.Waiting.messages self.old) < types.channel-CAPACITY }
+        ensures { self.new ≡ specs.channel.pushed self.old message }
+    {
+        self.messages[self.count] = message;
+        self.count += 1;
+    }
+
+    pub(crate) fn first(&self) -> Option<Message>
+        ensures { result ≡ specs.channel.first_of (specs.channel.Waiting.messages self.now) }
+    {
+        if self.count == 0 { None } else { Some(self.messages[0]) }
+    }
+
+    /// What one of its messages passes on. They are counted from 0.
+    fn passed_by(&self, place: usize) -> Option<u32>
+        ensures { result ≡ specs.channel.passed_at place (specs.channel.Waiting.messages self.now) }
+    {
+        if place < self.count { self.messages[place].passed } else { None }
+    }
+
+    /// Whoever had the end to send with gives it up.
+    pub fn close_sender(&mut self)
+        ensures { self.new ≡ specs.channel.without_sender self.old }
+    {
+        self.has_sender = false;
+    }
+
+    /// Whoever had the end to receive with gives it up. Nobody can receive the messages that are left, so
+    /// the ends in them have to be closed next. This says of which channels those are.
+    pub fn close_receiver(&mut self) -> Table<u32, CAPACITY>
+        ensures { contents result ≡ specs.channel.passed_in (specs.channel.Waiting.messages self.old) }
+        ensures { self.new ≡ specs.channel.without_receiver self.old }
+    {
+        let passed = Table::of([
+            self.passed_by(0),
+            self.passed_by(1),
+            self.passed_by(2),
+            self.passed_by(3),
+        ]);
+        self.has_receiver = false;
+        self.count = 0;
+        passed
+    }
+
+    pub(crate) fn drop_first(&mut self)
+        ensures { self.new ≡ specs.channel.without_first self.old }
+    {
+        if self.count == 0 {
+            return;
+        }
+        let mut place = 1;
+        while place < self.count {
+            self.messages[place - 1] = self.messages[place];
+            place += 1;
+        }
+        self.count -= 1;
+    }
+}

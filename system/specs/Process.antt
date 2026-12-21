@@ -1,0 +1,192 @@
+-- A process, in terms of the kernel's own data.
+
+from PopcornModel.Tables use Table, add, contents, look, pick, set
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.system.specs.Channel use Waiting, is_open, passed_in, without_receiver, without_sender
+use Rattle.system.specs.Passing as Passing
+from Rattle.system.specs.Table use cleared, is_chosen
+from Rattle.system.types use
+    channel-End as End, channel-Side as Side, passing-Received as Received, passing-Sent as Sent,
+    process-Budget as Budget, process-Estate as Estate
+from native.Bool use leb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Process : Type 0 where
+  pub handles : Table End
+  pub children : Table ℕ
+  pub pages : Table ℕ
+  pub budget : Budget
+  pub is_running : Bool
+  -- These are closed before it has another turn.
+  pub closing : List End
+
+abbrev pub first_of : {A : Type 0} → List A → Option A
+first_of [] = none
+first_of (it ∷ _) = some it
+
+abbrev pub senders_of : List ℕ → List End
+senders_of [] = []
+senders_of (channel ∷ rest) = record { side = Side.Sending; channel = channel } ∷ senders_of rest
+
+abbrev pub if_any : {A : Type 0} → Option A → List A
+if_any none = []
+if_any (some it) = [ it ]
+
+-- One that has ended has no handles any more: they are all to be closed.
+abbrev pub standing : Table End → Table ℕ → Table ℕ → Budget → Bool → Table ℕ → Option End → Process
+standing handles children pages budget is_running left last = record {
+  handles = cond is_running handles (cleared handles);
+  children = children;
+  pages = pages;
+  budget = budget;
+  is_running = is_running;
+  closing = senders_of (contents left) ++ (if_any last ++ cond is_running [] (contents handles));
+}
+
+abbrev pub first : Budget → Process
+first budget = record {
+  handles = replicate 16 none;
+  children = replicate 16 none;
+  pages = replicate 16 none;
+  budget = budget;
+  is_running = true;
+  closing = [];
+}
+
+-- ## What it does
+
+abbrev pub has_room_for_slot : Process → Type 0
+has_room_for_slot it = it.budget.slots + 1 < 2 ^ 64
+
+abbrev pub has_room_for_pages : Process → Type 0
+has_room_for_pages it = it.budget.pages + length (contents it.pages) < 2 ^ 64
+
+abbrev pub has_room_for : Process → Budget → Type 0
+has_room_for it more =
+    (it.budget.pages + more.pages < 2 ^ 64) × (it.budget.slots + (more.slots + 1) < 2 ^ 64)
+
+-- It may do something of its own.
+abbrev pub is_ready : Process → Type 0
+is_ready it = (it.is_running ≡ true) × (it.closing ≡ [])
+
+-- Whoever closes a channel's last end gets its slot.
+abbrev pub with_slot : Process → (before after : Waiting) → List End → Process
+with_slot old before after closing = record old {
+  budget = record {
+    pages = old.budget.pages;
+    slots = old.budget.slots + cond (is_open before && not (is_open after)) 1 0;
+  };
+  closing = closing;
+}
+
+-- The ends in the messages that nobody will receive are closed next.
+abbrev pub closed : Process → Waiting → Process × Waiting
+closed old channel = by_first old.closing
+  where
+    by_first : List End → Process × Waiting
+    by_first [] = (old, channel)
+    by_first (record { side = Side.Sending; channel = _ } ∷ rest) =
+        (with_slot old channel (without_sender channel) rest, without_sender channel)
+    by_first (record { side = Side.Receiving; channel = _ } ∷ rest) =
+        (with_slot old channel (without_receiver channel)
+            (senders_of (passed_in channel.messages) ++ rest),
+          without_receiver channel)
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some none = false
+is_some (some _) = true
+
+abbrev pub with_closing : Process → (handle : ℕ) → Bool × Process
+with_closing old handle =
+    let found = look handle old.handles in
+    (is_some found, record old { handles = set handle none old.handles; closing = if_any found })
+
+abbrev pub sent : Process → Waiting → List ℕ → Option ℕ → Sent × Process × Waiting
+sent old channel words passed =
+    let after = Passing.sent old.handles channel words passed in
+    (after.0, record old { handles = after.1 }, after.2)
+
+abbrev pub received : Process → Waiting → Received × Process × Waiting
+received old channel =
+    let after = Passing.received old.handles channel in
+    (after.0, record old { handles = after.1 }, after.2)
+
+abbrev pub connected : Process → (channel : ℕ) → Option (ℕ × ℕ) × Process
+connected old channel =
+    let after = Passing.connected old.handles old.budget.slots channel in
+    (after.0,
+      record old {
+        handles = after.1;
+        budget = record { pages = old.budget.pages; slots = after.2 };
+      })
+
+abbrev pub can_afford : Process → Estate → Bool
+can_afford old estate =
+    leb estate.budget.pages old.budget.pages && leb (estate.budget.slots + 1) old.budget.slots
+
+abbrev pub child_of : Process → Estate → Process
+child_of old estate = record {
+  handles = pick (is_chosen estate.handles) old.handles;
+  children = replicate 16 none;
+  pages = pick (is_chosen estate.pages) old.pages;
+  budget = estate.budget;
+  is_running = true;
+  closing = [];
+}
+
+abbrev pub left_after : Process → Estate → Table ℕ → Process
+left_after old estate children = record old {
+  handles = pick (λ place. not (is_chosen estate.handles place)) old.handles;
+  children = children;
+  pages = pick (λ place. not (is_chosen estate.pages place)) old.pages;
+  budget = record {
+    pages = old.budget.pages - estate.budget.pages;
+    slots = old.budget.slots - (estate.budget.slots + 1);
+  };
+}
+
+abbrev pub spawned : Process → Estate → (child : ℕ) → Option (ℕ × Process) × Process
+spawned old estate child =
+    cond (can_afford old estate) (with_place (add child old.children)) (none, old)
+  where
+    with_place : Option (ℕ × Table ℕ) → Option (ℕ × Process) × Process
+    with_place none = (none, old)
+    with_place (some (place, children)) =
+        (some (place, child_of old estate), left_after old estate children)
+
+abbrev pub is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub is_over : Process → Bool
+is_over it = not it.is_running && (is_empty it.closing && is_empty (contents it.children))
+
+abbrev pub left_over : Process → Option Budget
+left_over it = cond (is_over it) (some it.budget) none
+
+abbrev pub with_back : Process → (place : ℕ) → Budget → Process
+with_back old place more = record old {
+  children = set place none old.children;
+  budget = record {
+    pages = old.budget.pages + more.pages;
+    slots = old.budget.slots + (more.slots + 1);
+  };
+}
+
+abbrev pub ended : Process → Table ℕ × Process
+ended old = (old.pages,
+    record {
+      handles = cleared old.handles;
+      children = old.children;
+      pages = cleared old.pages;
+      budget = record {
+        pages = old.budget.pages + length (contents old.pages);
+        slots = old.budget.slots;
+      };
+      is_running = false;
+      closing = contents old.handles;
+    })

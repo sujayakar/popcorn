@@ -1,0 +1,226 @@
+//! A process, apart from its registers and what is in its pages.
+
+use crate::channel::{CAPACITY, Channel, End, Side};
+use crate::passing;
+use crate::passing::{PLACES, Received, Sent};
+use crate::table::Table;
+use core::marker::Model;
+
+ghost { from PopcornModel.Tables use contents, first_in, look };
+
+/// What a process may still use or give away. A slot is room for a process or a channel.
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub pages: usize,
+    pub slots: usize,
+}
+
+/// What a process gives to one that it makes. Bit `n` is for place `n` of its tables.
+#[derive(Clone, Copy)]
+pub struct Estate {
+    pub pages: u16,
+    pub handles: u16,
+    pub budget: Budget,
+}
+
+#[derive(Drop)]
+pub struct Process {
+    handles: Table<End, PLACES>,
+    /// Those whose budgets it doesn't have back.
+    children: Table<u32, PLACES>,
+    pages: Table<u32, PLACES>,
+    budget: Budget,
+    is_running: bool,
+    /// Before it has another turn, the ends to send with of the channels in `left` are closed, and then
+    /// `last`. Once it has ended, so are the handles.
+    left: Table<u32, CAPACITY>,
+    last: Option<End>,
+}
+
+impl Model for Process {
+    ghost Value = { specs.process.Process };
+    ghost Process = {
+        λ handles children pages budget is_running left last.
+          specs.process.standing handles children pages budget is_running left last
+    };
+}
+
+impl Process {
+    /// The first one.
+    pub fn first(budget: Budget) -> Process
+        ensures { result ≡ specs.process.first budget }
+    {
+        Process {
+            handles: Table::new(),
+            children: Table::new(),
+            pages: Table::new(),
+            budget,
+            is_running: true,
+            left: Table::new(),
+            last: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool
+        ensures { result ≡ specs.process.Process.is_running self.now }
+    {
+        self.is_running
+    }
+
+    pub fn look(&self, handle: usize) -> Option<End>
+        ensures { result ≡ look handle (specs.process.Process.handles self.now) }
+        requires { specs.process.Process.is_running self.now ≡ true }
+    {
+        self.handles.look(handle)
+    }
+
+    pub fn next_to_close(&self) -> Option<End>
+        ensures { result ≡ specs.process.first_of (specs.process.Process.closing self.now) }
+    {
+        if let Some((_, channel)) = self.left.first() {
+            return Some(End { side: Side::Sending, channel });
+        }
+        if let Some(end) = self.last {
+            return Some(end);
+        }
+        if self.is_running {
+            return None;
+        }
+        match self.handles.first() {
+            Some((_, end)) => Some(end),
+            None => None,
+        }
+    }
+
+    /// Closes that one, which is an end of this channel. If nobody has an end of it any more, its slot goes
+    /// to this process.
+    pub fn close_next(&mut self, channel: &mut Channel)
+        requires { specs.process.has_room_for_slot self.old }
+        ensures { specs.process.closed self.old channel.old ≡ (self.new, channel.new) }
+    {
+        let Some(end) = self.next_to_close() else { return };
+        let was_open = channel.is_open();
+        if let Some((place, _)) = self.left.first() {
+            self.left.take(place);
+        } else if let Some(_) = self.last {
+            self.last = None;
+        } else if let Some((place, _)) = self.handles.first() {
+            self.handles.take(place);
+        }
+        match end.side {
+            Side::Sending => channel.close_sender(),
+            Side::Receiving => self.left = channel.close_receiver(),
+        }
+        if was_open && !channel.is_open() {
+            self.budget.slots += 1;
+        }
+    }
+
+    /// The end at this handle is closed next. Says whether there is one.
+    pub fn close(&mut self, handle: usize) -> bool
+        requires { specs.process.is_ready self.old }
+        ensures { specs.process.with_closing self.old handle ≡ (result, self.new) }
+    {
+        self.last = self.handles.take(handle);
+        match self.last {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn send(&mut self, channel: &mut Channel, words: [u64; 4], passed: Option<usize>) -> Sent
+        requires { specs.process.is_ready self.old }
+        ensures { specs.process.sent self.old channel.old words passed ≡ (result, self.new, channel.new) }
+    {
+        passing::send(&mut self.handles, channel, words, passed)
+    }
+
+    pub fn receive(&mut self, channel: &mut Channel) -> Received
+        requires { specs.process.is_ready self.old }
+        ensures { specs.process.received self.old channel.old ≡ (result, self.new, channel.new) }
+    {
+        passing::receive(&mut self.handles, channel)
+    }
+
+    /// Gives it both ends of a new channel.
+    pub fn connect(&mut self, channel: u32) -> Option<(usize, usize)>
+        requires { specs.process.is_ready self.old }
+        ensures { specs.process.connected self.old channel ≡ (result, self.new) }
+    {
+        passing::connect(&mut self.handles, &mut self.budget.slots, channel)
+    }
+
+    /// Makes a process, which the kernel will keep at `child`, and says which child of this one it is. If it
+    /// has no room for one more or can't afford it, nothing has changed.
+    pub fn spawn(&mut self, estate: Estate, child: u32) -> Option<(usize, Process)>
+        requires { specs.process.is_ready self.old }
+        ensures { specs.process.spawned self.old estate child ≡ (result, self.new) }
+    {
+        if self.budget.pages < estate.budget.pages || self.budget.slots <= estate.budget.slots {
+            return None;
+        }
+        let place = self.children.add(child)?;
+        self.budget.pages -= estate.budget.pages;
+        self.budget.slots -= estate.budget.slots + 1;
+        let made = Process {
+            handles: self.handles.give(estate.handles),
+            children: Table::new(),
+            pages: self.pages.give(estate.pages),
+            budget: estate.budget,
+            is_running: true,
+            left: Table::new(),
+            last: None,
+        };
+        Some((place, made))
+    }
+
+    /// What its maker may have back once it has nothing left to close and no children.
+    pub fn is_over(&self) -> Option<Budget>
+        ensures { result ≡ specs.process.left_over self.now }
+    {
+        if self.is_running {
+            return None;
+        }
+        if let Some(_) = self.next_to_close() {
+            return None;
+        }
+        if let Some(_) = self.children.first() {
+            return None;
+        }
+        Some(self.budget)
+    }
+
+    pub fn child(&self, place: usize) -> Option<u32>
+        ensures { result ≡ look place (specs.process.Process.children self.now) }
+    {
+        self.children.look(place)
+    }
+
+    pub fn first_child(&self) -> Option<(usize, u32)>
+        ensures { result ≡ first_in (specs.process.Process.children self.now) }
+    {
+        self.children.first()
+    }
+
+    /// Takes back what that child had, which is over.
+    pub fn take_back(&mut self, place: usize, budget: Budget)
+        requires { specs.process.has_room_for self.old budget }
+        ensures { self.new ≡ specs.process.with_back self.old place budget }
+    {
+        self.children.take(place);
+        self.budget.pages += budget.pages;
+        self.budget.slots += budget.slots + 1;
+    }
+
+    /// It never has another turn of its own. Its pages are free.
+    pub fn end(&mut self) -> Table<u32, PLACES>
+        requires { specs.process.is_ready self.old }
+        requires { specs.process.has_room_for_pages self.old }
+        ensures { specs.process.ended self.old ≡ (result, self.new) }
+    {
+        let pages = self.pages.take_all();
+        self.budget.pages += pages.count();
+        self.is_running = false;
+        pages
+    }
+}

@@ -1,0 +1,154 @@
+//! All the processes and channels that there are.
+
+use crate::channel::{Channel, End, Side};
+use crate::passing::{PLACES, Received, Sent};
+use crate::process::{Budget, Estate, Process};
+use crate::table::Table;
+use core::marker::Model;
+
+pub const PROCESSES: usize = 64;
+pub const CHANNELS: usize = 64;
+
+#[derive(Drop)]
+pub struct Store {
+    processes: Table<Process, PROCESSES>,
+    channels: Table<Channel, CHANNELS>,
+}
+
+impl Model for Store {
+    ghost Value = { specs.store.Store };
+    ghost Store = { λ processes channels. record { processes = processes; channels = channels } };
+}
+
+#[derive(Clone, Copy)]
+pub enum Waited {
+    Done,
+    /// It has no such child.
+    Refused,
+    NotYet,
+}
+
+impl Store {
+    /// With one process, at place 0.
+    pub fn start(budget: Budget) -> Store
+        ensures { result ≡ specs.store.start budget }
+    {
+        let mut processes = Table::new();
+        processes.put(0, Some(Process::first(budget)));
+        Store { processes, channels: Table::new() }
+    }
+
+    /// Whether this process may go on. If not, this was a turn of the kernel's own on its behalf: it closed
+    /// an end that the process gave up, or looked for what a process that has ended may have back.
+    pub fn settle(&mut self, me: usize) -> bool
+        requires { specs.store.has_room self.old }
+        ensures { specs.store.settled me self.old ≡ (result, self.new) }
+    {
+        let Some(process) = self.processes.at(me) else { return false };
+        if let Some(end) = process.next_to_close() {
+            let place = end.channel as usize;
+            let Some(channel) = self.channels.at(place) else { return false };
+            process.close_next(channel);
+            if !channel.is_open() {
+                self.channels.put(place, None);
+            }
+            return false;
+        }
+        if process.is_running() {
+            return true;
+        }
+        if let Some((place, child)) = process.first_child() {
+            self.take_back(me, place, child as usize);
+        }
+        false
+    }
+
+    pub fn send(&mut self, me: usize, handle: usize, words: [u64; 4], passed: Option<usize>) -> Sent
+        requires { specs.store.is_ready me self.old }
+        ensures { specs.store.sent me self.old handle words passed ≡ (result, self.new) }
+    {
+        let Some(process) = self.processes.at(me) else { return Sent::Refused };
+        let Some(End { side: Side::Sending, channel }) = process.look(handle) else {
+            return Sent::Refused;
+        };
+        let Some(channel) = self.channels.at(channel as usize) else { return Sent::Refused };
+        process.send(channel, words, passed)
+    }
+
+    pub fn receive(&mut self, me: usize, handle: usize) -> Received
+        requires { specs.store.is_ready me self.old }
+        ensures { specs.store.received me self.old handle ≡ (result, self.new) }
+    {
+        let Some(process) = self.processes.at(me) else { return Received::Refused };
+        let Some(End { side: Side::Receiving, channel }) = process.look(handle) else {
+            return Received::Refused;
+        };
+        let Some(channel) = self.channels.at(channel as usize) else { return Received::Refused };
+        process.receive(channel)
+    }
+
+    /// Says whether there is such a handle.
+    pub fn close(&mut self, me: usize, handle: usize) -> bool
+        requires { specs.store.is_ready me self.old }
+        ensures { specs.store.closed me self.old handle ≡ (result, self.new) }
+    {
+        let Some(process) = self.processes.at(me) else { return false };
+        process.close(handle)
+    }
+
+    /// The handles of both ends of a new channel.
+    pub fn connect(&mut self, me: usize) -> Option<(usize, usize)>
+        requires { specs.store.is_ready me self.old }
+        ensures { specs.store.connected me self.old ≡ (result, self.new) }
+    {
+        let place = self.channels.free_place()?;
+        let process = self.processes.at(me)?;
+        let handles = process.connect(place as u32)?;
+        self.channels.put(place, Some(Channel::open()));
+        Some(handles)
+    }
+
+    /// Which child of this process the new one is, and where the kernel keeps it.
+    pub fn spawn(&mut self, me: usize, estate: Estate) -> Option<(usize, usize)>
+        requires { specs.store.is_ready me self.old }
+        ensures { specs.store.spawned me self.old estate ≡ (result, self.new) }
+    {
+        let place = self.processes.free_place()?;
+        let process = self.processes.at(me)?;
+        let (child, made) = process.spawn(estate, place as u32)?;
+        self.processes.put(place, Some(made));
+        Some((child, place))
+    }
+
+    pub fn wait(&mut self, me: usize, child: usize) -> Waited
+        requires { specs.store.has_room self.old }
+        ensures { specs.store.waited me self.old child ≡ (result, self.new) }
+    {
+        let Some(process) = self.processes.at(me) else { return Waited::Refused };
+        let Some(place) = process.child(child) else { return Waited::Refused };
+        if self.take_back(me, child, place as usize) { Waited::Done } else { Waited::NotYet }
+    }
+
+    /// The process has ended. These are the pages that it had.
+    pub fn exit(&mut self, me: usize) -> Option<Table<u32, PLACES>>
+        requires { specs.store.is_ready me self.old }
+        requires { specs.store.has_room self.old }
+        ensures { specs.store.exited me self.old ≡ (result, self.new) }
+    {
+        Some(self.processes.at(me)?.end())
+    }
+
+    /// If the process at `place` has ended and nothing of it is left, `me` takes back what it had. It is
+    /// this child of `me`.
+    fn take_back(&mut self, me: usize, child: usize, place: usize) -> bool
+        requires { specs.store.has_room self.old }
+        ensures { specs.store.taken_back me child place self.old ≡ (result, self.new) }
+    {
+        let Some(process) = self.processes.at(place) else { return false };
+        let Some(budget) = process.is_over() else { return false };
+        let Some(process) = self.processes.at(me) else { return false };
+        process.take_back(child, budget);
+        self.processes.put(place, None);
+        true
+    }
+}
