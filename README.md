@@ -33,6 +33,7 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 | `klink/stubs/` | The start code and the other machine code that a kernel needs, proved to be the instructions that `running/` and `linked/` are about |
 | `klink/image/` | The part of the linker that makes the image of them and the boot stub, with its proof |
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
+| `model/` | The microkernel to come, as its processes will see it, and what it keeps apart. The kernel doesn't do any of this yet |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -55,3 +56,14 @@ The kernel's ports are system calls to Rattle. The prebuilt compiler knows only 
 The linker's part rests on two promises that [our fork of Rattle](third_party/rattle) adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. Neither changes the linker's code, so the prebuilt compiler still works with it.
 
 [`Handoff.antt`](spec/src/Handoff.antt) and `IsHost` in `Boots.antt` say what is assumed of the loader and the processor.
+
+## The microkernel to come
+
+[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages and channels to each other. The plan is to prove that the kernel does what the model says, and to prove programs against the model.
+
+These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the model, for every program and every order in which several cores may run them:
+
+- **`cut_off`**: if no channel leads from some processes to the others, then neither side can harm or spy on the other. Those inside go through the same states whether the others run or not, and whatever the others hold.
+- **`as_if_alone`**: a new process that got no channel from its maker, with all that comes of it, does what it would do if it were the only process there is.
+
+Neither says anything about time, so a program may still learn something from how long it waits.

@@ -1,0 +1,366 @@
+-- One turn makes no ends out of nothing. The ends that a process holds afterwards, those in the channel
+-- that it changes, and those of the child that it makes were its own before, or came out of a channel
+-- of which it held an end, or are of a channel that it has just made.
+--
+-- `Good` is any property of names that all of those have. It may depend on how many things the
+-- process has made, since a name is new only once.
+
+from PopcornModel.Isolation use Each
+from PopcornModel.Names use Name
+from PopcornModel.Proofs.Lists use added, each_both, emptied, looked_up, picked
+use PopcornModel.System as Model
+from PopcornModel.System use
+    Answer, Call, Channel, Effect, End, Estate, Message, Move, Process, Processor, Side, alone,
+    on_channel, on_child
+from PopcornModel.Tables use Table, add, contents, look, set
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+abbrev pub AllGood : (Good : Name → Type 0) → List End → Type 0
+AllGood Good = Each λ (it : End). Good it.channel
+
+pub each_grows : {A : Type 0} {P Q : A → Type 0}
+    → ((it : A) → P it → Q it)
+    → (all : List A) → Each P all
+    → Each Q all
+each_grows _ [] _ = tt
+each_grows then (it ∷ rest) (first, others) = (then it first, each_grows then rest others)
+
+mod _ (cpu : Processor) (Good : (made : ℕ) → Name → Type 0) (GoodChild : (made : ℕ) → ℕ → Type 0)
+    (self : Name) (made : ℕ) where
+  pub record Stays (it : Process cpu) : Type 0 where
+    pub handles : AllGood (Good it.made) (contents it.handles)
+    pub closing : AllGood (Good it.made) it.closing
+    pub children : Each (GoodChild it.made) it.children
+    pub grows : made ≤ it.made
+
+  pub record IsNew (me : Process cpu) (child : ℕ) (it : Process cpu) : Type 0 where
+    pub number : child ≡ made
+    pub counted : me.made ≡ made + 1
+    pub handles : AllGood (Good me.made) (contents it.handles)
+    pub closes_none : it.closing ≡ []
+    pub made_none : it.made ≡ 0
+    pub has_none : it.children ≡ []
+
+  abbrev pub IsFine : Effect cpu → Type 0
+  IsFine (alone me) = Stays me
+  IsFine (on_channel me name it) =
+      Stays me × Good me.made name × AllGood (Good me.made) (Model.ends_in cpu it.queue)
+  IsFine (on_child me child it) = Stays me × IsNew me child it
+
+  either : (test : Bool) (one other : Effect cpu)
+      → IsFine one
+      → IsFine other
+      → IsFine (cond test one other)
+  either true _ _ first _ = first
+  either false _ _ _ second = second
+
+  ends_of_both : {P : Name → Type 0} (front back : List (Message cpu.Words))
+      → AllGood P (Model.ends_in cpu front)
+      → AllGood P (Model.ends_in cpu back)
+      → AllGood P (Model.ends_in cpu (front ++ back))
+  unfolding Model.ends_in
+  ends_of_both [] _ _ all = all
+  ends_of_both (record { words = _; passed = none } ∷ front) back first all =
+      ends_of_both front back first all
+  ends_of_both (record { words = _; passed = some _ } ∷ front) back first all =
+      (first.0, ends_of_both front back first.1 all)
+
+  fewer : {P : ℕ → Type 0} (child : ℕ) (children : List ℕ)
+      → Each P children
+      → Each P (Model.without cpu child children)
+  unfolding Model.without
+  fewer _ [] _ = tt
+  fewer {P} child (first ∷ rest) all = by_test (eqb child first) (fewer child rest all.1)
+    where
+      by_test : (test : Bool) {others : List ℕ}
+          → Each P others
+          → Each P (cond test others (first ∷ others))
+      by_test true further = further
+      by_test false further = (all.0, further)
+
+  mod _ (me : Process cpu) (fine : Stays me) where
+    -- What a turn does to a process, other than to make something.
+    stays : (it : Process cpu)
+        → it.made ≡ me.made
+        → it.children ≡ me.children
+        → AllGood (Good me.made) (contents it.handles)
+        → AllGood (Good me.made) it.closing
+        → Stays it
+    stays it same_made same_children handles closing = record {
+      handles = subst (λ count. AllGood (Good count) (contents it.handles)) (sym same_made) handles;
+      closing = subst (λ count. AllGood (Good count) it.closing) (sym same_made) closing;
+      children = rw (same_made, same_children) fine.children;
+      grows = rw same_made fine.grows;
+    }
+
+    answered : (it : Answer cpu.Words) → Stays (Model.answer cpu me it)
+    unfolding Model.answer
+    answered _ = stays _ refl refl fine.handles fine.closing
+
+    refused : IsFine (Model.refuse cpu me)
+    unfolding Model.refuse
+    refused = answered Answer.refused
+
+    -- ## Messages
+
+    mod _ (name : Name) (old : Channel cpu.Words) (words : cpu.Words) (is_good : Good me.made name)
+        (all : AllGood (Good me.made) (Model.ends_in cpu old.queue)) where
+      sent_end : (place : ℕ) (found : Option End)
+          → look place me.handles ≡ found
+          → IsFine (Model.send_end cpu me name old words place found)
+      unfolding Model.send_end Model.answer Model.enqueue Model.ends_in
+      sent_end _ none _ = refused
+      sent_end place (some it) same =
+          (stays _ refl refl (emptied place me.handles fine.handles) fine.closing, is_good,
+            ends_of_both old.queue _ all (looked_up place me.handles it same fine.handles, tt))
+
+      sent_some : (passed : Option ℕ) → IsFine (Model.send_some cpu me name old words passed)
+      unfolding Model.send_some Model.enqueue Model.ends_in Model.answer
+      sent_some none = (answered _, is_good, ends_of_both old.queue _ all tt)
+      sent_some (some place) = sent_end place (look place me.handles) refl
+
+    -- What the ends that a process holds lead to.
+    mod _ (channels : Name → Channel cpu.Words)
+        (lead : (name : Name)
+          → Good me.made name
+          → AllGood (Good me.made) (Model.ends_in cpu (channels name).queue)) where
+      sent_to : (words : cpu.Words) (passed : Option ℕ) (handle : ℕ) (found : Option End)
+          → look handle me.handles ≡ found
+          → IsFine (Model.send_to cpu me channels words passed found)
+      unfolding Model.send_to
+      sent_to _ _ _ none _ = refused
+      sent_to _ _ _ (some (record { side = Side.receiving; channel = _ })) _ = refused
+      sent_to words passed handle (some (record { side = Side.sending; channel = name })) same =
+          let is_good : Good me.made name = looked_up handle me.handles _ same fine.handles in
+          either (channels name).has_receiver _ _
+            (either (leb cpu.capacity (length (channels name).queue)) _ _ fine
+              (sent_some name (channels name) words is_good (lead name is_good) passed))
+            (answered _)
+
+      took_end : (name : Name) (left : Channel cpu.Words) (words : cpu.Words) (it : End)
+          → Good me.made name
+          → Good me.made it.channel
+          → AllGood (Good me.made) (Model.ends_in cpu left.queue)
+          → (found : Option (ℕ × Table End)) → add it me.handles ≡ found
+          → IsFine (Model.take_end cpu me name left words found)
+      unfolding Model.take_end Model.answer
+      took_end _ _ _ _ _ _ _ none _ = refused
+      took_end name left _ it is_good all others (some (place, handles)) same =
+          (stays _ refl refl (added it me.handles all fine.handles place handles same) fine.closing,
+            is_good, others)
+
+      took_first : (name : Name) (old : Channel cpu.Words) (queue : List (Message cpu.Words))
+          → Good me.made name
+          → AllGood (Good me.made) (Model.ends_in cpu queue)
+          → IsFine (Model.take_first cpu me name old queue)
+      unfolding Model.take_first Model.ends_in Model.answer
+      took_first _ old [] _ _ = either old.has_sender _ _ fine (answered _)
+      took_first _ _ (record { words = _; passed = none } ∷ _) is_good all =
+          (answered _, is_good, all)
+      took_first name old (record { words = words; passed = some it } ∷ rest) is_good all =
+          took_end name (record old { queue = rest }) words it is_good all.0 all.1 _ refl
+
+      received_from : (handle : ℕ) (found : Option End)
+          → look handle me.handles ≡ found
+          → IsFine (Model.receive_from cpu me channels found)
+      unfolding Model.receive_from
+      received_from _ none _ = refused
+      received_from _ (some (record { side = Side.sending; channel = _ })) _ = refused
+      received_from handle (some (record { side = Side.receiving; channel = name })) same =
+          let is_good : Good me.made name = looked_up handle me.handles _ same fine.handles in
+          took_first name (channels name) (channels name).queue is_good (lead name is_good)
+
+      -- ## Channels
+
+      closed_one : (it : End) (rest : List End)
+          → AllGood (Good me.made) (it ∷ rest)
+          → IsFine (Model.close_one cpu me channels it rest)
+      unfolding Model.close_one Model.ends_in
+      closed_one (record { side = Side.sending; channel = name }) rest all =
+          (stays _ refl refl fine.handles all.1, all.0, lead name all.0)
+      closed_one (record { side = Side.receiving; channel = name }) rest all =
+          (stays _ refl refl fine.handles
+              (each_both rest (Model.ends_in cpu (channels name).queue) all.1 (lead name all.0)),
+            all.0, tt)
+
+    closed_at : (place : ℕ) (found : Option End)
+        → look place me.handles ≡ found
+        → IsFine (Model.close_at cpu me place found)
+    unfolding Model.close_at Model.answer
+    closed_at _ none _ = refused
+    closed_at place (some it) same =
+        stays _ refl refl (emptied place me.handles fine.handles)
+          (looked_up place me.handles it same fine.handles, tt)
+
+    mod _ (is_start : me.made ≡ made)
+        (still_good : (name : Name) → Good me.made name → Good (me.made + 1) name)
+        (still_child : (child : ℕ) → GoodChild me.made child → GoodChild (me.made + 1) child)
+        (good_next : Good (me.made + 1) (me.made ∷ self))
+        (child_next : GoodChild (me.made + 1) me.made) where
+      still : (ends : List End) → AllGood (Good me.made) ends → AllGood (Good (me.made + 1)) ends
+      still = each_grows λ it. still_good it.channel
+
+      still_children : Each (GoodChild (me.made + 1)) me.children
+      still_children = each_grows still_child me.children fine.children
+
+      opened_with : (sender : ℕ) (between : Table End)
+          → AllGood (Good (me.made + 1)) (contents between)
+          → (found : Option (ℕ × Table End))
+          → add (record { side = Side.receiving; channel = me.made ∷ self }) between ≡ found
+          → IsFine (Model.open_with cpu me (me.made ∷ self) sender found)
+      unfolding Model.open_with Model.answer Model.ends_in
+      opened_with _ _ _ none _ = refused
+      opened_with _ between all (some (receiver, handles)) same =
+          (record {
+            handles = added _ between good_next all receiver handles same;
+            closing = still me.closing fine.closing;
+            children = still_children;
+            grows = omega is_start;
+          },
+            good_next, tt)
+
+      opened_one : (found : Option (ℕ × Table End))
+          → add (record { side = Side.sending; channel = me.made ∷ self }) me.handles ≡ found
+          → IsFine (Model.open_one cpu me (me.made ∷ self) found)
+      unfolding Model.open_one
+      opened_one none _ = refused
+      opened_one (some (sender, handles)) same =
+          opened_with sender handles
+            (added {Good = λ (it : End). Good (me.made + 1) it.channel} _ me.handles good_next
+              (still (contents me.handles) fine.handles) sender handles same)
+            _ refl
+
+      opened_new : IsFine (Model.open_new cpu me (me.made ∷ self))
+      unfolding Model.open_new
+      opened_new = either (leb 2 (me.budget Model.Resource.slot)) _ _ (opened_one _ refl) refused
+
+      -- ## Processes
+
+      left : (estate : Estate cpu.Registers) → Stays (Model.left_after cpu me estate)
+      unfolding Model.left_after Model.answer
+      left estate = record {
+        handles = still _ (picked (λ place. not (estate.handles place)) me.handles fine.handles);
+        closing = still me.closing fine.closing;
+        children = (child_next, still_children);
+        grows = omega is_start;
+      }
+
+      born : (estate : Estate cpu.Registers)
+          → IsNew (Model.left_after cpu me estate) me.made (Model.child_of cpu me estate)
+      unfolding Model.left_after Model.answer Model.child_of
+      born estate = record {
+        number = is_start;
+        counted = ap (λ count. count + 1) is_start;
+        handles = still _ (picked estate.handles me.handles fine.handles);
+        closes_none = refl;
+        made_none = refl;
+        has_none = refl;
+      }
+
+      spawned : (estate : Estate cpu.Registers) → IsFine (Model.spawn_new cpu me estate)
+      unfolding Model.spawn_new
+      spawned estate =
+          either
+            (leb (estate.budget Model.Resource.page) (me.budget Model.Resource.page)
+              && leb (estate.budget Model.Resource.slot + 1) (me.budget Model.Resource.slot))
+            (on_child (Model.left_after cpu me estate) me.made (Model.child_of cpu me estate)) _
+            (left estate, born estate) refused
+
+    took_back : (child : ℕ) (it : Process cpu) → Stays (Model.take_back cpu me child it)
+    unfolding Model.take_back
+    took_back child it = record {
+      handles = fine.handles;
+      closing = fine.closing;
+      children = fewer child me.children fine.children;
+      grows = fine.grows;
+    }
+
+    ended : IsFine (Model.end_it cpu me)
+    unfolding Model.end_it
+    ended = stays _ refl refl (picked (λ _. false) me.handles fine.handles) fine.handles
+
+    -- ## Pages
+
+    allocated : (place : ℕ) → IsFine (Model.allocate_at cpu me place)
+    unfolding Model.allocate_at Model.answer
+    allocated place =
+        either (leb 1 (me.budget Model.Resource.page) && Model.is_empty_place cpu place me.memory)
+          (alone (record (Model.answer cpu me Answer.done) {
+            memory = set place (some cpu.blank) me.memory;
+            budget = Model.pays cpu Model.Resource.page 1 me.budget;
+          }))
+          _ (stays _ refl refl fine.handles fine.closing) refused
+
+    freed : (place : ℕ) (found : Option cpu.Page) → IsFine (Model.free_at cpu me place found)
+    unfolding Model.free_at Model.answer
+    freed _ none = refused
+    freed _ (some _) = stays _ refl refl fine.handles fine.closing
+
+  waited : (me : Process cpu) (child : ℕ) (it : Process cpu)
+      → Stays me
+      → IsFine (Model.wait_for cpu me child it)
+  unfolding Model.wait_for
+  waited me child it fine =
+      either (Model.is_in cpu child me.children) _ _
+        (either (Model.has_ended cpu it) _ _
+          (answered (Model.take_back cpu me child it) (took_back me fine child it) Answer.done)
+          fine)
+        (refused me fine)
+
+  ended_for_good : (me : Process cpu) (children : ℕ → Process cpu) (left : List ℕ)
+      → Stays me
+      → IsFine (Model.on_end cpu me children left)
+  unfolding Model.on_end
+  ended_for_good _ _ [] fine = fine
+  ended_for_good me children (child ∷ _) fine =
+      either (Model.has_ended cpu (children child)) _ _ (took_back me fine child (children child))
+        fine
+
+  mod _ (me : Process cpu) (fine : Stays me) (channels : Name → Channel cpu.Words)
+      (lead : (name : Name)
+        → Good me.made name
+        → AllGood (Good me.made) (Model.ends_in cpu (channels name).queue))
+      (children : ℕ → Process cpu) (is_start : me.made ≡ made)
+      (still_good : (name : Name) → Good me.made name → Good (me.made + 1) name)
+      (still_child : (child : ℕ) → GoodChild me.made child → GoodChild (me.made + 1) child)
+      (good_next : Good (me.made + 1) (me.made ∷ self))
+      (child_next : GoodChild (me.made + 1) me.made) where
+    called : (it : Call cpu.Registers cpu.Words)
+        → IsFine (Model.on_call cpu self me channels children it)
+    unfolding Model.on_call
+    called (Call.send handle words passed) =
+        sent_to me fine channels lead words passed handle (look handle me.handles) refl
+    called (Call.receive handle) =
+        received_from me fine channels lead handle (look handle me.handles) refl
+    called (Call.close handle) = closed_at me fine handle (look handle me.handles) refl
+    called Call.connect = opened_new me fine is_start still_good still_child good_next child_next
+    called (Call.spawn estate) =
+        spawned me fine is_start still_good still_child good_next child_next estate
+    called (Call.wait child) = waited me child (children child) fine
+    called (Call.allocate place) = allocated me fine place
+    called (Call.free place) = freed me fine place (look place me.memory)
+    called Call.exit = ended me fine
+
+    moved : (it : Move cpu.Registers cpu.Page cpu.Words)
+        → IsFine (Model.on_move cpu self me channels children it)
+    unfolding Model.on_move
+    moved (Move.compute _ _) = stays me fine _ refl refl fine.handles fine.closing
+    moved (Move.call it) = called it
+    moved Move.fault = ended me fine
+
+    -- What holds of the process before its turn holds after it, of all that the turn changes.
+    pub turn_is_fine : (closing : List End)
+        → me.closing ≡ closing
+        → IsFine (Model.on_turn cpu self me channels children closing)
+    unfolding Model.on_turn
+    turn_is_fine [] _ =
+        either me.is_running _ _ (moved (cpu.next me.registers me.memory))
+          (ended_for_good me children me.children fine)
+    turn_is_fine (it ∷ rest) same =
+        closed_one me fine channels lead it rest (subst (AllGood (Good me.made)) same fine.closing)

@@ -1,0 +1,158 @@
+-- The theorems about the model, whatever code its processes run. `order` says which process has each
+-- turn, on whatever core. So these hold for everything that several cores can do at once.
+--
+-- They say nothing about time: how long a turn takes, or which process the kernel picks next, may
+-- still depend on what others do.
+
+from PopcornModel.Isolation use AreApart, Each, IsAboutToSpawn, LeadTo, LookSame, inside_only
+from PopcornModel.Names use Name, is_below
+from PopcornModel.Proofs.Alone use is_apart, lead_outside, looks_same
+from PopcornModel.Proofs.Apart use nothing_seen
+from PopcornModel.Proofs.Lists use picked
+from PopcornModel.Proofs.Tidy use
+    IsMade, IsNewcomer, IsTidy, always_tidy, made_in, starts_tidy, stays_tidy
+use PopcornModel.System as Model
+from PopcornModel.System use
+    End, Estate, Process, Processor, System, child_of, left_after, only, run, turn
+from PopcornModel.Tables use contents, pick
+from Prim use grind, grind_qf
+from Prim.Native.Nat use ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+true_isnt_false : ¬ (true ≡ false)
+true_isnt_false never = grind_qf only never
+
+mod _ (cpu : Processor) where
+  -- Split the processes in two so that no channel leads across. Then those inside live through the same
+  -- things whether those outside have their turns or not, and whatever those outside hold.
+  --
+  -- With a victim inside, this is integrity: no attacker outside can touch it. With a spy inside, it is
+  -- confidentiality: it learns nothing of what those outside know.
+  pub cut_off : (is_inside is_channel_inside : Name → Bool) (one other : System cpu)
+      → AreApart cpu is_inside is_channel_inside one
+      → LookSame cpu is_inside is_channel_inside one other
+      → (order : List Name)
+      → LookSame cpu is_inside is_channel_inside
+          (run cpu order one)
+          (run cpu (inside_only cpu is_inside is_channel_inside order) other)
+  cut_off is_inside is_channel_inside one other apart same order =
+      nothing_seen cpu is_inside is_channel_inside order one other apart same
+
+  there_or_nobody : (system : System cpu)
+      → IsTidy cpu system
+      → (name : Name) → (system.processes name).is_running ≡ true
+      → IsMade cpu (made_in cpu system.processes) name
+  unfolding Model.nobody
+  there_or_nobody _ _ [] _ = tt
+  there_or_nobody system tidy (number ∷ maker) runs =
+      by_test (leb (system.processes maker).made number) refl
+    where
+      by_test : (test : Bool)
+          → leb (system.processes maker).made number ≡ test
+          → IsMade cpu (made_in cpu system.processes) (number ∷ maker)
+      by_test false is_made = grind only is_made
+      by_test true unmade =
+          let never =
+            sym runs
+            ∙ ap (λ (it : Process cpu). it.is_running)
+                (tidy.unmade_process number maker (grind only unmade)) in
+          absurd (true_isnt_false never)
+
+  mod _ (system : System cpu) (tidy : IsTidy cpu system) (maker : Name)
+      (estate : Estate cpu.Registers) (spawns : IsAboutToSpawn cpu system maker estate) where
+    abbrev me : Process cpu
+    me = system.processes maker
+
+    its_turn :
+        turn cpu maker system
+        ≡ Model.apply cpu maker
+            (Model.on_child (left_after cpu me estate) me.made (child_of cpu me estate))
+            system
+    unfolding turn Model.on_turn Model.on_move Model.on_call Model.spawn_new
+    its_turn =
+        rw (spawns.closes_none, spawns.is_running, spawns.asks, can_afford_pages, can_afford_slots)
+          refl
+      where
+        can_afford_pages :
+            leb (estate.budget Model.Resource.page) (me.budget Model.Resource.page) ≡ true
+        can_afford_pages = grind only spawns.has_pages
+
+        can_afford_slots :
+            leb (estate.budget Model.Resource.slot + 1) (me.budget Model.Resource.slot) ≡ true
+        can_afford_slots = grind only spawns.has_slots
+
+    -- What a process does when its maker gave it no channel is what it would do as the only process there
+    -- is. The same goes for all processes that come of it. So neither can the others get at it, nor can
+    -- it find out anything about them, however it was made and whatever happened before.
+    pub as_if_alone :
+        contents (pick estate.handles me.handles) ≡ []
+        → (order : List Name) (name : Name) → is_below (me.made ∷ maker) name ≡ true
+        → let alone = only cpu (me.made ∷ maker) (child_of cpu me estate) in
+          let its_own =
+            inside_only cpu (is_below (me.made ∷ maker)) (is_below (me.made ∷ maker)) order in
+          (run cpu order (turn cpu maker system)).processes name
+          ≡ (run cpu its_own alone).processes name
+    unfolding left_after child_of Model.answer Model.apply
+    as_if_alone gives_none order name found =
+        ap (λ (it : System cpu). (run cpu order it).processes name) its_turn
+        ∙ (cut_off (is_below top) (is_below top) after (only cpu top child) apart same
+              order).processes
+            name found
+      where
+        top : Name
+        top = me.made ∷ maker
+
+        left : Process cpu
+        left = left_after cpu me estate
+
+        child : Process cpu
+        child = child_of cpu me estate
+
+        after : System cpu
+        after = Model.apply cpu maker (Model.on_child left me.made child) system
+
+        tidy_after : IsTidy cpu after
+        tidy_after = subst (IsTidy cpu) its_turn (stays_tidy cpu maker system tidy)
+
+        is_made : IsMade cpu (made_in cpu system.processes) maker
+        is_made = there_or_nobody system tidy maker spawns.is_running
+
+        is_new : IsNewcomer cpu child
+        is_new = record {
+          no_handles = gives_none;
+          closes_none = refl;
+          made_none = refl;
+          no_children = refl;
+        }
+
+        outside : (ends : List End)
+            → Each (λ (it : End). IsMade cpu (made_in cpu system.processes) it.channel) ends
+            → LeadTo cpu (is_below top) (is_below top) false ends
+        outside = lead_outside cpu system tidy maker is_made
+
+        handles : LeadTo cpu (is_below top) (is_below top) false (contents left.handles)
+        handles =
+            outside (contents left.handles) (
+              picked (λ place. not (estate.handles place)) me.handles
+                (tidy.processes maker).handles)
+
+        closing : LeadTo cpu (is_below top) (is_below top) false left.closing
+        closing = outside me.closing (tidy.processes maker).closing
+
+        apart : AreApart cpu (is_below top) (is_below top) after
+        apart =
+            is_apart cpu system tidy maker is_made left child is_new refl handles closing tidy_after
+
+        same : LookSame cpu (is_below top) (is_below top) after (only cpu top child)
+        same =
+            looks_same cpu system tidy maker is_made left child is_new refl handles closing
+              tidy_after
+
+  -- So does every system that starts with one process.
+  pub starts : (it : Process cpu)
+      → IsNewcomer cpu it
+      → (order : List Name) → IsTidy cpu (run cpu order (only cpu [] it))
+  starts it is_new order = always_tidy cpu order (only cpu [] it) (starts_tidy cpu it is_new)

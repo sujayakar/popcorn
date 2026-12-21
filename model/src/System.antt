@@ -1,0 +1,421 @@
+-- Popcorn as its processes see it. The kernel is to be proved to do this, and the programs are proved
+-- as if they ran on this.
+--
+-- Each process has its own memory, and a table of the ends of channels that it holds. An end is
+-- never copied: whoever sends it no longer has it. So a channel always has at most one sender and one
+-- receiver, and the ends that a process holds are all that it can affect.
+
+from PopcornModel.Names use Name, put
+from PopcornModel.Tables use Table, add, contents, look, pick, set
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## What there is
+
+-- The kernel has a fixed number of both. A slot is room for a process, or for one end of a channel.
+pub data Resource : Type 0 where
+  page : Resource
+  slot : Resource
+
+pub data Side : Type 0 where
+  sending : Side
+  receiving : Side
+
+pub record End : Type 0 where
+  pub side : Side
+  pub channel : Name
+
+pub record Message (Words : Type 0) : Type 0 where
+  pub words : Words
+  pub passed : Option End
+
+pub record Channel (Words : Type 0) : Type 0 where
+  pub queue : List (Message Words)
+  -- Whether someone has that end, or will once it has arrived.
+  pub has_sender : Bool
+  pub has_receiver : Bool
+
+-- ## What a process may ask for
+
+pub record Estate (Registers : Type 0) : Type 0 where
+  pub registers : Registers
+  -- The new process gets these places of its maker's tables, and its maker loses them.
+  pub pages : ℕ → Bool
+  pub handles : ℕ → Bool
+  pub budget : Resource → ℕ
+
+-- A handle is a place in the table of ends.
+pub data Call (Registers Words : Type 0) : Type 0 where
+  -- Waits while the channel is full.
+  send : (handle : ℕ) → Words → (passed : Option ℕ) → Call Registers Words
+  -- Waits while it is empty.
+  receive : (handle : ℕ) → Call Registers Words
+  close : (handle : ℕ) → Call Registers Words
+  connect : Call Registers Words
+  spawn : Estate Registers → Call Registers Words
+  -- Waits until that process has ended, and takes back what it was given.
+  wait : (child : ℕ) → Call Registers Words
+  allocate : (place : ℕ) → Call Registers Words
+  free : (place : ℕ) → Call Registers Words
+  exit : Call Registers Words
+
+pub data Answer (Words : Type 0) : Type 0 where
+  done : Answer Words
+  -- There is no such handle, page or child, or no room or budget. Nothing has happened.
+  refused : Answer Words
+  -- The channel's other end is gone.
+  closed : Answer Words
+  opened : (sender receiver : ℕ) → Answer Words
+  spawned : (child : ℕ) → Answer Words
+  received : Words → (passed : Option ℕ) → Answer Words
+
+-- A process runs whatever is in its memory. All that is said of the code is that it can only read
+-- and write its own registers and pages, and make calls.
+pub data Move (Registers Page Words : Type 0) : Type 0 where
+  -- `writes` has what each of its pages holds next.
+  compute : Registers → (writes : ℕ → Page) → Move Registers Page Words
+  call : Call Registers Words → Move Registers Page Words
+  fault : Move Registers Page Words
+
+pub record Processor : Type 1 where
+  pub Registers : Type 0
+  pub Page : Type 0
+  pub Words : Type 0
+  -- What a new page holds.
+  pub blank : Page
+  -- Those of a process that isn't there.
+  pub no_registers : Registers
+  pub next : Registers → Table Page → Move Registers Page Words
+  pub resume : Registers → Answer Words → Registers
+  -- How many messages a channel holds.
+  pub capacity : ℕ
+
+-- ## What the kernel does
+
+mod _ (cpu : Processor) where
+  pub record Process : Type 0 where
+    pub registers : cpu.Registers
+    pub memory : Table cpu.Page
+    pub handles : Table End
+    -- What it may still use or give away.
+    pub budget : Resource → ℕ
+    -- How many processes and channels it has made.
+    pub made : ℕ
+    -- Those whose budgets it doesn't have back.
+    pub children : List ℕ
+    pub is_running : Bool
+    -- The kernel closes these ends before the process gets another turn.
+    pub closing : List End
+
+  pub record System : Type 0 where
+    pub processes : Name → Process
+    pub channels : Name → Channel cpu.Words
+
+  -- What one turn of a process changes: itself, and at most one channel or a new child.
+  pub data Effect : Type 0 where
+    alone : Process → Effect
+    on_channel : Process → Name → Channel cpu.Words → Effect
+    on_child : Process → ℕ → Process → Effect
+
+  abbrev Queue : Type 0
+  Queue = List (Message cpu.Words)
+
+  unfoldable pub gains : Resource → ℕ → (Resource → ℕ) → Resource → ℕ
+  gains Resource.page more old Resource.page = old Resource.page + more
+  gains Resource.slot more old Resource.slot = old Resource.slot + more
+  gains _ _ old other = old other
+
+  unfoldable pub pays : Resource → ℕ → (Resource → ℕ) → Resource → ℕ
+  pays Resource.page less old Resource.page = old Resource.page - less
+  pays Resource.slot less old Resource.slot = old Resource.slot - less
+  pays _ _ old other = old other
+
+  unfoldable pub answer : Process → Answer cpu.Words → Process
+  answer me it = record me { registers = cpu.resume me.registers it }
+
+  unfoldable pub refuse : Process → Effect
+  refuse me = alone (answer me refused)
+
+  -- ### Messages
+
+  unfoldable pub enqueue : Channel cpu.Words → cpu.Words → Option End → Channel cpu.Words
+  enqueue old words passed = record old {
+    queue = old.queue ++ [ record { words = words; passed = passed } ];
+  }
+
+  unfoldable pub send_end : Process → Name → Channel cpu.Words → cpu.Words → ℕ → Option End → Effect
+  send_end me _ _ _ _ none = refuse me
+  send_end me name old words place (some it) =
+      on_channel (record (answer me done) { handles = set place none me.handles }) name
+        (enqueue old words (some it))
+
+  unfoldable pub send_some : Process → Name → Channel cpu.Words → cpu.Words → Option ℕ → Effect
+  send_some me name old words none = on_channel (answer me done) name (enqueue old words none)
+  send_some me name old words (some place) =
+      send_end me name old words place (look place me.handles)
+
+  unfoldable pub send_to :
+      Process → (Name → Channel cpu.Words) → cpu.Words → Option ℕ → Option End → Effect
+  send_to me channels words passed (some (record { side = sending; channel = name })) =
+      cond (channels name).has_receiver
+        (cond (leb cpu.capacity (length (channels name).queue)) (alone me)
+          (send_some me name (channels name) words passed))
+        (alone (answer me closed))
+  send_to me _ _ _ _ = refuse me
+
+  unfoldable pub take_end :
+      Process → Name → Channel cpu.Words → cpu.Words → Option (ℕ × Table End) → Effect
+  take_end me _ _ _ none = refuse me
+  take_end me name left words (some (place, handles)) =
+      on_channel (record (answer me (received words (some place))) { handles = handles }) name left
+
+  unfoldable pub take_first : Process → Name → Channel cpu.Words → Queue → Effect
+  take_first me _ old [] = cond old.has_sender (alone me) (alone (answer me closed))
+  take_first me name old (record { words = words; passed = none } ∷ rest) =
+      on_channel (answer me (received words none)) name (record old { queue = rest })
+  take_first me name old (record { words = words; passed = some it } ∷ rest) =
+      take_end me name (record old { queue = rest }) words (add it me.handles)
+
+  unfoldable pub receive_from : Process → (Name → Channel cpu.Words) → Option End → Effect
+  receive_from me channels (some (record { side = receiving; channel = name })) =
+      take_first me name (channels name) (channels name).queue
+  receive_from me _ _ = refuse me
+
+  -- ### Channels
+
+  unfoldable pub ends_in : Queue → List End
+  ends_in [] = []
+  ends_in (record { words = _; passed = none } ∷ rest) = ends_in rest
+  ends_in (record { words = _; passed = some it } ∷ rest) = it ∷ ends_in rest
+
+  -- Whoever closes an end gets its slot. The messages that nobody will receive are lost, and the ends in
+  -- them are closed next.
+  unfoldable pub close_one : Process → (Name → Channel cpu.Words) → End → List End → Effect
+  close_one me channels (record { side = sending; channel = name }) rest =
+      on_channel (record me { budget = gains Resource.slot 1 me.budget; closing = rest }) name
+        (record (channels name) { has_sender = false })
+  close_one me channels (record { side = receiving; channel = name }) rest =
+      on_channel
+        (record me {
+          budget = gains Resource.slot 1 me.budget;
+          closing = rest ++ ends_in (channels name).queue;
+        })
+        name (record (channels name) { has_receiver = false; queue = [] })
+
+  unfoldable pub close_at : Process → ℕ → Option End → Effect
+  close_at me _ none = refuse me
+  close_at me place (some it) =
+      alone (record (answer me done) { handles = set place none me.handles; closing = [ it ] })
+
+  unfoldable pub open_with : Process → Name → ℕ → Option (ℕ × Table End) → Effect
+  open_with me _ _ none = refuse me
+  open_with me name sender (some (receiver, handles)) =
+      on_channel
+        (record (answer me (opened sender receiver)) {
+          handles = handles;
+          budget = pays Resource.slot 2 me.budget;
+          made = me.made + 1;
+        })
+        name (record { queue = []; has_sender = true; has_receiver = true })
+
+  unfoldable pub open_one : Process → Name → Option (ℕ × Table End) → Effect
+  open_one me _ none = refuse me
+  open_one me name (some (sender, handles)) =
+      open_with me name sender (add (record { side = receiving; channel = name }) handles)
+
+  unfoldable pub open_new : Process → Name → Effect
+  open_new me name =
+      cond (leb 2 (me.budget Resource.slot))
+        (open_one me name (add (record { side = sending; channel = name }) me.handles)) (refuse me)
+
+  -- ### Processes
+
+  unfoldable pub child_of : Process → Estate cpu.Registers → Process
+  child_of me estate = record {
+    registers = estate.registers;
+    memory = pick estate.pages me.memory;
+    handles = pick estate.handles me.handles;
+    budget = estate.budget;
+    made = 0;
+    children = [];
+    is_running = true;
+    closing = [];
+  }
+
+  unfoldable pub left_after : Process → Estate cpu.Registers → Process
+  left_after me estate = record (answer me (spawned me.made)) {
+    memory = pick (λ place. not (estate.pages place)) me.memory;
+    handles = pick (λ place. not (estate.handles place)) me.handles;
+    budget =
+        pays Resource.page (estate.budget Resource.page)
+          (pays Resource.slot (estate.budget Resource.slot + 1) me.budget);
+    made = me.made + 1;
+    children = me.made ∷ me.children;
+  }
+
+  -- One slot is for the process itself.
+  unfoldable pub spawn_new : Process → Estate cpu.Registers → Effect
+  spawn_new me estate =
+      cond
+        (leb (estate.budget Resource.page) (me.budget Resource.page)
+          && leb (estate.budget Resource.slot + 1) (me.budget Resource.slot))
+        (on_child (left_after me estate) me.made (child_of me estate)) (refuse me)
+
+  unfoldable pub is_empty : {A : Type 0} → List A → Bool
+  is_empty [] = true
+  is_empty (_ ∷ _) = false
+
+  unfoldable pub has_ended : Process → Bool
+  has_ended it = not it.is_running && (is_empty it.closing && is_empty it.children)
+
+  unfoldable pub without : ℕ → List ℕ → List ℕ
+  without _ [] = []
+  without it (first ∷ rest) = cond (eqb it first) (without it rest) (first ∷ without it rest)
+
+  unfoldable pub take_back : Process → ℕ → Process → Process
+  take_back me child it = record me {
+    budget =
+        gains Resource.page (it.budget Resource.page)
+          (gains Resource.slot (it.budget Resource.slot + 1) me.budget);
+    children = without child me.children;
+  }
+
+  unfoldable pub is_in : ℕ → List ℕ → Bool
+  is_in _ [] = false
+  is_in it (first ∷ rest) = cond (eqb it first) true (is_in it rest)
+
+  unfoldable pub wait_for : Process → ℕ → Process → Effect
+  wait_for me child it =
+      cond (is_in child me.children)
+        (cond (has_ended it) (alone (answer (take_back me child it) done)) (alone me)) (refuse me)
+
+  -- A process that ends gives back all that it has. Its own maker gets that with `wait`.
+  unfoldable pub end_it : Process → Effect
+  end_it me = alone (record me {
+    memory = pick (λ _. false) me.memory;
+    handles = pick (λ _. false) me.handles;
+    budget = gains Resource.page (length (contents me.memory)) me.budget;
+    is_running = false;
+    closing = contents me.handles;
+  })
+
+  -- ### Pages
+
+  unfoldable pub is_empty_place : {A : Type 0} → ℕ → Table A → Bool
+  is_empty_place _ [] = false
+  is_empty_place zero (none ∷ _) = true
+  is_empty_place zero (some _ ∷ _) = false
+  is_empty_place (suc place) (_ ∷ rest) = is_empty_place place rest
+
+  unfoldable pub allocate_at : Process → ℕ → Effect
+  allocate_at me place =
+      cond (leb 1 (me.budget Resource.page) && is_empty_place place me.memory)
+        (alone (record (answer me done) {
+          memory = set place (some cpu.blank) me.memory;
+          budget = pays Resource.page 1 me.budget;
+        }))
+        (refuse me)
+
+  unfoldable pub free_at : Process → ℕ → Option cpu.Page → Effect
+  free_at me _ none = refuse me
+  free_at me place (some _) = alone (record (answer me done) {
+    memory = set place none me.memory;
+    budget = gains Resource.page 1 me.budget;
+  })
+
+  unfoldable pub rewrite : (ℕ → cpu.Page) → Table cpu.Page → Table cpu.Page
+  rewrite _ [] = []
+  rewrite writes (none ∷ rest) = none ∷ rewrite (λ place. writes (place + 1)) rest
+  rewrite writes (some _ ∷ rest) = some (writes 0) ∷ rewrite (λ place. writes (place + 1)) rest
+
+  -- ### Turns
+
+  unfoldable pub on_call :
+      Name
+      → Process
+      → (Name → Channel cpu.Words)
+      → (ℕ → Process)
+      → Call cpu.Registers cpu.Words
+      → Effect
+  on_call _ me channels _ (Call.send handle words passed) =
+      send_to me channels words passed (look handle me.handles)
+  on_call _ me channels _ (Call.receive handle) = receive_from me channels (look handle me.handles)
+  on_call _ me _ _ (Call.close handle) = close_at me handle (look handle me.handles)
+  on_call self me _ _ Call.connect = open_new me (me.made ∷ self)
+  on_call _ me _ _ (Call.spawn estate) = spawn_new me estate
+  on_call _ me _ children (Call.wait child) = wait_for me child (children child)
+  on_call _ me _ _ (Call.allocate place) = allocate_at me place
+  on_call _ me _ _ (Call.free place) = free_at me place (look place me.memory)
+  on_call _ me _ _ Call.exit = end_it me
+
+  unfoldable pub on_move :
+      Name
+      → Process
+      → (Name → Channel cpu.Words)
+      → (ℕ → Process)
+      → Move cpu.Registers cpu.Page cpu.Words
+      → Effect
+  on_move _ me _ _ (Move.compute registers writes) =
+      alone (record me { registers = registers; memory = rewrite writes me.memory })
+  on_move self me channels children (Move.call it) = on_call self me channels children it
+  on_move _ me _ _ Move.fault = end_it me
+
+  -- A process that has ended takes back what its children had, once they have ended too.
+  unfoldable pub on_end : Process → (ℕ → Process) → List ℕ → Effect
+  on_end me _ [] = alone me
+  on_end me children (child ∷ _) =
+      cond (has_ended (children child)) (alone (take_back me child (children child))) (alone me)
+
+  unfoldable pub on_turn :
+      Name → Process → (Name → Channel cpu.Words) → (ℕ → Process) → List End → Effect
+  on_turn self me channels children [] =
+      cond me.is_running (on_move self me channels children (cpu.next me.registers me.memory))
+        (on_end me children me.children)
+  on_turn _ me channels _ (it ∷ rest) = close_one me channels it rest
+
+  unfoldable pub apply : Name → Effect → System → System
+  apply self (alone me) old = record old { processes = put self me old.processes }
+  apply self (on_channel me name channel) old = record {
+    processes = put self me old.processes;
+    channels = put name channel old.channels;
+  }
+  apply self (on_child me child it) old = record old {
+    processes = put self me (put (child ∷ self) it old.processes);
+  }
+
+  -- Each turn takes effect at one moment, and any process may have the next. So this has all that
+  -- several cores can do at once.
+  unfoldable pub turn : Name → System → System
+  turn self old =
+      let me = old.processes self in
+      apply self (on_turn self me old.channels (λ child. old.processes (child ∷ self)) me.closing)
+        old
+
+  unfoldable pub run : List Name → System → System
+  run [] old = old
+  run (self ∷ later) old = run later (turn self old)
+
+  -- ### The start
+
+  unfoldable pub nobody : Process
+  nobody = record {
+    registers = cpu.no_registers;
+    memory = [];
+    handles = [];
+    budget = λ _. 0;
+    made = 0;
+    children = [];
+    is_running = false;
+    closing = [];
+  }
+
+  unfoldable pub no_channel : Channel cpu.Words
+  no_channel = record { queue = []; has_sender = false; has_receiver = false }
+
+  -- A system in which this process is all there is.
+  unfoldable pub only : Name → Process → System
+  only name it = record { processes = put name it λ _. nobody; channels = λ _. no_channel }
