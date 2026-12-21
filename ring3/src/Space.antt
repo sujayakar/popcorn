@@ -1,0 +1,315 @@
+-- The memory of a program: page tables that let it write to the pages that its kernel chose. The
+-- kernel's own memory is in them too, for the kernel only.
+use Ring3.Entries.{
+  Same, accessed_same, dirty_same, nothing_there, same_bit, same_frame, through, through_frame,
+  through_small,
+}
+use Ring3.Stays.{Holds, Kept, World}
+use Ring3.Tables.{Below, Tables}
+use Ring3.Walking.{if_either}
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, Nat, Option, addNat, divNat, eqNat, false, modNat, mulNat, none, refl, some, true, !◌,
+  if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel}
+use X86.Machine.PageEntry.PageLevel.{pd, pdpt, pml4, pt}
+use X86.Machine.Walk
+use X86.Machine.Walk.{PageEntry-follow, WalkResult}
+use X86.Proofs.Basics.{by_cases}
+use X86.State.Mode.{Regs-mutesBreakpoints, Regs-paging, Regs-runsPlainly}
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{ring3}
+use X86.State.Virt
+use X86.Std.BitVec
+use std.Bool.{false≢true}
+use std.Logic.{inl, inr}
+use std.Path.{ap, sym, ◌∙◌}
+
+-- The levels of its tables.
+unfoldable pub Four : PageLevel → Type 0
+Four pt = Unit {0}
+Four pd = Unit {0}
+Four pdpt = Unit {0}
+Four pml4 = Unit {0}
+Four _ = ⊥
+
+unfoldable pub under : PageLevel → PageLevel
+under pml4 = pdpt
+under pdpt = pd
+under _ = pt
+
+-- It has one table at each level. Pages of memory are given by number.
+pub record Space : Type 0 where
+  -- The page that holds the table.
+  pub spot : PageLevel → Nat
+  -- The entry of the table that leads to the next one.
+  pub way : PageLevel → Nat
+  -- The program's pages, by their place in the last table.
+  pub frame : Nat → Option Nat
+  -- All other entries: large pages for the kernel, or nothing.
+  pub kernel : PageLevel → Nat → PageEntry
+  pub guarded : (level : PageLevel) (i : Nat)
+      → PageEntry.present (kernel level i) ≡ true
+      → (PageEntry.user (kernel level i) ≡ false) × (PageEntry.large (kernel level i) ≡ true)
+  pub near : (level : PageLevel) → spot level < 2 ^ 40
+  pub frame_near : {i p : Nat} → frame i ≡ some p → p < 2 ^ 40
+  -- The program isn't given its own tables.
+  pub clear : (level : PageLevel) {i p : Nat} → frame i ≡ some p → p ≡ spot level → ⊥
+
+unfoldable pub leaf : Option Nat → PageEntry
+leaf (some p) = through p
+leaf none = 0 # 64
+
+-- What the kernel puts into the tables.
+unfoldable pub want : Space → PageLevel → Nat → PageEntry
+want s pt i = leaf (s.frame i)
+want s level i = if i == s.way level then through (s.spot (under level)) else s.kernel level i
+
+-- What the kernel gives the program besides: these tables, 64-bit mode and ring 3.
+pub record Starts (s : Space) (given : Kept) : Type 0 where
+  pub user : given.system.cpl ≡ ring3
+  pub paged : given.system.cr0.pg ≡ true
+  pub long : given.system.efer.lma ≡ true
+  pub four : given.system.cr4.la57 ≡ false
+  pub root : Bits.toNat given.system.cr3.frame ≡ s.spot pml4
+  pub host : Virt.inGuest given.system.virt ≡ false
+  pub gif : given.system.virt.gif ≡ true
+
+unfoldable pub Mine : Space → PAddr → Type 0
+Mine s a = (i : Nat) × s.frame i ≡ some (a / 4096)
+
+pub whole_page : {s : Space} (a b : PAddr) → a / 4096 ≡ b / 4096 → Mine s a → Mine s b
+unfolding Mine
+whole_page a b same (i, mine) = (i, mine ∙ ap some same)
+
+-- The program with its pages, as `Together` takes it.
+unfoldable pub world : {s : Space} {given : Kept} → Starts s given → World
+world {s} {given} starts = record {
+  own = Mine s;
+  whole = whole_page {s = s};
+  given = given;
+  user = starts.user;
+}
+
+or_true : (b : Bool) → (b || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+module _ (s : Space) where
+  -- The entry `i` of the table at `level` is at `a`.
+  unfoldable pub At : PageLevel → Nat → PAddr → Type 0
+  At level i a = Four level × i < 512 × (a ≡ s.spot level * 4096 + 8 * i)
+
+  -- Where entries are, and which they may be, whatever the processor marked in them.
+  unfoldable pub Slot : PAddr → Type 0
+  Slot a = (level : PageLevel) × (i : Nat) × At level i a
+
+  unfoldable pub Entry : PAddr → PageEntry → Type 0
+  Entry a e = (level : PageLevel) (i : Nat) → At level i a → Same e (want s level i)
+
+  unfoldable pub Lies : PageLevel → Bool → PAddr → Type 0
+  Lies level _ base = Four level × (base ≡ s.spot level * 4096)
+
+  -- What an entry that is present may do.
+  unfoldable Fine : PageLevel → PageEntry → Type 0
+  Fine pt e = (k : Nat) → k < 4096 → Mine s (PageEntry.frame e 12 + k)
+  Fine level e =
+      ((PageEntry.user e ≡ false) × (PageEntry.large e ≡ true))
+      ⊎ ((PageEntry.large e ≡ false) × (PageEntry.frame e 12 ≡ s.spot (under level) * 4096))
+
+  leaf_fine :
+      (e : PageEntry) (i : Nat) → Same e (leaf (s.frame i)) → PageEntry.present e ≡ true → Fine pt e
+  unfolding Fine Mine leaf PageEntry.frame
+  leaf_fine e i same there k small =
+      elim (s.frame i)
+          as (λ f. s.frame i ≡ f → Same e (leaf f) → Mine s (PageEntry.frame e 12 + k)) [
+            | some p ↦ λ at_ same.
+                (i, at_ ∙ ap some (omega (same_frame same, through_frame p (s.frame_near at_))))
+            | none ↦ λ at_ same.
+                absurd (false≢true (sym nothing_there ∙ sym (same_bit 0 refl refl same) ∙ there))
+          ]
+        refl same
+
+  upper_fine : (e : PageEntry) (level : PageLevel) (i : Nat)
+      → Same e (if i == s.way level then through (s.spot (under level)) else s.kernel level i)
+      → PageEntry.present e ≡ true
+      → ((PageEntry.user e ≡ false) × (PageEntry.large e ≡ true))
+        ⊎ ((PageEntry.large e ≡ false) × (PageEntry.frame e 12 ≡ s.spot (under level) * 4096))
+  unfolding PageEntry.frame
+  upper_fine e level i same there =
+      by_cases (i == s.way level)
+        (λ down.
+          let same = rw down at same in
+          inr
+            (same_bit 7 refl refl same
+                ∙ through_small (s.spot (under level)) (s.near (under level)),
+              ap (λ x. x * 4096)
+                (same_frame same ∙ through_frame (s.spot (under level)) (s.near (under level)))))
+        λ other.
+          let same = rw other at same in
+          let (user, large) = s.guarded level i (sym (same_bit 0 refl refl same) ∙ there) in
+          inl (same_bit 2 refl refl same ∙ user, same_bit 7 refl refl same ∙ large)
+
+  leads_table : {open_ : Bool} {e : PageEntry} {b : PAddr} (level : PageLevel)
+      → Four level
+      → b ≡ s.spot level * 4096
+      → {type : Nat} {writeBack : Bool}
+      → Below
+          (Mine s)
+          Lies open_ e
+          (level, WalkResult.table (record { base = b; type = type; writeBack = writeBack }))
+  unfolding Below Lies
+  leads_table level four same = (four, same)
+
+  leads : (level : PageLevel) {open_ : Bool} {e : PageEntry} (cpu : CpuModel) (r : Paging)
+      → Four level
+      → (PageEntry.present e ≡ true → Fine level e)
+      → Below (Mine s) Lies open_ e (PageEntry-follow e cpu r level)
+  unfolding Below Lies PageEntry-follow PageEntry.PageLevel-below Four Fine under
+      Walk.PageEntry-page Walk.PhysFrame-typed Walk.PageEntry-isLarge PageEntry.PageLevel-is32
+      PageEntry.pageBase PageEntry.PageLevel-shift
+  leads pt {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) Lies open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) Lies open_ e} (Walk.PageEntry-hasReservedBit e cpu r pt)
+            (λ _. tt) λ _ user k small. fine grind_qf k small
+  leads pd {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) Lies open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) Lies open_ e} (Walk.PageEntry-hasReservedBit e cpu r pd)
+            (λ _. tt)
+            λ _. elim (fine grind_qf) [
+              | inl (user, large) ↦ rw (large, or_true r.cr4.pse) λ open_ k small. absurd grind_qf
+              | inr (small, next) ↦ rw small (tt, next)
+            ]
+  leads pdpt {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) Lies open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) Lies open_ e} (Walk.PageEntry-hasReservedBit e cpu r pdpt)
+            (λ _. tt)
+            λ _. elim (fine grind_qf) [
+              | inl (user, large) ↦ rw (large, or_true r.cr4.pse) λ open_ k small. absurd grind_qf
+              | inr (small, next) ↦ rw small (tt, next)
+            ]
+  leads pml4 {open_} {e} cpu r four fine =
+      if_either {P = Below (Mine s) Lies open_ e} (! PageEntry.present e) (λ _. tt)
+        λ there.
+          if_either {P = Below (Mine s) Lies open_ e} (Walk.PageEntry-hasReservedBit e cpu r pml4)
+            (λ _. tt)
+            λ _. elim (fine grind_qf) [
+              | inl (user, large) ↦ rw (large, or_true r.cr4.pse) λ open_ k small. absurd grind_qf
+              | inr (small, next) ↦ rw small (tt, next)
+            ]
+  leads PageLevel.pml5 cpu r four fine = absurd four
+  leads PageLevel.paePdpt cpu r four fine = absurd four
+  leads PageLevel.pt32 cpu r four fine = absurd four
+  leads PageLevel.pd32 cpu r four fine = absurd four
+
+  fits_level : {e : PageEntry} (level : PageLevel) (i : Nat)
+      → Four level
+      → Same e (want s level i)
+      → PageEntry.present e ≡ true
+      → Fine level e
+  unfolding want Fine Four
+  fits_level {e} pt i four same there = leaf_fine e i same there
+  fits_level {e} pd i four same there = upper_fine e pd i same there
+  fits_level {e} pdpt i four same there = upper_fine e pdpt i same there
+  fits_level {e} pml4 i four same there = upper_fine e pml4 i same there
+  fits_level PageLevel.pml5 i four same there = absurd four
+  fits_level PageLevel.paePdpt i four same there = absurd four
+  fits_level PageLevel.pt32 i four same there = absurd four
+  fits_level PageLevel.pd32 i four same there = absurd four
+
+  pub accessed_too : {a : PAddr} {e : PageEntry} → Entry a e → Entry a (PageEntry.setAccessed e)
+  unfolding Entry Same
+  accessed_too {e} known level i at_ = accessed_same e ∙ known level i at_
+
+  pub dirty_too : {a : PAddr} {e : PageEntry} → Entry a e → Entry a (PageEntry.setDirty e)
+  unfolding Entry Same
+  dirty_too {e} known level i at_ = dirty_same e ∙ known level i at_
+
+  at_entry : {level : PageLevel} {open_ : Bool} {base : PAddr} {i : Nat}
+      → Lies level open_ base
+      → i < 512
+      → At level i (base + 8 * i)
+  unfolding Lies At
+  at_entry {i} (four, same) small = (four, small, ap (λ b. b + 8 * i) same)
+
+  pub leads_on :
+      {level : PageLevel} {open_ : Bool} {base : PAddr} {i : Nat} {e : PageEntry} (cpu : CpuModel)
+      (r : Paging)
+      → Lies level open_ base
+      → i < 512
+      → Entry (base + 8 * i) e
+      → Below (Mine s) Lies open_ e (PageEntry-follow e cpu r level)
+  unfolding Lies Entry
+  leads_on {level} {open_} {i = i} {e = e} cpu r there small known = leads level cpu r there.0 (
+      fits_level level i there.0
+        (known level i (at_entry {level = level} {open_ = open_} there small)))
+
+  pub slot_there : {level : PageLevel} {open_ : Bool} {base : PAddr} {i : Nat}
+      → Lies level open_ base
+      → i < 512
+      → Slot (base + 8 * i)
+  unfolding Slot
+  slot_there {level} {open_} {i = i} there small =
+      (level, i, at_entry {level = level} {open_ = open_} there small)
+
+  pub slot_aligned : {a : PAddr} → Slot a → a % 8 ≡ 0
+  unfolding Slot At
+  slot_aligned (level, i, (four, small, same)) = omega
+
+  -- Entries are in the pages of the tables.
+  pub slot_page :
+      {a k : Nat} → Slot a → k < 8 → (level : PageLevel) × ((a + k) / 4096 ≡ s.spot level)
+  unfolding Slot At
+  slot_page (level, i, (four, small, same)) inside = (level, omega)
+
+  pub slot_clear : {a k : Nat} → Slot a → k < 8 → Mine s (a + k) → ⊥
+  unfolding Mine
+  slot_clear slot inside (i, mine) =
+      let (level, same) = slot_page slot inside in s.clear level mine same
+
+  module _ {given : Kept} (starts : Starts s given) where
+    pub top : (r : Regs)
+        → Holds (world starts) r
+        → Lies (Walk.topLevel (Regs-paging r)) true (Walk.topTable (Regs-paging r))
+    unfolding Holds world Lies Walk.topTable Walk.topLevel Four
+    top r holds =
+        let long = ap (λ k. k.system.efer.lma) holds ∙ starts.long in
+        let four = ap (λ k. k.system.cr4.la57) holds ∙ starts.four in
+        rw (long, four)
+          (tt, ap (λ x. x * 4096) (ap (λ k. Bits.toNat k.system.cr3.frame) holds ∙ starts.root))
+
+    pub plainly : (r : Regs) → Holds (world starts) r → Regs-runsPlainly r ≡ true
+    unfolding Holds world Regs-runsPlainly Regs-mutesBreakpoints BitVec.toNat BitVec.ofNat
+    plainly r holds =
+        let host = ap (λ k. Virt.inGuest k.system.virt) holds ∙ starts.host in
+        let gif = ap (λ k. k.system.virt.gif) holds ∙ starts.gif in
+        let user = ap (λ k. k.system.cpl) holds ∙ starts.user in
+        rw (host, gif, user) (ap (λ x. x && true) (or_true _))
+
+    -- These are tables as `Tables` asks for them.
+    unfoldable pub tables : Tables (world starts)
+    unfolding world Mine
+    tables = record {
+      slot = Slot;
+      entry = Entry;
+      table = Lies;
+      accessed = accessed_too;
+      dirty = dirty_too;
+      root = top;
+      follow = λ cpu r holds there small known. leads_on cpu (Regs-paging r) there small known;
+      within = slot_there;
+      aligned = slot_aligned;
+      apart = slot_clear;
+      paged = starts.paged;
+      long = starts.long;
+      host = starts.host;
+      plain = plainly;
+    }
