@@ -1,0 +1,274 @@
+-- From what the kernel's contract claims to what is asked of its source.
+
+from KernelCalls.Claim use HasDone, IsCourse, ends_right, hello_claim, stays_on_course
+from KernelCalls.Events use ports_used_by
+from KernelCalls.Host {0} use no_input_loader
+from KernelCalls.Rows use in_name, out_name, port_calls
+from Microkernel.Hello use
+    Action, Allows, IsOnCourse, after, after_all, goes_on as goes_on_course, hello, ran_out
+from Microkernel.Ports use PortEvent, exit_port, overflow_port, read_byte, wrote_byte
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from Rattle.linux.specs.Lemmas.Traces use HeldBeforeExit, before_exit, no_exit_at_start
+from Rattle.running.specs.Lemmas.Correct use DoesItsJob
+from Rattle.running.specs.Lemmas.Ports use are_bytes, calls_in as port_calls_in
+from Rattle.running.specs.Lemmas.Services use Reports, ending_by
+from RattleBehavior.Behavior use
+    Explains, Shows, Snapshot, Source, StartsIn, Status, all_statics, as_loaded, has_aborted,
+    has_exited, has_returned, is_deadlocked, is_running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use steps_to
+from RattleBehavior.Proofs.Statics use same_steps
+from RattleDenotation.Platform use Event, calls_in, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use IsCorrect, MayEndAs, main_call
+from RattleGuarantees.Verified use IsVerified
+use RattleInstances.Behavior as Compiled
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLanguage.Target use x86_64
+from RattleMachine.Fairness use Run
+from RattleMachine.Machine use MayHaveTrace, State, Steps, halted, trace_of
+use RattleThreads.Runs
+from X86.Base.Size use Size32Down
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ both = (refl, both)
+both_true false _ never = absurd (cc only never)
+
+-- ## Being on course can be tested
+
+find_rest :
+    (found : Option (List Action)) → ¬ (found ≡ none) → (rest : List Action) × (found ≡ some rest)
+find_rest (some rest) _ = (rest, refl)
+find_rest none never = absurd (never refl)
+
+pub on_course : (events : List PortEvent) → ∥ IsOnCourse events ∥₁ → IsOnCourse events
+on_course events it =
+    find_rest (after_all hello events)
+      λ lost. ∥∥₁_elim it ⊥_prop λ (rest, same). none-ne-some rest (sym lost ∙ same)
+
+-- ## Traces
+
+same_parts : (a b : List Event) (x y : Event) → a ++ [ x ] ≡ b ++ [ y ] → (a ≡ b) × (x ≡ y)
+same_parts [] [] _ _ same = (refl, grind_qf)
+same_parts [] [ _ ] _ _ never = absurd grind_qf
+same_parts [] (_ ∷ _) _ _ never = absurd grind_qf
+same_parts [ _ ] [] _ _ never = absurd grind_qf
+same_parts (_ ∷ _) [] _ _ never = absurd grind_qf
+same_parts (_ ∷ a) (_ ∷ b) x y same =
+    let rest = same_parts a b x y grind_qf in (grind_qf rest.0, rest.1)
+
+-- What is shown is a trace of the run: this state's, or the one before an exit.
+was_a_trace : (Holds : List Event → Type 0) {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → Holds (trace_of state)
+    → HeldBeforeExit Holds state
+    → (trace : List Event) × Holds trace × (calls_in trace ≡ shown)
+was_a_trace _ (has_exited trace id last _) _ (earlier, final, same, holds) =
+    (earlier, holds, ap calls_in (same_parts earlier trace final (requested id last) same).0)
+was_a_trace _ {state} _ holds _ = (trace_of state, holds, refl)
+
+-- ## The whole program
+
+mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) where
+  abbrev pub mir : Source
+  mir = record { program = program; main = main_call main; config = config }
+
+  abbrev pub IsShown : Snapshot → Type 0
+  IsShown seen =
+      (run : Run program) × (time : ℕ) × StartsIn mir (run.state 0) × Explains mir run time seen
+
+  abbrev loaded : Program
+  loaded = as_loaded config program
+
+  abbrev IsPossible : List Event → Type 0
+  IsPossible = MayHaveTrace loaded (main_call main)
+
+  had_traces : (run : Run program)
+      → StartsIn mir (run.state 0)
+      → (time : ℕ)
+      → IsPossible (trace_of (run.state time)) × HeldBeforeExit IsPossible (run.state time)
+  had_traces run starts zero = ((_, _, starts, same_steps program loaded.statics (steps_to run 0),
+        refl),
+      no_exit_at_start _ (main_call main) _ (run.state 0) starts.1)
+  had_traces run starts (suc time) =
+      let earlier = had_traces run starts time in
+      ((_, _, starts, same_steps program loaded.statics (steps_to run (suc time)), refl),
+        before_exit _ (run.step time) earlier.0 earlier.1)
+
+  mod _ (correct : IsCorrect loaded main hello_claim) where
+    pub stays : (seen : Snapshot) → IsShown seen → ∥ IsCourse (calls_of seen.trace) ∥₁
+    stays seen (run, time, starts, explains) =
+        let had = had_traces run starts time in
+        let (trace, is_possible, same) = was_a_trace IsPossible explains.0 had.0 had.1 in
+        ∥∥₁_map (correct.always trace is_possible) λ always.
+          subst (λ events. IsCourse (calls_of events)) same
+            (stays_on_course (calls_in trace) always)
+
+    abbrev EndsWell : Status → List Event → Type 0
+    EndsWell (Status.exited code) shown =
+        (code ≡ 0) × HasDone [ Action.send exit_port 0 ] (calls_of shown)
+    EndsWell Status.panicked _ = ⊥
+    EndsWell _ _ = Unit
+
+    as_shown : {state : State} {status : Status} {shown : List Event}
+        → Shows state status shown
+        → ((outcome : _) (trace : List Event)
+            → state ≡ halted outcome trace
+            → ∥ MayEndAs hello_claim outcome trace ∥₁)
+        → ∥ EndsWell status shown ∥₁
+    as_shown is_running _ = ∣ tt ∣₁
+    as_shown (is_deadlocked _) _ = ∣ tt ∣₁
+    as_shown (has_aborted {kind = user_abort} {trace}) ends =
+        ∥∥₁_map (ends _ trace refl) λ never. absurd (cc only never.lower)
+    as_shown has_aborted _ = ∣ tt ∣₁
+    as_shown (has_returned {code} {trace}) ends =
+        ∥∥₁_map (ends _ trace refl) λ (status, _, same, right).
+          let is_it : status ≡ code = grind_qf only same in
+          let (is_zero, done) = ends_right status (calls_in trace) right in
+          (sym is_it ∙ is_zero, done)
+    as_shown (has_exited {code} trace id last has_code) ends =
+        ∥∥₁_map (ends _ _ refl) λ (earlier, final, status, same, is_exit, right).
+          let (is_zero, done) = ends_right (status % 256) (calls_in earlier) right in
+          let (before, last_same) = same_parts earlier trace final (requested id last) same in
+          let is_it : status % 256 ≡ code % 256 =
+            grind_qf only (is_exit.is_it ∙ last_same, has_code, is_exit.arguments) in
+          (sym is_it ∙ is_zero,
+            subst (λ events. HasDone [ Action.send exit_port 0 ] (calls_of (calls_in events)))
+              before done)
+
+    pub ends : (seen : Snapshot) → IsShown seen → ∥ EndsWell seen.status seen.trace ∥₁
+    ends seen (run, time, starts, explains) = as_shown explains.0 λ outcome trace same.
+        correct.ends_well outcome trace (run.state 0, starts,
+          subst (Steps loaded (run.state 0)) same
+            (same_steps program loaded.statics (steps_to run time)))
+
+-- ## What is asked of the source
+
+-- The calls that the machine's use of its ports amounts to say what that use was.
+pub same_ports : (used : List PortEvent)
+    → are_bytes used ≡ true
+    → ports_used_by (calls_of (port_calls_in out_name in_name 0 used)) ≡ used
+same_ports [] _ = refl
+same_ports (PortEvent.wrote port Size32Down.b8 byte ∷ rest) bytes =
+    ap (wrote_byte port byte ∷◌) (same_ports rest bytes)
+same_ports (PortEvent.read port Size32Down.b8 byte ∷ rest) bytes =
+    let both = both_true (ltb byte 256) (are_bytes rest) bytes in
+    rw both.0 (ap (read_byte port byte ∷◌) (same_ports rest both.1))
+same_ports (PortEvent.wrote _ Size32Down.b16 _ ∷ _) never = absurd (cc only never)
+same_ports (PortEvent.wrote _ Size32Down.b32 _ ∷ _) never = absurd (cc only never)
+same_ports (PortEvent.read _ Size32Down.b16 _ ∷ _) never = absurd (cc only never)
+same_ports (PortEvent.read _ Size32Down.b32 _ ∷ _) never = absurd (cc only never)
+
+after_more : (actions : List Action) (early late : List PortEvent) {rest : List Action}
+    → after_all actions early ≡ some rest
+    → after_all actions (early ++ late) ≡ after_all rest late
+after_more _ [] late same = ap (λ actions. after_all actions late) (cc only same)
+after_more actions (event ∷ early) late {rest} same =
+    elim (after actions event)
+        as (λ found.
+          (elim found [ some next ↦ after_all next early | none ↦ none ]) ≡ some rest
+          → (elim found [ some next ↦ after_all next (early ++ late) | none ↦ none ])
+            ≡ after_all rest late) [
+              | some next ↦ after_more next early late
+              | none ↦ λ never. absurd (none-ne-some rest never)
+            ]
+      same
+
+mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    (shows_no_more : (seen : Snapshot)
+      → Runs.IsShown source seen
+      → ∥ IsShown config program main seen ∥₁)
+    (correct : IsCorrect (as_loaded config program) main hello_claim) where
+  abbrev pub calls : List PortEvent → List Event
+  calls = port_calls_in out_name in_name 0
+
+  was_on_course : (seen : Snapshot) (used : List PortEvent)
+      → Runs.IsShown source seen
+      → calls used ≡ seen.trace
+      → are_bytes used ≡ true
+      → IsOnCourse used
+  was_on_course seen used shown same bytes = on_course used (
+      ∥∥₁_elim (shows_no_more seen shown) ∥∥₁_prop λ shown.
+        ∥∥₁_map (stays config program main correct seen shown) (
+          subst (λ events. IsOnCourse events)
+            (ap (λ events. ports_used_by (calls_of events)) (sym same) ∙ same_ports used bytes)))
+
+  -- The source has returned 0, so what is left is the write that says so.
+  after_exit : (seen : Snapshot) (used : List PortEvent) (code : ℕ)
+      → Runs.IsShown source seen
+      → calls used ≡ seen.trace
+      → are_bytes used ≡ true
+      → seen.status ≡ Status.exited code
+      → Allows (used ++ [ wrote_byte exit_port code ])
+  after_exit seen used code shown same bytes is_it = goes_on_course (
+      on_course (used ++ [ wrote_byte exit_port code ]) (
+        ∥∥₁_map done λ (is_zero, left). ([],
+          after_more hello used [ wrote_byte exit_port code ] (
+              ap (λ events. after_all hello events) (sym (same_ports used bytes))
+              ∙ ap (λ events. after_all hello (ports_used_by (calls_of events))) same
+              ∙ left)
+            ∙ ap (λ code. after_all [ Action.send exit_port 0 ] [ wrote_byte exit_port code ])
+                is_zero)))
+    where
+      done : ∥ (code ≡ 0) × HasDone [ Action.send exit_port 0 ] (calls_of seen.trace) ∥₁
+      done =
+          subst (λ status. ∥ EndsWell config program main correct status seen.trace ∥₁) is_it
+            (∥∥₁_elim (shows_no_more seen shown) ∥∥₁_prop (ends config program main correct seen))
+
+  ends_well : (seen : Snapshot) (used : List PortEvent) (port code : ℕ) (is_exit is_overflow : Bool)
+      → eqb port exit_port ≡ is_exit
+      → eqb port overflow_port ≡ is_overflow
+      → Runs.IsShown source seen
+      → calls used ≡ seen.trace
+      → are_bytes used ≡ true
+      → Reports seen.status port code
+      → Allows (used ++ [ wrote_byte port code ])
+  ends_well seen used port code true _ is_exit _ shown same bytes reports =
+      let is_it : port ≡ exit_port = grind_qf only is_exit in
+      subst (λ port. Allows (used ++ [ wrote_byte port code ])) (sym is_it)
+        (after_exit seen used code shown same bytes
+          (reports.is_so ∙ ap (λ port. ending_by port code) is_it))
+  ends_well seen used port code false true _ is_overflow shown same bytes reports =
+      let is_it : port ≡ overflow_port = grind_qf only is_overflow in
+      ran_out used code (was_on_course seen used shown same bytes)
+        (ap (λ port. used ++ [ wrote_byte port code ]) (sym is_it))
+  ends_well _ _ port _ false false no_exit no_overflow _ _ _ reports =
+      absurd (grind_qf only (reports.ends, no_exit, no_overflow))
+
+  -- It isn't said to finish, as the source's contract can't say so.
+  pub does_its_job : DoesItsJob source calls Reports (λ _. ⊥) Allows λ _. ⊥
+  does_its_job = record {
+    starts_well =
+        λ seen used shown same bytes _. goes_on_course (was_on_course seen used shown same bytes);
+    ends_well = λ seen used port code shown same bytes reports.
+        ends_well seen used port code _ _ refl refl shown same bytes reports;
+    answers_early = λ _ _ never. never;
+    finishes = λ _ _ _ _ answers. absurd (answers 0);
+  }
+
+-- ## From what the whole program's check states
+
+-- `../../../verdict` checks this of the kernel and the crates below it.
+pub is_correct :
+    (config : RuntimeConfig) (limits : CompilationConfig) (crates : List CrateCode)
+    (main : FunctionId)
+    → config.inputs ≡ none
+    → IsVerified x86_64 limits port_calls no_input_loader crates main (λ _. hello_claim)
+    → IsCorrect (as_loaded config (link x86_64 limits port_calls crates)) main hello_claim
+is_correct config limits crates main no_inputs verified =
+    let program = link x86_64 limits port_calls crates in
+    let (input, starts) = verified.correct.starts in
+    subst (λ statics. IsCorrect (record program { statics = statics }) main hello_claim)
+      (append-nil program.statics
+        ∙ ap (λ inputs. all_statics inputs program.statics) (sym no_inputs))
+      (verified.correct.given input starts)

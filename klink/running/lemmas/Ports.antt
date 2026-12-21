@@ -14,14 +14,16 @@ from RattleBehavior.Behavior use Status as Ending
 from RattleDenotation.Platform use Event
 from RattleIntegers.Integer use pos
 from RattleMemory.Memory use ThreadId
-from X86.Base.Bits use toNat
+from X86.Base.Bits use Bits, toNat
 from X86.Base.Size use Size32Down
 from X86.Machine.Label use Label
 from X86.Machine.Processor use ProcessorEvent
 from X86.Machine.Request use PlatformReq
+use X86.Std.BitVec
 from X86.Std.Fin use Fin
 from X86.Std.List use ◌∈◌
-from std.Bool use false, false≢true, true
+from native.Bool use ltb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -38,12 +40,25 @@ mod _ (out_name in_name : String) (id : ThreadId) where
   calls_in [] = []
   calls_in (event ∷ events) = calls_of event ++ calls_in events
 
+-- Each is one byte.
+abbrev pub is_a_byte : PortEvent → Bool
+is_a_byte (PortEvent.wrote _ Size32Down.b8 _) = true
+is_a_byte (PortEvent.read _ Size32Down.b8 byte) = ltb byte 256
+is_a_byte _ = false
+
+abbrev pub are_bytes : List PortEvent → Bool
+are_bytes [] = true
+are_bytes (event ∷ events) = is_a_byte event && are_bytes events
+
 -- A step shows its event before what follows.
 before_append : {n : ℕ} (label : Label n) (early late : List PortEvent)
     → before label (early ++ late) ≡ before label early ++ late
 before_append (Label.processor _ (ProcessorEvent.platform (PlatformReq.portOut _ _) _)) _ _ = refl
 before_append (Label.processor _ (ProcessorEvent.platform (PlatformReq.portIn _) _)) _ _ = refl
 before_append _ _ _ = refl
+
+byte_is_small : (byte : Bits 8) → ltb (toNat byte) 256 ≡ true
+byte_is_small byte = grind_qf (BitVec.toNat_lt byte)
 
 silent_uses_nothing : {n : ℕ} (core : Fin n) (event : ProcessorEvent) (later : List PortEvent)
     → asks_platform event ≡ false
@@ -75,6 +90,19 @@ mod _ {setup : Setup} (uses : UsesPorts setup) (run : Running setup) (id : Threa
   event_goes_on _ _ _ (TellsPort.wrote_byte port byte no_end) _ = rw no_end refl
   event_goes_on _ _ _ (TellsPort.read_byte port byte) _ = refl
   event_goes_on _ _ _ (TellsPort.wrote_last port byte _ _) never = absurd (cc only never)
+
+  event_is_bytes :
+      {n : ℕ} (core : Fin n) (event : ProcessorEvent) (later : List PortEvent)
+      {ended : Option Ending}
+      → TellsPort uses event ended
+      → ended ≡ none
+      → are_bytes later ≡ true
+      → are_bytes (before (Label.processor core event) later) ≡ true
+  event_is_bytes core event later (TellsPort.asks_nothing silent) _ bytes =
+      ap are_bytes (silent_uses_nothing core event later silent) ∙ bytes
+  event_is_bytes _ _ _ (TellsPort.wrote_byte _ _ _) _ bytes = bytes
+  event_is_bytes _ _ _ (TellsPort.read_byte _ byte) _ bytes = rw (byte_is_small byte) bytes
+  event_is_bytes _ _ _ (TellsPort.wrote_last _ _ _ _) never _ = absurd (cc only never)
 
   -- All of its processors run the same task, whose services are ports. So there is only one.
   pub record IsPorts : Type 0 where
@@ -120,6 +148,23 @@ mod _ {setup : Setup} (uses : UsesPorts setup) (run : Running setup) (id : Threa
         ∙ ap (shown_in run.cores run.seat label ++◌)
             (all_go_on labels λ later listed. goes_on later (◌∈◌.tail listed))
 
+    one_is_bytes : (label : Label (count_of setup)) (later : List PortEvent)
+        → TellsOf run.cores run.seat label none
+        → are_bytes later ≡ true
+        → are_bytes (before label later) ≡ true
+    one_is_bytes (Label.processor core event) later goes_on bytes =
+        event_is_bytes core event later
+          (is.tells core event none (seated_tells core event none goes_on)) refl bytes
+    one_is_bytes _ _ _ bytes = bytes
+
+    pub all_are_bytes : (labels : List (Label (count_of setup)))
+        → AllGoOn run.cores run.seat labels
+        → are_bytes (ports_used labels) ≡ true
+    all_are_bytes [] _ = refl
+    all_are_bytes (label ∷ labels) goes_on =
+        one_is_bytes label (ports_used labels) (goes_on label ◌∈◌.head)
+          (all_are_bytes labels λ later listed. goes_on later (◌∈◌.tail listed))
+
     -- The last use of a port is a write that ends the machine, and the source doesn't show it.
     pub record UsesLast (how : Ending) (labels : List (Label (count_of setup))) : Type 0 where
       pub used : List PortEvent
@@ -127,6 +172,7 @@ mod _ {setup : Setup} (uses : UsesPorts setup) (run : Running setup) (id : Threa
       pub code : ℕ
       pub all_used : ports_used labels ≡ used ++ [ wrote_byte port code ]
       pub shows : all_calls uses id used ≡ shown_along run labels
+      pub are_bytes : are_bytes used ≡ true
       pub reports : uses.Reports how port code
 
     pub ends_last : {how : Ending} {labels : List (Label (count_of setup))}
@@ -154,6 +200,7 @@ mod _ {setup : Setup} (uses : UsesPorts setup) (run : Running setup) (id : Threa
                   ∙ sym (append-nil _)
                   ∙ ap (shown_along run early ++◌) (rw (is.seated core, is.shows core, is_end) refl)
                   ∙ sym (shown_append run early [ _ ]);
+              are_bytes = all_are_bytes early goes_on;
               reports = reports;
             }
         by_label _ never = absurd (none-ne-some how (sym never))

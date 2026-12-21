@@ -24,8 +24,9 @@ The first build also builds Rattle's proof checker and linker, which takes about
 | `kernel/` | The kernel, as a Rattle library. Building it proves that it has no undefined behavior, never panics, and uses the machine's ports only to do what [`Hello.antt`](spec/src/Hello.antt) asks |
 | `os/` | Reading and writing ports, which take the place of system calls |
 | `calls/` | What the ports do, as Rattle's logic describes system calls |
+| `verdict/` | A check of the whole program: the kernel with every Rattle function it reaches, down to the ports |
 | `klink/` | The linker, in Rattle. It collects the kernel, a few machine code stubs and a runtime for bare metal |
-| `klink/running/` | The start of a proof that the kernel's code runs on the bare machine as its source says |
+| `klink/running/` | A proof that the kernel's code, once started, runs on the bare machine as its source says |
 | `klink/image/` | The part of the linker that makes the image of them and the boot stub, with its proof |
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
 | `third_party/rattle` | The toolchain, and its model of x86 |
@@ -36,11 +37,14 @@ The first build also builds Rattle's proof checker and linker, which takes about
 
 - **Proved: the boot stub.** By `linked_boots` in [`Theorem.antt`](spec/src/Stub/Theorem.antt), the image boots if its kernel is correct from the state in which the stub leaves the machine. That is for every order in which the processor may run ahead, cache translations or evict them.
 - **Proved: the linking.** If `boot_image::link` returns an image, then by `image_boots` in [`Boots.antt`](klink/image/lemmas/Boots.antt) that image boots, if the program is correct from the state where every item of its objects is in memory at its address, with its code relocated, and the processor is at its first instruction.
-- **Proved: what the kernel asks of its ports**, as Rattle's contracts on its source state it. They cover what it asks for, but not that it finishes.
-- **Not proved:** that the program is correct from there. This includes our machine code stubs, our runtime, and that compiled code behaves as its source says on a machine without Linux.
+- **Proved: the kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are the ports: it is safe, never panics, and does to its ports only what `Hello.antt` allows. That doesn't say that it finishes, which Rattle's contracts can't express here.
+- **Proved: from the source to the ports.** By `is_correct` in [`Correct.antt`](klink/running/lemmas/Correct.antt), a machine that runs a compiled kernel does to its ports what the source does. [`Claimed.antt`](klink/running/lemmas/Claimed.antt) gets what that needs of the source from the check above. It assumes that the code is a correct compilation in place, and that the start code has run.
+- **Not proved:** what that assumes. This includes our start code, our machine code stubs, our runtime, and that each compiled function does what its source says in an image that isn't Linux's.
 - **Not proved:** the rest of klink. It reads the files and chooses the objects, and then writes what `boot_image::link` returns.
 
 The kernel's ports are system calls to Rattle. The prebuilt compiler knows only Linux's, so writing a port goes by the name `fchmod` and reading one by `dup`.
+
+`verdict/` checks the program with a copy of Rattle's own prover. The original can only check a program for Linux, so the copy has the names of Linux's calls and loader replaced by those in `calls/`. It takes about 6 minutes and 9 GB of memory, since AnTT has to check the logic and the crates again with this executable.
 
 The linker's part rests on two promises that [our fork of Rattle](third_party/rattle) adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. Neither changes the linker's code, so the prebuilt compiler still works with it.
 
