@@ -1,0 +1,469 @@
+-- How the stubs ask the machine for a byte through a port, as the compiler's theorem needs it.
+
+from KernelCalls.Rows use ends_at, in_name, out_name
+from Prim.Native.Nat use bit_xor, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use HasFragment, Is, Placement
+from Rattle.assembler.specs.Follows use Chip, Follows, HasCode, Shows, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.assembler.types use Rax, Rdx, Ud2, instruction-Register as Register
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.bare.specs.Lemmas.PortCalls use byte_of, got_byte, in_call, out_call, port_of, went_to
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.running.specs.Lemmas.Services use Resumes, ending_by, is_at, port_service, service_by
+from Rattle.runtime_theory.specs.Built use first_local
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, Implies, before_run
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, SameOn
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
+from Rattle.stubs.specs.Code use OverflowCode, Raw, ReadCode, WriteCode
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for, symbol_in
+from Rattle.x86_processor.specs.Instruction use Host, Registers, has_byte
+from RattleBehavior.Behavior use panicked
+from RattleFunction.Operations use is_readable
+from RattleFunction.Processor use Cpu, Image, Routine, plain
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Target use x86_64
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use Service, ends_process, finds_transfer
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    HasImage, OnResult, Requests, RunsTo, RunsWithin, has_run, knows_image, runs_one
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr
+from X86.Std.BitVec use toNat_lt
+from native.Bits use eq_of_test_bit-eq, test_bit, test_bit-bit_xor, zero-test_bit
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, beq, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The bytes of an instruction that the assembler does not have
+
+pub raw_byte : {image : Image} {at : Placement} {from to : ℕ} {bytes : List ℕ}
+    → HasCode image at.image
+    → Raw bytes at from to
+    → (i : ℕ) → i < length bytes
+    → has_byte image (from + i) (get_or bytes i 0) ≡ true
+raw_byte has_code (is_there, _) i below =
+    let found = has_code _ _ (is_there.has_text.byte i below) in rw (found.0, found.1) grind_qf
+
+-- ## What the registers say
+
+mod _ (host : Host) (registers : Registers) where
+  pub port_is : port_of registers ≡ (x86_chip host).register registers Rdx % 2 ^ 16
+  unfolding X86.Proofs.Unfold.all
+  port_is = refl
+
+  pub byte_is : byte_of registers ≡ (x86_chip host).register registers Rax % 2 ^ 8
+  unfolding X86.Proofs.Unfold.all
+  byte_is = refl
+
+  rax_is : toNat (Table.get registers.gpr Gpr.rax) ≡ (x86_chip host).register registers Rax
+  unfolding X86.Proofs.Unfold.all
+  rax_is = refl
+
+  -- What `in` does to the registers.
+  got_register : (byte : Bits 8) (r : Register)
+      → (x86_chip host).register (got_byte registers byte) r ≡ elim r [
+        | Rax ↦ toNat (Bits.splice (Table.get registers.gpr Gpr.rax) 0 byte)
+        | r ↦ (x86_chip host).register registers r
+      ]
+  unfolding X86.Proofs.Unfold.all
+  got_register byte = elim [ Rax ↦ refl | r ↦ refl ]
+
+pub raw_first : {image : Image} {at : Placement} {from to byte : ℕ} {rest : List ℕ}
+    → HasCode image at.image
+    → Raw (byte ∷ rest) at from to
+    → has_byte image from byte ≡ true
+raw_first {image} {at} {from} {byte} has_code is =
+    let place : from + 0 ≡ from = omega in
+    subst (λ (place : ℕ). has_byte image place byte ≡ true) place
+      (raw_byte {image = image} {at = at} has_code is 0 omega)
+
+-- ## At an instruction that uses a port
+
+-- The next instruction writes this byte, and nothing but memory changes before the one after it.
+pub record IsOut (image : Image) (scratch : ℕ → Bool) (port byte : ℕ) (Next : Goal) (pc : ℕ)
+    (s : Core) : Type 0 where
+  pub is_there : has_byte image pc 0xEE ≡ true
+  pub has_port : s.register Rdx % 2 ^ 16 ≡ port
+  pub has_byte : s.register Rax % 2 ^ 8 ≡ byte
+  pub after :
+      (bytes : ℕ → ℕ) → SameOn scratch s.bytes bytes → Next (pc + 1) (record s { bytes = bytes })
+
+-- The next instruction reads a byte. It replaces only the low bits of `rax`, which are all 0 here.
+pub record IsIn (image : Image) (scratch : ℕ → Bool) (port : ℕ) (Next : (byte : ℕ) → Goal) (pc : ℕ)
+    (s : Core) : Type 0 where
+  pub is_there : has_byte image pc 0xEC ≡ true
+  pub has_port : s.register Rdx % 2 ^ 16 ≡ port
+  pub is_empty : s.register Rax ≡ 0
+  pub after : (byte : ℕ) (bytes : ℕ → ℕ)
+      → byte < 256
+      → SameOn scratch s.bytes bytes
+      → Next byte (pc + 1) (set_register Rax byte (record s { bytes = bytes }))
+
+-- The next instruction writes the byte that ends the machine, and the two after it hold the
+-- processor there.
+pub record EndsHere (image : Image) (port byte pc : ℕ) (s : Core) : Type 0 where
+  pub is_there : has_byte image pc 0xEE ≡ true
+  pub jumps : has_byte image (pc + 1) 0xEB ≡ true
+  pub back : has_byte image (pc + 2) 0xFE ≡ true
+  pub has_port : s.register Rdx % 2 ^ 16 ≡ port
+  pub has_byte : s.register Rax % 2 ^ 8 ≡ byte
+
+-- ## What such an instruction asks for
+
+mod _ (image : Image) (registers : Registers) where
+  abbrev place : ℕ
+  place = toNat registers.rip
+
+  by_out :
+      has_byte image place 0xEE ≡ true
+      → ends_at (port_of registers) ≡ false
+      → port_service image registers
+        ≡ some
+            (finds_transfer λ _. some (out_call out_name (port_of registers) (byte_of registers)))
+  by_out writes no_end =
+      (λ i.
+        service_by image registers (writes i) (has_byte image place 0xEC)
+          (has_byte image place 0x0F && has_byte image (place + 1) 0x0B) (no_end i)
+          (is_at image registers 1 0xEB && is_at image registers 2 0xFE))
+      ∙ refl
+
+  by_in :
+      has_byte image place 0xEC ≡ true
+      → port_service image registers
+        ≡ some (finds_transfer λ _. some (in_call in_name (port_of registers)))
+  by_in reads =
+      let no_out : has_byte image place 0xEE ≡ false = grind_qf only reads in
+      (λ i.
+        service_by image registers (no_out i) (reads i)
+          (has_byte image place 0x0F && has_byte image (place + 1) 0x0B)
+          (ends_at (port_of registers))
+          (is_at image registers 1 0xEB && is_at image registers 2 0xFE))
+      ∙ refl
+
+  by_end :
+      has_byte image place 0xEE ≡ true
+      → ends_at (port_of registers) ≡ true
+      → has_byte image (place + 1) 0xEB ≡ true
+      → has_byte image (place + 2) 0xFE ≡ true
+      → port_service image registers
+        ≡ some (ends_process (ending_by (port_of registers) (byte_of registers)))
+  by_end writes ends jumps back =
+      (λ i.
+        service_by image registers (writes i) (has_byte image place 0xEC)
+          (has_byte image place 0x0F && has_byte image (place + 1) 0x0B) (ends i)
+          (jumps i && back i))
+      ∙ refl
+
+  by_trap :
+      has_byte image place 0x0F ≡ true
+      → has_byte image (place + 1) 0x0B ≡ true
+      → port_service image registers ≡ some (ends_process panicked)
+  by_trap first second =
+      let no_out : has_byte image place 0xEE ≡ false = grind_qf only first in
+      let no_in : has_byte image place 0xEC ≡ false = grind_qf only first in
+      (λ i.
+        service_by image registers (no_out i) (no_in i) (first i && second i)
+          (ends_at (port_of registers))
+          (is_at image registers 1 0xEB && is_at image registers 2 0xFE))
+      ∙ refl
+
+never_both : (image : Image) (place : ℕ)
+    → has_byte image place 0xEE ≡ true
+    → has_byte image place 0xEC ≡ true
+    → ⊥
+never_both image place writes reads = grind_qf only (writes, reads)
+
+with_none : (word : ℕ) → bit_xor 0 word ≡ word
+with_none word =
+    eq_of_test_bit-eq _ _
+      λ i. test_bit-bit_xor 0 word i ∙ rw (zero-test_bit i) (by_bit (test_bit word i))
+  where
+    by_bit : (bit : Bool) → not (beq false bit) ≡ bit
+    by_bit true = refl
+    by_bit false = refl
+
+-- What the machine leaves in `rax`.
+low_byte :
+    (word : Bits 64) (byte : Bits 8) → toNat word ≡ 0 → toNat (Bits.splice word 0 byte) ≡ toNat byte
+unfolding X86.Proofs.Unfold.all
+low_byte word byte is_empty =
+    let small = toNat_lt byte in
+    let shifted = toNat byte % 2 ^ 8 % 2 ^ 64 * 2 ^ min 0 64 % 2 ^ 64 in
+    let same : bit_xor 0 shifted % 2 ^ 64 ≡ toNat byte =
+      rw (with_none shifted) (omega only small) in
+    rw (is_empty, with_none (toNat byte)) same
+
+-- ## The machine's answers
+
+mod _ (host : Host) {image : Image} {before : Registers} {pc : ℕ} {s : Core}
+    (shows : Shows (x86_chip host) before pc s) where
+  went_on : (next : Bits 64)
+      → toNat next ≡ toNat before.rip + 1
+      → (bytes : ℕ → ℕ)
+      → Shows (x86_chip host) (went_to before next) (pc + 1) (record s { bytes = bytes })
+  went_on next is_next bytes = record {
+    is_at = is_next ∙ ap (λ place. place + 1) shows.is_at;
+    register = shows.register;
+    xmm = shows.xmm;
+    wide = shows.wide;
+    flags = shows.flags;
+  }
+
+  pub shows_written : {result : ℤ} {after : Registers}
+      → Resumes image before result after
+      → has_byte image pc 0xEE ≡ true
+      → (bytes : ℕ → ℕ)
+      → (result ≡ pos 0) × Shows (x86_chip host) after (pc + 1) (record s { bytes = bytes })
+  shows_written (Resumes.wrote next _ is_next) _ bytes = (refl, went_on next is_next bytes)
+  shows_written (Resumes.read _ _ reads _) writes _ = absurd (
+      never_both image pc writes
+        (subst (λ place. has_byte image place 0xEC ≡ true) shows.is_at reads))
+
+  pub shows_read : {result : ℤ} {after : Registers}
+      → Resumes image before result after
+      → has_byte image pc 0xEC ≡ true
+      → s.register Rax ≡ 0
+      → (bytes : ℕ → ℕ)
+      → (byte : ℕ) × (byte < 256)
+        × (result ≡ pos byte)
+        × Shows (x86_chip host) after (pc + 1) (set_register Rax byte (record s { bytes = bytes }))
+  shows_read (Resumes.wrote _ writes _) reads _ _ = absurd (
+      never_both image pc (subst (λ place. has_byte image place 0xEE ≡ true) shows.is_at writes)
+        reads)
+  shows_read (Resumes.read next byte _ is_next) _ is_empty bytes =
+      let on = went_on next is_next bytes in
+      (toNat byte, toNat_lt byte, refl,
+        record {
+          is_at = on.is_at;
+          register = fun_ext same;
+          xmm = on.xmm;
+          wide = on.wide;
+          flags = on.flags;
+        })
+    where
+      zero_there : toNat (Table.get before.gpr Gpr.rax) ≡ 0
+      zero_there = rax_is host before ∙ ap (λ register. register Rax) shows.register ∙ is_empty
+
+      same : (r : Register)
+          → (x86_chip host).register (got_byte (went_to before next) byte) r
+            ≡ (set_register Rax (toNat byte) (record s { bytes = bytes })).register r
+      same = elim [
+        | Rax ↦ got_register host (went_to before next) byte Rax ∙ low_byte _ byte zero_there
+        | r ↦
+            got_register host (went_to before next) byte r
+            ∙ ap (λ register. register r) shows.register
+      ]
+
+-- ## A build whose services are ports
+
+mod _ (host : Host) (interface : Interface) (linked : Linked)
+    (build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))) where
+  -- The linked image has the stubs, and asks for its services by them.
+  pub record IsWired : Type 0 where
+    pub follows : Follows (x86_chip host)
+    pub is_for_x86 : build.source.program.declarations.target ≡ x86_64
+    pub has_code : HasCode build.host.image linked
+    pub has_bytes : (address n : ℕ) → build.host.image.bytes address ≡ some n → n < 256
+    pub serves : (registers : Registers)
+        → build.host.kernel.service_at registers ≡ port_service build.host.image registers
+    pub resumes : (before after : Registers) (result : ℤ)
+        → build.host.kernel.Resumes before result after
+        → Resumes build.host.image before result after
+    pub entry : (routine : Routine) {symbol : Symbol}
+        → symbol_in interface routine ≡ some symbol
+        → build.host.image.entry routine ≡ some (linked.address symbol)
+    pub overflow :
+        HasFragment linked (linked.address (Symbol.Runtime Runtime.Overflow)) OverflowCode
+    pub panic : HasFragment linked (linked.address (Symbol.Runtime Runtime.Panic)) (Is Ud2)
+    pub write_port :
+        HasFragment linked
+          (linked.address (Symbol.Runtime (Runtime.SystemCall (interface.system_call_id out_name))))
+          WriteCode
+    pub read_port :
+        HasFragment linked
+          (linked.address (Symbol.Runtime (Runtime.SystemCall (interface.system_call_id in_name))))
+          ReadCode
+    pub thread_pointer_offset : build.thread_pointer_offset ≡ 2 ^ 64 - first_local linked
+
+mod _ {host : Host} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))}
+    (wired : IsWired host interface linked build) where
+  abbrev chip : Chip
+  chip = x86_chip host
+
+  abbrev image : Image
+  image = build.host.image
+
+  pub gets_reading :
+      (readable scratch also : ℕ → Bool) (Done : Stubs.Condition build) (Then : Goal) (pc : ℕ)
+      (s : Core)
+      → Implies readable
+          (λ address. scratch address || is_some (image.bytes address) || also address)
+      → (HasImage build s.bytes → Runs image readable scratch Then pc s)
+      → ((end : ℕ) (last : Core) → HasImage build s.bytes → Then end last → At chip Done end last)
+      → At chip (RunsWithin build scratch also Done) pc s
+  gets_reading readable scratch also Done _ _ s is_readable runs afterwards registers shows may_read
+        may_write writes_less reads_less =
+      knows_image λ has_image.
+        let Ends = λ (last : Cpu Registers).
+          ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ s.bytes address)
+          × Done last in
+        before_run wired.follows image wired.has_bytes readable scratch may_read may_write
+          (λ address wanted.
+            reads_less address (grind_qf only (is_readable address wanted, writes_less address)))
+          writes_less (RunsTo build (plain may_read may_write) Ends)
+          (λ _ may_run next. runs_one may_run next) (runs has_image) has_image.0
+          (λ end last done changes final shows_last.
+            has_run (λ address outside. grind_qf only (outside, changes address),
+              afterwards end last has_image done final shows_last))
+          registers shows
+
+  pub gets : {scratch : ℕ → Bool} {Then : Goal} {pc : ℕ} {s : Core} (Done : Stubs.Condition build)
+      → Runs image scratch scratch Then pc s
+      → ((end : ℕ) (last : Core) → Then end last → At chip Done end last)
+      → At chip (RunsWithin build scratch (λ _. false) Done) pc s
+  gets {scratch} {Then} {pc} {s} Done runs afterwards =
+      gets_reading scratch scratch (λ _. false) Done Then pc s (λ _ wanted. rw wanted) (λ _. runs)
+        λ end last _. afterwards end last
+
+  -- A processor at an instruction where the small machine is.
+  pub record IsWaiting (Request : Goal) (cpu : Cpu Registers) : Type 0 where
+    pub pc : ℕ
+    pub s : Core
+    pub shows : Shows chip cpu.registers pc s
+    pub same_bytes : cpu.bytes ≡ s.bytes
+    pub request : Request pc s
+
+  -- What the machine does at the end of a stub.
+  mod _ (registers : Registers) {pc : ℕ} {s : Core} (shows : Shows chip registers pc s) where
+    there : {byte : ℕ}
+        → has_byte image pc byte ≡ true
+        → has_byte image (toNat registers.rip) byte ≡ true
+    there {byte} = subst (λ place. has_byte image place byte ≡ true) (sym shows.is_at)
+
+    has_port_there : {port : ℕ} → s.register Rdx % 2 ^ 16 ≡ port → port_of registers ≡ port
+    has_port_there is =
+        port_is host registers ∙ ap (λ register. register Rdx % 2 ^ 16) shows.register ∙ is
+
+    has_byte_there : {byte : ℕ} → s.register Rax % 2 ^ 8 ≡ byte → byte_of registers ≡ byte
+    has_byte_there is =
+        byte_is host registers ∙ ap (λ register. register Rax % 2 ^ 8) shows.register ∙ is
+
+    pub writes_there : {scratch : ℕ → Bool} {port byte : ℕ} {Next : Goal}
+        → IsOut image scratch port byte Next pc s
+        → ends_at port ≡ false
+        → build.host.kernel.service_at registers
+          ≡ some (finds_transfer λ _. some (out_call out_name port byte))
+    writes_there request no_end =
+        let same_port = has_port_there request.has_port in
+        let same_byte = has_byte_there request.has_byte in
+        wired.serves registers
+        ∙ by_out image registers (there request.is_there) (ap ends_at same_port ∙ no_end)
+        ∙ λ i. some (finds_transfer λ _. some (out_call out_name (same_port i) (same_byte i)))
+
+    pub reads_there : {scratch : ℕ → Bool} {port : ℕ} {Next : (byte : ℕ) → Goal}
+        → IsIn image scratch port Next pc s
+        → build.host.kernel.service_at registers
+          ≡ some (finds_transfer λ _. some (in_call in_name port))
+    reads_there request =
+        wired.serves registers
+        ∙ by_in image registers (there request.is_there)
+        ∙ ap (λ port. some (finds_transfer λ _. some (in_call in_name port)))
+            (has_port_there request.has_port)
+
+    -- The processor ends the process at the end of a stub that ends the machine.
+    pub ends_there : (port byte : ℕ)
+        → ends_at port ≡ true
+        → EndsHere image port byte pc s
+        → build.host.kernel.service_at registers ≡ some (ends_process (ending_by port byte))
+    ends_there port byte ends request =
+        let same_port = has_port_there request.has_port in
+        let same_byte = has_byte_there request.has_byte in
+        wired.serves registers
+        ∙ by_end image registers (there request.is_there) (ap ends_at same_port ∙ ends)
+            (subst (λ place. has_byte image (place + 1) 0xEB ≡ true) (sym shows.is_at)
+              request.jumps)
+            (subst (λ place. has_byte image (place + 2) 0xFE ≡ true) (sym shows.is_at) request.back)
+        ∙ λ i. some (ends_process (ending_by (same_port i) (same_byte i)))
+
+    pub traps_there :
+        has_byte image pc 0x0F ≡ true
+        → has_byte image (pc + 1) 0x0B ≡ true
+        → build.host.kernel.service_at registers ≡ some (ends_process panicked)
+    traps_there first second =
+        wired.serves registers
+        ∙ by_trap image registers (there first)
+            (subst (λ place. has_byte image (place + 1) 0x0B ≡ true) (sym shows.is_at) second)
+
+  mod _ {scratch : ℕ → Bool} {pc : ℕ} {s : Core} where
+    -- A stub runs up to its `out`.
+    pub asks_out : {port byte : ℕ} {Next : Goal} (Done : Stubs.Condition build)
+        → ends_at port ≡ false
+        → Runs image scratch scratch (IsOut image scratch port byte Next) pc s
+        → ((cpu : Cpu Registers) → IsWaiting (IsOut image scratch port byte Next) cpu → Done cpu)
+        → At chip
+            (Requests build scratch (finds_transfer λ _. some (out_call out_name port byte)) Done)
+            pc s
+    asks_out Done no_end runs afterwards = gets _ runs λ end last request registers shows.
+        (writes_there registers shows request no_end,
+          afterwards _
+            (record { pc = end; s = last; shows = shows; same_bytes = refl; request = request }))
+
+    pub asks_in : {port : ℕ} {Next : (byte : ℕ) → Goal} (Done : Stubs.Condition build)
+        → Runs image scratch scratch (IsIn image scratch port Next) pc s
+        → ((cpu : Cpu Registers) → IsWaiting (IsIn image scratch port Next) cpu → Done cpu)
+        → At chip
+            (Requests build scratch (finds_transfer λ _. some (in_call in_name port)) Done)
+            pc s
+    asks_in Done runs afterwards = gets _ runs λ end last request registers shows.
+        (reads_there registers shows request,
+          afterwards _
+            (record { pc = end; s = last; shows = shows; same_bytes = refl; request = request }))
+
+  -- What follows the answer. An `out` is always answered by 0, and an `in` by a byte.
+  pub on_written :
+      {scratch : ℕ → Bool} {port byte : ℕ} {Next : Goal} {cpu : Cpu Registers}
+      (Done : Stubs.Condition build)
+      → IsWaiting (IsOut image scratch port byte Next) cpu
+      → ((pc : ℕ) (s : Core) → Next pc s → At chip Done pc s)
+      → (result : ℤ) → OnResult build scratch result (λ after. (result ≡ pos 0) × Done after) cpu
+  on_written {cpu} Done waiting afterwards result after resumes same_bytes =
+      let it =
+        shows_written host waiting.shows
+          (wired.resumes cpu.registers after.registers result resumes) waiting.request.is_there
+          after.bytes in
+      (it.0,
+        afterwards _ _
+          (waiting.request.after after.bytes λ address inside.
+            same_bytes address inside ∙ ap (λ bytes. bytes address) waiting.same_bytes)
+          after.registers it.1)
+
+  pub on_read :
+      {scratch : ℕ → Bool} {port : ℕ} {Next : (byte : ℕ) → Goal} {cpu : Cpu Registers}
+      (Done : (byte : ℕ) → Stubs.Condition build)
+      → IsWaiting (IsIn image scratch port Next) cpu
+      → ((byte pc : ℕ) (s : Core) → byte < 256 → Next byte pc s → At chip (Done byte) pc s)
+      → (result : ℤ)
+      → OnResult build scratch result
+          (λ after. (byte : ℕ) × (byte < 256) × (result ≡ pos byte) × Done byte after)
+          cpu
+  on_read {cpu} Done waiting afterwards result after resumes same_bytes =
+      let (byte, small, is_result, shown) =
+        shows_read host waiting.shows (wired.resumes cpu.registers after.registers result resumes)
+          waiting.request.is_there waiting.request.is_empty after.bytes in
+      (byte, small, is_result,
+        afterwards byte _ _ small
+          (waiting.request.after byte after.bytes small λ address inside.
+            same_bytes address inside ∙ ap (λ bytes. bytes address) waiting.same_bytes)
+          after.registers shown)

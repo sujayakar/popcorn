@@ -1,0 +1,497 @@
+-- Every stub does what the compiled code needs of it, given that its source only uses ports as it may.
+
+from KernelCalls.Events use may_send
+from KernelCalls.Rows use ends_at, in_name, in_row, is_port, out_name, out_row, port_calls
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Is, ◌▹◌
+from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Follows use Shows, Chip, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_register
+from Rattle.assembler.types use Imm, Mov, Ret, Rax, Rdi, Rdx, Rsi, Rsp, Ud2, instruction-Register as Register
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.linked.specs.Lemmas.Asking use EndsHere, IsIn, IsOut, IsWired, asks_in, asks_out, ends_there, gets, on_read, on_written, raw_byte, raw_first, traps_there
+from Rattle.linked.specs.Lemmas.Reached use is_good
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.running.specs.Lemmas.Services use asks_nothing
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
+from Rattle.runtime_theory.specs.Linux use IsAt
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    Goal, HasFrame, IsBack, Returning, SameOn, in_frame, returns_last, same_word, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use Performs, Runs, Site, plainly, stops, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.runtime_theory.specs.Lemmas.Words use read_u32, write_i64
+from Rattle.stubs.specs.Code use OverflowCode, ReadCode, WriteCode
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use
+    HasReturned, Holds, Passing, Signature, in_word, signature_by, word_bytes, word_passing
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Host, Registers, has_byte
+from RattleDenotation.Operations use Builtin, system_call
+from RattleFunction.Operations use IsRoutine
+from RattleFunction.Processor use Cpu, Encoding, Image, Routine
+from RattleGuarantees.Calls use is_named
+from RattleInstances.Behavior use MayReach
+from RattleInstances.Proofs.Calls.Trees use may_perform
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use end_of
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Intrinsic, Ty, i64, u32
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee, Provenance, Value, int
+from RattleTables.View use View
+from RattleThreads.Build use Build, IsRegion, Region, setting_of, source_in
+use RattleThreads.Stubs
+from RattleThreads.Stubs use Does, DoesCall, IsCalled, Knowledge, ReturnsValue, encoding_in, stack_below
+from native.List use take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- All that the source may ask of the machine but memory: its calls.
+abbrev pub may_call : Intrinsic → Bool
+may_call (Mir.system_call _) = true
+may_call Mir.spawn = false
+may_call Mir.map_pages = false
+may_call Mir.unmap_pages = false
+may_call Mir.remap_pages = false
+may_call Mir.wait = false
+may_call Mir.wake = false
+may_call _ = true
+
+encode-Ud2 : encode Ud2 ≡ [ 0x0F, 0x0B ]
+unfolding encode head rex_prefix opcode_bytes
+encode-Ud2 = refl
+
+has_two_bytes : {image : Image} {pc : ℕ} (it : IsAt image Ud2 pc)
+    → (has_byte image pc 0x0F ≡ true) × (has_byte image (pc + 1) 0x0B ≡ true)
+has_two_bytes {image} {pc} it =
+    let text = rw encode-Ud2 at it.is.has_text in
+    let first = it.has_code _ _ (text.byte 0 omega) in
+    let second = it.has_code _ _ (text.byte 1 omega) in
+    let place : pc + 0 ≡ pc = omega in
+    (subst (λ (pc : ℕ). has_byte image pc 0x0F ≡ true) place (grind_qf only first),
+      grind_qf only second)
+
+-- ## What the code does
+
+mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame scratch start) where
+  still_there : (bytes : ℕ → ℕ)
+      → SameOn scratch start.bytes bytes
+      → load 8 (start.register Rsp) bytes ≡ load 8 (start.register Rsp) start.bytes
+  still_there bytes same = same_word start.bytes bytes same (in_frame frame (start.register Rsp) omega)
+
+  runs_write : {port byte : ℕ}
+      → start.register Rdi % 2 ^ 16 ≡ port
+      → start.register Rsi % 2 ^ 8 ≡ byte
+      → Performs
+          (task_of site scratch (
+            IsOut site.image scratch port byte
+              (Returning site.image scratch start λ word. word ≡ 0)))
+          WriteCode start
+  runs_write has_port has_byte = plainly ◁ plainly ◁ record {
+    from = λ code. stops (record {
+      is_there = raw_first {image = site.image} {at = site.at} site.has_code code.first;
+      has_port = has_port;
+      has_byte = has_byte;
+      after = λ bytes same.
+          let s : Core =
+            record (set_register Rax (start.register Rsi) (
+                set_register Rdx (start.register Rdi) start)) { bytes = bytes } in
+          let returning :
+              Performs (task_of site scratch (IsBack start λ word. word ≡ 0))
+                (Is (Mov Rax (Imm (pos 0))) ▹ Is Ret)
+                s =
+            plainly ◁ returns_last frame (refl, refl, still_there bytes same) refl in
+          subst (λ from. Returning site.image scratch start (λ word. word ≡ 0) from s)
+            code.first.1 (returning.from code.rest);
+    });
+  }
+
+  runs_read : {port : ℕ}
+      → start.register Rdi % 2 ^ 16 ≡ port
+      → Performs
+          (task_of site scratch (
+            IsIn site.image scratch port
+              (λ byte. Returning site.image scratch start λ word. word ≡ byte)))
+          ReadCode start
+  runs_read has_port = plainly ◁ plainly ◁ record {
+    from = λ code. stops (record {
+      is_there = raw_first {image = site.image} {at = site.at} site.has_code code.first;
+      has_port = has_port;
+      is_empty = refl;
+      after = λ byte bytes _ same.
+          let s : Core =
+            set_register Rax byte
+              (record (set_register Rax 0 (set_register Rdx (start.register Rdi) start)) {
+                bytes = bytes;
+              }) in
+          let returning :
+              Performs (task_of site scratch (IsBack start λ word. word ≡ byte)) (Is Ret) s =
+            returns_last frame (refl, refl, still_there bytes same) refl in
+          subst (λ from. Returning site.image scratch start (λ word. word ≡ byte) from s)
+            code.first.1 (returning.from code.rest);
+    });
+  }
+
+runs_overflow : {site : Site} (s : Core)
+    → Performs (task_of site (λ _. false) (EndsHere site.image 0xF5 0x7F)) OverflowCode s
+runs_overflow {site} s = plainly ◁ plainly ◁ record {
+  from = λ code. stops (record {
+    is_there = raw_first {image = site.image} {at = site.at} site.has_code code;
+    jumps = raw_byte {image = site.image} {at = site.at} site.has_code code 1 omega;
+    back = raw_byte {image = site.image} {at = site.at} site.has_code code 2 omega;
+    has_port = refl;
+    has_byte = refl;
+  });
+}
+
+-- ## One call of a stub
+
+mod _ {chip : Chip} {interface : Interface} {build : Build (processor_of chip (abi_for chip interface))}
+    where
+  has_returned : build.source.program.declarations.target ≡ x86_64
+      → (region : Region) (after : Knowledge build) (first : Core) (parameters : List Passing)
+        (word : ℕ)
+      → word < 256
+      → (registers : chip.Registers) (last : Core) {pc : ℕ}
+      → Shows chip registers pc last
+      → IsBack first (λ it. it ≡ word) pc last
+      → HasReturned (setting_of build region) (record { parameters = parameters; result = in_word }) first
+          (encoding_in build after) (int i64 (pos word)) (chip.program_counter registers)
+          (core_of chip (record { registers = registers; bytes = last.bytes }))
+  has_returned is_for_x86 _ after _ _ word small registers last shows back = record {
+    has_result = rw (shows.register, back.has_result) (
+        write_i64
+          (((abi_for chip interface).cache build.source.program build.host.image).Describes
+            after.tables)
+          after.memory _ is_for_x86 (pos word) word omega (grind_qf only small)
+          (grind_qf only small));
+    is_back = rw (shows.register, shows.is_at) back.is_back;
+    keeps_registers = rw shows.register back.keeps_registers;
+  }
+
+mod _ {host : Host} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))}
+    (wired : IsWired host interface linked build) (region : Region) (known : Knowledge build)
+    (start : Cpu Registers) (is_region : IsRegion build region) where
+  abbrev chip : Chip
+  chip = x86_chip host
+
+  abbrev image : Image
+  image = build.host.image
+
+  abbrev first : Core
+  first = core_of chip start
+
+  abbrev scratch : ℕ → Bool
+  scratch = stack_below build region (first.register Rsp + 8 + 8 * 0)
+
+  abbrev Described : Knowledge build → Provenance → Type 0
+  Described it = ((abi_for chip interface).cache build.source.program image).Describes it.tables
+
+  abbrev IsCalledAs : (name : String) → List Value → Type 0
+  IsCalledAs name operands =
+      IsCalled build (setting_of build region) known (Routine.system_call name) operands start
+
+  abbrev its_scratch : (name : String) → List Value → ℕ → Bool
+  its_scratch name operands =
+      Stubs.scratch_of build region known (Routine.system_call name) operands start
+
+  has_frame :
+      {signature : Signature} {Stands : Encoding} {is_own : ℕ → Bool} {view : View}
+      {callee : Callee} {arguments : List Value} {result : Concrete}
+      → Convention.IsStart
+          (setting_of build region)
+          signature first Stands is_own view callee arguments result
+      → signature.result ≡ in_word
+      → HasFrame scratch first
+  has_frame passed in_register =
+      let is_inside = (rw in_register at passed.has_result_place).is_above.1 in
+      let bounds : (region.stack.start + 16 ≤ first.register Rsp)
+          × (first.register Rsp + 8 ≤ end_of region.stack) =
+        omega only (is_inside, passed.has_limit, passed.is_above_limit) in
+      record {
+        is_low = omega only (bounds, is_region.has_stack);
+        is_scratch = λ _ above below. grind_qf only (above, below, bounds);
+        can_return = passed.can_return;
+      }
+
+  has_whole_frame : (name : String) (operands : List Value)
+      → IsCalledAs name operands
+      → HasFrame (its_scratch name operands) first
+  has_whole_frame _ _ (_, passed) =
+      let it = has_frame passed refl in
+      record {
+        is_low = it.is_low;
+        is_scratch = λ address above below. grind_qf only (it.is_scratch address above below);
+        can_return = it.can_return;
+      }
+
+  has_u32 : {n : ℕ} (r : Register)
+      → Holds build.source.program.declarations (encoding_in build known) (int u32 (pos n))
+          (word_bytes (first.register r))
+      → first.register r % 2 ^ 32 ≡ n
+  has_u32 {n} r = read_u32 (Described known) known.memory _ wired.is_for_x86 n (first.register r)
+
+  -- The stub's code runs from where the processor is.
+  starts : {area : ℕ → Bool} {symbol : Symbol} {Code : Fragment} {Then : Goal}
+      (has : HasFragment linked (linked.address symbol) Code)
+      → some (linked.address symbol) ≡ some (chip.program_counter start.registers)
+      → Performs (task_of (site_of image wired.has_code has) area Then) Code first
+      → Runs image area area Then (chip.program_counter start.registers) first
+  starts {symbol} has is_at runs =
+      let same : linked.address symbol ≡ chip.program_counter start.registers = cc only is_at in
+      rw same at (runs.from has.meets)
+
+  gives_word : (name : String) (operands : List Value) (word : ℕ) {pc : ℕ} {s : Core}
+      → word < 256
+      → Returning image (its_scratch name operands) first (λ it. it ≡ word) pc s
+      → At chip
+          (ReturnsValue build region known (Routine.system_call name) operands start
+            (int i64 (pos word)))
+          pc s
+  gives_word name operands word small runs = gets wired _ runs λ _ last back registers shows after _.
+      has_returned {interface = interface} {build = build} wired.is_for_x86 region after first
+        (signature_by word_passing operands (scalar Ty.unit)).parameters word small registers last
+        shows back
+
+  abbrev out_operands : (port byte : ℕ) → List Value
+  out_operands port byte = [ int u32 (pos port), int u32 (pos byte) ]
+
+  does_out : (port byte : ℕ)
+      → may_send port byte ≡ true
+      → IsCalledAs out_name (out_operands port byte)
+      → DoesCall build region known
+          (Routine.system_call out_name)
+          (out_operands port byte) start out_name
+          (out_operands port byte)
+          out_row
+  does_out port byte good called =
+      let operands = out_operands port byte in
+      let (is_at, passed) = called in
+      let is_port : port < 0x1_0000 × byte < 256 = grind_qf only good in
+      let no_end : ends_at port ≡ false = grind_qf only good in
+      let has_port : first.register Rdi % 2 ^ 16 ≡ port =
+        omega only (is_port, has_u32 Rdi passed.has_arguments.0) in
+      let has_byte : first.register Rsi % 2 ^ 8 ≡ byte =
+        omega only (is_port, has_u32 Rsi passed.has_arguments.1.0) in
+      let is_entry = sym (wired.entry (Routine.system_call out_name) refl) ∙ is_at in
+      let runs =
+        starts wired.write_port is_entry
+          (runs_write (has_whole_frame out_name operands called) has_port has_byte) in
+      (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found.
+            subst (Stubs.DoesRow build region known (Routine.system_call out_name) operands start
+                out_name out_row _ header listed)
+              (some-injective _ _ found)
+              (inr (refl, λ _ _ never. cc only never, λ _ _ never. cc only never, none,
+                λ _ never. cc only never, [], λ _. 0, λ _ never. absurd (cc only never), _,
+                λ _ _ _ _ _. refl,
+                asks_out wired _ no_end runs
+                  (λ cpu waiting. (λ _ never. cc only never, tt,
+                    λ result _ after resumes same.
+                      let (is_zero, done) =
+                        on_written wired
+                          (ReturnsValue build region known (Routine.system_call out_name) operands
+                            start (int i64 (pos 0)))
+                          waiting
+                          (λ _ _ rest. gives_word out_name operands 0 omega rest)
+                          result after resumes same in
+                      subst
+                        (λ result.
+                          ReturnsValue build region known (Routine.system_call out_name) operands
+                            start (int i64 result) after)
+                        (sym is_zero) done))
+                  start.registers (shows_itself wired.follows start)))))
+
+  abbrev in_operands : (port : ℕ) → List Value
+  in_operands port = [ int u32 (pos port) ]
+
+  does_in : (port : ℕ)
+      → is_port port ≡ true
+      → IsCalledAs in_name (in_operands port)
+      → DoesCall build region known
+          (Routine.system_call in_name)
+          (in_operands port) start in_name
+          (in_operands port)
+          in_row
+  does_in port good called =
+      let operands = in_operands port in
+      let (is_at, passed) = called in
+      let is_port : port < 0x1_0000 = grind_qf only good in
+      let has_port : first.register Rdi % 2 ^ 16 ≡ port =
+        omega only (is_port, has_u32 Rdi passed.has_arguments.0) in
+      let is_entry = sym (wired.entry (Routine.system_call in_name) refl) ∙ is_at in
+      let runs =
+        starts wired.read_port is_entry
+          (runs_read (has_whole_frame in_name operands called) has_port) in
+      (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found.
+            subst (Stubs.DoesRow build region known (Routine.system_call in_name) operands start
+                in_name in_row _ header listed)
+              (some-injective _ _ found)
+              (inr (refl, λ _ _ never. cc only never, λ _ _ never. cc only never, none,
+                λ _ never. cc only never, [], λ _. 0, λ _ never. absurd (cc only never), _,
+                λ _ _ _ _ _. refl,
+                asks_in wired _ runs
+                  (λ cpu waiting. (λ _ never. cc only never, tt,
+                    λ result _ after resumes same.
+                      let (byte, _, is_it, done) =
+                        on_read wired
+                          (λ byte.
+                            ReturnsValue build region known (Routine.system_call in_name) operands
+                              start (int i64 (pos byte)))
+                          waiting
+                          (λ byte _ _ small rest. gives_word in_name operands byte small rest)
+                          result after resumes same in
+                      subst
+                        (λ result.
+                          ReturnsValue build region known (Routine.system_call in_name) operands
+                            start (int i64 result) after)
+                        (sym is_it) done))
+                  start.registers (shows_itself wired.follows start)))))
+
+  mod _ (same_calls : build.source.program.system_calls ≡ port_calls)
+      (never_reached : (name : String) (operands : List Value)
+        → is_good name operands ≡ false
+        → ¬ MayReach (source_in build) (system_call name operands))
+      (only_calls : (o : Builtin)
+        → MayReach (source_in build) o
+        → may_perform may_call (inl o) ≡ true) where
+    abbrev DoesNamed : (name : String) (operands arguments : List Value) → Type 0
+    DoesNamed name operands arguments =
+        Does build region known (Routine.system_call name) arguments start (system_call name operands)
+        ⊎ ¬ MayReach (source_in build) (system_call name operands)
+
+    -- A good call is one of the two, and has too few operands for any to be left out.
+    does_good : (name : String) (operands : List Value)
+        → is_good name operands ≡ true
+        → IsCalledAs name operands
+        → Does build region known (Routine.system_call name) operands start (system_call name operands)
+    does_good name [ int u32 (pos port), int u32 (pos byte) ] good called row has_row =
+        let is_name : is_named out_name name ≡ true = grind_qf only good in
+        let is_out : out_name ≡ name = path_by_compare out_name name (grind_qf only is_name) in
+        subst
+          (λ name.
+            port_calls name ≡ some row
+            → IsCalledAs name (out_operands port byte)
+            → DoesCall build region known (Routine.system_call name) (out_operands port byte) start
+                name (out_operands port byte) row)
+          is_out
+          (λ has_row called.
+            subst
+              (DoesCall build region known
+                (Routine.system_call out_name)
+                (out_operands port byte) start out_name (out_operands port byte))
+              (some-injective _ _ has_row) (does_out port byte (grind_qf only good) called))
+          (rw same_calls at has_row) called
+    does_good name [ int u32 (pos port) ] good called row has_row =
+        let is_name : is_named in_name name ≡ true = grind_qf only good in
+        let is_in : in_name ≡ name = path_by_compare in_name name (grind_qf only is_name) in
+        subst
+          (λ name.
+            port_calls name ≡ some row
+            → IsCalledAs name (in_operands port)
+            → DoesCall build region known (Routine.system_call name) (in_operands port) start name
+                (in_operands port) row)
+          is_in
+          (λ has_row called.
+            subst
+              (DoesCall build region known
+                (Routine.system_call in_name)
+                (in_operands port) start in_name (in_operands port))
+              (some-injective _ _ has_row) (does_in port (grind_qf only good) called))
+          (rw same_calls at has_row) called
+    does_good _ _ never _ _ _ = absurd (cc only never)
+
+    does_named : (name : String) (operands arguments : List Value)
+        → (is_good name operands ≡ true → operands ≡ arguments)
+        → IsCalledAs name arguments
+        → DoesNamed name operands arguments
+    does_named name operands arguments are_all called = by_test (is_good name operands) refl
+      where
+        by_test : (good : Bool)
+            → is_good name operands ≡ good
+            → DoesNamed name operands arguments
+        by_test true good = inl (
+            subst
+              (λ arguments.
+                IsCalledAs name arguments
+                → Does build region known (Routine.system_call name) arguments start
+                    (system_call name operands))
+              (are_all good) (does_good name operands good) called)
+        by_test false bad = inr (never_reached name operands bad)
+
+    are_few : (name : String) (operands : List Value)
+        → is_good name operands ≡ true
+        → operands ≡ take 6 operands
+    are_few _ [ int u32 (pos _), int u32 (pos _) ] _ = refl
+    are_few _ [ int u32 (pos _) ] _ = refl
+    are_few _ _ never = absurd (cc only never)
+
+    does : {o : Builtin} {routine : Routine} {arguments : List Value}
+        → IsRoutine o routine arguments
+        → IsCalled build (setting_of build region) known routine arguments start
+        → Does build region known routine arguments start o ⊎ ¬ MayReach (source_in build) o
+    does IsRoutine.maps _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.unmaps _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.remaps _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.spawns _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.waits _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.wakes _ = inr λ reached. cc only (only_calls _ reached)
+    does (IsRoutine.calls_system {name} {operands}) called =
+        does_named name operands operands (λ _. refl) called
+    does (IsRoutine.calls_system_with_six {name} {operands}) called =
+        does_named name operands (take 6 operands) (are_few name operands) called
+
+pub has_stubs :
+    {host : Host} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))}
+    → IsWired host interface linked build
+    → build.source.program.system_calls ≡ port_calls
+    → ((name : String) (operands : List Value)
+        → is_good name operands ≡ false
+        → ¬ MayReach (source_in build) (system_call name operands))
+    → ((o : Builtin) → MayReach (source_in build) o → may_perform may_call (inl o) ≡ true)
+    → Stubs.Stubs build
+has_stubs {host} {linked} {build} wired same_calls never_reached only_calls = record {
+  are_not_run = λ rights cpu may.
+      wired.serves cpu.registers ∙ asks_nothing host build.host.image rights cpu may;
+  do_overflow = λ start is_at.
+      let site = site_of build.host.image wired.has_code wired.overflow in
+      let same : linked.address (Symbol.Runtime Runtime.Overflow)
+          ≡ (x86_chip host).program_counter start.registers =
+        cc only (is_at, wired.entry Routine.overflow refl) in
+      gets wired _
+        (rw same at ((runs_overflow {site = site} (core_of (x86_chip host) start)).from
+          wired.overflow.meets))
+        (λ _ _ ends registers shows. ends_there wired registers shows 0xF5 0x7F refl ends)
+        start.registers (shows_itself wired.follows start);
+  do_panic = λ registers is_at.
+      let site = site_of build.host.image wired.has_code wired.panic in
+      let same : linked.address (Symbol.Runtime Runtime.Panic)
+          ≡ (x86_chip host).program_counter registers =
+        cc only (is_at, wired.entry Routine.panic refl) in
+      let (first, second) =
+        has_two_bytes {image = build.host.image}
+          (record {
+            at = site.at;
+            has_code = wired.has_code;
+            next = _;
+            is = wired.panic.meets;
+          }) in
+      let start : Cpu Registers = record { registers = registers; bytes = λ _. 0 } in
+      traps_there wired registers (shows_itself wired.follows start) (rw same at first)
+        (rw same at second);
+  do_routines = λ region known _ _ _ start is_region.
+      does wired region known start is_region same_calls never_reached only_calls;
+}

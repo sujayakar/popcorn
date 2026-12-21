@@ -1,0 +1,725 @@
+-- The calls that the kernel's source never makes. Its proof has only bytes through ports, so a run
+-- that got to any other call would have shown it.
+
+from KernelCalls.Claim use IsCourse, hello_claim
+from KernelCalls.Events use event_of, may_send, misuse, ports_used_by, uses_append
+from KernelCalls.Rows use
+    in_footprint, in_name, in_row, is_port, out_footprint, out_name, out_row, port_calls
+from Microkernel.Hello use Action, after, after_all, hello
+from Microkernel.Ports use PortEvent
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.running.specs.Lemmas.Claimed use IsShown as MirShows, stays
+from RattleBehavior.Behavior use
+    MayAsk, Shows, Snapshot, Status, as_loaded, at_most, is_deadlocked, next_operation, refusals_in,
+    takes_at_most
+from RattleBehavior.Budget use RuntimeConfig, Usage
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Builtin, await_reply, on_world, system_call
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, Footprint, OpenCall, SystemCall, SystemRequest, calls_in, map_refused,
+    replied, requested, spawn_refused
+use RattleDenotation.Program as Given
+from RattleGuarantees.Calls use calls_of, is_named
+from RattleGuarantees.Guarantee use IsCorrect
+from RattleInstances.Behavior use IsSafe, MayReach, Source, StartsIn
+from RattleInstances.Budget use usage
+from RattleInstances.Fairness use Run
+from RattleInstances.Machine use Step, StepBy, Steps
+from RattleInstances.Program use Program
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use any, bind, without
+from RattleLanguage.Syntax use FunctionId, i32, u32
+from RattleLanguage.Target use Target, is_report, signed_word, x86_64
+from RattleLanguage.Value use Pointer, Value, fits, int, ptr
+from RattleMachine.History use Access, History, record_access
+from RattleMachine.Machine use State, awaken, faulted, halted, is_asleep, running, stopped, trace_of
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use
+    Sleeper, World, access_at, perform, perform_plain, send_buffers, sent_numbers, start_call
+from RattleMemory.Memory use ThreadId, perform_memory
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleStatements.Linking.Bare {0} use its_text, no_buffer, silent_report
+from RattleThreads.Runs use IsShown
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A finite run, and then nothing
+
+mod _ {program : Program} where
+  abbrev states : {first last : State} → Steps program first last → (time : ℕ) → State
+  states (Steps.no_steps state) _ = state
+  states (Steps.first_step {a = state} _ _) zero = state
+  states (Steps.first_step _ rest) (suc time) = states rest time
+
+  starts_first : {first last : State} (steps : Steps program first last) → states steps 0 ≡ first
+  starts_first (Steps.no_steps _) = refl
+  starts_first (Steps.first_step _ _) = refl
+
+  goes : {first last : State} (steps : Steps program first last) (time : ℕ)
+      → Step program (states steps time) (states steps (suc time))
+  goes (Steps.no_steps state) _ = Step.pauses state
+  goes (Steps.first_step {a = state} step rest) zero =
+      subst (Step program state) (sym (starts_first rest)) step
+  goes (Steps.first_step _ rest) (suc time) = goes rest time
+
+  abbrev how_long : {first last : State} → Steps program first last → ℕ
+  how_long (Steps.no_steps _) = 0
+  how_long (Steps.first_step _ rest) = suc (how_long rest)
+
+  gets_there :
+      {first last : State} (steps : Steps program first last) → states steps (how_long steps) ≡ last
+  gets_there (Steps.no_steps _) = refl
+  gets_there (Steps.first_step _ rest) = gets_there rest
+
+  abbrev run_of : {first last : State} → Steps program first last → Run program
+  run_of steps = record { state = states steps; step = goes steps }
+
+few_refusals : (has_size counts_spawn : ℕ → Bool) (trace : List Event)
+    → refusals_in has_size counts_spawn trace ≤ length trace
+few_refusals _ _ [] = omega
+few_refusals has_size counts_spawn (Event.map_refused _ ∷ rest) =
+    grind_qf only (few_refusals has_size counts_spawn rest)
+few_refusals has_size counts_spawn (Event.spawn_refused _ ∷ rest) =
+    grind_qf only (few_refusals has_size counts_spawn rest)
+few_refusals has_size counts_spawn (requested _ _ ∷ rest) =
+    omega (few_refusals has_size counts_spawn rest)
+few_refusals has_size counts_spawn (replied _ _ ∷ rest) =
+    omega (few_refusals has_size counts_spawn rest)
+
+asks_that :
+    (config : RuntimeConfig) (state : State) (so_far : Usage) → MayAsk config state so_far so_far
+asks_that _ (State.running _ _) _ = λ _. omega
+asks_that _ (State.halted _ _) _ = tt
+
+-- What a state shows, some behavior shows.
+shown_there : (source : Source) {first last : State} {status : Status} {trace : List Event}
+    → StartsIn source first
+    → Steps source.program first last
+    → Shows last status trace
+    → (seen : Snapshot) × IsShown source seen × (seen.trace ≡ trace)
+shown_there source {last} {status} {trace} starts steps shows =
+    let run = run_of steps in
+    let time = how_long steps in
+    let there = gets_there steps in
+    (record {
+      status = status;
+      trace = trace;
+      ledger = record {
+        asked = usage source.config run time;
+        refused_maps = λ has_size. refusals_in has_size (λ _. false) (trace_of (run.state time));
+        refused_threads = length (trace_of (run.state time));
+      };
+    },
+      (run, time, subst (StartsIn source) (sym (starts_first steps)) starts,
+        (subst (λ state. Shows state status trace) (sym there) shows,
+        asks_that source.config (run.state time) _, λ _. omega,
+        λ most. omega only (
+          few_refusals (at_most most) (takes_at_most source.config most)
+            (trace_of (run.state time))))),
+      refl)
+
+-- ## A call that a thread is about to make is made, and answered
+
+-- A row that loads nothing and lets the program go on.
+abbrev simple : (footprint : List Value → Option Footprint) (allows : List Event → Exchange → Bool)
+    → ((trace : List Event) (request : SystemRequest)
+        → (result : ℤ) × (fits i32 result ≡ true)
+          × (allows trace (record { request = request; received = []; result = result }) ≡ true))
+    → SystemCall
+simple footprint allows can_answer = record {
+  header = λ _. no_buffer;
+  list = λ _ _. no_buffer;
+  footprint = λ _ _. footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = allows;
+  can_answer = can_answer;
+}
+
+-- A computation that the machine can't refuse, by what it gives.
+abbrev Fine : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Fine Holds (done answer) = Holds answer
+Fine _ undefined = Unit
+Fine _ impossible = ⊥
+
+and_then :
+    {A B : Type 0} {First : A → Type 0} {Last : B → Type 0} (first : Result A) {next : A → Result B}
+    → Fine First first
+    → ((answer : A) → First answer → Fine Last (next answer))
+    → Fine Last (first >>= next)
+and_then (done answer) holds later = later answer holds
+and_then undefined _ _ = tt
+and_then impossible never _ = absurd never
+
+is_fine : {A : Type 0} (result : Result A) → ¬ (result ≡ impossible) → Fine (λ _. Unit {0}) result
+is_fine (done _) _ = tt
+is_fine undefined _ = tt
+is_fine impossible never = absurd (never refl)
+
+abbrev recorded : ThreadId → Option Access → History → Result History
+recorded me it history = elim it as (λ _. Result History) [
+  | some new ↦ record_access me new history
+  | none ↦ done history
+]
+
+records : (me : ThreadId) (it : Option Access) (history : History)
+    → Fine (λ _. Unit {0}) (recorded me it history)
+records me (some new) history = is_fine (record_access me new history) λ never. grind_qf
+records _ none _ = tt
+
+none_left : (id : ThreadId) (sleepers : List Sleeper)
+    → any
+        (λ (it : Sleeper). eqb it.thread id)
+        (without (λ (it : Sleeper). eqb it.thread id) sleepers)
+      ≡ false
+none_left _ [] = refl
+none_left id (first ∷ rest) = by_test (eqb first.thread id) refl (none_left id rest)
+  where
+    by_test : (is_its : Bool)
+        → eqb first.thread id ≡ is_its
+        → any
+            (λ (it : Sleeper). eqb it.thread id)
+            (without (λ (it : Sleeper). eqb it.thread id) rest)
+          ≡ false
+        → any
+            (λ (it : Sleeper). eqb it.thread id)
+            (without (λ (it : Sleeper). eqb it.thread id) (first ∷ rest))
+          ≡ false
+    by_test true is later = rw is later
+    by_test false isn't later = rw isn't (rw isn't later)
+
+mod _ (target : Target) (id : ThreadId) where
+  -- These are as they were.
+  abbrev Keeps : World → World → Type 0
+  Keeps before after = (after.trace ≡ before.trace) × (after.sleepers ≡ before.sleepers)
+
+  loads : (start : Pointer) (size : ℕ) (world : World)
+      → Fine
+          (λ answer. Keeps world answer.1)
+          (perform_plain target id (MemoryOp.load start size 1) tt world)
+  loads start size world =
+      and_then (perform_memory target (MemoryOp.load start size 1) tt world.memory)
+        (is_fine _ λ never. grind_qf)
+        λ (bytes, memory) _.
+          let after : History → World =
+            λ history. record world { memory = memory; history = history; trace = world.trace } in
+          let next : History → Result (Bytes × World) = λ history. done (bytes, after history) in
+          let kept : (history : History) → Fine (λ answer. Keeps world answer.1) (next history) =
+            λ _. (refl, refl) in
+          and_then {First = λ _. Unit} {Last = λ answer. Keeps world answer.1}
+            (recorded id (access_at start size false false) world.history) {next = next}
+            (records id (access_at start size false false) world.history) λ history _. kept history
+
+  sends : (junk : ℕ → ℕ) (buffers : List Buffer) (world : World)
+      → Fine (λ answer. Keeps world answer.1) (send_buffers target id junk buffers world)
+  sends _ [] _ = (refl, refl)
+  sends junk (buffer ∷ rest) world =
+      and_then {First = λ answer. Keeps world answer.1} {Last = λ answer. Keeps world answer.1} _
+        (loads buffer.start buffer.size world)
+        λ (bytes, next) first.
+          let kept : (answer : List (List ℕ) × World) → Keeps next answer.1 → Keeps world answer.1 =
+            λ _ later. (later.0 ∙ first.0, later.1 ∙ first.1) in
+          and_then {First = λ answer. Keeps next answer.1} {Last = λ answer. Keeps world answer.1}
+            (send_buffers target id junk rest next)
+            {next = λ others.
+              done
+                (sent_numbers buffer.size bytes (λ i. junk (buffer.start.address + i)) ∷ others.0,
+                  others.1)}
+            (sends junk rest next) kept
+
+fits_more : (result : ℤ) → fits i32 result ≡ true → fits (signed_word x86_64) result ≡ true
+fits_more (pos _) fits = grind_qf
+fits_more (negsuc _) fits = grind_qf
+
+last_call : (trace : List Event) (id : ThreadId) (it : SystemRequest) (last : Exchange)
+    → calls_of (calls_in ((trace ++ [ requested id it ]) ++ [ replied id last ]))
+      ≡ calls_of (calls_in trace) ++ [ last ]
+last_call [] _ _ _ = refl
+last_call (requested _ _ ∷ rest) id it last = last_call rest id it last
+last_call (replied _ call ∷ rest) id it last = ap (call ∷◌) (last_call rest id it last)
+last_call (map_refused _ ∷ rest) id it last = last_call rest id it last
+last_call (spawn_refused _ ∷ rest) id it last = last_call rest id it last
+
+-- Some run faults.
+abbrev pub Faults : Source → Type 0
+Faults source =
+    (first : State) × (trace : List Event) × StartsIn source first
+    × Steps source.program first (halted faulted trace)
+
+-- In some run this call has been answered.
+pub record IsMade (source : Source) (name : String) (arguments : List ℕ) : Type 0 where
+  pub first : State
+  pub starts : StartsIn source first
+  pub threads : List Thread
+  pub world : World
+  pub steps : Steps source.program first (running threads world)
+  pub before : List Exchange
+  pub call : Exchange
+  pub has_name : call.request.name ≡ name
+  pub has_arguments : call.request.arguments ≡ arguments
+  pub is_last : calls_of (calls_in world.trace) ≡ before ++ [ call ]
+
+pub set_there : {A : Type 0} (list : List A) (index : ℕ) (it : A)
+    → index < length list
+    → get_elem? (set list index it) index ≡ some it
+set_there [] _ _ inside = absurd omega
+set_there (_ ∷ _) zero _ _ = refl
+set_there (_ ∷ rest) (suc index) it inside = set_there rest index it omega
+
+some_same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_same {a} same = ap (λ found. elim found [ some it ↦ it | none ↦ a ]) same
+
+is_inside : {A : Type 0} (list : List A) (index : ℕ) {it : A}
+    → get_elem? list index ≡ some it
+    → index < length list
+is_inside [] _ never = absurd (none-ne-some _ never)
+is_inside (_ ∷ _) zero _ = omega
+is_inside (_ ∷ rest) (suc index) at = omega only (is_inside rest index at)
+
+one_more :
+    {program : Program} {a b c : State} → Steps program a b → Step program b c → Steps program a c
+one_more (Steps.no_steps _) step = Steps.first_step step (Steps.no_steps _)
+one_more (Steps.first_step first rest) step = Steps.first_step first (one_more rest step)
+
+-- A thread that is awake and about to make this call.
+record IsReady (source : Source) (name : String) (operands : List Value) : Type 0 where
+  first : State
+  starts : StartsIn source first
+  threads : List Thread
+  id : ThreadId
+  world : World
+  callers : List Caller
+  next : ℤ → Computation
+  at : get_elem? threads id ≡ some (at_node (op (inl (system_call name operands)) next) callers)
+  is_awake : is_asleep world id ≡ false
+  steps : Steps source.program first (running threads world)
+
+mod _ (source : Source) (name : String) (operands : List Value) where
+  gets_ready : MayReach source (system_call name operands) → IsReady source name operands
+  gets_ready reach =
+      let (thread, at, is) = found_there (get_elem? reach.threads reach.id) reach.is_next in
+      by_sleep thread at is (is_asleep reach.world reach.id) refl
+    where
+      found_there : (found : Option Thread) {operation : Builtin}
+          → bind found next_operation ≡ some operation
+          → (thread : Thread) × (found ≡ some thread) × (next_operation thread ≡ some operation)
+      found_there (some thread) is = (thread, refl, is)
+      found_there none never = absurd (none-ne-some _ never)
+
+      by_thread : (world : World) (thread : Thread)
+          → get_elem? reach.threads reach.id ≡ some thread
+          → next_operation thread ≡ some (system_call name operands)
+          → is_asleep world reach.id ≡ false
+          → Steps source.program reach.first (running reach.threads world)
+          → IsReady source name operands
+      by_thread world (at_node (op (inl (system_call called given)) next) callers) at is awake
+            steps =
+          let same_name : called ≡ name = cc only is in
+          let same_operands : given ≡ operands = cc only is in
+          record {
+            first = reach.first;
+            starts = reach.starts;
+            threads = reach.threads;
+            id = reach.id;
+            world = world;
+            callers = callers;
+            next = next;
+            at = at ∙ λ i.
+                some
+                  (at_node (op (inl (system_call (same_name i) (same_operands i))) next) callers);
+            is_awake = awake;
+            steps = steps;
+          }
+      by_thread _ _ _ never _ _ = absurd (cc only never)
+
+      by_sleep : (thread : Thread)
+          → get_elem? reach.threads reach.id ≡ some thread
+          → next_operation thread ≡ some (system_call name operands)
+          → (asleep : Bool) → is_asleep reach.world reach.id ≡ asleep
+          → IsReady source name operands
+      by_sleep thread at is false awake = by_thread reach.world thread at is awake reach.steps
+      by_sleep thread at is true asleep =
+          by_thread (awaken reach.id reach.world) thread at is
+            (none_left reach.id reach.world.sleepers)
+            (one_more reach.steps (Step.wakes_up reach.threads reach.world reach.id asleep))
+
+  misuses : (ready : IsReady source name operands)
+      → start_call source.program.declarations.target ready.id
+          (source.program.system_calls name)
+          name operands
+          (λ _. 0)
+          ready.world
+        ≡ undefined
+      → Faults source
+  misuses ready went = (ready.first, ready.world.trace, ready.starts,
+      one_more ready.steps (
+        Step.schedules ready.threads ready.world ready.id _ ready.at ready.is_awake
+          (StepBy.misuses_platform name operands ready.next ready.callers (λ _. 0) went)))
+
+  -- A name that has no row is a fault.
+  faults_unlisted :
+      source.program.system_calls name ≡ none
+      → MayReach source (system_call name operands)
+      → Faults source
+  faults_unlisted unlisted reach =
+      let ready = gets_ready reach in
+      misuses ready (
+        ap
+          (λ found.
+            start_call source.program.declarations.target ready.id found name operands (λ _. 0)
+              ready.world)
+          unlisted)
+
+mod _ (source : Source) (is_for_x86 : source.program.declarations.target ≡ x86_64) (name : String)
+    (operands : List Value) {footprint : List Value → Option Footprint}
+    {allows : List Event → Exchange → Bool}
+    {can_answer : (trace : List Event) (request : SystemRequest)
+      → (result : ℤ) × (fits i32 result ≡ true)
+        × (allows trace (record { request = request; received = []; result = result }) ≡ true)}
+    (found : source.program.system_calls name ≡ some (simple footprint allows can_answer)) where
+  abbrev row : SystemCall
+  row = simple footprint allows can_answer
+
+  abbrev target : Target
+  target = source.program.declarations.target
+
+  mod _ (id : ThreadId) (world : World) where
+    -- What a call that has begun is.
+    record HasBegun (arguments : List ℕ) (it : OpenCall) (after : World) : Type 0 where
+      same_row : it.row ≡ row
+      same_name : it.request.name ≡ name
+      same_arguments : it.request.arguments ≡ arguments
+      fills_nothing : it.filled ≡ []
+      same_trace : after.trace ≡ world.trace ++ [ requested id it.request ]
+      same_sleepers : after.sleepers ≡ world.sleepers
+
+    abbrev begun : OpenCall × World → Type 0
+    begun (it, after) =
+        (shown : Footprint) × (footprint operands ≡ some shown)
+        × (shown.filled ≡ [] → HasBegun shown.arguments it after)
+
+    abbrev asks_with : (junk : ℕ → ℕ) → Option Footprint → World → Result (OpenCall × World)
+    asks_with junk shown two = do
+      footprint ← required shown
+      sent ← send_buffers target id junk footprint.sent two
+      require true
+      let it : SystemRequest = record {
+        name = name;
+        arguments = footprint.arguments;
+        sent = sent.0;
+      }
+      done (record { row = row; request = it; filled = footprint.filled },
+          record sent.1 { trace = world.trace ++ [ requested id it ] })
+
+    asks_well : (junk : ℕ → ℕ) (shown : Option Footprint)
+        → footprint operands ≡ shown
+        → (two : World) → Keeps target id world two
+        → Fine begun (asks_with junk shown two)
+    asks_well _ none _ _ _ = tt
+    asks_well junk (some shown) is two keeps =
+        and_then {First = λ answer. Keeps target id two answer.1} {Last = begun} _
+          (sends target id junk shown.sent two)
+          λ (_, three) third. (shown, is,
+            λ no_fills. record {
+              same_row = refl;
+              same_name = refl;
+              same_arguments = refl;
+              fills_nothing = no_fills;
+              same_trace = refl;
+              same_sleepers = third.1 ∙ keeps.1;
+            })
+
+    begins : (junk : ℕ → ℕ) → Fine begun (start_call target id (some row) name operands junk world)
+    begins junk =
+        let empty : World → Result (Bytes × World) =
+          λ world. perform_plain target id (MemoryOp.load null 0 1) tt world in
+        let last : World → Result (OpenCall × World) = asks_with junk (footprint operands) in
+        and_then {First = λ answer. Keeps target id world answer.1} {Last = begun} (empty world)
+          {next = λ one. empty one.1 >>= λ two. last two.1} (loads target id null 0 world)
+          λ one first.
+            and_then {First = λ answer. Keeps target id one.1 answer.1} {Last = begun} (empty one.1)
+              {next = λ two. last two.1} (loads target id null 0 one.1)
+              λ two second.
+                asks_well junk (footprint operands) refl two.1
+                  (second.0 ∙ first.0, second.1 ∙ first.1)
+
+  -- A thread that is awake makes the call, and is answered.
+  mod _ (ready : IsReady source name operands) where
+    abbrev waiting : OpenCall → Thread
+    waiting it = at_node (op (inl (on_world (await_reply it))) ready.next) ready.callers
+
+    abbrev waits : OpenCall → World → State
+    waits it after = running (set ready.threads ready.id (waiting it)) after
+
+    answers : (after : World) (it : OpenCall) {arguments : List ℕ}
+        → HasBegun ready.id ready.world arguments it after
+        → Steps source.program ready.first (waits it after)
+        → IsMade source name arguments
+    answers after it begun steps =
+        let (result, fits_it, allowed) = can_answer after.trace it.request in
+        let last : Exchange = record { request = it.request; received = []; result = result } in
+        let final : World = record after { trace = after.trace ++ [ replied ready.id last ] } in
+        let performs : perform source.program.declarations.target ready.id (await_reply it)
+              ([], result) after
+            ≡ done (result, final) =
+          rw (begun.same_row, begun.fills_nothing, is_for_x86, fits_more result fits_it, allowed)
+            refl in
+        let threads = set ready.threads ready.id (waiting it) in
+        record {
+          first = ready.first;
+          starts = ready.starts;
+          threads = set threads ready.id (at_node (root (ready.next result)) ready.callers);
+          world = final;
+          steps = one_more steps (
+              Step.schedules threads after ready.id (waiting it)
+                (set_there ready.threads ready.id (waiting it)
+                  (is_inside ready.threads ready.id ready.at))
+                (rw begun.same_sleepers ready.is_awake)
+                (StepBy.performs (await_reply it) ready.next ready.callers ([], result) result final
+                  performs));
+          before = calls_of (calls_in ready.world.trace);
+          call = last;
+          has_name = begun.same_name;
+          has_arguments = begun.same_arguments;
+          is_last =
+              ap (λ trace. calls_of (calls_in (trace ++ [ replied ready.id last ])))
+                begun.same_trace
+              ∙ last_call ready.world.trace ready.id it.request last;
+        }
+
+    abbrev Goal : Type 0
+    Goal =
+        Faults source
+        ⊎ ((shown : Footprint) × (footprint operands ≡ some shown)
+            × IsMade source name shown.arguments)
+
+    by_answer :
+        ((shown : Footprint) → footprint operands ≡ some shown → shown.filled ≡ [])
+        → (answer : Result (OpenCall × World))
+        → start_call target ready.id
+            (source.program.system_calls name)
+            name operands
+            (λ _. 0)
+            ready.world
+          ≡ answer
+        → Fine (begun ready.id ready.world) answer
+        → Goal
+    by_answer _ undefined went _ = inl (misuses source name operands ready went)
+    by_answer _ impossible _ never = absurd never
+    by_answer fills_nothing (done (it, after)) went (shown, is, has_begun) =
+        let begun = has_begun (fills_nothing shown is) in
+        inr (shown, is,
+          answers after it begun (
+            one_more ready.steps (
+              Step.schedules ready.threads ready.world ready.id _ ready.at ready.is_awake (
+                subst (StepBy source.program ready.threads ready.world ready.id _)
+                  (ap
+                    (λ (row : SystemCall).
+                      cond row.exits (halted stopped after.trace) (waits it after))
+                    begun.same_row)
+                  (StepBy.calls_platform name operands ready.next ready.callers (λ _. 0) it after
+                    went)))))
+
+  -- Only calls that have a footprint are reached, and those are answered in some run.
+  pub is_made :
+      ((shown : Footprint) → footprint operands ≡ some shown → shown.filled ≡ [])
+      → MayReach source (system_call name operands)
+      → Faults source
+        ⊎ ((shown : Footprint) × (footprint operands ≡ some shown)
+            × IsMade source name shown.arguments)
+  is_made fills_nothing reach =
+      let ready = gets_ready source name operands reach in
+      by_answer ready fills_nothing _
+        (ap (λ found. start_call target ready.id found name operands (λ _. 0) ready.world) found)
+        (begins ready.id ready.world λ _. 0)
+
+-- ## Which calls the kernel's source may make
+
+abbrev pub is_good : (name : String) → List Value → Bool
+is_good name [ int u32 (pos port), int u32 (pos byte) ] =
+    is_named out_name name && may_send port byte
+is_good name [ int u32 (pos port) ] = is_named in_name name && is_port port
+is_good _ _ = false
+
+abbrev IsOut : List Value → Footprint → Type 0
+IsOut operands shown =
+    (port byte : ℕ) × (operands ≡ [ int u32 (pos port), int u32 (pos byte) ])
+    × (shown.arguments ≡ [ port, byte ])
+    × (shown.filled ≡ [])
+
+is_out : (operands : List Value) (shown : Footprint)
+    → out_footprint operands ≡ some shown
+    → IsOut operands shown
+is_out [ int u32 (pos port), int u32 (pos byte) ] shown is =
+    let same = sym (some_same is) in
+    (port, byte, refl, ap (λ (it : Footprint). it.arguments) same,
+      ap (λ (it : Footprint). it.filled) same)
+is_out _ _ never = absurd (cc only never)
+
+abbrev IsIn : List Value → Footprint → Type 0
+IsIn operands shown =
+    (port : ℕ) × (operands ≡ [ int u32 (pos port) ])
+    × (shown.arguments ≡ [ port ])
+    × (shown.filled ≡ [])
+
+is_in : (operands : List Value) (shown : Footprint)
+    → in_footprint operands ≡ some shown
+    → IsIn operands shown
+is_in [ int u32 (pos port) ] shown is =
+    let same = sym (some_same is) in
+    (port, refl, ap (λ (it : Footprint). it.arguments) same,
+      ap (λ (it : Footprint). it.filled) same)
+is_in _ _ never = absurd (cc only never)
+
+its_text_fills :
+    (operands : List Value) (shown : Footprint) → its_text operands ≡ some shown → shown.filled ≡ []
+its_text_fills [ ptr _, int _ (pos _) ] _ is =
+    ap (λ (it : Footprint). it.filled) (sym (some_same is))
+its_text_fills _ _ never = absurd (cc only never)
+
+no_misuse : (actions : List Action) → after actions misuse ≡ none
+no_misuse [] = refl
+no_misuse (Action.send _ _ ∷ _) = refl
+no_misuse (Action.await _ _ ∷ _) = refl
+
+abbrev nothing_more : Option (List Action) → Option (List Action)
+nothing_more found = elim found [ some next ↦ after_all next [] | none ↦ none ]
+
+never_after : (actions : List Action) (early : List PortEvent) (rest : List Action)
+    → after_all actions (early ++ [ misuse ]) ≢ some rest
+never_after actions [] _ = λ same. none-ne-some _ (sym (ap nothing_more (no_misuse actions)) ∙ same)
+never_after actions (event ∷ early) rest =
+    by_next (after actions event) λ next. never_after next early rest
+  where
+    by_next : (found : Option (List Action))
+        → ((next : List Action) → after_all next (early ++ [ misuse ]) ≢ some rest)
+        → (elim found [ some next ↦ after_all next (early ++ [ misuse ]) | none ↦ none ])
+          ≢ some rest
+    by_next (some next) later = later next
+    by_next none _ = none-ne-some rest
+
+-- So a program that this is true of never misuses its ports.
+no_course : (before : List Exchange) (call : Exchange)
+    → event_of call ≡ [ misuse ]
+    → ¬ IsCourse (before ++ [ call ])
+no_course before call is (rest, same) = never_after hello (ports_used_by before) rest (
+    ap (after_all hello)
+      (sym (uses_append before [ call ] ∙ ap (λ used. ports_used_by before ++ (used ++ [])) is))
+    ∙ same)
+
+mod _ (source : Source) (config : RuntimeConfig) (program : Given.Program) (main : FunctionId)
+    (shows_no_more : (seen : Snapshot)
+      → IsShown source seen
+      → ∥ MirShows config program main seen ∥₁)
+    (is_safe : IsSafe source) (correct : IsCorrect (as_loaded config program) main hello_claim)
+    (is_for_x86 : source.program.declarations.target ≡ x86_64)
+    (same_calls : source.program.system_calls ≡ port_calls) where
+  no_faults : ¬ Faults source
+  no_faults (first, trace, starts, steps) =
+      ∥∥₁_elim (is_safe faulted trace (first, starts, steps)) ⊥_prop λ (_, _, shows). no_show shows
+    where
+      no_show : {status : Status} {shown : List Event} → ¬ Shows (halted faulted trace) status shown
+      no_show (is_deadlocked never) = never
+
+  keeps_course : {name : String} {arguments : List ℕ} (made : IsMade source name arguments)
+      → event_of made.call ≢ [ misuse ]
+  keeps_course made is =
+      let (seen, shown, same) = shown_there source made.starts made.steps Shows.is_running in
+      ∥∥₁_elim (shows_no_more seen shown) ⊥_prop λ shown.
+        ∥∥₁_elim (stays config program main correct seen shown) ⊥_prop λ course.
+          no_course made.before made.call is
+            (subst IsCourse (ap calls_of same ∙ made.is_last) course)
+
+  -- What has a row that loads nothing, and isn't good, is a misuse of the ports.
+  not_reached :
+      (name : String) (operands : List Value) {footprint : List Value → Option Footprint}
+      {allows : List Event → Exchange → Bool}
+      {can_answer : (trace : List Event) (request : SystemRequest)
+        → (result : ℤ) × (fits i32 result ≡ true)
+          × (allows trace (record { request = request; received = []; result = result }) ≡ true)}
+      → port_calls name ≡ some (simple footprint allows can_answer)
+      → ((shown : Footprint) → footprint operands ≡ some shown → shown.filled ≡ [])
+      → ((shown : Footprint) (call : Exchange)
+          → footprint operands ≡ some shown
+          → call.request.name ≡ name
+          → call.request.arguments ≡ shown.arguments
+          → event_of call ≡ [ misuse ])
+      → ¬ MayReach source (system_call name operands)
+  not_reached name operands listed fills is_misuse reach =
+      elim (is_made source is_for_x86 name operands (ap (λ calls. calls name) same_calls ∙ listed)
+        fills reach) [
+          | inl faults ↦ no_faults faults
+          | inr (shown, is, made) ↦
+              keeps_course made (is_misuse shown made.call is made.has_name made.has_arguments)
+        ]
+
+  -- A name that has no row is a fault.
+  never_listed : (name : String) (operands : List Value)
+      → port_calls name ≡ none
+      → ¬ MayReach source (system_call name operands)
+  never_listed name operands unlisted reach =
+      no_faults (
+        faults_unlisted source name operands (ap (λ calls. calls name) same_calls ∙ unlisted) reach)
+
+  -- The only calls that a run gets to are a good byte to a good port, and a read of a port.
+  pub never_reached : (name : String) (operands : List Value)
+      → is_good name operands ≡ false
+      → ¬ MayReach source (system_call name operands)
+  never_reached name operands is_bad =
+      by_name (is_named out_name name) refl (is_named in_name name) refl (is_report name) refl
+    where
+      wrong : (operands : List Value) (shown : Footprint) (call : Exchange)
+          → IsOut operands shown
+          → is_named out_name name ≡ true
+          → is_good name operands ≡ false
+          → call.request.name ≡ name
+          → call.request.arguments ≡ shown.arguments
+          → event_of call ≡ [ misuse ]
+      wrong operands shown call (port, byte, is, same, _) is_out is_bad has_name has_arguments =
+          let bad : may_send port byte ≡ false = grind_qf only (is_bad, is, is_out) in
+          rw (has_name, is_out, has_arguments, same, bad) refl
+
+      wrong_read : (operands : List Value) (shown : Footprint) (call : Exchange)
+          → IsIn operands shown
+          → is_named out_name name ≡ false
+          → is_named in_name name ≡ true
+          → is_good name operands ≡ false
+          → call.request.name ≡ name
+          → call.request.arguments ≡ shown.arguments
+          → event_of call ≡ [ misuse ]
+      wrong_read operands shown call (port, is, same, _) isn't_out is_in is_bad has_name
+            has_arguments =
+          let bad : is_port port ≡ false = grind_qf only (is_bad, is, is_in) in
+          rw (has_name, isn't_out, is_in, has_arguments, same, bad) refl
+
+      by_name : (is_out_name : Bool)
+          → is_named out_name name ≡ is_out_name
+          → (is_in_name : Bool) → is_named in_name name ≡ is_in_name
+          → (reports : Bool) → is_report name ≡ reports
+          → ¬ MayReach source (system_call name operands)
+      by_name true out _ _ _ _ =
+          let listed : port_calls name ≡ some out_row = rw out refl in
+          not_reached name operands listed (λ shown is. (is_out operands shown is).4)
+            λ shown call is. wrong operands shown call (is_out operands shown is) out is_bad
+      by_name false no_out true in_it _ _ =
+          let listed : port_calls name ≡ some in_row = rw (no_out, in_it) refl in
+          not_reached name operands listed (λ shown is. (is_in operands shown is).3)
+            λ shown call is.
+              wrong_read operands shown call (is_in operands shown is) no_out in_it is_bad
+      by_name false no_out false no_in true reports =
+          let listed : port_calls name ≡ some silent_report = rw (no_out, no_in, reports) refl in
+          not_reached name operands listed (its_text_fills operands)
+            λ _ call _ has_name _. rw (has_name, no_out, no_in) refl
+      by_name false no_out false no_in false no_report =
+          never_listed name operands (rw (no_out, no_in, no_report) refl)
