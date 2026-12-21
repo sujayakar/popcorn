@@ -1,9 +1,9 @@
 -- From what the kernel's contract claims to what is asked of its source.
 
 from KernelCalls.Claim use HasDone, IsCourse, ends_right, hello_claim, stays_on_course
-from KernelCalls.Events use ports_used_by
+from KernelCalls.Events use may_send, misuse, ports_used_by
 from KernelCalls.Host {0} use no_input_loader
-from KernelCalls.Rows use in_name, out_name, port_calls
+from KernelCalls.Rows use in_name, is_port, out_name, port_calls
 from Microkernel.Hello use
     Action, Allows, IsOnCourse, after, after_all, goes_on as goes_on_course, hello, ran_out
 from Microkernel.Ports use PortEvent, exit_port, overflow_port, read_byte, wrote_byte
@@ -33,7 +33,7 @@ from RattleMachine.Machine use MayHaveTrace, State, Steps, halted, trace_of
 use RattleThreads.Runs
 from X86.Base.Size use Size32Down
 from native.Bool use eqb, ltb
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.HLevel use ⊥_prop
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
@@ -154,20 +154,50 @@ mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) where
 
 -- ## What is asked of the source
 
--- The calls that the machine's use of its ports amounts to say what that use was.
-pub same_ports : (used : List PortEvent)
+abbrev after_that : Option (List Action) → List PortEvent → Option (List Action)
+after_that found events = elim found [ some next ↦ after_all next events | none ↦ none ]
+
+no_misuse : (actions : List Action) → after actions misuse ≡ none
+no_misuse [] = refl
+no_misuse (Action.send _ _ ∷ _) = refl
+no_misuse (Action.await _ _ ∷ _) = refl
+
+-- The calls that the machine's use of its ports amounts to say what that use was. So a protocol that
+-- has the calls has the use too.
+abbrev AreUsed : (calls used : List PortEvent) → Type 0
+AreUsed calls used =
+    (actions rest : List Action)
+    → after_all actions calls ≡ some rest
+    → after_all actions used ≡ some rest
+
+one_used : (is : Bool) (event : PortEvent) {calls used : List PortEvent}
+    → AreUsed calls used
+    → AreUsed (cond is event misuse ∷ calls) (event ∷ used)
+one_used true event {calls} {used} later actions rest same =
+    elim (after actions event)
+        as (λ found. after_that found calls ≡ some rest → after_that found used ≡ some rest) [
+          | some next ↦ later next rest
+          | none ↦ λ never. never
+        ]
+      same
+one_used false _ {calls} _ actions rest same =
+    absurd
+      (none-ne-some rest (sym (ap (λ found. after_that found calls) (no_misuse actions)) ∙ same))
+
+pub are_used : (used : List PortEvent)
     → are_bytes used ≡ true
-    → ports_used_by (calls_of (port_calls_in out_name in_name 0 used)) ≡ used
-same_ports [] _ = refl
-same_ports (PortEvent.wrote port Size32Down.b8 byte ∷ rest) bytes =
-    ap (wrote_byte port byte ∷◌) (same_ports rest bytes)
-same_ports (PortEvent.read port Size32Down.b8 byte ∷ rest) bytes =
+    → AreUsed (ports_used_by (calls_of (port_calls_in out_name in_name 0 used))) used
+are_used [] _ _ _ same = same
+are_used (PortEvent.wrote port Size32Down.b8 byte ∷ rest) bytes actions left same =
+    one_used (may_send port byte) (wrote_byte port byte) (are_used rest bytes) actions left same
+are_used (PortEvent.read port Size32Down.b8 byte ∷ rest) bytes actions left same =
     let both = both_true (ltb byte 256) (are_bytes rest) bytes in
-    rw both.0 (ap (read_byte port byte ∷◌) (same_ports rest both.1))
-same_ports (PortEvent.wrote _ Size32Down.b16 _ ∷ _) never = absurd (cc only never)
-same_ports (PortEvent.wrote _ Size32Down.b32 _ ∷ _) never = absurd (cc only never)
-same_ports (PortEvent.read _ Size32Down.b16 _ ∷ _) never = absurd (cc only never)
-same_ports (PortEvent.read _ Size32Down.b32 _ ∷ _) never = absurd (cc only never)
+    one_used (is_port port) (read_byte port byte) (are_used rest both.1) actions left
+      (rw both.0 at same)
+are_used (PortEvent.wrote _ Size32Down.b16 _ ∷ _) never _ _ _ = absurd (cc only never)
+are_used (PortEvent.wrote _ Size32Down.b32 _ ∷ _) never _ _ _ = absurd (cc only never)
+are_used (PortEvent.read _ Size32Down.b16 _ ∷ _) never _ _ _ = absurd (cc only never)
+are_used (PortEvent.read _ Size32Down.b32 _ ∷ _) never _ _ _ = absurd (cc only never)
 
 after_more : (actions : List Action) (early late : List PortEvent) {rest : List Action}
     → after_all actions early ≡ some rest
@@ -199,9 +229,9 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
       → IsOnCourse used
   was_on_course seen used shown same bytes = on_course used (
       ∥∥₁_elim (shows_no_more seen shown) ∥∥₁_prop λ shown.
-        ∥∥₁_map (stays config program main correct seen shown) (
-          subst (λ events. IsOnCourse events)
-            (ap (λ events. ports_used_by (calls_of events)) (sym same) ∙ same_ports used bytes)))
+        ∥∥₁_map (stays config program main correct seen shown) λ (left, has_left). (left,
+          are_used used bytes hello left
+            (ap (λ events. after_all hello (ports_used_by (calls_of events))) same ∙ has_left)))
 
   -- The source has returned 0, so what is left is the write that says so.
   after_exit : (seen : Snapshot) (used : List PortEvent) (code : ℕ)
@@ -214,9 +244,8 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
       on_course (used ++ [ wrote_byte exit_port code ]) (
         ∥∥₁_map done λ (is_zero, left). ([],
           after_more hello used [ wrote_byte exit_port code ] (
-              ap (λ events. after_all hello events) (sym (same_ports used bytes))
-              ∙ ap (λ events. after_all hello (ports_used_by (calls_of events))) same
-              ∙ left)
+              are_used used bytes hello _
+                (ap (λ events. after_all hello (ports_used_by (calls_of events))) same ∙ left))
             ∙ ap (λ code. after_all [ Action.send exit_port 0 ] [ wrote_byte exit_port code ])
                 is_zero)))
     where
