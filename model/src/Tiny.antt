@@ -1,0 +1,142 @@
+-- A tiny machine. Until there is ring 3, the kernel runs its programs itself. It has 16 registers of 64
+-- bits, and its pages have 32 words each. All programs are in one list, and each process has its own
+-- place there.
+
+from PopcornModel.Machine use Ask, Machine
+from PopcornModel.System use Answer
+from PopcornModel.Tables use Table, look
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What an instruction does. `to`, `from`, `page` and so on are the numbers of registers. What it asks of
+-- the kernel is always in the same registers, as `next` has it, and the answers are as in `resume`.
+pub data Op : Type 0 where
+  set : (to value : ℕ) → Op
+  add : (to one other : ℕ) → Op
+  copy : (to from : ℕ) → Op
+  jump : (target : ℕ) → Op
+  -- Goes on at `target` unless it is 0.
+  jump_unless_zero : (test target : ℕ) → Op
+  load : (to page word : ℕ) → Op
+  store : (from page word : ℕ) → Op
+  send : Op
+  receive : Op
+  close : Op
+  connect : Op
+  spawn : Op
+  wait : Op
+  allocate : Op
+  free : Op
+  exit : Op
+
+pub record Registers : Type 0 where
+  -- The next instruction.
+  pub at : ℕ
+  pub words : ℕ → ℕ
+
+abbrev pub Page : Type 0
+Page = ℕ → ℕ
+
+abbrev pub no_words : ℕ → ℕ
+no_words _ = 0
+
+abbrev pub with_word : (to value : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+with_word to value old other = cond (eqb other to) value (old other)
+
+abbrev pub page_or_blank : Option Page → Page
+page_or_blank none = no_words
+page_or_blank (some page) = page
+
+-- What the pages hold now.
+abbrev pub contents_now : Table Page → ℕ → Page
+contents_now pages place = page_or_blank (look place pages)
+
+mod _ (old : Registers) (pages : Table Page) where
+  abbrev pub word : ℕ → ℕ
+  word number = old.words (number % 16)
+
+  abbrev pub goes_on : (ℕ → ℕ) → (writes : ℕ → Page) → Ask Registers Page
+  goes_on words writes = Ask.compute (record { at = old.at + 1; words = words }) writes
+
+  abbrev pub if_there : Option Page → (Page → Ask Registers Page) → Ask Registers Page
+  if_there none _ = Ask.exit
+  if_there (some page) then = then page
+
+  abbrev pub to_pass : Bool → Option ℕ
+  to_pass true = none
+  to_pass false = some (word 2)
+
+  abbrev pub does : Op → Ask Registers Page
+  does (Op.set to value) = goes_on (with_word (to % 16) value old.words) (contents_now pages)
+  does (Op.add to one other) =
+      goes_on (with_word (to % 16) ((word one + word other) % 2 ^ 64) old.words)
+        (contents_now pages)
+  does (Op.copy to from) = goes_on (with_word (to % 16) (word from) old.words) (contents_now pages)
+  does (Op.jump target) = Ask.compute (record old { at = target }) (contents_now pages)
+  does (Op.jump_unless_zero test target) =
+      Ask.compute (record old { at = cond (eqb (word test) 0) (old.at + 1) target })
+        (contents_now pages)
+  does (Op.load to page at) =
+      if_there (look (word page) pages)
+        λ found. goes_on (with_word (to % 16) (found (word at % 32)) old.words) (contents_now pages)
+  does (Op.store from page at) = if_there (look (word page) pages) λ found.
+      goes_on old.words λ place.
+        cond (eqb place (word page)) (with_word (word at % 32) (word from) found)
+          (contents_now pages place)
+  does Op.send = Ask.send (word 1) [ word 4, word 5, word 6, word 7 ] (to_pass (eqb (word 3) 0))
+  does Op.receive = Ask.receive (word 1)
+  does Op.close = Ask.close (word 1)
+  does Op.connect = Ask.connect
+  does Op.spawn =
+      Ask.spawn (record { at = word 1; words = no_words })
+        (record {
+          pages = word 2 % 2 ^ 16;
+          handles = word 3 % 2 ^ 16;
+          page_budget = word 4;
+          slot_budget = word 5;
+        })
+  does Op.wait = Ask.wait (word 1)
+  does Op.allocate = Ask.allocate (word 1)
+  does Op.free = Ask.free (word 1)
+  does Op.exit = Ask.exit
+
+  -- Past the end of the list, there is nothing to run.
+  abbrev pub does_that : Option Op → Ask Registers Page
+  does_that none = Ask.exit
+  does_that (some op) = does op
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero none = 0
+or_zero (some word) = word
+
+abbrev pub answered : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
+answered Answer.done old = with_word 0 0 old
+answered Answer.refused old = with_word 0 1 old
+answered Answer.closed old = with_word 0 2 old
+answered (Answer.opened sender receiver) old =
+    with_word 0 0 (with_word 1 sender (with_word 2 receiver old))
+answered (Answer.spawned child) old = with_word 0 0 (with_word 1 child old)
+answered (Answer.received words passed) old = with_word 0 0 (
+    by_passed passed (
+      with_word 4 (or_zero (get_elem? words 0)) (
+        with_word 5 (or_zero (get_elem? words 1)) (
+          with_word 6 (or_zero (get_elem? words 2))
+            (with_word 7 (or_zero (get_elem? words 3)) old)))))
+  where
+    by_passed : Option ℕ → (ℕ → ℕ) → ℕ → ℕ
+    by_passed none old = with_word 3 0 old
+    by_passed (some handle) old = with_word 3 1 (with_word 2 handle old)
+
+abbrev pub tiny : (programs : List Op) → Machine
+tiny programs = record {
+  Registers = Registers;
+  Page = Page;
+  blank = no_words;
+  no_registers = record { at = 0; words = no_words };
+  next = λ old pages. does_that old pages (get_elem? programs old.at);
+  resume = λ old it. record { at = old.at + 1; words = answered it old.words };
+}
