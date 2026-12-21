@@ -1,4 +1,4 @@
-# Microkernel
+# Popcorn
 
 A microkernel in [Rattle](https://github.com/sujayakar/rattle), to be proved correct down to the bytes of its boot image. So far it prints a line and stops.
 
