@@ -1,122 +1,28 @@
-//! What compiled code expects of its runtime, on a machine with no operating system.
-//!
-//! | Routine                       | Here                                             |
-//! |-------------------------------|--------------------------------------------------|
-//! | `_start`                      | Sets up the registers and statics, calls `main`  |
-//! | `_panic`                      | Traps by `ud2`, as on Linux                      |
-//! | `_overflow`                   | Ends the machine by a port of its own            |
-//! | `_report`                     | Shows nothing, as `Linking/Bare.antt` allows     |
-//! | Pages, threads, waits         | Trap, since there are none                       |
-//! | Calls into Rattle from C      | Trap, since the kernel exports nothing           |
-//! | The ports                     | Are in `stubs.rt`, as system calls               |
-//! | Other system calls            | Undefined, so that the link fails                |
+//! The objects of a kernel that come from no crate: its stubs, the kernel's `main` that they call,
+//! and what the compiler's own code calls.
 
-use crate::stubs;
-use assembler::AluOp::{Add, Sub};
-use assembler::Instruction::{Alu, Lea, Mov, Ret, Store};
-use assembler::Register::{R14, R15, Rax, Rbp, Rbx, Rdi, Rsp};
-use assembler::RelativeOp::{Call, Jump};
-use assembler::Source::{Imm, Mem, Reg};
-use assembler::{Address, Assembler, Width};
+use assembler::Assembler;
+use assembler::Instruction::Ud2;
 use base::{ItemId, Name};
+use limits::DEFAULT_STACK_BYTES;
 use mir::{BodyBuf, Entry, Function, Generics, IntTy, List, PackedFunction, Ty};
 use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
-use runtime::{Calls, Fills, RuntimeConfig};
 
 /// Room for the tables that generic code builds as it runs. The default is 256 MiB.
 const TABLE_BYTES: u64 = 64 << 10;
 
-pub fn object(crate_name: &str) -> Object {
-    let (main, reserve) = (declare_main(crate_name), tables::stack_reserve());
-    let config = RuntimeConfig::new(reserve as u64).with_table_space(TABLE_BYTES);
-    let for_linux = runtime::object(main.clone(), &Calls::none(), &Fills::new(), config, reserve);
-
-    let mut definitions = Vec::new();
-    for batch in for_linux.batches() {
-        for definition in batch.definitions() {
-            let declaration = definition.declaration().clone();
-            let contents = match replacement(definition.symbol(), &main, config, reserve) {
-                Some(code) => Contents::Code(code),
-                None => definition.contents().clone(),
-            };
-            definitions.push(Definition::new(declaration, contents));
-        }
-    }
-    definitions.push(report());
-
-    // Each adapter's object names this, though only an export's adapter goes there.
-    definitions.push(Definition::new(adapters::enter(), Contents::Code(trap())));
-    Object::new(definitions, vec![main, stubs::exit()])
+pub fn stubs(crate_name: &str) -> Object {
+    let reserve = tables::stack_reserve() as i32;
+    stubs::object(declare_main(crate_name), DEFAULT_STACK_BYTES, TABLE_BYTES, reserve)
 }
 
-fn replacement(
-    symbol: Symbol,
-    main: &Declaration,
-    config: RuntimeConfig,
-    reserve: u32,
-) -> Option<Code> {
-    match symbol {
-        Symbol::Runtime(Runtime::Start) => Some(start(main.symbol(), config, reserve as i32)),
-        Symbol::Runtime(Runtime::Overflow) => Some(stubs::overflow()),
-        Symbol::Runtime(
-            Runtime::MapPages
-            | Runtime::UnmapPages
-            | Runtime::RemapPages
-            | Runtime::Spawn
-            | Runtime::Wait
-            | Runtime::Wake,
-        ) => Some(trap()),
-        _ => None,
-    }
-}
-
-fn trap() -> Code {
-    Code::new(vec![0x0f, 0x0b], Vec::new()) // ud2
-}
-
-/// The boot stub jumps here, with the stack's lowest address in `rbx` and its top in `rsp`.
-///
-/// Compiled code keeps its stack's limit in `r15`, below which there are `reserve` bytes for code
-/// that doesn't check it. In `r14` it has the distance to its thread's copy of the thread locals,
-/// which is 0 since the one thread uses the original.
-fn start(main: Symbol, config: RuntimeConfig, reserve: i32) -> Code {
+/// Each adapter's object names this, though only an export's adapter goes there. The kernel exports
+/// nothing.
+pub fn enter() -> Object {
     let mut asm = Assembler::new();
-    let saved = Address {
-        base: Rsp,
-        offset: 0,
-    };
-
-    asm.emit(Alu(Sub, Rsp, Imm(16)));
-    asm.emit(Store(Width::Bits64, saved, Rbx));
-    runtime::set_up_library(&mut asm, config);
-    asm.emit(Mov(Rbx, Mem(saved)));
-    asm.emit(Alu(Add, Rsp, Imm(16)));
-
-    asm.emit(Lea(
-        R15,
-        Address {
-            base: Rbx,
-            offset: reserve,
-        },
-    ));
-    asm.emit(Mov(R14, Imm(0)));
-    asm.emit(Mov(Rbp, Imm(0)));
-    asm.refer(Call, main);
-    asm.emit(Mov(Rdi, Reg(Rax)));
-    asm.refer(Jump, stubs::exit_symbol());
-    asm.finish_short()
-}
-
-/// Answers that it has shown no bytes of a panic's message.
-fn report() -> Definition {
-    let mut asm = Assembler::new();
-    asm.emit(Mov(Rax, Imm(0)));
-    asm.emit(Ret);
-    routine(
-        Runtime::SystemCall(ItemId::root("report")),
-        "_report",
-        asm.finish_short(),
-    )
+    asm.emit(Ud2);
+    let code = Contents::Code(asm.finish_short());
+    Object::new(vec![Definition::new(adapters::enter(), code)], Vec::new())
 }
 
 pub fn byte_routines() -> Object {

@@ -1,0 +1,233 @@
+//! The code that a kernel has for its machine, where a program would have the runtime's for Linux.
+//!
+//! `specs/Code.antt` has each piece as instructions, and the contracts here say that the bytes are
+//! those. `out` and `in` are no instructions to the assembler, so they come as bytes.
+
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.assembler.specs.Assembler use AddsAtMost, Appends, Fragment, Is, Meets };
+ghost { from Rattle.assembler.specs.Labels use Settles, SettlesWithin };
+ghost { from Rattle.assembler.types use Ud2 };
+ghost { from Rattle.runtime.specs.Inputs use IsInputBounds };
+ghost { use Rattle.runtime.specs.Launch as launch };
+ghost { from Rattle.runtime.specs.Object use IsRoutineOf, IsSettings };
+ghost { use Rattle.runtime.specs.Routines as routines };
+ghost { use Rattle.stubs.specs.Code as spec };
+ghost { from Rattle.stubs.specs.Object use HasStubs };
+ghost { from native.List use length };
+
+use assembler::AluOp::{Add, Cmp, Sub};
+use assembler::Instruction::{Alu, Lea, Locked, Mov, MovAbs, Ret, Store, Ud2};
+use assembler::LockedOp::Swap;
+use assembler::Register::{R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol};
+
+/// The settings, and the two words after them that the runtime for Linux keeps its spare stacks in.
+const SETTINGS_BYTES: u64 = 128;
+
+/// What compiled code expects of its runtime, on a machine with no operating system.
+///
+/// A port is a system call to the compiler. It knows Linux's names only, so the kernel's `os` crate
+/// borrows two whose signatures fit. No other system call is here, so a kernel whose code may make
+/// one doesn't link. A panic's report is no use of a port, and shows nothing.
+///
+/// A kernel has the one thread, and no pages to map, so what is for those traps.
+pub fn object(main: Declaration, stack: u64, tables: u64, reserve: i32) -> Object
+    requires { (4096 ≤ tables) × (tables ≤ 2 ^ 47) }
+    ensures { HasStubs main.symbol stack reserve result.definitions }
+{
+    let definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), stack, tables, reserve)),
+        routine(Runtime::Overflow, "_overflow", overflow()),
+        routine(Runtime::Panic, "_panic", trap()),
+        routine(Runtime::SystemCall(ItemId::root("fchmod")), "_fchmod", write_port()),
+        routine(Runtime::SystemCall(ItemId::root("dup")), "_dup", read_port()),
+        settings(tables),
+        input_bounds(),
+        routine(Runtime::SystemCall(ItemId::root("report")), "_report", report()),
+        routine(Runtime::MapPages, "_map_pages", trap()),
+        routine(Runtime::UnmapPages, "_unmap_pages", trap()),
+        routine(Runtime::RemapPages, "_remap_pages", trap()),
+        routine(Runtime::Spawn, "_spawn", trap()),
+        routine(Runtime::Wait, "_wait", trap()),
+        routine(Runtime::Wake, "_wake", trap()),
+    ];
+    Object::new(definitions, vec![main])
+}
+
+fn routine<level l>(symbol: Runtime, name: &str, code: Code) -> Definition
+where
+    l >= 1,
+    logic l
+    ensures { (fragment : Fragment) → Meets code fragment → IsRoutineOf symbol fragment result }
+{
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+fn settings(tables: u64) -> Definition
+    requires { tables ≤ 2 ^ 47 }
+    ensures { IsSettings tables result }
+{
+    let symbol = Symbol::Runtime(Runtime::Settings);
+    let declaration = Declaration::new(symbol, Name::new("_settings"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(SETTINGS_BYTES + tables, 8))
+}
+
+/// A program finds its arguments through these. A kernel has none, so they stay zeros.
+fn input_bounds() -> Definition
+    ensures { IsInputBounds result }
+{
+    let symbol = Symbol::Static(ItemId::input_bounds());
+    let declaration = Declaration::new(symbol, Name::new("_input_bounds"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(48, 8))
+}
+
+fn trap() -> Code
+    ensures { Meets result (Is Ud2) }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+/// Answers that it has shown no bytes of a panic's message.
+fn report() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// The boot stub jumps here, with the stack's lowest address in `rbx` and its top in `rsp`.
+///
+/// Compiled code keeps its stack's limit in `r15`, below which there are `reserve` bytes for code
+/// that doesn't check it. In `r14` it has the distance to its thread's copy of the thread locals,
+/// which is 0 since the one thread uses the original.
+fn start(main: Symbol, stack: u64, tables: u64, reserve: i32) -> Code
+    ensures { Meets result (spec.StartCode main stack tables reserve) }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Mov(R13, Reg(Rbx)));
+    asm.emit(Alu(Sub, Rsp, Imm(16)));
+    asm.emit(MovAbs(R12, stack));
+    record_settings(&mut asm, tables);
+    fill_in_pointers(&mut asm);
+    run_main(&mut asm, main, reserve);
+    asm.finish_short()
+}
+
+/// The space for tables follows the settings.
+fn record_settings(asm: &mut Assembler, tables: u64)
+    ensures appends { Appends asm.old asm.new (launch.RecordsSettings tables) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.refer(LoadAddress(Rdi), Symbol::Runtime(Runtime::Settings));
+    asm.emit(Lea(Rax, at(Rdi, 128)));
+    asm.emit(MovAbs(Rcx, tables));
+    asm.emit(Store(Width::Bits64, at(Rdi, 0), Rax));
+    asm.emit(Store(Width::Bits64, at(Rdi, 8), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rdi, 16), R12));
+}
+
+/// The linker's list has three words for each pointer in a static: its place, 8, and its target.
+fn fill_in_pointers(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new routines.FillsInPointers }
+    ensures settles { SettlesWithin asm.old asm.new 1024 }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.refer(LoadAddress(Rbx), Symbol::Marker(Marker::LoadAddress));
+    asm.refer(LoadAddress(Rsi), Symbol::Marker(Marker::PointersStart));
+    asm.refer(LoadAddress(Rdi), Symbol::Marker(Marker::PointersEnd));
+
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rsi, Reg(Rdi)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    fill_in_pointer(asm);
+    asm.emit(Alu(Add, Rsi, Imm(24)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+}
+
+fn fill_in_pointer(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new routines.FillsInPointer }
+    ensures settles { SettlesWithin asm.old asm.new 128 }
+{
+    asm.emit(Mov(Rax, Mem(at(Rsi, 0))));
+    asm.emit(Mov(Rcx, Mem(at(Rsi, 16))));
+    asm.emit(Alu(Add, Rax, Reg(Rbx)));
+    asm.emit(Alu(Add, Rcx, Reg(Rbx)));
+    asm.emit(Store(Width::Bits64, at(Rax, 0), Rcx));
+}
+
+/// The swap is for its lock: what the code before it stored is in memory once it is done.
+fn run_main(asm: &mut Assembler, main: Symbol, reserve: i32)
+    ensures appends { Appends asm.old asm.new (spec.RunsMain main reserve) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.emit(Mov(Rbx, Reg(R13)));
+    asm.emit(Lea(R15, at(Rbx, reserve)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    asm.emit(Locked(Swap, Width::Bits64, at(Rsp, -8), Rax));
+
+    asm.refer(Call, main);
+    asm.emit(Mov(Rdx, Imm(0xf4)));
+    append(asm, &[0xee, 0xeb, 0xfe]); // out dx, al; jmp to itself
+}
+
+/// Compiled code comes here when it is out of stack, so this uses none.
+fn overflow() -> Code
+    ensures { Meets result spec.OverflowCode }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(0x7f)));
+    asm.emit(Mov(Rdx, Imm(0xf5)));
+    append(&mut asm, &[0xee, 0xeb, 0xfe]); // out dx, al; jmp to itself
+    asm.finish_short()
+}
+
+/// `fn(port: u16, byte: u8) -> i64`, as a system call. The result is 0.
+fn write_port() -> Code
+    ensures { Meets result spec.WriteCode }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdx, Reg(Rdi)));
+    asm.emit(Mov(Rax, Reg(Rsi)));
+    append(&mut asm, &[0xee]); // out dx, al
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(port: u16) -> i64`, as a system call. The result is the byte.
+fn read_port() -> Code
+    ensures { Meets result spec.ReadCode }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdx, Reg(Rdi)));
+    asm.emit(Mov(Rax, Imm(0)));
+    append(&mut asm, &[0xec]); // in al, dx
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn append(asm: &mut Assembler, bytes: &[u8])
+    ensures appends { Appends asm.old asm.new (spec.Raw bytes.now) }
+    ensures labels { Settles asm.old asm.new }
+    ensures size { AddsAtMost asm.old asm.new (length bytes.now) }
+{
+    asm.append(&Code::new(bytes.to_vec(), Vec::new()));
+}
+
+fn at(base: Register, offset: i32) -> Address
+    ensures value { result ≡ record { base = base; offset = offset } }
+{
+    Address { base, offset }
+}
