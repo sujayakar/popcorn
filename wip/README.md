@@ -13,8 +13,9 @@ Proved here so far, on the model of one processor:
   to the kernel and has left the kernel's memory alone, a fault or the timer brings the
   processor back to where the kernel called `enter`, with the registers a call keeps.
 - `spec/src/Stub/Staying.antt`: the meeting points with `ring3/`. The state that `enter` ends in
-  has the settings that the ring 3 proof asks for, and any state in which ring 3 keeps the kernel's
-  registers still traps to the kernel.
+  is one that the ring 3 proof starts from: its settings, popcorn's tables of pages
+  (`Paging.antt`) and its tables of segments and gates (`Shelves.antt`). And any state in which
+  ring 3 keeps the kernel's registers still traps to the kernel.
 - `ring3/src`: what a process in ring 3 can do to the machine. `Window.antt` is new: page tables
   in three levels that give a program one page of 2 MiB, as popcorn's do, meet what that proof
   asks of tables.
