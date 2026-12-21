@@ -29,9 +29,14 @@ pub record End : Type 0 where
   pub side : Side
   pub channel : Name
 
+abbrev pub sender_of : Name → End
+sender_of name = record { side = sending; channel = name }
+
 pub record Message (Words : Type 0) : Type 0 where
   pub words : Words
-  pub passed : Option End
+  -- An end to send with, of this channel. Ends to receive with can't be sent: a process keeps them, or
+  -- gives them to a process that it makes. So some process can always receive what is on its way.
+  pub passed : Option Name
 
 pub record Channel (Words : Type 0) : Type 0 where
   pub queue : List (Message Words)
@@ -142,16 +147,16 @@ mod _ (cpu : Processor) where
 
   -- ### Messages
 
-  unfoldable pub enqueue : Channel cpu.Words → cpu.Words → Option End → Channel cpu.Words
+  unfoldable pub enqueue : Channel cpu.Words → cpu.Words → Option Name → Channel cpu.Words
   enqueue old words passed = record old {
     queue = old.queue ++ [ record { words = words; passed = passed } ];
   }
 
   unfoldable pub send_end : Process → Name → Channel cpu.Words → cpu.Words → ℕ → Option End → Effect
-  send_end me _ _ _ _ none = refuse me
-  send_end me name old words place (some it) =
+  send_end me name old words place (some (record { side = sending; channel = passed })) =
       on_channel (record (answer me done) { handles = set place none me.handles }) name
-        (enqueue old words (some it))
+        (enqueue old words (some passed))
+  send_end me _ _ _ _ _ = refuse me
 
   unfoldable pub send_some : Process → Name → Channel cpu.Words → cpu.Words → Option ℕ → Effect
   send_some me name old words none = on_channel (answer me done) name (enqueue old words none)
@@ -177,8 +182,8 @@ mod _ (cpu : Processor) where
   take_first me _ old [] = cond old.has_sender (alone me) (alone (answer me closed))
   take_first me name old (record { words = words; passed = none } ∷ rest) =
       on_channel (answer me (received words none)) name (record old { queue = rest })
-  take_first me name old (record { words = words; passed = some it } ∷ rest) =
-      take_end me name (record old { queue = rest }) words (add it me.handles)
+  take_first me name old (record { words = words; passed = some passed } ∷ rest) =
+      take_end me name (record old { queue = rest }) words (add (sender_of passed) me.handles)
 
   unfoldable pub receive_from : Process → (Name → Channel cpu.Words) → Option End → Effect
   receive_from me channels (some (record { side = receiving; channel = name })) =
@@ -190,7 +195,7 @@ mod _ (cpu : Processor) where
   unfoldable pub ends_in : Queue → List End
   ends_in [] = []
   ends_in (record { words = _; passed = none } ∷ rest) = ends_in rest
-  ends_in (record { words = _; passed = some it } ∷ rest) = it ∷ ends_in rest
+  ends_in (record { words = _; passed = some passed } ∷ rest) = sender_of passed ∷ ends_in rest
 
   -- Whoever closes an end gets its slot. The messages that nobody will receive are lost, and the ends in
   -- them are closed next.
@@ -202,7 +207,7 @@ mod _ (cpu : Processor) where
       on_channel
         (record me {
           budget = gains Resource.slot 1 me.budget;
-          closing = rest ++ ends_in (channels name).queue;
+          closing = ends_in (channels name).queue ++ rest;
         })
         name (record (channels name) { has_receiver = false; queue = [] })
 
