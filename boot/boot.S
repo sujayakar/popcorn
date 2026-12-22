@@ -14,19 +14,20 @@
 .set LONG_MODE, 0x80
 .set IDT, 0x600
 .set TRAPS, 0x820
-.set PUT, 0xb80                         # klink's stubs know this,
-.set ENTER, 0xba0                       # and this.
+.set GATES, 0xb80                       # klink's stubs know the three below.
+.set POKE, GATES
+.set PEEK, GATES + 0x20
+.set ENTER, GATES + 0x40
 .set TABLES, 0x1000
 .set PAYLOAD, 0x5000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
 .set STACK_BOTTOM, 0x4000000
 .set STACK_TOP, 0x41f0000
-.set WINDOW, 0x4200000                  # The process that runs: its code and its memory, a page each,
-.set PROCESS, WINDOW + 0x2000           # and its registers, where a trap from ring 3 pushes.
-.set WINDOW_END, PROCESS + 22 * 8
-.set WORDS, (WINDOW_END - WINDOW) / 8
-.set VIRTUAL, 0x8000000                 # Ring 3 has the two pages here, and nothing else.
-.set KERNEL, WINDOW - 9 * 8             # The kernel's own, right below the window
+.set WINDOW, 0x4200000                  # The process that runs. Its code and its memory come first, a page each.
+.set VIRTUAL, 0x8000000                 # Ring 3 has those two pages here, and nothing else.
+.set WINDOW_END, 0x4400000
+.set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
+.set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
 .set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
@@ -224,22 +225,28 @@ at_text: .asciz " at "
 end_text: .asciz "\n"
 digits: .ascii "0123456789abcdef"
 
-# The two gates. The kernel's own code comes here by a jump, with the place to go on at in rcx, and the
-# address of a process's image in rsi: its code, its memory and its registers. `put` copies that into the
-# window. `enter` runs the process there until it traps, and copies back what is in the window then. So no
-# process finds there what another has left. The registers that a function must keep are then as they were.
-#
-# The kernel's code is compiled, and it is proved to keep to memory of its own. The window isn't, so this is
-# its only way to use that.
-.org PUT
-put:
-    movq %rcx, %rdx
-    movl $WORDS, %ecx
-1:  movq -8(%rsi, %rcx, 8), %rax
-    movq %rax, WINDOW - 8(, %rcx, 8)
-    loop 1b
-    jmp *%rdx
+# The kernel's own code comes here by a jump, with the place to go on at in rcx. That code is compiled, and
+# it is proved to keep to memory of its own. The window isn't, so these are its only ways to use that.
 
+# Puts rsi into the word with the number edi of the window.
+.org POKE
+poke:
+    andl $0x3ffff, %edi                 # So it is in the window, whatever the number.
+    xchgq %rsi, WINDOW(, %rdi, 8)       # A `mov` would leave the word in the processor's store buffer.
+    jmp *%rcx
+
+# Leaves the word with the number edi in rax. It adds 0 to it, so that this waits for the processor's
+# stores too, as the other two do.
+.org PEEK
+peek:
+    andl $0x3ffff, %edi
+    xorl %eax, %eax
+    lock xaddq %rax, WINDOW(, %rdi, 8)
+    jmp *%rcx
+
+# Runs the process whose registers are at the end of the window until it traps. The registers that a
+# function must keep are then as they were.
+#
 # A process gets no SSE, which the kernel's own code may use: it traps at its first instruction that would
 # touch those registers. Its registers may hold anything here. What `iretq` would trap on is replaced.
 .org ENTER
@@ -254,7 +261,6 @@ enter:
     movq %r13, KERNEL + 40
     movq %r14, KERNEL + 48
     movq %r15, KERNEL + 56
-    movq %rsi, KERNEL + 64
 
     movl PROCESS + 17 * 8, %eax         # So its code is below 4 GiB.
     movq %rax, PROCESS + 17 * 8
@@ -299,15 +305,9 @@ leave:
     movq %rdx, PROCESS + 11 * 8
     movq %rcx, PROCESS + 12 * 8
     movq %rbx, PROCESS + 13 * 8
-    movq %rax, PROCESS + 14 * 8
+    xchgq %rax, PROCESS + 14 * 8        # This one waits for the others, and from here on nothing is stored.
 
-    movq KERNEL + 64, %rsi
-    movl $WORDS, %ecx
-1:  movq WINDOW - 8(, %rcx, 8), %rax
-    movq %rax, -8(%rsi, %rcx, 8)
-    loop 1b
-
-    clts                                # This waits for all these stores.
+    clts                                # This waits for those stores.
     ldmxcsr default_mxcsr(%rip)
     movl $default_flags, %esp
     popfq
@@ -350,6 +350,7 @@ pd:
     .endif
     .set i, i + 1
 .endr
+
 pt:
     .quad WINDOW + 0x67
     .quad WINDOW + 0x1000 + 0x67

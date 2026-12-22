@@ -1,61 +1,119 @@
 -- What a kernel's calls say of the processes that it has run.
 
-from KernelCalls.Rows use put_name, run_name
-from Prim.Native.Nat use ℕ
-from RattleDenotation.Platform use Exchange
-from RattleGuarantees.Calls use is_named
-from native.List use drop, get_or, length
-from std.Bool use cond, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
+from KernelCalls.Rows use enter_name, peek_name, poke_name
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌^◌
+from RattleDenotation.Platform use Exchange, SystemRequest
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use ltb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 
-from std.Path use refl, ◌≡◌
 
--- The image that is in place, if the kernel has put one there.
-abbrev pub Image : Type 0
-Image = Option (List ℕ)
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
--- A buffer that was `before` starts with what it `received`. The rest is as it was.
-abbrev pub over : (received before : List ℕ) → List ℕ
-over received before = received ++ drop (length received) before
+abbrev pub poking : (index value : ℕ) → SystemRequest
+poking index value = record { name = poke_name; arguments = [ index, value ]; sent = [] }
 
-abbrev pub left_by : (it : Image) → Exchange → List ℕ
-left_by it call = over (get_or call.received 0 []) (elim it [ some before ↦ before | none ↦ [] ])
+abbrev pub peeking : (index nothing : ℕ) → SystemRequest
+peeking index nothing = record { name = peek_name; arguments = [ index, nothing ]; sent = [] }
 
-abbrev pub next_image : Image → Exchange → Image
-next_image it call =
-    cond (is_named put_name call.request.name) (some (get_or call.request.sent 0 []))
-      (cond (is_named run_name call.request.name) (some (left_by it call)) it)
+abbrev pub entering : SystemRequest
+entering = record { name = enter_name; arguments = []; sent = [] }
 
--- With one of these calls, a process has taken the image `before` to `after`.
-abbrev pub IsRunOf : Image → Exchange → (before after : List ℕ) → Type 0
-IsRunOf it call before after =
-    (is_named run_name call.request.name ≡ true) × (it ≡ some before) × (left_by it call ≡ after)
+-- The answer is signed.
+abbrev pub word_in : (answer : ℤ) → ℕ
+word_in (pos word) = word
+word_in (negsuc n) = 2 ^ 64 - suc n
 
-abbrev pub WasRunFrom : Image → List Exchange → (before after : List ℕ) → Type 0
-WasRunFrom _ [] _ _ = ⊥
-WasRunFrom it (call ∷ calls) before after =
-    IsRunOf it call before after ⊎ WasRunFrom (next_image it call) calls before after
+-- The words of an image: a page of code, a page of memory, and 22 registers. In the window, the registers are at
+-- the end.
+abbrev pub image_words : ℕ
+image_words = 1046
 
-abbrev pub WasRun : List Exchange → (before after : List ℕ) → Type 0
-WasRun = WasRunFrom none
+abbrev pub in_window : (i : ℕ) → ℕ
+in_window i = cond (ltb i 1024) i (i + 261098)
 
-pub was_already : (it : Image) (early late : List Exchange) (before after : List ℕ)
-    → WasRunFrom it early before after
-    → WasRunFrom it (early ++ late) before after
-was_already _ [] _ _ _ never = absurd never
-was_already _ (_ ∷ _) _ _ _ (inl now) = inl now
-was_already it (call ∷ early) late before after (inr later) =
-    inr (was_already (next_image it call) early late before after later)
+-- These calls put the words there, one after another.
+abbrev pub Pokes : (at : ℕ) (words : List ℕ) → List Exchange → Type 0
+Pokes _ [] [] = Unit
+Pokes at (word ∷ words) (call ∷ calls) =
+    (call.request ≡ poking (in_window at) word) × Pokes (suc at) words calls
+Pokes _ _ _ = ⊥
 
-pub was_just : (it : Image) (early : List Exchange) (put run : Exchange) (before after : List ℕ)
-    → is_named put_name put.request.name ≡ true
-    → is_named run_name run.request.name ≡ true
-    → get_or put.request.sent 0 [] ≡ before
-    → over (get_or run.received 0 []) before ≡ after
-    → WasRunFrom it (early ++ [ put, run ]) before after
-was_just _ [] put run before after puts runs sent received =
-    inr (inl (runs, rw puts (rw sent refl), rw puts (rw sent received)))
-was_just it (call ∷ early) put run before after puts runs sent received =
-    inr (was_just (next_image it call) early put run before after puts runs sent received)
+-- And these find them there.
+abbrev pub Peeks : (at : ℕ) (words : List ℕ) → List Exchange → Type 0
+Peeks _ [] [] = Unit
+Peeks at (word ∷ words) (call ∷ calls) =
+    (call.request ≡ peeking (in_window at) 0)
+    × (word_in call.result ≡ word)
+    × Peeks (suc at) words calls
+Peeks _ _ _ = ⊥
+
+-- With these calls, a process has taken the image `before` to `after`.
+pub record WasRun (calls : List Exchange) (before after : List ℕ) : Type 0 where
+  pub earlier : List Exchange
+  pub pokes : List Exchange
+  pub enter : Exchange
+  pub peeks : List Exchange
+  pub later : List Exchange
+  pub whole : earlier ++ (pokes ++ enter ∷ (peeks ++ later)) ≡ calls
+  pub puts : Pokes 0 before pokes
+  pub is_all : length before ≡ image_words
+  pub enters : enter.request ≡ entering
+  pub gets : Peeks 0 after peeks
+  pub is_whole : length after ≡ image_words
+
+pub was_already : (early late : List Exchange) {before after : List ℕ}
+    → WasRun early before after
+    → WasRun (early ++ late) before after
+was_already early late it = record {
+  earlier = it.earlier;
+  pokes = it.pokes;
+  peeks = it.peeks;
+  later = it.later ++ late;
+  enter = it.enter;
+  whole =
+      ap (λ rest. it.earlier ++ (it.pokes ++ it.enter ∷ rest))
+        (sym (append_assoc it.peeks it.later late))
+      ∙ ap (λ rest. it.earlier ++ rest)
+          (sym (append_assoc it.pokes (it.enter ∷ (it.peeks ++ it.later)) late))
+      ∙ sym (append_assoc it.earlier (it.pokes ++ it.enter ∷ (it.peeks ++ it.later)) late)
+      ∙ ap (λ calls. calls ++ late) it.whole;
+  puts = it.puts;
+  is_all = it.is_all;
+  enters = it.enters;
+  gets = it.gets;
+  is_whole = it.is_whole;
+}
+
+further : (at more : ℕ) → suc at + more ≡ at + suc more
+further at more = omega
+
+here : (at : ℕ) → at + 0 ≡ at
+here at = omega
+
+pub one_more_poke : (at : ℕ) (words : List ℕ) (calls : List Exchange) (word : ℕ) (call : Exchange)
+    → Pokes at words calls
+    → call.request ≡ poking (in_window (at + length words)) word
+    → Pokes at (words ++ [ word ]) (calls ++ [ call ])
+one_more_poke at [] [] word call _ is = (is ∙ ap (λ i. poking (in_window i) word) (here at), tt)
+one_more_poke _ [] (_ ∷ _) _ _ never _ = elim never [ ]
+one_more_poke _ (_ ∷ _) [] _ _ never _ = elim never [ ]
+one_more_poke at (_ ∷ words) (_ ∷ calls) word call (first, rest) is = (first,
+    one_more_poke (suc at) words calls word call rest
+      (is ∙ ap (λ i. poking (in_window i) word) (sym (further at (length words)))))
+
+pub one_more_peek : (at : ℕ) (words : List ℕ) (calls : List Exchange) (word : ℕ) (call : Exchange)
+    → Peeks at words calls
+    → call.request ≡ peeking (in_window (at + length words)) 0
+    → word_in call.result ≡ word
+    → Peeks at (words ++ [ word ]) (calls ++ [ call ])
+one_more_peek at [] [] word call _ is result =
+    (is ∙ ap (λ i. peeking (in_window i) 0) (here at), result, tt)
+one_more_peek _ [] (_ ∷ _) _ _ never _ _ = elim never [ ]
+one_more_peek _ (_ ∷ _) [] _ _ never _ _ = elim never [ ]
+one_more_peek at (_ ∷ words) (_ ∷ calls) word call (first, answers, rest) is result = (first,
+    answers,
+    one_more_peek (suc at) words calls word call rest
+      (is ∙ ap (λ i. peeking (in_window i) 0) (sym (further at (length words)))) result)
