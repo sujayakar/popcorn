@@ -1,5 +1,6 @@
 -- The theorem to prove of a boot image: from the loader's handoff on, the machine only does what a
--- specification of its ports allows, and if its devices answer, it does all of that.
+-- specification of its ports allows, no process keeps the processor, and if its devices answer, the machine does
+-- all of that.
 
 from Microkernel.Handoff use Handoff, the_processor
 from Microkernel.Ports use PortEvent, ports_used
@@ -8,28 +9,31 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌
 use X86.Base.Bits
 from X86.Base.Lts use Lts, Run, Steps
 from X86.Chip.Claim use Config-Valid, Evidence
-from X86.Config.Config use Config, CpuModel, CpuModel-has, CpuModel-reports
+from X86.Config.Config use Config, CpuModel, CpuModel-apicId, CpuModel-has, CpuModel-reports
 use X86.Config.Feature
 from X86.Config.Feature use Feature
 from X86.Init use Fin, ◌#◌, ◌==◌
-from X86.Machine.Fair use Fair
+from X86.Machine.Accept use Accepted
+from X86.Machine.Fair use Fair, Often, Processor-MostUrgent, Status-atRest
 from X86.Machine.Label use Label, Lts-closed
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Machine-outcome, Outcome, Processor-outcome
 from X86.Machine.Prog use Unmodelled
-from X86.Machine.Processor use ProcessorEvent, Status
+from X86.Machine.Processor use Processor, ProcessorEvent, Status
 from X86.Model use x86
-from X86.State.Apic use ApicMessage, ApicSignal, eqApicSignal
-from X86.State.Interrupt use Exception
+from X86.State.Apic use ApicMessage, ApicSignal, Destination-includes, eqApicSignal
+from X86.State.Interrupt use Exception, Interrupt
+from X86.State.Regs use InterruptShadow
 use X86.State.Regs
 from X86.State.Segment use ring3
 from X86.Msr.XsaveOffsets use CpuModel-reportedComponents, CpuModel-userComponents
 from X86.Std.Fin use first
 from X86.Std.List use ◌∈◌
 from native.List use get_or, length
-from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
 
 
 from std.Path use ◌≡◌
@@ -95,9 +99,8 @@ pub record HasHeader (image : List ℕ) : Type 0 where
 abbrev pub in_a_process : X86Machine 1 → Type 0
 in_a_process s = (the_processor s).regs.system.cpl ≡ ring3
 
--- A processor may be about to run an instruction of a process only if this holds: the kernel has set the timer by
--- then. The timer interrupts only once for each time that it is set. That the kernel sets it anew for each turn
--- isn't said here.
+-- A processor may be about to run an instruction of a process only if this holds: the timer has started, and
+-- ends the process's turn.
 abbrev pub IsTimed : List PortEvent → Type 0
 IsTimed used = is_armed used ≡ true
 
@@ -126,17 +129,77 @@ IsBeyond s =
     in_a_process s
     × ((reason : Unmodelled) × (Processor-outcome (the_processor s) ≡ Outcome.stuck reason))
 
+-- ## What is assumed of a run
+
+-- The timer's interrupt, as a processor takes it
+abbrev pub timers : Accepted
+timers = Accepted.deliver (Interrupt.external (32 # 8))
+
+-- The timer's interrupt waits for the processor to take it.
+abbrev pub has_tick : X86Machine 1 → Type 0
+has_tick s = (the_processor s).apic.extIntPending ≡ some (32 # 8)
+
+abbrev pub reaches_us : Config 1 → ApicMessage → Bool
+reaches_us cfg m = is_tick m && Destination-includes (CpuModel-apicId (cfg.cpu (first 0))) m.dest
+
+-- Some instructions keep interrupts waiting until the next one is done, such as a load of SS.
+abbrev pub without_delay : Processor → Processor
+without_delay c = record c { regs.interruptShadow = InterruptShadow.none }
+
+-- The model's own rule of fairness, for the timer: if its interrupt is the most urgent each time that the
+-- processor is between two instructions, it is taken. But the model's asks nothing if the interrupt has to wait
+-- at some of these times. So a process that only loads SS, again and again, could put it off for good. Here such
+-- a delay is no excuse. A processor has to take the interrupt after the instruction that follows the load.
+abbrev pub TakesTimers : (ℕ → X86Machine 1) → (ℕ → Label 1) → Type 0
+TakesTimers state label = Often λ now.
+    ((Status-atRest (the_processor (state now)).status ≡ true)
+      × ¬ Processor-MostUrgent (without_delay (the_processor (state now))) timers)
+    ⊎ (label now ≡ Label.processor (first 0) (ProcessorEvent.interrupt timers))
+
+-- What can run runs, what is on its way arrives, and the timer does its work. `before` are the labels of the steps
+-- that led to where the run starts.
+pub record IsFair {cfg : Config 1} (before : List (Label 1)) (run : Run (quiet cfg)) : Type 0 where
+  pub fair : Fair run.state run.label
+  pub ticks :
+      Ticks
+        (reaches_us cfg)
+        (λ now. has_tick (run.state now))
+        (λ now. before ++ labels_until run.label now)
+        run.label
+  pub takes_timers : TakesTimers run.state run.label
+
+-- ## The theorem
+
+-- An exception, or an interrupt, takes the processor from what it was doing.
+abbrev pub ends_turn : Label 1 → Bool
+ends_turn (Label.processor _ (ProcessorEvent.raise _)) = true
+ends_turn (Label.processor _ (ProcessorEvent.interrupt _)) = true
+ends_turn _ = false
+
+-- The process that runs is stopped at some time, or it goes beyond the model.
+abbrev pub TurnEnds : {cfg : Config 1} (run : Run (quiet cfg)) → Type 0
+TurnEnds run =
+    (later : ℕ) × in_a_process (run.state later)
+    × ((ends_turn (run.label later) ≡ true) ⊎ IsBeyond (run.state later))
+
 mod _ (Answers Allows Finishes : List PortEvent → Type 0) where
   -- `Answers` is what a run needs of its devices.
   pub record IsCorrectOn (cfg : Config 1) (s : X86Machine 1) : Type 0 where
     pub is_safe : (labels : List (Label 1)) (t : X86Machine 1)
         → Steps (quiet cfg) s labels t
         → IsGood Allows IsTimed cfg labels t
-    -- An image that does nothing would be safe too. That a process's turn ends takes the timer.
+    -- Whenever a process runs, its turn ends.
+    pub turns_end : (labels : List (Label 1)) (t : X86Machine 1)
+        → Steps (quiet cfg) s labels t
+        → (the_processor t).status ≡ Status.ready
+        → in_a_process t
+        → (run : Run (quiet cfg)) → run.state 0 ≡ t
+        → IsFair labels run
+        → TurnEnds run
+    -- An image that does nothing would be safe too.
     pub finishes : (run : Run (quiet cfg))
         → run.state 0 ≡ s
-        → Fair run.state run.label
-        → Ticks is_tick (labels_until run.label) run.label
+        → IsFair [] run
         → ((n : ℕ) → Answers (ports_used (labels_until run.label n)))
         → (n : ℕ) × (Finishes (ports_used (labels_until run.label n)) ⊎ IsBeyond (run.state n))
 

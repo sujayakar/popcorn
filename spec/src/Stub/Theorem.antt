@@ -2,7 +2,9 @@
 -- in which the stub leaves the machine.
 
 from Microkernel.Alone use Real
-from Microkernel.Boots use Boots, HasHeader, IsCorrectOn, IsGood, IsHost, IsTimed, base_of, quiet
+from Microkernel.Boots use
+    Boots, HasHeader, IsCorrectOn, IsFair, IsGood, IsHost, IsTimed, TurnEnds, base_of, has_tick,
+    in_a_process, labels_until, quiet, reaches_us
 from Microkernel.Handoff use Handoff, the_processor
 from Microkernel.Ports use PortEvent, ports_used
 from Microkernel.Session use bytes_of, code_from
@@ -39,12 +41,13 @@ from Microkernel.Stub.States use at0, calm, plain
 from Microkernel.Stub.Tables use HasTables
 from Microkernel.Stub.Translates use HasRam
 from Microkernel.Stub.Works use Rests, mem_of, stored
+from Microkernel.Timer use is_armed
 from Prim.Native.Nat use ℕ, ◌/◌, ◌<◌, ◌≤◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 use X86.Std.BitVec
 from X86.Base.Bits use Bits
-from X86.Base.Lts use Steps
+from X86.Base.Lts use Run, Steps
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config, CpuModel, CpuModel-has
@@ -61,7 +64,7 @@ from X86.Machine.Memory use BufferEntry
 from X86.Machine.Outcome use Machine-outcome, Machine-quiescent, Outcome, Processor-outcome, join
 from X86.Machine.Processor use Processor, ProcessorEvent, Status
 from X86.Machine.Prog use Exit, Prog, Unmodelled
-from X86.State.Apic use ApicSignal
+from X86.State.Apic use ApicMessage, ApicSignal
 from X86.State.Interrupt use Exception
 from X86.State.Regs use Regs
 from X86.State.Segment use ring0, ring3
@@ -69,7 +72,7 @@ from X86.Std.Fin use first
 from X86.Std.List use ◌∈◌
 from native.List use length
 from std.Bool use Bool, cond, false, false≢true, not, true, true≢false
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 
 
@@ -407,23 +410,17 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
       (kernel : (t : X86Machine 1)
         → IsEntered contents t
         → IsCorrectOn Never Allows Never cfg t) where
-    is_safe : {t u : X86Machine 1} {labels : List (Label 1)}
-        → Steps (quiet cfg) t labels u
-        → OnTheWay t
-        → IsGood Allows IsTimed cfg labels u
-    is_safe (Steps.nil {s}) way =
-        is_good cfg s nothing
-          (λ ready user. absurd (
-            watched_in_kernel Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
-              way.processor.watched ready user))
-          (watched_fine Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
-            way.processor.watched)
-          λ i x t step.
-            (turns Untouched (own cfg runs (has_ram cfg host) m) cfg
-                (kept cfg runs (has_ram cfg host) m) step way).traps
-              i x refl
-    is_safe (Steps.cons {s} {t} {u} {l} {ls} step rest) way =
-        extend l ls u went.unseen (go went.still.processor refl (is_safe rest))
+    unseen_by : {s t : X86Machine 1} {l : Label 1} → quiet cfg s l t → OnTheWay s → Unseen l
+    unseen_by step way =
+        (turns Untouched (own cfg runs (has_ram cfg host) m) cfg
+          (kept cfg runs (has_ram cfg host) m) step way).unseen
+
+    -- The stub goes on, or the kernel begins.
+    steps_on : {s t : X86Machine 1} {l : Label 1}
+        → quiet cfg s l t
+        → OnTheWay s
+        → OnTheWay t ⊎ IsEntered contents t
+    steps_on {s} {t} {l} step way = go went.still.processor refl
       where
         went :
             Went Untouched
@@ -438,9 +435,8 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
         go : {d : Processor}
             → Later cfg runs (has_ram cfg host) m went.still.empty d (mem_of went.still.seen)
             → d ≡ the_processor t
-            → (OnTheWay t → IsGood Allows IsTimed cfg ls u)
-            → IsGood Allows IsTimed cfg ls u
-        go (Later.going still) same onwards = onwards (record {
+            → OnTheWay t ⊎ IsEntered contents t
+        go (Later.going still) same = inl (record {
           seen = went.still.seen;
           shown = went.still.shown;
           tables = went.still.tables;
@@ -457,25 +453,86 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
           messages = went.still.messages;
           no_shootdowns = went.still.no_shootdowns;
         })
-        go (Later.over drained ready booted rests) same onwards =
-            (kernel t (record {
-              is_ready = subst (λ d. d.status ≡ Status.ready) same ready;
-              rests = subst Rests same rests;
-              seen = went.still.seen;
-              booted = subst (λ d. Booted m d.regs (mem_of went.still.seen)) same booted;
-              shown = went.still.shown;
-              is_empty = went.still.emptied drained;
-              has_tables = went.still.tables;
-              messages = went.still.messages;
-              no_shootdowns = went.still.no_shootdowns;
-            })).is_safe
-              ls u rest
+        go (Later.over drained ready booted rests) same = inr (record {
+          is_ready = subst (λ d. d.status ≡ Status.ready) same ready;
+          rests = subst Rests same rests;
+          seen = went.still.seen;
+          booted = subst (λ d. Booted m d.regs (mem_of went.still.seen)) same booted;
+          shown = went.still.shown;
+          is_empty = went.still.emptied drained;
+          has_tables = went.still.tables;
+          messages = went.still.messages;
+          no_shootdowns = went.still.no_shootdowns;
+        })
+
+    is_safe : {t u : X86Machine 1} {labels : List (Label 1)}
+        → Steps (quiet cfg) t labels u
+        → OnTheWay t
+        → IsGood Allows IsTimed cfg labels u
+    is_safe (Steps.nil {s}) way =
+        is_good cfg s nothing
+          (λ ready user. absurd (
+            watched_in_kernel Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
+              way.processor.watched ready user))
+          (watched_fine Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
+            way.processor.watched)
+          λ i x t step.
+            (turns Untouched (own cfg runs (has_ram cfg host) m) cfg
+                (kept cfg runs (has_ram cfg host) m) step way).traps
+              i x refl
+    is_safe (Steps.cons {s} {t} {u} {l} {ls} step rest) way =
+        extend l ls u (unseen_by step way) (elim (steps_on step way) [
+          | inl way ↦ is_safe rest way
+          | inr entered ↦ (kernel t entered).is_safe ls u rest
+        ])
+
+    -- What a run needs doesn't change by steps that use no port.
+    still_fair : {l : Label 1} {ls : List (Label 1)} {run : Run (quiet cfg)}
+        → Unseen l
+        → IsFair (l ∷ ls) run
+        → IsFair ls run
+    still_fair {l} {ls} {run} unseen it = record {
+      fair = it.fair;
+      ticks = λ now.
+          let (later, after, then) = it.ticks now in
+          (later, after,
+            subst
+              (λ used.
+                (is_armed used ≡ false)
+                ⊎ has_tick (run.state later)
+                ⊎ ((message : ApicMessage) × (reaches_us cfg message ≡ true)
+                    × (run.label later ≡ Label.deviceInterrupt message)))
+              (unseen (ports_used (ls ++ labels_until run.label later))) then);
+      takes_timers = it.takes_timers;
+    }
+
+    -- The kernel's processes run once the stub is over.
+    turns_end : {t u : X86Machine 1} {labels : List (Label 1)}
+        → Steps (quiet cfg) t labels u
+        → OnTheWay t
+        → (the_processor u).status ≡ Status.ready
+        → in_a_process u
+        → (run : Run (quiet cfg)) → run.state 0 ≡ u
+        → IsFair labels run
+        → TurnEnds run
+    turns_end (Steps.nil {s}) way ready user _ _ _ = absurd (
+        watched_in_kernel Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
+          way.processor.watched ready user)
+    turns_end (Steps.cons {s} {t} {u} {l} {ls} step rest) way ready user run starts fair =
+        elim (steps_on step way) [
+          | inl way_on ↦
+              turns_end rest way_on ready user run starts (still_fair (unseen_by step way) fair)
+          | inr entered ↦
+              (kernel t entered).turns_end ls u rest ready user run starts
+                (still_fair (unseen_by step way) fair)
+        ]
 
     -- From the loader's handoff on, whatever the processor and the devices do.
     pub stub_is_correct : IsCorrectOn Never Allows Never cfg s
     stub_is_correct = record {
       is_safe = λ labels t path. is_safe path at_start;
-      finishes = λ run begins fair ticks answers. absurd (answers 0);
+      turns_end = λ labels t path. turns_end path at_start;
+      finishes = λ _ _ _ answers. absurd (answers 0);
     }
 
 -- So of a boot image, only its kernel is left to prove.

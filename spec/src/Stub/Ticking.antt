@@ -1,0 +1,838 @@
+-- While a process runs, its turn goes on until an exception or an interrupt ends it, and the timer's interrupt
+-- comes ever closer. So every turn ends.
+
+from Microkernel.Boots use
+    IsBeyond, IsFair, TurnEnds, ends_turn, has_tick, in_a_process, labels_until, quiet, reaches_us,
+    timers, without_delay
+from Microkernel.Handoff use the_processor
+use Microkernel.Ports
+from Microkernel.Ports use ports_used
+from Microkernel.Stub.Entered use Entered, calling
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Jumps use landing
+from Microkernel.Stub.Keeps use Unchanged
+from Microkernel.Stub.Known use busy, image, trip_fixed
+use Microkernel.Stub.Laps
+from Microkernel.Stub.Laps use
+    from_there, its_starts, never_mine, own_misses, trapping_user, unchanged, user_plain, writes_own
+use Microkernel.Stub.Lifts
+from Microkernel.Stub.Lifts use
+    Carries, IsKept, IsUnderWay, Unseen, Went, in_the_middle, me, only_one, turns
+from Microkernel.Stub.Paging use user_fixed, window
+from Microkernel.Stub.Pasts use Past, forgets
+use Microkernel.Stub.Roams
+from Microkernel.Stub.Roams use Expected, Onwards, Roams, Sees, interrupts, its_tables, roams, stays_in
+from Microkernel.Stub.Shelves use shown
+from Microkernel.Stub.Sight use Pinned
+from Microkernel.Stub.Silent use is_timer, still_waits
+from Microkernel.Stub.Stages use Runs
+from Microkernel.Stub.Tables use HasTables
+from Microkernel.Stub.Translates use HasRam
+from Microkernel.Stub.Trapped use Traps-from
+from Microkernel.Stub.Works use mem_of, stored
+from Microkernel.Timer use is_armed
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Ring3.Running
+from Ring3.Running use no_lease
+use Ring3.Stays
+from Ring3.Stays use Allowed, Holds, Kept, kept
+from Ring3.Space use Starts, world
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Lts use Run
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config, CpuModel, CpuModel-apicId
+from X86.Config.Profile use Profile
+from X86.Init use Fin, eqBits, eqFin, eqOption, ◌#◌, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Accept use Accept, Regs-takes, Regs-takesInterrupts
+from X86.Machine.Guest.Arrival use Route-unless
+from X86.Machine.Guest.Route use Regs-interruptFlag, Regs-route
+from X86.Machine.ApicRules use Apic-receive
+use X86.Machine.Fair
+from X86.Machine.Fair use
+    Accepted-rank, Processor-CanAccept, Processor-MostUrgent, Processor-promises, Status-atRest
+use X86.Machine.Outcome
+from X86.Machine.Wake use Apic-promises
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use MemEvent, x86Memory
+use X86.Machine.Platform
+use X86.Machine.Processor
+from X86.Machine.Processor use
+    EntryPoint, Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal,
+    ProcessorEvent-ofTranslation, Status, Status-accepts
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, PlatformReq-Ans, Req, Req-Ans
+from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Answer, Processor-Step
+from X86.Machine.Timers use Apic-pulse, Machine-timerStep
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq, get_set_same, split_ne_nil
+from X86.State.Apic use eqApicSignal, Apic, ApicMessage, ApicSignal, Destination-includes
+use X86.State.Regs
+from X86.State.Regs use Gpr, InterruptShadow, Regs
+from X86.State.Mode use Regs-trapDue
+use X86.State.Control
+from X86.State.Debug use PendingBreakpoint-hits
+use X86.State.Debug
+use X86.State.Virt
+use X86.Std.BitVec
+from X86.State.Segment use Selector-isNull
+from X86.Std.Fin use first
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The processor
+
+-- It is on its way to a handler, or on the handler's first instruction, which the hardware does by itself.
+abbrev pub delivers : Status → Bool
+delivers (Status.running (EntryPoint.exception _) _) = true
+delivers (Status.running (EntryPoint.accepted _ _) _) = true
+delivers _ = false
+
+heard : ProcessorEvent → Apic → Apic
+heard (ProcessorEvent.receive m) a = Apic-receive a m
+heard _ a = a
+
+mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (image : Contents) {given : Kept}
+    (starts : Starts (window image) given) where
+  answers_hear : {c c' : Processor} {q : Req} {a : Req-Ans q} {e : ProcessorEvent}
+      → Processor-Answer p cpu isRam c q a e c'
+      → Allowed (world starts) q
+      → c'.apic ≡ heard e c.apic
+  unfolding Allowed Processor.changeTlb ProcessorEvent-ofTranslation heard
+  answers_hear (Processor-Answer.any _) may = refl
+  answers_hear (Processor-Answer.choice _) may = refl
+  answers_hear {c} (Processor-Answer.translate {e} _) may = of e
+    where
+      of : (e : _) → c.apic ≡ heard (ProcessorEvent-ofTranslation e) c.apic
+      of none = refl
+      of (some _) = refl
+  answers_hear (Processor-Answer.translatePhysical _) may = absurd may
+  answers_hear Processor-Answer.fetch may = refl
+  answers_hear Processor-Answer.load may = refl
+  answers_hear Processor-Answer.store may = refl
+  answers_hear Processor-Answer.rmw may = refl
+  answers_hear Processor-Answer.fence may = refl
+  answers_hear Processor-Answer.persist may = refl
+  answers_hear Processor-Answer.changeTlb may = refl
+  answers_hear Processor-Answer.readApic may = refl
+  answers_hear Processor-Answer.writeApic may = absurd may
+  answers_hear Processor-Answer.platform may = refl
+  answers_hear Processor-Answer.virt may = refl
+
+  -- Within a turn, only a message changes the interrupt controller.
+  hears : {c : Processor} {e : ProcessorEvent} {c' : Processor}
+      → Processor-Step x86Isa p cpu isRam c e c'
+      → Roams image starts c
+      → Expected e
+      → stays_in e ≡ true
+      → c'.apic ≡ heard e c.apic
+  unfolding Processor.enter Ring3.Running.Goes Ring3.Stays.Stays heard
+  hears (Processor-Step.start _) now expected stays = refl
+  hears (Processor-Step.answer asking answer) now expected stays =
+      answers_hear answer (subst (Ring3.Running.Goes (its_tables image starts)) asking now.goes).0
+  hears (Processor-Step.answerEarly _ _ _) now expected stays = refl
+  hears (Processor-Step.commit _) now expected stays = refl
+  hears (Processor-Step.stop _) now expected stays = refl
+  hears (Processor-Step.resume _) now expected stays = refl
+  hears (Processor-Step.wake _) now expected stays = refl
+  hears (Processor-Step.raise _) now expected stays = absurd (false≢true stays)
+  hears (Processor-Step.interrupt _ _) now expected stays = absurd (false≢true stays)
+  hears Processor-Step.receive now expected stays = refl
+  hears (Processor-Step.lose _ _) now expected stays = absurd (cc only expected)
+  hears (Processor-Step.walk _) now expected stays = refl
+  hears (Processor-Step.setDirty _ _ _) now expected stays = refl
+  hears (Processor-Step.readAhead _ _ _) now expected stays = refl
+  hears (Processor-Step.evict _) now expected stays = refl
+  hears (Processor-Step.prefetch _ _) now expected stays = refl
+  hears {c} (Processor-Step.lease {e} used) now expected stays =
+      absurd (no_lease (its_tables image starts) c now.regs e used)
+
+pending_after : (e : ProcessorEvent) (a : Apic)
+    → Expected e
+    → a.extIntPending ≡ some (32 # 8)
+    → (heard e a).extIntPending ≡ some (32 # 8)
+unfolding heard Apic-receive
+pending_after (ProcessorEvent.receive _) a is pending =
+    subst (λ m. (Apic-receive a m).extIntPending ≡ some (32 # 8)) (sym is) refl
+pending_after ProcessorEvent.tau _ _ pending = pending
+pending_after (ProcessorEvent.memory _) _ _ pending = pending
+pending_after (ProcessorEvent.platform _ _) _ _ pending = pending
+pending_after (ProcessorEvent.commit _ _) _ _ pending = pending
+pending_after (ProcessorEvent.raise _) _ _ pending = pending
+pending_after (ProcessorEvent.interrupt _) _ _ pending = pending
+pending_after (ProcessorEvent.speculative _) _ _ pending = pending
+pending_after (ProcessorEvent.early _) _ _ pending = pending
+pending_after ProcessorEvent.evict _ _ pending = pending
+
+same_entry : (entry : EntryPoint) (rest later : Prog Regs)
+    → delivers (Status.running entry rest) ≡ delivers (Status.running entry later)
+same_entry EntryPoint.instruction _ _ = refl
+same_entry (EntryPoint.exception _) _ _ = refl
+same_entry (EntryPoint.accepted _ _) _ _ = refl
+
+-- Within a turn, no handler begins.
+midway :
+    {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor} {e : ProcessorEvent}
+    {c' : Processor}
+    → Processor-Step x86Isa p cpu isRam c e c'
+    → ((x : MemEvent) → Processor.useLease c x ≡ some c' → ⊥)
+    → stays_in e ≡ true
+    → delivers c.status ≡ false
+    → delivers c'.status ≡ false
+unfolding Processor.enter
+midway (Processor-Step.start _) no_lease stays before = refl
+midway (Processor-Step.answer {entry} asking _) no_lease stays before =
+    same_entry entry _ _ ∙ ap delivers (sym asking) ∙ before
+midway (Processor-Step.answerEarly {entry} asking _ _) no_lease stays before =
+    same_entry entry _ _ ∙ ap delivers (sym asking) ∙ before
+midway (Processor-Step.commit _) no_lease stays before = refl
+midway (Processor-Step.stop _) no_lease stays before = refl
+midway (Processor-Step.resume _) no_lease stays before = refl
+midway (Processor-Step.wake _) no_lease stays before = refl
+midway (Processor-Step.raise _) no_lease stays before = absurd (false≢true stays)
+midway (Processor-Step.interrupt _ _) no_lease stays before = absurd (false≢true stays)
+midway Processor-Step.receive no_lease stays before = before
+midway (Processor-Step.lose _ _) no_lease stays before = before
+midway (Processor-Step.walk _) no_lease stays before = before
+midway (Processor-Step.setDirty _ _ _) no_lease stays before = before
+midway (Processor-Step.readAhead _ _ _) no_lease stays before = before
+midway (Processor-Step.evict _) no_lease stays before = before
+midway (Processor-Step.prefetch _ _) no_lease stays before = before
+midway (Processor-Step.lease used) no_lease stays before = absurd (no_lease _ used)
+
+takes_it : (r : Regs) (a : Apic)
+    → Traps-from r
+    → a.extIntPending ≡ some (32 # 8)
+    → Regs-takesInterrupts (record r { interruptShadow = InterruptShadow.none }) a ≡ true
+unfolding Regs-takesInterrupts Regs-takes Regs-interruptFlag Regs-route Regs-trapDue Virt.initial
+    PendingBreakpoint-hits X86.State.Debug.Dr7-enabled X86.State.Debug.Dr7-kind Route-unless
+    Bits.ofFlags Bits.ofBool Bits.setBit Bits.splice Bits.zext Bits.slice Bits.lane
+    X86.Std.BitVec.toNat X86.Std.BitVec.ofNat X86.Std.BitVec.setWidth X86.Std.BitVec.◌&&&◌
+    X86.Std.BitVec.◌^^^◌ X86.Std.BitVec.◌<<<◌ X86.Std.BitVec.◌>>>◌
+takes_it r a from_ pending =
+    subst (λ r. Regs-takesInterrupts (record r { interruptShadow = InterruptShadow.none }) a ≡ true)
+      from_.is_set refl
+
+either : (b : Bool) → (b || true) ≡ true
+either true = refl
+either false = refl
+
+promises_it : (c : Processor)
+    → c.apic.extIntPending ≡ some (32 # 8)
+    → Processor-promises (without_delay c) timers ≡ true
+unfolding Processor-promises Apic-promises X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+promises_it c pending = rw pending (either _)
+
+plain_users : (r : Regs) → Traps-from r → r.cr4.uintr ≡ false
+unfolding X86.State.Control.Cr4-ofBits Bits.bit X86.Std.BitVec.getLsbD X86.Std.BitVec.toNat
+    X86.Std.BitVec.◌>>>◌ X86.Std.BitVec.ofNat
+plain_users r from_ = ap (λ r. r.cr4.uintr) (sym from_.is_set)
+
+ready_accepts : Status-accepts Status.ready timers ≡ true
+unfolding Status-accepts
+ready_accepts = refl
+
+waiting_accepts :
+    (masked : Bool) → Status-accepts (Status.stopped (Stop.waiting masked)) timers ≡ true
+unfolding Status-accepts X86.Machine.Processor.Stop-accepts
+waiting_accepts _ = refl
+
+-- ## Lists
+
+still_there : {A : Type 0} {x : A} (xs ys : List A) → x ∈ xs → x ∈ xs ++ ys
+still_there [] ys inside = elim inside [ ]
+still_there (_ ∷ xs) ys ◌∈◌.head = ◌∈◌.head
+still_there (_ ∷ xs) ys (◌∈◌.tail inside) = ◌∈◌.tail (still_there xs ys inside)
+
+one_leaves : {A : Type 0} {x : A} (xs : List A) (y : A) (ys : List A)
+    → x ∈ xs ++ y ∷ ys
+    → (x ≡ y) ⊎ x ∈ xs ++ ys
+one_leaves [] y ys ◌∈◌.head = inl refl
+one_leaves [] y ys (◌∈◌.tail inside) = inr inside
+one_leaves (_ ∷ xs) y ys ◌∈◌.head = inr ◌∈◌.head
+one_leaves (_ ∷ xs) y ys (◌∈◌.tail inside) = elim (one_leaves xs y ys inside) [
+  | inl same ↦ inl same
+  | inr inside ↦ inr (◌∈◌.tail inside)
+]
+
+add_one : (n : ℕ) → n + 1 ≡ suc n
+add_one n = omega
+
+none_more : (n : ℕ) → n ≡ n + 0
+none_more n = omega
+
+next : (n more : ℕ) → suc (n + more) ≡ n + suc more
+next n more = omega
+
+-- ## The machine
+
+abbrev the_tick : Fin 1 × ApicSignal
+the_tick = (first 0, is_timer)
+
+mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
+    (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a)
+    (held : (a : PAddr) → Held a → trip_fixed a ≡ true)
+    -- The registers and memory as the kernel calls `enter`
+    (r : Regs) (m : Mem) (code : image m ≡ m) (marked : busy m ≡ m) (here : calling r ≡ r)
+    (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000)
+    (tiles : r.system.xcr0.tiledata ≡ false) (msrs : Bits.bit r.system.userMsrCtl 0 ≡ false)
+    (sysenter : Selector-isNull r.system.sysenter.cs ≡ true)
+    (no_ldt : toNat r.system.ldtr.table.limit < 7) {x0 : Regs} {m0 : Mem}
+    (entered : Entered r m x0 m0) where
+  abbrev its : Starts (window (shown m0)) (kept x0)
+  its =
+      its_starts cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
+        x0 m0 entered
+
+  -- The process runs, and no handler has begun.
+  pub record InTurn (d : Processor) (now : Mem) : Type 0 where
+    pub no_handler : delivers d.status ≡ false
+    pub same : Unchanged user_fixed m0 now
+    pub roams : Roams (shown m0) its d
+
+  abbrev pub Stays_so : Bool → Past → Processor → Mem → Type 0
+  Stays_so _ _ d now = InTurn d now
+
+  abbrev pub Unless_ended : Bool → Past → Processor → Mem → Type 0
+  Unless_ended _ _ d now = delivers d.status ≡ false → InTurn d now
+
+  traps_from : (x : Regs) → Holds (world its) x → Traps-from x
+  traps_from =
+      from_there cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
+        x0 m0 entered
+
+  steps : {empty : Bool} {past : Past} {d d' : Processor} {e : ProcessorEvent} (seen : Contents)
+      → HasTables seen
+      → InTurn d (mem_of seen)
+      → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) d e d'
+      → Sees me seen e
+      → Expected e
+      → Carries Held pinned Unless_ended empty past d d' (mem_of seen) e
+  unfolding Table.get Table.ofFn
+  steps {empty} {past} {d} {d'} {e} seen has turn step sees expected =
+      let (marks, harmless, onwards) =
+        roams me seen has (shown m0) its
+          (user_plain cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
+            no_ldt seen has step entered)
+          is_kept step turn.roams sees expected in
+      let (aside, own) =
+        writes_own cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
+          seen has step entered e harmless marks in
+      record {
+        aside = aside;
+        marks = marks;
+        spares = λ a h.
+            own_misses (window (shown m0)) (stored e) own a (never_mine (shown m0) a (held a h));
+        traps = λ x _.
+            trapping_user cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
+              no_ldt d.regs (traps_from d.regs turn.roams.regs);
+        empty' = false;
+        still_empty = λ h. absurd (false≢true h);
+        past' = Past.unknown;
+        follows = forgets;
+        next = go onwards (
+            unchanged cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
+              no_ldt seen has step m0 (stored e) own turn.same);
+      }
+    where
+      is_there : image m0 ≡ m0
+      is_there = let (_, _, _, _, _, code) = entered in code
+
+      is_kept : (a : PAddr) → user_fixed a ≡ true → Table.get seen a ≡ Table.get (shown m0) a
+      is_kept a fixed = turn.same a fixed ∙ sym (ap (λ m. m a) is_there)
+
+      go : {e : ProcessorEvent} {now : Mem}
+          → Onwards (shown m0) its (cfg.cpu (first 0)) d' e
+          → Unchanged user_fixed m0 now
+          → delivers d'.status ≡ false
+          → InTurn d' now
+      go (Onwards.stays _ still) same no_handler = record {
+        no_handler = no_handler;
+        same = same;
+        roams = still;
+      }
+      go (Onwards.faults _ left) same no_handler =
+          absurd (false≢true (sym no_handler ∙ ap delivers left.begins))
+      go (Onwards.timed _ left) same no_handler =
+          absurd (false≢true (sym no_handler ∙ ap delivers left.begins))
+
+  goes_on : IsKept Held pinned cfg Stays_so Unless_ended
+  goes_on = record {
+    steps = λ seen has turn step sees expected _. steps seen has turn step sees expected;
+    silent = λ turn. turn.roams.silent;
+    retimed = λ a turn silent no_handler. record {
+      no_handler = no_handler;
+      same = turn.same;
+      roams = record {
+        regs = turn.roams.regs;
+        goes = turn.roams.goes;
+        tidy = turn.roams.tidy;
+        silent = silent;
+        settled = turn.roams.settled;
+      };
+    };
+  }
+
+  abbrev pub IsOn : X86Machine 1 → Type 0
+  IsOn = IsUnderWay Held pinned Stays_so
+
+  abbrev IsNear : X86Machine 1 → Type 0
+  IsNear s = (the_tick ∈ s.platform.inFlight) ⊎ has_tick s
+
+  record Moved (s t : X86Machine 1) (l : Label 1) : Type 0 where
+    no_handler : delivers (the_processor t).status ≡ false
+    keeps : has_tick s → has_tick t
+    nears : the_tick ∈ s.platform.inFlight → IsNear t
+    receives : l ≡ Label.processor (first 0) (ProcessorEvent.receive is_timer) → has_tick t
+
+  expects : {s t : X86Machine 1} {i : Fin 1} {e : ProcessorEvent}
+      → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+      → ((x : Fin 1 × ApicSignal) → x ∈ s.platform.inFlight → x.1 ≡ is_timer)
+      → Expected e
+  unfolding ProcessorEvent-isLocal ProcessorEvent-access
+  expects {s} {t} {i} {e} serve messages = go e serve
+    where
+      go : (e : ProcessorEvent) {t : X86Machine 1}
+          → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+          → Expected e
+      go (ProcessorEvent.receive m) (Machine-Serve.alone never) = absurd (false≢true never)
+      go (ProcessorEvent.receive m) (Machine-Serve.memory never _) = absurd (cc only never)
+      go (ProcessorEvent.receive m) (Machine-Serve.receive before after sent _) =
+          messages (i, m) (subst ((i, m) ∈◌) (sym sent) (in_the_middle before after (i, m)))
+      go ProcessorEvent.tau _ = tt
+      go (ProcessorEvent.memory _) _ = tt
+      go (ProcessorEvent.platform _ _) _ = tt
+      go (ProcessorEvent.commit _ _) _ = tt
+      go (ProcessorEvent.raise _) _ = tt
+      go (ProcessorEvent.interrupt _) _ = tt
+      go (ProcessorEvent.speculative _) _ = tt
+      go (ProcessorEvent.early _) _ = tt
+      go ProcessorEvent.evict _ = tt
+
+  msrs_apart : (p : X86.Machine.Platform.Platform 1) (i : Fin 1) (index : Bits 32) (v : Bits 64)
+      → (X86.Machine.Platform.setMsr cfg p i index v).inFlight ≡ p.inFlight
+  unfolding X86.Machine.Platform.setMsr
+  msrs_apart p i index v = by_scope (cfg.msrScope index) refl
+    where
+      by_scope : (scope : _)
+          → cfg.msrScope index ≡ scope
+          → (X86.Machine.Platform.setMsr cfg p i index v).inFlight ≡ p.inFlight
+      by_scope (some _) is = rw is refl
+      by_scope none is = rw is refl
+
+  -- A message leaves only by being received.
+  in_flight : {s t : X86Machine 1} {i : Fin 1} {e : ProcessorEvent} {x : Fin 1 × ApicSignal}
+      → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+      → x ∈ s.platform.inFlight
+      → (x ∈ t.platform.inFlight) ⊎ (e ≡ ProcessorEvent.receive x.1)
+  unfolding Platform.post Platform.setMsr Platform.startShootdown
+  in_flight (Machine-Serve.alone _) inside = inl inside
+  in_flight (Machine-Serve.memory _ _) inside = inl inside
+  in_flight (Machine-Serve.platform served) inside = inl (of served inside)
+    where
+      of :
+          {i : Fin 1} {p : X86.Machine.Platform.Platform 1} {q : PlatformReq}
+          {a : PlatformReq-Ans q} {p' : X86.Machine.Platform.Platform 1} {x : Fin 1 × ApicSignal}
+          → Platform-Serve cfg p i q a p'
+          → x ∈ p.inFlight
+          → x ∈ p'.inFlight
+      of Platform-Serve.invlpgb inside = inside
+      of Platform-Serve.tlbsync inside = inside
+      of Platform-Serve.readMsr inside = inside
+      of {p} {x} (Platform-Serve.writeMsr {index} {v}) inside =
+          subst (x ∈◌) (sym (msrs_apart p _ index v)) inside
+      of Platform-Serve.ipi inside = still_there _ _ inside
+      of Platform-Serve.eoi inside = inside
+      of Platform-Serve.portIn inside = inside
+      of Platform-Serve.portOut inside = inside
+      of Platform-Serve.random inside = inside
+      of Platform-Serve.clock inside = inside
+  in_flight (Machine-Serve.receive before after {m} sent _) inside =
+      elim (one_leaves before _ after (subst (_ ∈◌) sent inside)) [
+        | inl same ↦ inr (ap (λ (x : Fin 1 × ApicSignal). ProcessorEvent.receive x.1) (sym same))
+        | inr inside ↦ inl inside
+      ]
+
+  within :
+      (e : ProcessorEvent) → ends_turn (Label.processor (first 0) e) ≡ false → stays_in e ≡ true
+  within (ProcessorEvent.raise _) on = absurd (false≢true (sym on))
+  within (ProcessorEvent.interrupt _) on = absurd (false≢true (sym on))
+  within ProcessorEvent.tau on = refl
+  within (ProcessorEvent.memory _) on = refl
+  within (ProcessorEvent.platform _ _) on = refl
+  within (ProcessorEvent.receive _) on = refl
+  within (ProcessorEvent.commit _ _) on = refl
+  within (ProcessorEvent.speculative _) on = refl
+  within (ProcessorEvent.early _) on = refl
+  within ProcessorEvent.evict on = refl
+
+  received : (e : ProcessorEvent) (a : Apic)
+      → e ≡ ProcessorEvent.receive is_timer
+      → (heard e a).extIntPending ≡ some (32 # 8)
+  unfolding heard Apic-receive
+  received e a is = subst (λ e. (heard e a).extIntPending ≡ some (32 # 8)) (sym is) refl
+
+  -- Steps that leave the processor alone
+  as_before : {s t : X86Machine 1} {l : Label 1}
+      → IsOn s
+      → the_processor t ≡ the_processor s
+      → (the_tick ∈ s.platform.inFlight → the_tick ∈ t.platform.inFlight)
+      → (l ≡ Label.processor (first 0) (ProcessorEvent.receive is_timer) → ⊥)
+      → Moved s t l
+  as_before way same stay never = record {
+    no_handler = ap (λ c. delivers c.status) same ∙ way.processor.no_handler;
+    keeps = λ pending. ap (λ c. c.apic.extIntPending) same ∙ pending;
+    nears = λ flies. inl (stay flies);
+    receives = λ is. absurd (never is);
+  }
+
+  -- What a step within the turn leaves
+  moved : {s t : X86Machine 1} {l : Label 1}
+      → quiet cfg s l t
+      → IsOn s
+      → ends_turn l ≡ false
+      → Moved s t l
+  unfolding X86.Machine.Label.closed Platform.tick Platform.post Platform.targets Machine-timerStep
+  moved {s} (Machine-Step.processor {i} {e} {c} {t} step served, closed) way on =
+      subst
+        (λ i.
+          Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg)
+            (Table.get s.processors i) e c
+          → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+          → ends_turn (Label.processor i e) ≡ false
+          → Moved s (record t { processors = Table.set s.processors i c }) (Label.processor i e))
+        (sym (only_one i)) by step served on
+    where
+      by :
+          Processor-Step x86Isa cfg.profile
+            (cfg.cpu (first 0))
+            (Config.isRam cfg)
+            (the_processor s)
+            e c
+          → Machine-Serve cfg (x86Memory cfg.profile) s (first 0) e t
+          → ends_turn (Label.processor (first 0) e) ≡ false
+          → Moved s
+              (record t { processors = Table.set s.processors (first 0) c })
+              (Label.processor (first 0) e)
+      by step served on =
+          let turn : InTurn (the_processor s) (mem_of way.seen) = way.processor in
+          let expected = expects served way.messages in
+          let inside : stays_in e ≡ true = within e on in
+          let there : c ≡ Table.get (Table.set s.processors (first 0) c) (first 0) =
+            sym (get_set_same s.processors (first 0) c) in
+          let hears_it = hears (shown m0) its step turn.roams expected inside in
+          let waits : Table.get (Table.set s.processors (first 0) c) (first 0) ≡ c = sym there in
+          record {
+            no_handler =
+                ap (λ c. delivers c.status) waits
+                ∙ midway step
+                    (λ x used.
+                      no_lease (its_tables (shown m0) its) (the_processor s) turn.roams.regs x used)
+                    inside turn.no_handler;
+            keeps = λ pending.
+                ap (λ c. c.apic.extIntPending) waits
+                ∙ ap (λ a. a.extIntPending) hears_it
+                ∙ pending_after e (the_processor s).apic expected pending;
+            nears = λ flies. elim (in_flight served flies) [
+              | inl flies ↦ inl flies
+              | inr is ↦ inr (
+                  ap (λ c. c.apic.extIntPending) waits
+                  ∙ ap (λ a. a.extIntPending) hears_it
+                  ∙ received e (the_processor s).apic is)
+            ];
+            receives = λ is.
+                ap (λ c. c.apic.extIntPending) waits
+                ∙ ap (λ a. a.extIntPending) hears_it
+                ∙ received e (the_processor s).apic (cc only is);
+          }
+  moved (Machine-Step.memory step, closed) way on =
+      as_before way refl (λ inside. inside) λ is. cc only is
+  moved (Machine-Step.device served, closed) way on = absurd (false≢true closed)
+  moved (Machine-Step.deviceInterrupt, closed) way on =
+      as_before way refl (still_there _ _) λ is. cc only is
+  moved (Machine-Step.tick, closed) way on = as_before way refl (λ inside. inside) λ is. cc only is
+  moved {s} (Machine-Step.timer {i} {which}, closed) way on =
+      subst (λ i. Moved s (Machine-timerStep s i which) (Label.timer i which)) (sym (only_one i))
+        let c = the_processor s in
+          let time = Table.get s.platform.time (first 0) in
+          let there =
+            get_set_same s.processors (first 0)
+              (record c { apic = (Apic-pulse c.apic c.regs time which).0 }) in
+          let turn : InTurn c (mem_of way.seen) = way.processor in
+          record {
+            no_handler = ap (λ c. delivers c.status) there ∙ turn.no_handler;
+            keeps = λ pending.
+                ap (λ c. c.apic.extIntPending) there
+                ∙ still_waits c.apic c.regs time which turn.roams.silent
+                ∙ pending;
+            nears = λ flies. inl (still_there _ _ flies);
+            receives = λ is. cc only is;
+          }
+  moved (Machine-Step.shootdown before after sent _ _ _ _, closed) way on =
+      absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
+  moved (Machine-Step.skipShootdown before after sent _ _ _, closed) way on =
+      absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
+  moved (Machine-Step.splitShootdown before after sent _ _ _, closed) way on =
+      absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
+
+  -- **A turn goes on until its end.**
+  still_on :
+      {s t : X86Machine 1} {l : Label 1} → quiet cfg s l t → IsOn s → ends_turn l ≡ false → IsOn t
+  still_on step way on =
+      let went = turns Held pinned cfg goes_on step way in
+      let still = went.still in
+      record {
+        seen = still.seen;
+        shown = still.shown;
+        tables = still.tables;
+        empty = still.empty;
+        emptied = still.emptied;
+        past = still.past;
+        remembers = still.remembers;
+        processor = still.processor (moved step way on).no_handler;
+        messages = still.messages;
+        no_shootdowns = still.no_shootdowns;
+      }
+
+  in_ring_3 : {s : X86Machine 1} → IsOn s → in_a_process s
+  in_ring_3 {s} way =
+      let turn : InTurn (the_processor s) (mem_of way.seen) = way.processor in
+      trapping_user cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
+        no_ldt (the_processor s).regs (traps_from (the_processor s).regs turn.roams.regs)
+
+  targets_us : (m : ApicMessage)
+      → Destination-includes (CpuModel-apicId (cfg.cpu (first 0))) m.dest ≡ true
+      → X86.Machine.Platform.targets cfg m ≡ [ (first 0, m.signal) ]
+  unfolding X86.Machine.Platform.targets
+  targets_us m includes = rw includes refl
+
+  comes_near : {s t : X86Machine 1} {l : Label 1} {message : ApicMessage}
+      → quiet cfg s l t
+      → l ≡ Label.deviceInterrupt message
+      → reaches_us cfg message ≡ true
+      → the_tick ∈ t.platform.inFlight
+  unfolding X86.Machine.Label.closed X86.Machine.Platform.post
+  comes_near {s} {message} (Machine-Step.deviceInterrupt {m}, _) is reaches =
+      let same : m ≡ message = cc only is in
+      let signal : m.signal ≡ is_timer =
+        ap (λ (m : ApicMessage). m.signal) same
+        ∙ eq_of_beq message.signal is_timer (and_left _ _ reaches) in
+      subst (λ sent. the_tick ∈ s.platform.inFlight ++ sent)
+        (sym (
+          targets_us m (
+            ap
+              (λ (m : ApicMessage).
+                Destination-includes (CpuModel-apicId (cfg.cpu (first 0))) m.dest)
+              same
+            ∙ and_right _ _ reaches)
+          ∙ ap (λ signal. [ (first 0, signal) ]) signal))
+        (in_the_middle s.platform.inFlight [] the_tick)
+  comes_near (Machine-Step.processor _ _, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.memory _, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.device _, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.tick, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.timer, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.shootdown _ _ _ _ _ _ _, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.skipShootdown _ _ _ _ _ _, _) is reaches = absurd (cc only is)
+  comes_near (Machine-Step.splitShootdown _ _ _ _ _ _, _) is reaches = absurd (cc only is)
+
+  -- The processor may take the timer's interrupt now, and nothing before that.
+  must_take : {s : X86Machine 1}
+      → IsOn s
+      → has_tick s
+      → Status-atRest (the_processor s).status ≡ true
+      → Processor-MostUrgent (without_delay (the_processor s)) timers ⊎ IsBeyond s
+  unfolding Status-atRest Ring3.Running.Goes Ring3.Stays.Stays X86.Machine.Outcome.Processor-outcome
+  must_take {s} way pending rests = go c.status refl turn.roams.goes
+    where
+      c : Processor
+      c = the_processor s
+
+      turn : InTurn (the_processor s) (mem_of way.seen)
+      turn = way.processor
+
+      from_ : Traps-from c.regs
+      from_ = traps_from c.regs turn.roams.regs
+
+      urgent : Status-accepts c.status timers ≡ true → Processor-MostUrgent (without_delay c) timers
+      urgent accepts = ((accepts, promises_it c pending, _,
+            Accept.extInt (32 # 8) (takes_it c.regs c.apic from_ pending) pending),
+          λ other (_, _, _, accepted).
+            let (is, _) =
+              interrupts (without_delay c).regs c.apic (ap (λ r. r.virt) (sym from_.is_set))
+                (plain_users c.regs from_) turn.roams.silent accepted in
+            subst (λ other. Accepted-rank timers ≤ Accepted-rank other) (sym is) omega)
+
+      go : (status : Status)
+          → c.status ≡ status
+          → Ring3.Running.Goes (its_tables (shown m0) its) status
+          → Processor-MostUrgent (without_delay c) timers ⊎ IsBeyond s
+      go Status.ready is _ =
+          inl (urgent (ap (λ status. Status-accepts status timers) is ∙ ready_accepts))
+      go (Status.stopped (Stop.waiting masked)) is _ =
+          inl (urgent (ap (λ status. Status-accepts status timers) is ∙ waiting_accepts masked))
+      go (Status.stopped Stop.halted) _ never = absurd never
+      go (Status.stopped Stop.shutdown) _ never = absurd never
+      go (Status.stopped Stop.waitForSipi) _ never = absurd never
+      go (Status.running EntryPoint.instruction (Prog.exit (Exit.stuck reason))) is _ =
+          inr (in_ring_3 way, (reason, rw is refl))
+      go (Status.running EntryPoint.instruction (Prog.exit (Exit.raise _))) is _ =
+          absurd (false≢true (sym (ap Status-atRest is) ∙ rests))
+      go (Status.running EntryPoint.instruction (Prog.exit (Exit.stop _))) is _ =
+          absurd (false≢true (sym (ap Status-atRest is) ∙ rests))
+      go (Status.running EntryPoint.instruction (Prog.exit Exit.resume)) is _ =
+          absurd (false≢true (sym (ap Status-atRest is) ∙ rests))
+      go (Status.running EntryPoint.instruction (Prog.ret _)) is _ =
+          absurd (false≢true (sym (ap Status-atRest is) ∙ rests))
+      go (Status.running EntryPoint.instruction (Prog.ask _ _)) is _ =
+          absurd (false≢true (sym (ap Status-atRest is) ∙ rests))
+      go (Status.running (EntryPoint.exception _) _) is _ =
+          absurd (false≢true (sym turn.no_handler ∙ ap delivers is))
+      go (Status.running (EntryPoint.accepted _ _) _) is _ =
+          absurd (false≢true (sym turn.no_handler ∙ ap delivers is))
+
+  until_next : (label : ℕ → Label 1) (n : ℕ)
+      → labels_until label (suc n) ≡ labels_until label n ++ [ label n ]
+  until_next label zero = refl
+  until_next label (suc n) = ap (label 0 ∷◌) (until_next (λ now. label (suc now)) n)
+
+  uses_nothing : (before : List (Label 1)) (last : Label 1)
+      → Unseen last
+      → ports_used (before ++ [ last ]) ≡ ports_used before
+  uses_nothing [] last unseen = unseen []
+  uses_nothing (l ∷ before) last unseen =
+      ap (Microkernel.Ports.before l) (uses_nothing before last unseen)
+
+  mod _ (run : Run (quiet cfg)) where
+    step_at : (now : ℕ) → quiet cfg (run.state now) (run.label now) (run.state (suc now))
+    step_at now =
+        subst (λ next. quiet cfg (run.state now) (run.label now) (run.state next)) (add_one now)
+          (run.step now)
+
+    -- What holds at each time of the turn, if a step within the turn keeps it
+    looks_until : (P : ℕ → Type 0)
+        → ((now : ℕ) → P now → IsOn (run.state now))
+        → ((now : ℕ) → P now → ends_turn (run.label now) ≡ false → P (suc now))
+        → {now : ℕ} → P now
+        → (later : ℕ) → now ≤ later
+        → TurnEnds run ⊎ P later
+    looks_until P is_on keeps {now} start later after =
+        subst (λ later. TurnEnds run ⊎ P later) there (go (later - now))
+      where
+        there : now + (later - now) ≡ later
+        there = omega only after
+
+        go : (more : ℕ) → TurnEnds run ⊎ P (now + more)
+        go zero = inr (subst P (none_more now) start)
+        go (suc more) = elim (go more) [
+          | inl ends ↦ inl ends
+          | inr still ↦ by_label (ends_turn (run.label (now + more))) refl still
+        ]
+          where
+            by_label : (ends : Bool)
+                → ends_turn (run.label (now + more)) ≡ ends
+                → P (now + more)
+                → TurnEnds run ⊎ P (now + suc more)
+            by_label true ends still = inl (now + more, in_ring_3 (is_on _ still), inl ends)
+            by_label false on still = inr (subst P (next now more) (keeps _ still on))
+
+    -- The interrupt waits.
+    taken : {before : List (Label 1)}
+        → IsFair before run
+        → (now : ℕ) → IsOn (run.state now)
+        → has_tick (run.state now)
+        → TurnEnds run
+    taken fair now way pending =
+        let (later, after, then) = fair.takes_timers now in
+        elim (looks_until (λ now. IsOn (run.state now) × has_tick (run.state now))
+          (λ _ (way, _). way)
+          (λ now (way, pending) on.
+            (still_on (step_at now) way on, (moved (step_at now) way on).keeps pending))
+          (way, pending) later after) [
+            | inl ends ↦ ends
+            | inr (way, pending) ↦ elim then [
+              | inl (rests, never) ↦ elim (must_take way pending rests) [
+                | inl urgent ↦ absurd (never urgent)
+                | inr beyond ↦ (later, in_ring_3 way, inr beyond)
+              ]
+              | inr takes ↦ (later, in_ring_3 way, inl (ap ends_turn takes))
+            ]
+          ]
+
+    -- It is on its way.
+    arrives : {before : List (Label 1)}
+        → IsFair before run
+        → (now : ℕ) → IsOn (run.state now)
+        → IsNear (run.state now)
+        → TurnEnds run
+    arrives fair now way near =
+        let (later, after, then) = fair.fair.receives (first 0) is_timer now in
+        elim (looks_until (λ now. IsOn (run.state now) × IsNear (run.state now)) (λ _ (way, _). way)
+          (λ now (way, near) on.
+            let it = moved (step_at now) way on in
+            (still_on (step_at now) way on,
+              elim near [ inl flies ↦ it.nears flies | inr pending ↦ inr (it.keeps pending) ]))
+          (way, near) later after) [
+            | inl ends ↦ ends
+            | inr (way, inr pending) ↦ taken fair later way pending
+            | inr (way, inl flies) ↦ elim then [
+              | inl never ↦ absurd (never flies)
+              | inr receives ↦
+                  let on : ends_turn (run.label later) ≡ false = ap ends_turn receives in
+                  let step = step_at later in
+                  taken fair (suc later) (still_on step way on)
+                    ((moved step way on).receives receives)
+            ]
+          ]
+
+    -- **Every turn ends, once the timer is armed.**
+    pub ends : {before : List (Label 1)}
+        → IsFair before run
+        → IsOn (run.state 0)
+        → is_armed (ports_used before) ≡ true
+        → TurnEnds run
+    ends {before} fair way armed =
+        let (later, _, then) = fair.ticks 0 in
+        elim (looks_until
+          (λ now.
+            IsOn (run.state now)
+            × (is_armed (ports_used (before ++ labels_until run.label now)) ≡ true))
+          (λ _ (way, _). way)
+          (λ now (way, armed) on.
+            let step = step_at now in
+            (still_on step way on,
+              still_armed now (turns Held pinned cfg goes_on step way).unseen armed))
+          (way, ap (λ labels. is_armed (ports_used labels)) (append-nil before) ∙ armed) later
+          omega) [
+            | inl found ↦ found
+            | inr (way, armed) ↦ elim then [
+              | inl off ↦ absurd (false≢true (sym off ∙ armed))
+              | inr (inl pending) ↦ taken fair later way pending
+              | inr (inr (message, reaches, sends)) ↦
+                  let step = step_at later in
+                  arrives fair (suc later) (still_on step way (ap ends_turn sends))
+                    (inl (comes_near step sends reaches))
+            ]
+          ]
+      where
+        still_armed : (now : ℕ)
+            → Unseen (run.label now)
+            → is_armed (ports_used (before ++ labels_until run.label now)) ≡ true
+            → is_armed (ports_used (before ++ labels_until run.label (suc now))) ≡ true
+        still_armed now unseen armed =
+            ap is_armed (
+              ap (λ labels. ports_used (before ++ labels)) (until_next run.label now)
+              ∙ ap ports_used
+                  (sym (append_assoc before (labels_until run.label now) [ run.label now ]))
+              ∙ uses_nothing (before ++ labels_until run.label now) (run.label now) unseen)
+            ∙ armed
