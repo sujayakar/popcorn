@@ -25,7 +25,7 @@ use X86.Insn.System.KernelEntry
 use X86.Sem.Breakpoint
 use X86.Sem.Sem
 use X86.Sem.Sem.{◌>>=◌}
-use X86.State.Debug.{DebugCtl, Dr6}
+use X86.State.Debug.{DebugCtl, DebugCtl-afterDebugException, Dr6}
 use X86.State.Descriptor
 use X86.State.Descriptor.{Descriptor}
 use X86.State.Interrupt.{
@@ -42,7 +42,7 @@ use X86.State.Regs.{Regs}
 use X86.State.Segment
 use X86.State.Segment.{CodeSize, SystemTable, TableRegister-table, ring0, ring3}
 use std.Bool.{false≢true}
-use std.Path.{ap, sym, ◌∙◌}
+use std.Path.{ap, refl, sym, ◌∙◌}
 
 one_number : Bits.toNat (1 # 8) ≡ 1
 unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
@@ -204,36 +204,57 @@ module _ {world : World} where
       Acts.regs_ok λ r _. Acts.then_ok (Acts.notifyHost_ok (before_never
           (Acts.onFault_ok (enterByMode_never asked) λ x. raiseDuring_never x))))
 
+  -- What an exception leaves of the bits that make branches or locks of the bus trap.
+  abbrev left_on : Bool → DebugCtl → DebugCtl
+  left_on keeps control = if keeps then control else DebugCtl-afterDebugException control
+
+  off : (r : Regs) (keeps : Bool)
+      → Holds world r
+      → ((left_on keeps r.debug.debugCtl).btf ≡ false)
+        × ((left_on keeps r.debug.debugCtl).bld ≡ false)
+  unfolding Holds DebugCtl-afterDebugException
+  off r true holds = (ap (λ k. k.steps_branches) holds ∙ world.settings.no_branches,
+      ap (λ k. k.traps_locks) holds ∙ world.settings.no_locks)
+  off r false holds = (refl, ap (λ k. k.traps_locks) holds ∙ world.settings.no_locks)
+
   -- The registers that say what the breakpoints watch, noted from one state into another.
-  noted : (r s : Regs) (dr6 : Dr6) (gd : Bool) (control : DebugCtl)
+  noted : (r s : Regs) (dr6 : Dr6) (gd keeps : Bool)
       → Holds world r
       → Holds world s
       → Holds world (record s {
         debug.dr6 = dr6;
         debug.dr7 = record r.debug.dr7 { gd = gd };
-        debug.debugCtl = control;
+        debug.debugCtl = left_on keeps r.debug.debugCtl;
       })
   unfolding Holds
-  noted r s dr6 gd control at_r at_s =
+  noted r s dr6 gd keeps at_r at_s =
+      let (branches, locks) = off r keeps at_r in
       ap
         (λ d. record (kept s) {
           system = record (kept s).system { debug = record (kept s).system.debug { dr7 = d } };
+          steps_branches = (left_on keeps r.debug.debugCtl).btf;
+          traps_locks = (left_on keeps r.debug.debugCtl).bld;
         })
         (ap (λ k. k.system.debug.dr7) (at_r ∙ sym at_s))
+      ∙ (λ i. record (kept s) {
+        steps_branches =
+            (branches ∙ sym (ap (λ k. k.steps_branches) at_s ∙ world.settings.no_branches)) i;
+        traps_locks = (locks ∙ sym (ap (λ k. k.traps_locks) at_s ∙ world.settings.no_locks)) i;
+      })
       ∙ at_s
 
   pub reportInt1_ok :
       {p : Unit → Type 0} → p tt → Safe world (Breakpoint.reportDebug Interrupt-int1) p
-  unfolding Breakpoint.reportDebug Breakpoint.resetDue
+  unfolding Breakpoint.reportDebug
   reportInt1_ok {p} h = Acts.then_ok (
       Acts.regs_ok λ r at_r. Acts.then_ok (
         Acts.if_ok
-          (λ _.
-            Acts.pure_ok {a = true}
-              (search (OfProgress.rules, OfBreakpoint.own, noted r) depth 40 fits 6000))
-          λ _.
-            OfBreakpoint.DebugCause-setsBusLockBit_ok
-              λ b. search (OfProgress.rules, OfBreakpoint.own, noted r) depth 40 fits 6000))
+          (λ _. Acts.pure_ok {a = true} (
+            search (OfProgress.rules, OfBreakpoint.own, noted r, OfBreakpoint.cleared r) depth 40
+              fits 6000))
+          λ _. OfBreakpoint.DebugCause-setsBusLockBit_ok λ b.
+            search (OfProgress.rules, OfBreakpoint.own, noted r, OfBreakpoint.cleared r) depth 40
+              fits 6000))
 
   -- An interrupt that an instruction asks for never gets through.
   pub softwareInterrupt_never : {e : Interrupt} {p : Unit → Type 0}

@@ -1,0 +1,208 @@
+-- As `Running`, for a processor that never uses what it read ahead, whatever it holds of that.
+use Ring3.Acts.{Safe}
+use Ring3.Ahead.{Ahead, Held, after_ok, noted, oldest_ok, popped, pushed, seen_ok}
+use Ring3.Caching.{dirtied, filled, translated}
+use Ring3.Fixed.{each_range}
+use Ring3.Stays.{Allowed, Answers, As-Is, Each, Holds, Stays, World, bind_ok, weaker}
+use Ring3.Steps
+use Ring3.Tables.{Fits, Harmless, Marks, MemEvent-Fits, MemEvent-Harmless, Tables}
+use Ring3.Walking.{AllGood}
+use X86.Base.Address.{ByteUpdate, Bytes-loc, PAddr, newBytes}
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, List, Option, [], eqBits, false, none, refl, some, true, !◌, if◌then◌else◌, ◌&&◌, ◌==◌,
+  ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.Isa.{EntryPoint-run, isaWithin, x86Isa}
+use X86.Machine.Memory.{MemEvent, RmwKind}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.Processor
+use X86.Machine.Processor.{
+  EntryPoint, Processor, ProcessorEvent, ProcessorEvent-ofTranslation, Status,
+}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.Machine.Step.{Processor-Answer, Processor-Step}
+use X86.Machine.Tlb
+use X86.Proofs.Basics.{mem_append_mono, mem_of_filter}
+use X86.Proofs.Bytes.{Loc-newBytes_change, Loc-place_loc}
+use X86.Sem.Sem
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{ring0, ring3}
+use X86.State.Translation.{Access, Lookup, TlbOp, Translation}
+use X86.State.Virt
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.List.{◌∈◌}
+use X86.Std.Option
+use std.Bool.{false≢true}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+use Ring3.Running
+use Ring3.Running.{Goes, Leaves, Left, answered, begins, evicted, mmu_dirtied, mmu_filled, no_lease}
+
+module _ {w : World} (tables : Tables w) where
+  -- A processor that runs the program
+  pub record Runs (c : Processor) : Type 0 where
+    pub regs : Holds w c.regs
+    pub walks : AllGood tables c.mmu.tlb
+    pub goes : Goes tables c.status
+
+  -- Only an exception or an interrupt leaves the program.
+  unfoldable pub Next : CpuModel → ProcessorEvent → Processor → Type 0
+  Next cpu (ProcessorEvent.raise _) c = Left tables x86Isa cpu c
+  Next cpu (ProcessorEvent.interrupt _) c = Left tables x86Isa cpu c
+  Next cpu _ c = Runs c
+
+  abbrev pub NeverEarly : Processor → Type 0
+  NeverEarly c =
+      (x : ReadAhead) (q : Req) (answer : Req-Ans q × MemEvent)
+      → c.readAhead ≡ some x
+      → ReadAhead.answer x q ≡ some answer
+      → ⊥
+
+  translating : {cpu : CpuModel} {c : Processor} (e : Option MemEvent)
+      → Runs c
+      → Next cpu (ProcessorEvent-ofTranslation e) c
+  unfolding Next ProcessorEvent-ofTranslation
+  translating none user = user
+  translating (some _) user = user
+
+  -- The answer to a request never leaves the program.
+  goes_on :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c c' d : Processor} {q : Req}
+      {a : Req-Ans q} {e : ProcessorEvent}
+      → Processor-Answer p cpu isRam c q a e c'
+      → Runs d
+      → Next cpu e d
+  unfolding Next
+  goes_on (Processor-Answer.translate {e} _) user = translating e user
+  goes_on (Processor-Answer.translatePhysical {e} _) user = translating e user
+  goes_on (Processor-Answer.any _) user = user
+  goes_on (Processor-Answer.choice _) user = user
+  goes_on Processor-Answer.fetch user = user
+  goes_on Processor-Answer.load user = user
+  goes_on Processor-Answer.store user = user
+  goes_on Processor-Answer.rmw user = user
+  goes_on Processor-Answer.fence user = user
+  goes_on Processor-Answer.persist user = user
+  goes_on Processor-Answer.changeTlb user = user
+  goes_on Processor-Answer.readApic user = user
+  goes_on Processor-Answer.writeApic user = user
+  goes_on Processor-Answer.platform user = user
+  goes_on Processor-Answer.virt user = user
+
+  -- Reading ahead only fills the caches with walks.
+  read_ahead :
+      {r : Regs} (holds : Holds w r) {m : Mmu} (all : AllGood tables m.tlb)
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {la : Bits 64} {acc : Access}
+      {old : Option ReadAhead} {m' : Mmu} {e : MemEvent} {x : ReadAhead}
+      → ReadAhead.Step p cpu isRam (Regs-paging r) la acc m old e m' x
+      → MemEvent-Fits tables e
+      → AllGood tables m'.tlb × MemEvent-Harmless tables e
+  unfolding MemEvent-Harmless Tlb.read ReadAhead.Bytes-read
+  read_ahead holds all (ReadAhead.Step.watch a level e next) fits = (all, tt)
+  read_ahead {r} holds all (ReadAhead.Step.fill x e m' watching fill) fits =
+      mmu_filled tables {r = r} holds all fill fits
+  read_ahead {r} holds all (ReadAhead.Step.dirty x e m' watching marked) fits =
+      mmu_dirtied tables {r = r} holds all marked fits
+  read_ahead holds all (ReadAhead.Step.read x o la a values missed code watching target inPage) fits =
+      (all, loads code)
+    where
+      loads : (code : Bool)
+          → MemEvent-Harmless tables (ReadAhead.Bytes-read (ReadAhead.Bytes-from a values) code)
+      loads true = tt
+      loads false = tt
+
+  -- **Whatever a processor that runs user code does next, it writes only to the program's pages,
+  -- but for flags in the page tables, and keeps the kernel's registers.**
+  pub step_runs :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor} {e : ProcessorEvent}
+      {c' : Processor}
+      → Runs c
+      → NeverEarly c
+      → Processor-Step x86Isa p cpu isRam c e c'
+      → Fits tables e
+      → Next cpu e c' × Harmless tables e
+  unfolding Next Goes Stays Harmless MemEvent-Harmless Fits Leaves Processor.enter Held
+  step_runs {c} user never (Processor-Step.start ready) fits =
+      (record {
+        regs = user.regs;
+        walks = user.walks;
+        goes = begins tables {r = c.regs} user.regs;
+      },
+        tt)
+  step_runs {c} user never (Processor-Step.answer asking answer) fits =
+      let (may, rest) = subst (Goes tables) asking user.goes in
+      let (fine, regs, walks, harmless) = answered tables answer user.regs user.walks may fits in
+      (goes_on answer (record {
+        regs = regs;
+        walks = walks;
+        goes = rest _ fine;
+      }),
+        harmless)
+  step_runs {c} user never (Processor-Step.answerEarly {q} {x} asking found answer) fits =
+      absurd (never x q _ found answer)
+  step_runs {c} user never (Processor-Step.commit finished) fits =
+      (record {
+        regs = subst (Goes tables) finished user.goes;
+        walks = user.walks;
+        goes = tt;
+      },
+        tt)
+  step_runs {c} user never (Processor-Step.stop stopping) fits =
+      (record { regs = user.regs; walks = user.walks; goes = subst (Goes tables) stopping user.goes }, tt)
+  step_runs {c} user never (Processor-Step.resume resuming) fits =
+      (record { regs = user.regs; walks = user.walks; goes = tt }, tt)
+  step_runs {c} user never (Processor-Step.wake waiting) fits =
+      (record { regs = user.regs; walks = user.walks; goes = tt }, tt)
+  step_runs {c} user never (Processor-Step.raise {e} raised) fits =
+      (record {
+        regs = user.regs;
+        walks = user.walks;
+        entry = EntryPoint.exception e;
+        leaves = tt;
+        begins = refl;
+      },
+        tt)
+  step_runs {c} user never (Processor-Step.interrupt {e} admitted accepted) fits =
+      (record {
+        regs = user.regs;
+        walks = user.walks;
+        entry = EntryPoint.accepted e (Processor.Status-stop? c.status);
+        leaves = tt;
+        begins = refl;
+      },
+        tt)
+  step_runs {c} user never Processor-Step.receive fits =
+      (record { regs = user.regs; walks = user.walks; goes = user.goes }, tt)
+  step_runs {c} user never (Processor-Step.lose allowed early) fits = (user, tt)
+  step_runs {c} user never (Processor-Step.walk fill) fits =
+      let (walks, harmless) = mmu_filled tables user.regs user.walks fill fits in
+      (record { regs = user.regs; walks = walks; goes = user.goes }, harmless)
+  step_runs {c} user never (Processor-Step.setDirty {nested} asking marked lookup) fits =
+      let (walks, harmless) = mmu_dirtied tables user.regs user.walks marked fits in
+      (record {
+        regs = user.regs;
+        walks = walks;
+        goes = user.goes;
+      },
+        harmless)
+  step_runs {c} user never (Processor-Step.readAhead allowed asking step) fits =
+      let (walks, harmless) = read_ahead user.regs user.walks step fits in
+      (record { regs = user.regs; walks = walks; goes = user.goes }, harmless)
+  step_runs {c} user never (Processor-Step.evict gone) fits =
+      (record {
+        regs = user.regs;
+        walks = evicted tables user.regs user.walks gone;
+        goes = user.goes;
+      },
+        tt)
+  step_runs {c} user never (Processor-Step.prefetch allowed code) fits = (user, tt)
+  step_runs {c} user never (Processor-Step.lease {e} used) fits = absurd (no_lease tables c user.regs e used)

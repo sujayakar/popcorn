@@ -1,7 +1,7 @@
 -- The theorem to prove of a boot image: from the loader's handoff on, the machine only does what a
 -- specification of its ports allows, and if its devices answer, it does all of that.
 
-from Microkernel.Handoff use Handoff
+from Microkernel.Handoff use Handoff, the_processor
 from Microkernel.Ports use PortEvent, ports_used
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 use X86.Base.Bits
@@ -10,13 +10,18 @@ from X86.Chip.Claim use Config-Valid, Evidence
 from X86.Config.Config use Config, CpuModel-has, CpuModel-reports
 use X86.Config.Feature
 from X86.Config.Feature use Feature
-from X86.Init use ◌#◌
+from X86.Init use Fin, ◌#◌, ◌==◌
 from X86.Machine.Fair use Fair
 from X86.Machine.Label use Label, Lts-closed
 from X86.Machine.Machine use X86Machine
-from X86.Machine.Outcome use Machine-NotStuck, Machine-outcome, Outcome
+from X86.Machine.Outcome use Machine-outcome, Outcome, Processor-outcome
+from X86.Machine.Prog use Unmodelled
 from X86.Machine.Processor use ProcessorEvent
 from X86.Model use x86
+from X86.State.Apic use ApicMessage, ApicSignal, eqApicSignal
+from X86.State.Interrupt use Exception
+use X86.State.Regs
+from X86.State.Segment use ring3
 from X86.Msr.XsaveOffsets use CpuModel-reportedComponents, CpuModel-userComponents
 from X86.Std.Fin use first
 from X86.Std.List use ◌∈◌
@@ -35,7 +40,7 @@ needed = [ Feature.msr, Feature.pae, Feature.pat, Feature.longMode, Feature.sse,
     Feature.sse41, Feature.sse42, Feature.popcnt, Feature.lzcnt, Feature.bmi1, Feature.bmi2,
     Feature.avx2, Feature.fma ]
 
--- One processor that the model's claim about real chips covers, and 64 MiB of memory above 1 MiB.
+-- One processor that the model's claim about real chips covers, and 67 MiB of memory above 1 MiB.
 pub record IsHost (cfg : Config 1) : Type 0 where
   pub evidence : Evidence
   pub is_modeled : Config-Valid cfg evidence
@@ -47,11 +52,16 @@ pub record IsHost (cfg : Config 1) : Type 0 where
   pub saves_vectors :
       Bits.subsetOf (7 # 64) (CpuModel-reportedComponents (cfg.cpu (first 0))) ≡ true
   pub shows_vectors : Bits.subsetOf (7 # 64) (CpuModel-userComponents (cfg.cpu (first 0))) ≡ true
-  pub has_memory : (page : ℕ) → 0x100 ≤ page → page < 0x4100 → cfg.ramPage page ≡ true
+  pub has_memory : (page : ℕ) → 0x100 ≤ page → page < 0x4400 → cfg.ramPage page ≡ true
 
--- Devices answer reads of ports as they like. They start no access to memory and no interrupt.
+-- The timer interrupts as vector 32 of the 8259.
+abbrev pub is_tick : ApicMessage → Bool
+is_tick m = m.signal == ApicSignal.extInt (32 # 8)
+
+-- Devices answer reads of ports as they like. They start no access to memory, and the timer's is their only
+-- interrupt.
 abbrev pub quiet : Config 1 → Lts (Label 1) (X86Machine 1)
-quiet cfg = Lts-closed (x86 cfg) λ _. false
+quiet cfg = Lts-closed (x86 cfg) is_tick
 
 -- ## The image
 
@@ -79,16 +89,21 @@ pub record HasHeader (image : List ℕ) : Type 0 where
 
 -- ## Its runs
 
-abbrev pub is_trap : Label 1 → Bool
-is_trap (Label.processor _ (ProcessorEvent.raise _)) = true
-is_trap _ = false
+abbrev pub in_a_process : X86Machine 1 → Type 0
+in_a_process s = (the_processor s).regs.system.cpl ≡ ring3
 
-pub record IsGood (Allows : List PortEvent → Type 0) (labels : List (Label 1)) (s : X86Machine 1)
+-- What holds after the steps with these labels
+pub record IsGood (Allows : List PortEvent → Type 0) (cfg : Config 1) (labels : List (Label 1)) (s : X86Machine 1)
     : Type 0 where
-  pub is_modeled : Machine-NotStuck s
+  -- The model covers all that the kernel does. A process may try an instruction that it leaves out.
+  pub is_modeled : (reason : Unmodelled)
+      → Processor-outcome (the_processor s) ≡ Outcome.stuck reason
+      → in_a_process s
   pub is_up : Machine-outcome s ≢ Outcome.shutdown
-  -- So the kernel's stack never overflows either.
-  pub never_traps : (label : Label 1) → label ∈ labels → is_trap label ≡ false
+  -- Only a process traps. So the kernel's stack never overflows either.
+  pub kernel_never_traps : (i : Fin 1) (x : Exception) (t : X86Machine 1)
+      → quiet cfg s (Label.processor i (ProcessorEvent.raise x)) t
+      → in_a_process s
   pub ports : Allows (ports_used labels)
 
 abbrev pub labels_until : (ℕ → Label 1) → ℕ → List (Label 1)
@@ -100,7 +115,7 @@ mod _ (Answers Allows Finishes : List PortEvent → Type 0) where
   pub record IsCorrectOn (cfg : Config 1) (s : X86Machine 1) : Type 0 where
     pub is_safe : (labels : List (Label 1)) (t : X86Machine 1)
         → Steps (quiet cfg) s labels t
-        → IsGood Allows labels t
+        → IsGood Allows cfg labels t
     -- An image that does nothing would be safe too.
     pub finishes : (run : Run (quiet cfg))
         → run.state 0 ≡ s

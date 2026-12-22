@@ -1,19 +1,19 @@
 -- Computations whose accesses may overlap or change places.
 use Ring3.Acts
 use Ring3.Acts.{
-  Safe, acts, attempt_ok, if_ok, maybe_ok, notifyHost_ok, onFault_ok, parAllUnder_ok, parAll_ok,
-  parUnder_ok, par_ok, pure_ok, raise_ok, regs_ok, showsIf_ok, shows_ok, then_ok, toOption_ok,
-  void_ok, weaken, when_ok,
+  Safe, attempt_ok, if_ok, maybe_ok, modify_ok, notifyHost_ok, onFault_ok, parAllUnder_ok,
+  parAll_ok, parUnder_ok, par_ok, pure_ok, raise_ok, regs_ok, showsIf_ok, shows_ok, then_ok,
+  toOption_ok, void_ok, weaken, when_ok,
 }
 use Ring3.Fixed.{covered, filtered}
-use Ring3.Stays.{Answers, As-Is, Each, Stays, World, bind_ok}
+use Ring3.Stays.{Answers, As-Is, Each, Holds, Stays, World, bind_ok, kept}
 use Ring3.Trees
 use X86.Base.Address.{Bytes, Bytes-loc, Loc, Loc-place, byteAfter, overlap}
 use X86.Base.Bits
 use X86.Config.Choice.{Choice}
 use X86.Init.{
   Bool, List, [], eqNat, false, inl, inr, mulNat, none, some, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌,
-  ◌*◌, ◌∷◌, ◌⊎◌,
+  ◌*◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌,
 }
 use X86.Machine.Memory.{Fence}
 use X86.Machine.Memory.RmwKind.{implicit, lock}
@@ -28,9 +28,11 @@ use X86.Sem.Order.{Early}
 use X86.Sem.Sem
 use X86.Sem.Sem.{Sem}
 use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{Regs}
 use X86.State.Translation.{Access-isShadow, Access-isUser, Translation}
 use X86.Std.List
 use X86.Std.Option
+use std.Path.{ap, refl, sym, ◌∙◌}
 
 module _ {w : World} where
   -- ## Reading ahead
@@ -266,17 +268,33 @@ module _ {w : World} where
   lockingBus_ok h = onFault_ok h λ e. then_ok (then_ok
         (regs_ok λ r _. when_ok (λ _. maybe_ok (notifyHost_ok raise_ok) raise_ok) raise_ok))
 
+  no_lock : (r : Regs) → Holds w r → r.busLockDue ≡ false
+  unfolding Holds
+  no_lock r holds = ap (λ k. k.lock_due) holds ∙ w.settings.no_lock_due
+
   withLock_ok : {α : Type 0} {m : Sem α} {A : α → Type 0}
       → Safe w m A
-      → Safe w (BusLock.withLock m) λ x. A x.0
+      → Safe w (BusLock.withLock m) λ x. A x.0 × (x.1 ≡ false)
   unfolding BusLock.withLock
-  withLock_ok h = then_ok (weaken (λ a good. then_ok (regs_ok λ r _. pure_ok good)) h)
+  withLock_ok h =
+      then_ok (weaken (λ a good. then_ok (regs_ok λ r holds. pure_ok (good, no_lock r holds))) h)
+
+  still_unlocked :
+      {r : Regs} (due : Bool) → Holds w r → due ≡ false → Holds w (record r { busLockDue = due })
+  unfolding Holds
+  still_unlocked {r} due holds off =
+      ap (λ b. record (kept r) { lock_due = b }) (off ∙ sym (no_lock r holds)) ∙ holds
 
   keepLocks_ok : {α β : Type 0} {both : Sem ((α × Bool) × (β × Bool))} {p : α × β → Type 0}
-      → Safe w both (λ z. p (z.0.0, z.1.0))
+      → Safe w both (λ z. ((z.0.1 || z.1.1) ≡ false) × p (z.0.0, z.1.0))
       → Safe w (BusLock.keepLocks both) p
   unfolding BusLock.keepLocks
-  keepLocks_ok h = then_ok (weaken (λ z good. search (acts, good) depth 10) h)
+  keepLocks_ok h = then_ok (
+      weaken
+        (λ z good.
+          then_ok
+            (modify_ok (λ r holds. still_unlocked (z.0.1 || z.1.1) holds good.0) (pure_ok good.1)))
+        h)
 
   pub parLocking_ok :
       {α β : Type 0} {A : α → Type 0} {B : β → Type 0} {x : Sem α} {y : Sem β} {p : α × β → Type 0}
@@ -285,9 +303,9 @@ module _ {w : World} where
       → ((a : α) (b : β) → A a → B b → p (a, b))
       → Safe w (BusLock.parLocking x y) p
   unfolding BusLock.parLocking
-  parLocking_ok x_ok y_ok h =
-      keepLocks_ok
-        (par_ok (withLock_ok x_ok) (withLock_ok y_ok) λ a b good fine. h a.0 b.0 good fine)
+  parLocking_ok x_ok y_ok h = keepLocks_ok (
+      par_ok (withLock_ok x_ok) (withLock_ok y_ok)
+        λ a b good fine. (rw (good.1, fine.1) refl, h a.0 b.0 good.0 fine.0))
 
   pub inTurnLocking_ok :
       {α β : Type 0} {A : α → Type 0} {B : β → Type 0} {d : Choice} {x : Sem α} {y : Sem β}
@@ -297,9 +315,9 @@ module _ {w : World} where
       → ((a : α) (b : β) → A a → B b → p (a, b))
       → Safe w (BusLock.inTurnLocking d x y) p
   unfolding BusLock.inTurnLocking
-  inTurnLocking_ok x_ok y_ok h =
-      keepLocks_ok
-        (inTurn_ok (withLock_ok x_ok) (withLock_ok y_ok) λ a b good fine. h a.0 b.0 good fine)
+  inTurnLocking_ok x_ok y_ok h = keepLocks_ok (
+      inTurn_ok (withLock_ok x_ok) (withLock_ok y_ok)
+        λ a b good fine. (rw (good.1, fine.1) refl, h a.0 b.0 good.0 fine.0))
 
   pub par_free : {α β : Type 0} {x : Sem α} {y : Sem β} {p : α × β → Type 0}
       → Safe w x (λ _. Unit {0})

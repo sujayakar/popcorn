@@ -1,0 +1,144 @@
+-- The registers that the kernel runs on from: as the boot stub leaves them, and as each trip through a
+-- gate does.
+
+from Microkernel.Boots use IsHost
+from Microkernel.Stub.Booted use at_entry
+from Microkernel.Stub.Entered use calling
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Fits use Fits, resting
+from Microkernel.Stub.Starting use cleared
+from Microkernel.Stub.States use calm
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.running.specs.Lemmas.Setups use config, saved_state
+from Rattle.x86_processor.specs.Instruction use control_state
+from Rattle.x86_processor.specs.Kernel use KernelMode
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use ◌#◌
+from X86.Proofs.Unfold use all
+from X86.State.Mode use Regs-runsPlainly
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatException
+from X86.State.Regs use Regs
+from X86.State.Segment use Selector-isNull
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the kernel's instructions don't change of them
+pub record IsBase (r : Regs) : Type 0 where
+  pub is_set : resting r ≡ r
+  pub xcr0 : r.system.xcr0 ≡ saved_state
+  pub msrs : Bits.bit r.system.userMsrCtl 0 ≡ false
+  pub sysenter : Selector-isNull r.system.sysenter.cs ≡ true
+  pub no_ldt : toNat r.system.ldtr.table.limit < 7
+
+pub from_stub : (m : Mem) (r : Regs) → at_entry m r ≡ r → IsBase r
+unfolding all
+from_stub m r same = subst IsBase same (record {
+  is_set = refl;
+  xcr0 = refl;
+  msrs = refl;
+  sysenter = refl;
+  no_ldt = omega;
+})
+
+pub from_gate : (r y : Regs) → IsBase r → Fits r y → IsBase y
+from_gate r y base fits = record {
+  is_set = fits.is_set;
+  xcr0 = fits.xcr0 ∙ base.xcr0;
+  msrs = ap (λ it. Bits.bit it 0) fits.msrs ∙ base.msrs;
+  sysenter = ap (λ (it : _). Selector-isNull it.cs) fits.sysenter ∙ base.sysenter;
+  no_ldt = subst (λ (it : _). toNat it.table.limit < 7) (sym fits.ldtr) base.no_ldt;
+}
+
+-- ## As the kernel runs
+
+working_as : Regs → Regs → Regs
+working_as r x = record x {
+  user = record x.user {
+    gpr = r.gpr;
+    rip = r.rip;
+    vec = r.vec;
+    mask = r.mask;
+    flags = record x.flags {
+      cf = r.flags.cf;
+      pf = r.flags.pf;
+      af = r.flags.af;
+      zf = r.flags.zf;
+      sf = r.flags.sf;
+      of = r.flags.of;
+    };
+    mxcsr = record x.mxcsr { raised = r.mxcsr.raised };
+    systemFlags = record x.systemFlags { rf = false };
+  };
+}
+
+pub still_base : (boot r : Regs)
+    → IsBase boot
+    → control_state r ≡ control_state boot
+    → IsBase (cleared r)
+unfolding control_state working_as
+still_base boot r base same =
+    let as_boot : cleared r ≡ working_as r boot = ap (working_as r) same in
+    subst IsBase (sym as_boot) (record {
+      is_set = ap (working_as r) base.is_set;
+      xcr0 = base.xcr0;
+      msrs = base.msrs;
+      sysenter = base.sysenter;
+      no_ldt = base.no_ldt;
+    })
+
+pub calls_enter : (r : Regs) → IsBase r → r.rip ≡ 0x10_0bc0 # 64 → calling r ≡ r
+calls_enter r base there =
+    subst (λ (it : Regs). it.rip ≡ 0x10_0bc0 # 64 → calling it ≡ it) base.is_set
+      (λ there. λ i. record (resting r) { rip = sym there i }) there
+
+-- ## As the compiler's theorem asks
+
+default_masks : (Mxcsr.ofBits (0x1f80 # 32)).masked ≡ Table.const true
+unfolding all
+default_masks = Table.ext _ _ (elim [
+  | FloatException.invalid ↦ refl
+  | FloatException.denormal ↦ refl
+  | FloatException.zeroDivide ↦ refl
+  | FloatException.overflow ↦ refl
+  | FloatException.underflow ↦ refl
+  | FloatException.inexact ↦ refl
+])
+
+default_floats : record (Mxcsr.ofBits (0x1f80 # 32)) { raised = Table.const false } ≡ Mxcsr.initial
+unfolding all
+default_floats = λ i. record Mxcsr.initial { masked = default_masks i }
+
+mod _ (cfg : Config 1) (host : IsHost cfg) where
+  pub is_set_up : (r : Regs) → IsBase r → KernelMode (config cfg host) r
+  unfolding all
+  is_set_up r base =
+      subst (λ (it : Regs). it.system.xcr0 ≡ saved_state → KernelMode (config cfg host) it) base.is_set
+        (λ xcr0. record {
+          ring_0 = refl;
+          is_64_bit = (refl, refl, refl, refl);
+          copies_forward = refl;
+          has_floats = (refl, refl, refl);
+          has_default_floats = default_floats;
+          has_vectors = (refl, xcr0);
+          has_no_traps = (refl, refl);
+          no_breakpoints = refl;
+          owes_nothing = (refl, refl);
+          no_extensions = refl;
+        })
+        base.xcr0
+
+pub runs_plainly : (r : Regs) → IsBase r → Regs-runsPlainly r ≡ true
+unfolding all
+runs_plainly r base = subst (λ r. Regs-runsPlainly r ≡ true) base.is_set refl
+
+pub is_paged : (r : Regs) → IsBase r → r.cr0.pg ≡ true
+unfolding all
+is_paged r base = subst (λ (r : Regs). r.cr0.pg ≡ true) base.is_set refl
+
+pub is_calm : (r : Regs) → IsBase r → calm r ≡ r
+unfolding all
+is_calm r base = subst (λ r. calm r ≡ r) base.is_set refl

@@ -1,25 +1,34 @@
-# From a multiboot loader's 32-bit entry to the kernel's 64-bit one.
+# From a multiboot loader's 32-bit entry to the kernel's 64-bit one, and from there to ring 3 and back.
+# This is `boot.S` for a kernel that runs processes in ring 3. Nothing here is proved yet.
 #
-# This code runs straight through, with no loop, and writes nothing to memory. The tables that it
-# loads are in the image already, and klink lays out the kernel after them, with its .bss as zeros.
-# So `spec` can prove what it does by running it once.
+# This code runs straight through, with no loop. The tables that it loads are in the image already, and
+# klink lays out the kernel after them, with its .bss as zeros.
 #
 # At the jump to the kernel's entry:
 #   - long mode, ring 0, interrupts off, and the first GiB mapped to itself, all of it writable and
 #     executable (TODO: map each segment with its own rights)
 #   - SSE and AVX are on, which Rattle's code uses freely
 #   - rbx and rsp have the stack's lowest address and its top
-# A trap prints its number and address to the first serial port, and ends QEMU.
+# A trap in ring 0 prints its number and address to the first serial port, and ends QEMU.
 
 .set BASE, 0x100000
 .set LONG_MODE, 0x80
 .set IDT, 0x600
-.set TRAPS, 0x800
+.set TRAPS, 0x820
+.set GATES, 0xb80                       # klink's stubs know the three below.
+.set POKE, GATES
+.set PEEK, GATES + 0x20
+.set ENTER, GATES + 0x40
 .set TABLES, 0x1000
 .set PAYLOAD, 0x4000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
 .set STACK_BOTTOM, 0x4000000
-.set STACK_TOP, 0x4100000
+.set STACK_TOP, 0x41f0000
+.set WINDOW, 0x4200000                  # Ring 3 has these 2 MiB, and nothing else.
+.set WINDOW_END, 0x4400000
+.set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
+.set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
+.set VECTORS, 33                        # The processor's own, and the timer's
 .set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
 .set TRAP_STATUS, 0x7f
@@ -71,37 +80,67 @@ long_mode:
     xsetbv
     ldmxcsr default_mxcsr(%rip)
 
+    movl $default_flags, %esp
+    cmpl %esp, %esp                     # So the proof has fewer old flags to consider.
+    popfq
     movl $STACK_BOTTOM, %ebx
     movl $STACK_TOP, %esp
+    movl $0, %eax                       # No local descriptors
+    lldt %ax
+    movl $TASK, %eax
+    ltr %ax
     movl entry_slot(%rip), %ebp
     jmp *%rbp
 
 .balign 8, 0
 default_mxcsr: .long 0x1f80             # Mask every exception, and round to nearest.
 .balign 8, 0
+default_flags: .quad 2                  # None. That bit is always set.
+.org ENTRY_SLOT
+entry_slot: .long 0                     # klink puts the kernel's entry here.
+
+.balign 8, 0
 gdt:                                    # Both are marked as accessed, so loading them writes nothing.
     .quad 0
     .quad 0x00af9b000000ffff            # Ring 0 code, 64-bit
     .quad 0x00cf93000000ffff            # Ring 0 data
+    .quad 0x00cff3000000ffff            # Ring 3 data
+    .quad 0x00affb000000ffff            # Ring 3 code, 64-bit
+    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16) << 32)
+    .quad 0
+.set USER_DATA, 0x1b
+.set USER_CODE, 0x23
+.set TASK, 0x28
 # Each table's address is aligned, so that the processor reads it in one piece. That leaves few
 # orders to consider in the proof.
     .fill 6, 1, 0
 gdt_pointer:
-    .word 3 * 8 - 1
+    .word 7 * 8 - 1
     .long gdt
     .fill 2, 1, 0
 idt_pointer:
-    .word 32 * 16 - 1
+    .word VECTORS * 16 - 1
     .quad idt
-.org ENTRY_SLOT
-entry_slot: .long 0                     # klink puts the kernel's entry here.
 
-# One interrupt gate for each of the processor's 32 exceptions.
+# A trap from ring 3 pushes to the top of the process's registers. That address is aligned here, too.
+.balign 8, 0
+    .long 0
+task:
+    .long 0
+    .quad WINDOW_END
+    .fill 0x66 - 12, 1, 0                # It ends before the map of IO ports, so ring 3 has none.
+
+# An interrupt gate for each vector, which ring 3 can't ask for with an instruction. There is none for
+# vector 1, as `int1` could use one all the same. So what would trap there traps at vector 13.
 .org IDT
 idt:
 .set i, 0
-.rept 32
+.rept VECTORS
+    .if i == 1
+    .quad 0
+    .else
     .word TRAPS + 16 * i, 8, 0x8e00, BASE >> 16
+    .endif
     .quad 0
     .set i, i + 1
 .endr
@@ -114,17 +153,21 @@ idt:
     pushq $0
     .endif
     pushq $\vector
-    jmp report_trap
+    jmp trapped
 .endm
 
 .org TRAPS
 .altmacro
 .set i, 0
-.rept 32
+.rept VECTORS
     trap %i
     .set i, i + 1
 .endr
 .noaltmacro
+
+trapped:
+    cmpq $PROCESS + 15 * 8, %rsp        # Only a trap from ring 3 leaves it there.
+    je leave
 
 report_trap:
     leaq trap_text(%rip), %rsi
@@ -182,19 +225,128 @@ at_text: .asciz " at "
 end_text: .asciz "\n"
 digits: .ascii "0123456789abcdef"
 
-# The first GiB in pages of 2 MiB. Every entry is marked as accessed, and as dirty where it maps a
+# The kernel's own code comes here by a jump, with the place to go on at in rcx. That code is compiled, and
+# it is proved to keep to memory of its own. The window isn't, so these are its only ways to use that.
+
+# Puts rsi into the word with the number edi of the window.
+.org POKE
+poke:
+    andl $0x3ffff, %edi                 # So it is in the window, whatever the number.
+    xchgq %rsi, WINDOW(, %rdi, 8)       # A `mov` would leave the word in the processor's store buffer.
+    jmp *%rcx
+
+# Leaves the word with the number edi in rax. It adds 0 to it, so that this waits for the processor's
+# stores too, as the other two do.
+.org PEEK
+peek:
+    andl $0x3ffff, %edi
+    xorl %eax, %eax
+    lock xaddq %rax, WINDOW(, %rdi, 8)
+    jmp *%rcx
+
+# Runs the process whose registers are at the end of the window until it traps. The registers that a
+# function must keep are then as they were.
+#
+# A process gets no SSE, which the kernel's own code may use: it traps at its first instruction that would
+# touch those registers. Its registers may hold anything here. What `iretq` would trap on is replaced.
+.org ENTER
+enter:
+    movl $0x8001003b, %eax              # As above, and TS. This waits for the kernel's own stores, too.
+    movq %rax, %cr0
+    movq %rcx, KERNEL
+    movq %rsp, KERNEL + 8
+    movq %rbx, KERNEL + 16
+    movq %rbp, KERNEL + 24
+    movq %r12, KERNEL + 32
+    movq %r13, KERNEL + 40
+    movq %r14, KERNEL + 48
+    movq %r15, KERNEL + 56
+
+    movl PROCESS + 17 * 8, %eax         # So its code is below 4 GiB.
+    movq %rax, PROCESS + 17 * 8
+    movq $USER_CODE, PROCESS + 18 * 8
+    movl PROCESS + 19 * 8, %eax
+    andl $0xcd5, %eax                   # The flags that a program may change
+    orl $0x202, %eax                    # The timer may interrupt it.
+    movq %rax, PROCESS + 19 * 8
+    movq $USER_DATA, PROCESS + 21 * 8
+
+    movq PROCESS + 0 * 8, %r15
+    movq PROCESS + 1 * 8, %r14
+    movq PROCESS + 2 * 8, %r13
+    movq PROCESS + 3 * 8, %r12
+    movq PROCESS + 4 * 8, %r11
+    movq PROCESS + 5 * 8, %r10
+    movq PROCESS + 6 * 8, %r9
+    movq PROCESS + 7 * 8, %r8
+    movq PROCESS + 8 * 8, %rbp
+    movq PROCESS + 9 * 8, %rdi
+    movq PROCESS + 10 * 8, %rsi
+    movq PROCESS + 11 * 8, %rdx
+    movq PROCESS + 12 * 8, %rcx
+    movq PROCESS + 13 * 8, %rbx
+    movq PROCESS + 14 * 8, %rax
+    movl $PROCESS + 17 * 8, %esp
+    iretq
+
+# The trap's entry has pushed all but these registers already.
+leave:
+    movq %r15, PROCESS + 0 * 8
+    movq %r14, PROCESS + 1 * 8
+    movq %r13, PROCESS + 2 * 8
+    movq %r12, PROCESS + 3 * 8
+    movq %r11, PROCESS + 4 * 8
+    movq %r10, PROCESS + 5 * 8
+    movq %r9, PROCESS + 6 * 8
+    movq %r8, PROCESS + 7 * 8
+    movq %rbp, PROCESS + 8 * 8
+    movq %rdi, PROCESS + 9 * 8
+    movq %rsi, PROCESS + 10 * 8
+    movq %rdx, PROCESS + 11 * 8
+    movq %rcx, PROCESS + 12 * 8
+    movq %rbx, PROCESS + 13 * 8
+    xchgq %rax, PROCESS + 14 * 8        # This one waits for the others, and from here on nothing is stored.
+
+    clts                                # This waits for those stores.
+    ldmxcsr default_mxcsr(%rip)
+    movl $default_flags, %esp
+    popfq
+    movl $16, %eax                      # The process may have loaded others.
+    movl %eax, %ds
+    movl %eax, %es
+    movl %eax, %ss
+    movl %eax, %fs                      # On some processors, 0 alone leaves the old base.
+    movl %eax, %gs
+    movl $0, %eax
+    movl %eax, %fs
+    movl %eax, %gs
+    movq KERNEL, %rcx
+    movq KERNEL + 8, %rsp
+    movq KERNEL + 16, %rbx
+    movq KERNEL + 24, %rbp
+    movq KERNEL + 32, %r12
+    movq KERNEL + 40, %r13
+    movq KERNEL + 48, %r14
+    movq KERNEL + 56, %r15
+    jmp *%rcx
+
+# The first GiB in pages of 2 MiB, all for ring 0 but one. Every entry is marked as accessed, and as dirty where it maps a
 # page, so the processor never writes to these tables.
 .org TABLES
 pml4:
-    .quad pdpt + 0x23
+    .quad pdpt + 0x27
     .fill 511, 8, 0
 pdpt:
-    .quad pd + 0x23
+    .quad pd + 0x27
     .fill 511, 8, 0
 pd:
 .set i, 0
 .rept 512
+    .if 0x200000 * i == WINDOW
+    .quad 0x200000 * i + 0xe7
+    .else
     .quad 0x200000 * i + 0xe3
+    .endif
     .set i, i + 1
 .endr
 

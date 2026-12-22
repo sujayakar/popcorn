@@ -1,31 +1,48 @@
--- What a kernel asks of its machine: a byte through a port. Two of the ports end the machine.
+-- What a kernel asks of its machine: a byte through a port, or to pass through a gate of the boot stub, for
+-- a process in ring 3. Two of the ports end the machine.
 
-from KernelCalls.Rows use ends_at, in_name, in_row, out_name, out_row, port_calls
-from Prim.Native.Nat use ℕ, ◌+◌
+from KernelCalls.Rows use
+    ends_at, enter_name, in_name, in_row, is_gate, out_name, out_row, peek_name, poke_name, port_calls
+from Microkernel.Stub.Jumps use landing
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Prim.Native.String use String
 from Rattle.bare.specs.Lemmas.Jump use JumpsToItself
 from Rattle.bare.specs.Lemmas.PortAttempt use never_reads_port, never_writes_port
 from Rattle.bare.specs.Lemmas.PortCalls use
-    PortCall, UsesPorts, byte_of, got_byte, in_call, out_call, port_of, went_to
+    PortCall, UsesPorts, byte_of, calls, got_byte, in_call, out_call, port_of, went_to
 from Rattle.bare.specs.Lemmas.Setting use Setup
-from Rattle.x86_processor.specs.Instruction use Host as Chip, MayRun, Registers, has_byte
+from Rattle.x86_processor.specs.Instruction use
+    Host as Chip, MayRun, Registers, at_first, decode_code, has_byte, is_code
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleBehavior.Behavior use
     Status as Ending, crashed, deadlocked, exited, overflowed, panicked, running
 from RattleFunction.Processor use Cpu, Image, Rights
 from RattleIntegers.Integer use pos, ℤ
-from RattleLanguage.Bytes use Range
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
 from RattleLists.Cases use same_some
 from RattleThreads.Kernel use
-    Service, ends_process, finds_transfer, found_in, maps, transfers, unmaps
+    Service, Transfer, ends_process, finds_transfer, found_in, maps, transfers, unmaps
 from RattleThreads.Machine use Host as Executable
 from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Proofs.Basics use by_cases
+from X86.Decode.Decoder use decode
+from X86.Decode.Head use Dialect
+from X86.Decode.Parser use Parser
+from X86.Proofs.Unfold use all
+from X86.State.Regs use Gpr, eqGpr
 from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use first
+from X86.Syntax.Instr use Instr
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use ◌∷◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some
-from std.Path use ap, refl, subst, sym, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The ports that end the machine
 
@@ -35,6 +52,57 @@ ending_by port code = cond (eqb port 0xf4) (exited code) overflowed
 pub record Reports (how : Ending) (port code : ℕ) : Type 0 where
   pub ends : ends_at port ≡ true
   pub is_so : how ≡ ending_by port code
+
+-- ## The gates
+
+pub data Gate : Type 0 where
+  poke peek enter : Gate
+
+abbrev pub Gate-place : Gate → ℕ
+Gate-place poke = 0x10_0b80
+Gate-place peek = 0x10_0ba0
+Gate-place enter = 0x10_0bc0
+
+abbrev pub gate_at : (place : ℕ) → Option Gate
+gate_at place =
+    cond (eqb place 0x10_0b80) (some poke)
+      (cond (eqb place 0x10_0ba0) (some peek) (cond (eqb place 0x10_0bc0) (some enter) none))
+
+abbrev pub Gate-name : Gate → String
+Gate-name poke = poke_name
+Gate-name peek = peek_name
+Gate-name enter = enter_name
+
+mod _ (registers : Registers) where
+  abbrev pub word_in : Gpr → ℕ
+  word_in r = toNat (Table.get registers.gpr r)
+
+  -- What the kernel asks for by a jump to a gate.
+  abbrev pub gate_words : Gate → List ℕ
+  gate_words poke = [ word_in Gpr.rdi % 2 ^ 32, word_in Gpr.rsi ]
+  gate_words peek = [ word_in Gpr.rdi % 2 ^ 32, word_in Gpr.rsi % 2 ^ 32 ]
+  gate_words enter = []
+
+  abbrev pub gate_call : Gate → Transfer
+  gate_call gate = calls (Gate-name gate) (gate_words gate)
+
+-- What the kernel gets, by the registers that a gate leaves.
+abbrev pub gate_answer : Gate → Registers → ℤ
+gate_answer peek after = from_bits i64 (toNat (Table.get after.gpr Gpr.rax))
+gate_answer _ _ = pos 0
+
+-- A gate leads to where `rcx` says, and keeps only what a function has to keep.
+pub record PassesGate (before after : Registers) : Type 0 where
+  pub rip : after.rip ≡ landing (Table.get before.gpr Gpr.rcx)
+  pub rsp : Table.get after.gpr Gpr.rsp ≡ Table.get before.gpr Gpr.rsp
+  pub rbx : Table.get after.gpr Gpr.rbx ≡ Table.get before.gpr Gpr.rbx
+  pub rbp : Table.get after.gpr Gpr.rbp ≡ Table.get before.gpr Gpr.rbp
+  pub r12 : Table.get after.gpr Gpr.r12 ≡ Table.get before.gpr Gpr.r12
+  pub r13 : Table.get after.gpr Gpr.r13 ≡ Table.get before.gpr Gpr.r13
+  pub r14 : Table.get after.gpr Gpr.r14 ≡ Table.get before.gpr Gpr.r14
+  pub r15 : Table.get after.gpr Gpr.r15 ≡ Table.get before.gpr Gpr.r15
+  pub copies_forward : after.flags.df ≡ false
+  pub resumes : after.resumes ≡ false
 
 -- ## The instructions that make them
 
@@ -60,13 +128,29 @@ mod _ (image : Image) where
     service_by false false true _ _ = some (ends_process panicked)
     service_by false false false _ _ = none
 
-    abbrev pub port_service : Option Service
-    port_service =
+    -- No gate is in the kernel's own code.
+    abbrev pub gate_there : (is_own : Bool) → Option Gate
+    gate_there is_own = cond is_own none (gate_at (toNat registers.rip))
+
+    -- What is behind it leads back to the kernel's code only if `rcx` says so.
+    abbrev pub leads_back : Bool
+    leads_back = is_code image (toNat (landing (Table.get registers.gpr Gpr.rcx)))
+
+    abbrev pub gate_or : Option Gate → (leads_back : Bool) → Option Service → Option Service
+    gate_or (some gate) true _ = some (finds_transfer λ _. some (gate_call registers gate))
+    gate_or (some _) false _ = some (ends_process panicked)
+    gate_or none _ own = own
+
+    abbrev pub own_service : Option Service
+    own_service =
         service_by (has_byte image (toNat registers.rip) 0xEE)
           (has_byte image (toNat registers.rip) 0xEC)
           (has_byte image (toNat registers.rip) 0x0F
             && has_byte image (toNat registers.rip + 1) 0x0B)
           (ends_at (port_of registers)) (is_at 1 0xEB && is_at 2 0xFE)
+
+    abbrev pub port_service : Option Service
+    port_service = gate_or (gate_there (is_code image (toNat registers.rip))) leads_back own_service
 
   pub data Resumes (before : Registers) : ℤ → Registers → Type 0 where
     wrote : (next : Bits 64)
@@ -77,6 +161,10 @@ mod _ (image : Image) where
         → has_byte image (toNat before.rip) 0xEC ≡ true
         → toNat next ≡ toNat before.rip + 1
         → Resumes before (pos (toNat byte)) (got_byte (went_to before next) byte)
+    passed : (gate : Gate) {after : Registers}
+        → gate_there before (is_code image (toNat before.rip)) ≡ some gate
+        → PassesGate before after
+        → Resumes before (gate_answer gate after) after
 
 jumps_after : (image : Image) (registers : Registers)
     → is_at image registers 1 0xEB && is_at image registers 2 0xFE ≡ true
@@ -84,6 +172,29 @@ jumps_after : (image : Image) (registers : Registers)
 jumps_after image registers rests =
     let next : toNat registers.rip + 2 ≡ toNat registers.rip + 1 + 1 = omega in
     record { jumps = grind_qf only rests; back = grind_qf only (rests, next) }
+
+-- An instruction has a first byte.
+abbrev HasFirst : Parser Instr → Type 0
+HasFirst parser = (rest : Bits 8 → Parser Instr) × (parser ≡ Parser.next rest)
+
+decodes_first : (env : Dialect) → HasFirst (decode env)
+unfolding all
+decodes_first env = (_, refl)
+
+has_code : {image : Image} {it : Instr} {parser : Parser Instr} (address : ℕ)
+    → HasFirst parser
+    → decode_code image parser address ≡ some it
+    → is_code image address ≡ true
+has_code {image} address (rest, same) decoded = grind_qf only (rw same at decoded)
+
+-- Compiled code runs only what the image holds.
+pub is_code_there : (chip : Chip) (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun chip image rights cpu
+    → is_code image (toNat cpu.registers.rip) ≡ true
+unfolding MayRun
+is_code_there chip image rights cpu may =
+    let (it, _, decodes) = may.2 cpu at_first in
+    has_code {image = image} _ (decodes_first _) (decodes (first _) false)
 
 -- It asks by no other instruction, so compiled code never asks.
 pub asks_nothing : (chip : Chip) (image : Image) (rights : Rights) (cpu : Cpu Registers)
@@ -95,7 +206,7 @@ asks_nothing chip image rights cpu may =
           && has_byte image (toNat cpu.registers.rip + 1) 0x0B
         ≡ false =
       grind_qf only may.0 in
-    rw (never_writes_port chip image rights cpu may, never_reads_port chip image rights cpu may,
+    rw (is_code_there chip image rights cpu may, never_writes_port chip image rights cpu may, never_reads_port chip image rights cpu may,
         not_trap)
       refl
 
@@ -114,22 +225,44 @@ program_of chip abi image is_loaded is_loaded_writable stack_room = record {
   stack_room = stack_room;
 }
 
--- A panic is not a service of the machine. The source is to have none.
-abbrev pub Serves : Service → Type 0
-Serves service = service ≢ ends_process panicked
+abbrev names_gate : Service → Bool
+names_gate (transfers it) = is_gate it.name
+names_gate _ = false
 
-pub serves_or_panics : (service : Service) → Serves service ⊎ (service ≡ ends_process panicked)
-serves_or_panics (ends_process panicked) = inr refl
-serves_or_panics (ends_process (exited _)) = inl λ never. cc only never
-serves_or_panics (ends_process overflowed) = inl λ never. cc only never
-serves_or_panics (ends_process crashed) = inl λ never. cc only never
-serves_or_panics (ends_process running) = inl λ never. cc only never
-serves_or_panics (ends_process deadlocked) = inl λ never. cc only never
-serves_or_panics (transfers _) = inl λ never. cc only never
-serves_or_panics (finds_transfer _) = inl λ never. cc only never
-serves_or_panics (maps _) = inl λ never. cc only never
-serves_or_panics (unmaps _) = inl λ never. cc only never
-serves_or_panics _ = inl λ never. cc only never
+-- A jump to a gate asks for this.
+abbrev pub is_gated : Service → Bool
+is_gated service = names_gate (found_in (λ _. 0) service)
+
+-- A panic is not a service of the machine. The source is to have none. A gate is one that the boot stub
+-- gives, not the compiler's own theorem.
+abbrev pub Serves : Service → Type 0
+Serves service = (service ≢ ends_process panicked) × (is_gated service ≡ false)
+
+pub data Kind (service : Service) : Type 0 where
+  serves : Serves service → Kind service
+  panics : service ≡ ends_process panicked → Kind service
+  passes_gate : is_gated service ≡ true → Kind service
+
+is_panic : (service : Service)
+    → (service ≢ ends_process panicked) ⊎ (service ≡ ends_process panicked)
+is_panic (ends_process panicked) = inr refl
+is_panic (ends_process (exited _)) = inl λ never. cc only never
+is_panic (ends_process overflowed) = inl λ never. cc only never
+is_panic (ends_process crashed) = inl λ never. cc only never
+is_panic (ends_process running) = inl λ never. cc only never
+is_panic (ends_process deadlocked) = inl λ never. cc only never
+is_panic (transfers _) = inl λ never. cc only never
+is_panic (finds_transfer _) = inl λ never. cc only never
+is_panic (maps _) = inl λ never. cc only never
+is_panic (unmaps _) = inl λ never. cc only never
+is_panic _ = inl λ never. cc only never
+
+pub kind_of : (service : Service) → Kind service
+kind_of service = elim (is_panic service) [
+  | inr ends ↦ Kind.panics ends
+  | inl never ↦
+      by_cases (is_gated service) Kind.passes_gate λ not_gate. Kind.serves (never, not_gate)
+]
 
 mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_service setup.host.image)
     (same_resumes : setup.host.kernel.Resumes ≡ Resumes setup.host.image)
@@ -140,6 +273,22 @@ mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_serv
       (wanted : Service) × PortCall setup.host.image out_name in_name ends_at Reports
         (Rests setup.host.image) registers wanted
       × ((bytes : ℕ → ℕ) → found_in bytes service ≡ wanted)
+
+  pub no_gate_call : (registers : Registers) (gate : Gate)
+      → is_gated (finds_transfer λ _. some (gate_call registers gate)) ≡ true
+  no_gate_call _ poke = refl
+  no_gate_call _ peek = refl
+  no_gate_call _ enter = refl
+
+  no_gate : (registers : Registers) (service : Service) (gate : Gate) (back : Bool)
+      → gate_or setup.host.image registers (some gate) back (own_service setup.host.image registers)
+        ≡ some service
+      → Serves service
+      → ⊥
+  no_gate registers service gate true asked may =
+      false≢true
+        (sym may.1 ∙ ap is_gated (sym (same_some asked)) ∙ no_gate_call registers gate)
+  no_gate registers service gate false asked may = may.0 (sym (same_some asked))
 
   which_call : (registers : Registers) (service : Service) (writes reads traps ends rests : Bool)
       → has_byte setup.host.image (toNat registers.rip) 0xEE ≡ writes
@@ -154,12 +303,12 @@ mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_serv
         PortCall.exits writes ends (record { ends = ends; is_so = refl })
           (jumps_after setup.host.image registers rests),
         λ _. refl)
-  which_call _ _ true _ _ true false _ _ _ _ asks serves = absurd (serves (sym (same_some asks)))
+  which_call _ _ true _ _ true false _ _ _ _ asks may = absurd (may.0 (sym (same_some asks)))
   which_call registers _ true _ _ false _ writes _ ends _ asks _ =
       subst (Asked registers) (same_some asks) (_, PortCall.writes writes ends, λ _. refl)
   which_call registers _ false true _ _ _ _ reads _ _ asks _ =
       subst (Asked registers) (same_some asks) (_, PortCall.reads reads, λ _. refl)
-  which_call _ _ false false true _ _ _ _ _ _ asks serves = absurd (serves (sym (same_some asks)))
+  which_call _ _ false false true _ _ _ _ _ _ asks may = absurd (may.0 (sym (same_some asks)))
   which_call _ _ false false false _ _ _ _ _ _ never _ = absurd (none-ne-some _ never)
 
   pub uses_ports : UsesPorts setup
@@ -170,9 +319,19 @@ mod _ (setup : Setup) (same_service : setup.host.kernel.service_at ≡ port_serv
     Reports = Reports;
     Rests = Rests setup.host.image;
     is_call = λ registers service asks serves.
-        which_call registers service _ _ _ _ _ refl refl refl refl
-          (subst (λ it. it registers ≡ some service) same_service asks)
-          (same_serves service serves);
+        let asked : port_service setup.host.image registers ≡ some service =
+          subst (λ it. it registers ≡ some service) same_service asks in
+        let may = same_serves service serves in
+        elim (gate_there setup.host.image registers (is_code setup.host.image (toNat registers.rip)))
+            as (λ gate.
+              gate_or setup.host.image registers gate (leads_back setup.host.image registers) (own_service setup.host.image registers)
+              ≡ some service
+              → Asked registers service) [
+                | some gate ↦ λ asked. absurd (no_gate registers service gate (leads_back setup.host.image registers) asked may)
+                | none ↦ λ asked.
+                    which_call registers service _ _ _ _ _ refl refl refl refl asked may
+              ]
+          asked;
     out_row = out_row;
     in_row = in_row;
     has_out = ap (λ it. it out_name) same_calls;

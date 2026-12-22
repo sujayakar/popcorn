@@ -1,14 +1,18 @@
 -- A kernel's objects, linked and in the machine's memory, are all that the theorem about the whole
 -- kernel asks for: its compiled code, its stubs and its start code do as they should.
 
-from KernelCalls.Rows use in_name, in_row, out_name, out_row, port_calls
+from KernelCalls.Rows use
+    enter_name, enter_row, in_name, in_row, out_name, out_row, peek_name, peek_row, poke_name, poke_row,
+    port_calls
 from Microkernel.Boots use IsHost
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Assembler use Fragment, HasFragment
 from Rattle.assembler.specs.Lemmas.Running use processor_of
 from Rattle.linux.specs.Lemmas.Claim use is_safe as mir_is_safe
-from Rattle.linked.specs.Lemmas.Placed use is_below
+from Rattle.linked.specs.Lemmas.Placed use in_place, is_below
+from Rattle.running.specs.Lemmas.Services use Gate, Gate-place, enter, peek, poke
+from Rattle.x86_processor.specs.Instruction use is_code
 from Rattle.running.specs.Lemmas.Whole use shows_no_more
 from Rattle.runtime_theory.specs.Built use locals_size
 from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use is_laid_out, locals_bounds
@@ -68,20 +72,28 @@ IgnoresTrace row = (one other : List Event) (it : Exchange) → row.allows one i
 -- A port's answer doesn't depend on what came before.
 rows_ignore_trace : (name : String) (row : SystemCall)
     → port_calls name ≡ some row → IgnoresTrace row
-rows_ignore_trace name row = by_row (is_named out_name name) (is_named in_name name) (is_report name)
+rows_ignore_trace name row =
+    by_row (is_named out_name name) (is_named in_name name) (is_named poke_name name)
+      (is_named peek_name name) (is_named enter_name name) (is_report name)
   where
     is_it : (own : SystemCall) → IgnoresTrace own → some own ≡ some row → IgnoresTrace row
     is_it _ ignores same = subst IgnoresTrace (some-injective _ _ same) ignores
 
-    by_row : (is_out is_in is_text : Bool)
+    by_row : (is_out is_in is_poke is_peek is_enter is_text : Bool)
         → cond is_out (some out_row)
-            (cond is_in (some in_row) (cond is_text (some silent_report) none))
+            (cond is_in (some in_row)
+              (cond is_poke (some poke_row)
+                (cond is_peek (some peek_row)
+                  (cond is_enter (some enter_row) (cond is_text (some silent_report) none)))))
           ≡ some row
         → IgnoresTrace row
-    by_row true _ _ = is_it out_row λ _ _ _. refl
-    by_row false true _ = is_it in_row λ _ _ _. refl
-    by_row false false true = is_it silent_report λ _ _ _. refl
-    by_row false false false = λ never. absurd (none-ne-some _ never)
+    by_row true _ _ _ _ _ = is_it out_row λ _ _ _. refl
+    by_row false true _ _ _ _ = is_it in_row λ _ _ _. refl
+    by_row false false true _ _ _ = is_it poke_row λ _ _ _. refl
+    by_row false false false true _ _ = is_it peek_row λ _ _ _. refl
+    by_row false false false false true _ = is_it enter_row λ _ _ _. refl
+    by_row false false false false false true = is_it silent_report λ _ _ _. refl
+    by_row false false false false false false = λ never. absurd (none-ne-some _ never)
 
 mod _ {objects : List Object} (kernel : HoldsKernel objects) (can_link : CanLink objects)
     {process : ProcessImage} (program : HasProgram objects process) {ram : ℕ → ℕ}
@@ -173,8 +185,32 @@ mod _ {objects : List Object} (kernel : HoldsKernel objects) (can_link : CanLink
           panic = has_routine kernel.stubs.panic;
           write_port = rw (backed.names_calls out_name) (has_routine kernel.stubs.write_port);
           read_port = rw (backed.names_calls in_name) (has_routine kernel.stubs.read_port);
+          gate =
+              elim [
+                | poke ↦ rw (backed.names_calls poke_name) (has_routine kernel.stubs.poke)
+                | peek ↦ rw (backed.names_calls peek_name) (has_routine kernel.stubs.peek)
+                | enter ↦ rw (backed.names_calls enter_name) (has_routine kernel.stubs.enter)
+              ];
+          gate_is_outside = λ gate. is_outside gate _ refl;
           thread_pointer_offset = refl;
         }
+
+      where
+        -- The image has code only where the boot stub is not.
+        is_below_kernel : (gate : Gate) → ¬ (0x10_4000 ≤ Gate-place gate)
+        is_below_kernel poke = λ above. omega only above
+        is_below_kernel peek = λ above. omega only above
+        is_below_kernel enter = λ above. omega only above
+
+        is_outside : (gate : Gate) (own : Bool)
+            → is_code build.host.image (Gate-place gate) ≡ own
+            → is_code build.host.image (Gate-place gate) ≡ false
+        is_outside _ false is = is
+        is_outside gate true is =
+            let there = in_place placed (symbol_for placed backed) in
+            let present = there.code_is_constant (Gate-place gate) (grind_qf only is) in
+            let above = (there.is_kernels (Gate-place gate) present.0).0 in
+            absurd (is_below_kernel gate above)
 
     -- The stubs do all that the code asks, since the kernel's source asks for no more.
     does_its_part : Stubs build

@@ -1,17 +1,19 @@
 -- From what the kernel's contract claims to what is asked of its source.
 
 from KernelCalls.Claim use HasDone, IsCourse, ends_right, session_claim, stays_on_course
-from KernelCalls.Events use may_send, misuse, ports_used_by
+from KernelCalls.Events use event_of, may_send, misuse, ports_used_by
 from KernelCalls.Host {0} use no_input_loader
-from KernelCalls.Rows use in_name, is_port, out_name, port_calls
+from KernelCalls.Rows use
+    enter_name, in_name, is_gate, is_port, out_name, peek_name, poke_name, port_calls
 from Microkernel.Ports use PortEvent, exit_port, overflow_port, read_byte, wrote_byte
 from Microkernel.Protocol use Protocol, after, after_all, awaits, ends as is_over, hears, sends
 from Microkernel.Session use
     Allows, IsOnCourse, goes_on as goes_on_course, last_write, ran_out, session
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌%◌
+from Prim.Native.String use String, compare
 from Rattle.linux.specs.Lemmas.Traces use HeldBeforeExit, before_exit, no_exit_at_start
 from Rattle.running.specs.Lemmas.Correct use DoesItsJob
-from Rattle.running.specs.Lemmas.Ports use are_bytes, calls_in as port_calls_in
+from Rattle.running.specs.Lemmas.Ports use are_bytes, calls_in as port_calls_in, is_of_gate, only_ports
 from Rattle.running.specs.Lemmas.Services use Reports, ending_by
 from RattleBehavior.Behavior use
     Explains, Shows, Snapshot, Source, StartsIn, Status, all_statics, as_loaded, has_aborted,
@@ -19,9 +21,9 @@ from RattleBehavior.Behavior use
 from RattleBehavior.Budget use RuntimeConfig
 from RattleBehavior.Proofs.Behavior use steps_to
 from RattleBehavior.Proofs.Statics use same_steps
-from RattleDenotation.Platform use Event, calls_in, requested
+from RattleDenotation.Platform use Event, Exchange, calls_in, map_refused, replied, requested, spawn_refused
 from RattleDenotation.Program use Program
-from RattleGuarantees.Calls use calls_of
+from RattleGuarantees.Calls use calls_of, is_named
 from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use IsCorrect, MayEndAs, main_call
 from RattleGuarantees.Verified use IsVerified
@@ -34,11 +36,12 @@ from RattleMachine.Machine use MayHaveTrace, State, Steps, halted, trace_of
 use RattleThreads.Runs
 from X86.Base.Size use Size32Down
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
 
 both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
 both_true true _ both = (refl, both)
@@ -201,6 +204,65 @@ after_more actions (event ∷ early) late {rest} same =
             ]
       same
 
+-- The calls of gates amount to no use of a port.
+same_name : (own name : String) → is_named own name ≡ true → own ≡ name
+same_name own name is =
+    path_by_compare own name (elim (compare own name)
+        as (λ order. elim order [ Ordering.eq ↦ true | _ ↦ false ] ≡ true → order ≡ Ordering.eq) [
+          | Ordering.eq ↦ λ _. refl
+          | Ordering.lt ↦ λ never. absurd (false≢true never)
+          | Ordering.gt ↦ λ never. absurd (false≢true never)
+        ]
+      is)
+
+no_port : (name : String) → is_gate name ≡ true
+    → (is_named out_name name ≡ false) × (is_named in_name name ≡ false)
+no_port name gate = go _ _ _ refl refl refl gate
+  where
+    named : (own : String) → (is_named out_name own ≡ false) × (is_named in_name own ≡ false)
+        → is_named own name ≡ true
+        → (is_named out_name name ≡ false) × (is_named in_name name ≡ false)
+    named own is same =
+        subst (λ name. (is_named out_name name ≡ false) × (is_named in_name name ≡ false))
+          (same_name own name same) is
+
+    go : (a b c : Bool)
+        → is_named poke_name name ≡ a
+        → is_named peek_name name ≡ b
+        → is_named enter_name name ≡ c
+        → a || (b || c) ≡ true
+        → (is_named out_name name ≡ false) × (is_named in_name name ≡ false)
+    go true _ _ is _ _ _ = named poke_name (refl, refl) is
+    go false true _ _ is _ _ = named peek_name (refl, refl) is
+    go false false true _ _ is _ = named enter_name (refl, refl) is
+    go false false false _ _ _ never = absurd (false≢true never)
+
+call_of_gate : (call : Exchange) → is_gate call.request.name ≡ true → event_of call ≡ []
+call_of_gate call gate = let (no_out, no_in) = no_port call.request.name gate in rw (no_out, no_in, gate) refl
+
+same_use : (trace : List Event)
+    → ports_used_by (calls_of trace) ≡ ports_used_by (calls_of (only_ports trace))
+same_use [] = refl
+same_use (requested thread request ∷ trace) = go (is_gate request.name) (same_use trace)
+  where
+    go : (gate : Bool)
+        → ports_used_by (calls_of trace) ≡ ports_used_by (calls_of (only_ports trace))
+        → ports_used_by (calls_of trace)
+          ≡ ports_used_by (calls_of (cond gate (only_ports trace) (requested thread request ∷ only_ports trace)))
+    go true rest = rest
+    go false rest = rest
+same_use (replied thread call ∷ trace) = go _ refl (same_use trace)
+  where
+    go : (gate : Bool)
+        → is_gate call.request.name ≡ gate
+        → ports_used_by (calls_of trace) ≡ ports_used_by (calls_of (only_ports trace))
+        → event_of call ++ ports_used_by (calls_of trace)
+          ≡ ports_used_by (calls_of (cond gate (only_ports trace) (replied thread call ∷ only_ports trace)))
+    go true gate rest = ap (◌++ ports_used_by (calls_of trace)) (call_of_gate call gate) ∙ rest
+    go false _ rest = ap (event_of call ++◌) rest
+same_use (map_refused _ ∷ trace) = same_use trace
+same_use (spawn_refused _ ∷ trace) = same_use trace
+
 mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (main : FunctionId)
     (shows_no_more : (seen : Snapshot)
       → Runs.IsShown source seen
@@ -211,7 +273,7 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
 
   was_on_course : (seen : Snapshot) (used : List PortEvent)
       → Runs.IsShown source seen
-      → calls used ≡ seen.trace
+      → calls used ≡ only_ports seen.trace
       → are_bytes used ≡ true
       → ∥ IsOnCourse used ∥₁
   was_on_course seen used shown same bytes = ∥∥₁_elim (shows_no_more seen shown) ∥∥₁_prop λ shown.
@@ -219,12 +281,13 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
         left,
         are_used used bytes (session turns) left (
           ap (λ events. after_all (session turns) (ports_used_by (calls_of events))) same
+          ∙ ap (after_all (session turns)) (sym (same_use seen.trace))
           ∙ has_left))
 
   -- The source has returned 0, so what is left is the write that says so.
   after_exit : (seen : Snapshot) (used : List PortEvent) (code : ℕ)
       → Runs.IsShown source seen
-      → calls used ≡ seen.trace
+      → calls used ≡ only_ports seen.trace
       → are_bytes used ≡ true
       → seen.status ≡ Status.exited code
       → Allows (used ++ [ wrote_byte exit_port code ])
@@ -233,6 +296,7 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
         after_more (session turns) used [ wrote_byte exit_port code ] (
             are_used used bytes (session turns) _ (
               ap (λ events. after_all (session turns) (ports_used_by (calls_of events))) same
+              ∙ ap (after_all (session turns)) (sym (same_use seen.trace))
               ∙ left))
           ∙ ap (λ code. after_all last_write [ wrote_byte exit_port code ]) is_zero))
     where
@@ -245,7 +309,7 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
       → eqb port exit_port ≡ is_exit
       → eqb port overflow_port ≡ is_overflow
       → Runs.IsShown source seen
-      → calls used ≡ seen.trace
+      → calls used ≡ only_ports seen.trace
       → are_bytes used ≡ true
       → Reports seen.status port code
       → Allows (used ++ [ wrote_byte port code ])
@@ -261,15 +325,12 @@ mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (m
   ends_well _ _ port _ false false no_exit no_overflow _ _ _ reports =
       absurd (grind_qf only (reports.ends, no_exit, no_overflow))
 
-  -- It isn't said to finish, as the source's contract can't say so.
-  pub does_its_job : DoesItsJob source calls Reports (λ _. ⊥) Allows λ _. ⊥
+  pub does_its_job : DoesItsJob source calls Reports Allows
   does_its_job = record {
     starts_well =
         λ seen used shown same bytes _. goes_on_course (was_on_course seen used shown same bytes);
     ends_well = λ seen used port code shown same bytes reports.
         ends_well seen used port code _ _ refl refl shown same bytes reports;
-    answers_early = λ _ _ never. never;
-    finishes = λ _ _ _ _ answers. absurd (answers 0);
   }
 
 -- ## From what the whole program's check states

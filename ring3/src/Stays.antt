@@ -8,17 +8,18 @@ use X86.Init.{
   ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌,
 }
 use X86.Machine.Prog
-use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.{Exit, Prog, Stop}
 use X86.Machine.Prog.Prog.{ask, exit, ret}
 use X86.Machine.Request.{PlatformReq, Req, Req-Ans}
 use X86.State.Cet.{Tracker}
-use X86.State.Debug.{DebugCtl-ofBits, Dr6-ofBits}
+use X86.State.Debug.{DebugCtl-ofBits, Dr6-ofBits, PendingBreakpoint}
 use X86.State.Descriptor
 use X86.State.Descriptor.{Descriptor}
-use X86.State.Regs.{Regs, SystemRegs}
+use X86.State.Regs.{ExceptionClass, Regs, SystemRegs}
 use X86.State.Segment.{Selector-isNull, SystemTable, TableRegister-table, ring0, ring3}
 use X86.State.Translation.{Access-stores, Privilege, TlbOp, Translation}
 use X86.Std.List
+use X86.Std.Option
 
 unfoldable pub Each : {A : Type 0} (P : A → Type 0) → List A → Type 0
 Each P [] = Unit {0}
@@ -32,6 +33,15 @@ pub record Kept : Type 0 where
   pub interrupts : Bool
   pub iopl : Bits 2
   pub v86 : Bool
+  -- The debug traps that are due, and whether branches or locks of the bus trap.
+  pub due : PendingBreakpoint
+  pub lock_due : Bool
+  pub steps_branches : Bool
+  pub traps_locks : Bool
+  -- What a further exception would interrupt.
+  pub during : ExceptionClass
+  -- Whether a non-maskable interrupt would have to wait.
+  pub nmis_wait : Bool
 
 abbrev pub kept : Regs → Kept
 kept r = record {
@@ -48,6 +58,12 @@ kept r = record {
   interrupts = r.systemFlags.ie;
   iopl = r.systemFlags.iopl;
   v86 = r.systemFlags.vm;
+  due = r.breakpointDue;
+  lock_due = r.busLockDue;
+  steps_branches = r.system.debug.debugCtl.btf;
+  traps_locks = r.system.debug.debugCtl.bld;
+  during = Option.getD r.delivering ExceptionClass.benign;
+  nmis_wait = r.nmiBlocked;
 }
 
 -- What a kernel switches off for a program: the x87, vector and tile registers, which it doesn't
@@ -67,6 +83,13 @@ pub record Settings (k : Kept) : Type 0 where
   pub no_syscall : k.system.efer.sce ≡ false
   pub no_sysenter : Selector-isNull k.system.sysenter.cs ≡ true
   pub no_fred : k.system.cr4.fred ≡ false
+  pub no_breakpoints : k.system.debug.dr7.enables ≡ 0 # 8
+  pub nothing_due : k.due ≡ PendingBreakpoint.no
+  pub no_lock_due : k.lock_due ≡ false
+  pub no_branches : k.steps_branches ≡ false
+  pub no_locks : k.traps_locks ≡ false
+  pub not_during : k.during ≡ ExceptionClass.benign
+  pub no_nmis_wait : k.nmis_wait ≡ false
   -- Every bit of an address counts.
   pub no_tags :
       (k.system.cr4.lamSup || k.system.cr3.lamU57 || k.system.cr3.lamU48 || k.system.efer.uaie)
@@ -157,9 +180,18 @@ Allowed w (Req.platform (PlatformReq.portIn _)) = ⊥
 Allowed w (Req.platform (PlatformReq.portOut _ _)) = ⊥
 Allowed w _ = Unit {0}
 
+-- A program can't stop the processor, but for a wait that may end at any time.
+abbrev pub Pauses : Stop → Type 0
+Pauses (Stop.waiting _) = Unit {0}
+Pauses _ = ⊥
+
+abbrev pub Quits : Exit → Type 0
+Quits (Exit.stop s) = Pauses s
+Quits _ = Unit {0}
+
 unfoldable pub Stays : (w : World) {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
 Stays w (ret a) p = p a
-Stays w (exit x) p = Unit {0}
+Stays w (exit x) p = Quits x
 Stays w (ask q k) p = Allowed w q × ((a : Req-Ans q) → Answers w q a → Stays w (k a) p)
 
 module _ {w : World} where
@@ -168,7 +200,7 @@ module _ {w : World} where
       → Stays w (Prog.bind t f) p
   unfolding Stays Prog.bind
   bind_ok (ret a) h = h
-  bind_ok (exit x) h = tt
+  bind_ok (exit x) h = h
   bind_ok (ask q k) h = (h.0, λ a fine. bind_ok (k a) (h.1 a fine))
 
   pub weaker : {α : Type 0} {p q : α → Type 0} (t : Prog α)
@@ -177,5 +209,5 @@ module _ {w : World} where
       → Stays w t q
   unfolding Stays
   weaker (ret a) by h = by a h
-  weaker (exit x) by h = tt
+  weaker (exit x) by h = h
   weaker (ask q k) by h = (h.0, λ a fine. weaker (k a) by (h.1 a fine))

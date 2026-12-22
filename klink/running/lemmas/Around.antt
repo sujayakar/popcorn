@@ -4,9 +4,11 @@ from Microkernel.Around use
     IsCalm, drops_failed, evicts, finds, hears_timer, never_early, never_marks, reads_ahead,
     refuses, ticks, walks
 from Microkernel.Stub.Ahead use answered
+from Microkernel.Stub.Calm use is_plain
+from Microkernel.Stub.Duties use left_alone
 from Microkernel.Stub.Evaluate use is_ordinary
-from Microkernel.Stub.States use calm
-from Microkernel.Stub.Steps use no_interrupt
+from Microkernel.Stub.Silent use is_timer
+from Microkernel.Stub.States use calm, plain
 from Microkernel.Stub.Tables use HasTables, field_is, is_table, keeps_tables
 from Microkernel.Stub.Translates use HasRam, IsLow, ShowsEntry
 from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
@@ -15,9 +17,10 @@ from Rattle.bare.specs.Lemmas.Setting use
     pages_in
 from Rattle.x86_processor.specs.Instruction use ReadsGate, control_state
 from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages, has_right, place_of
-from X86.Base.Address use Contents
+from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
 use X86.Config.Config
 from X86.Init use eqNat
 from X86.Machine.Memory use MemEvent
@@ -32,19 +35,38 @@ from X86.State.Translation use Access, Access-isUser, AccessKind, Lookup, Transl
 from X86.Std.Fin use Fin
 from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
 from X86User.Machine.UserConfig use idtBase
-from std.Bool use false, true
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
 from std.Logic use inl, inr, ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The kernel is mapped where it is, by the stub's tables.
-pub record IsMapped (setup : Setup) : Type 0 where
+-- The stub's code and its tables. The kernel never writes there.
+abbrev pub is_stub : PAddr → Bool
+is_stub address = leb 0x10_0000 address && ltb address 0x10_4000
+
+abbrev pub SameStub : (was contents : Contents) → Type 0
+SameStub was contents =
+    (address : PAddr) → is_stub address ≡ true → Table.get contents address ≡ Table.get was address
+
+pub table_is_stub : (address : PAddr) → is_table address ≡ true → is_stub address ≡ true
+table_is_stub address there = grind_qf only there
+
+pub keeps_stub : (was old new : Contents)
+    → ((address : PAddr) → is_stub address ≡ true → Table.get new address ≡ Table.get old address)
+    → SameStub was old
+    → SameStub was new
+keeps_stub _ _ _ same before address there = same address there ∙ before address there
+
+-- The kernel is mapped where it is, by the stub's tables. `was` is memory from some time.
+pub record IsMapped (setup : Setup) (was : Contents) : Type 0 where
+  pub has_tables : HasTables was
   pub is_calm : calm setup.boot ≡ setup.boot
   pub paged : setup.boot.cr0.pg ≡ true
   pub same_place : (page : ℕ) → setup.frame_of page ≡ page
   pub is_kernels : (kind : AccessKind) (address : ℕ)
       → has_right (pages_in setup) kind address ≡ true
-      → 0x10_4000 ≤ address × address < 0x410_0000
+      → 0x10_4000 ≤ address × address < 0x41f_0000
   pub has_ram : HasRam (Config.isRam setup.chip.config.cfg)
 
 shows_entry :
@@ -87,7 +109,7 @@ working_as r x = record x {
   };
 }
 
-stays_calm : (r boot : Regs)
+pub stays_calm : (r boot : Regs)
     → control_state r ≡ control_state boot
     → boot.cr0.pg ≡ true
     → calm boot ≡ boot
@@ -105,14 +127,21 @@ is_ordinary_access : (pages : Pages) (access : Access) (address : ℕ)
 unfolding Access-isUser
 is_ordinary_access pages access address never_user right = grind_qf only (never_user, right)
 
-mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
+mod _ (setup : Setup) (was : Contents) (is : IsMapped setup was) (core : Fin (count_of setup)) where
+  tables_in : {contents : Contents} → SameStub was contents → HasTables contents
+  tables_in {contents} same =
+      keeps_tables was contents (λ address there. same address (table_is_stub address there)) is.has_tables
+
+  is_plain_there : plain setup.boot ≡ setup.boot
+  is_plain_there = is_plain setup.boot is.is_calm
+
   stays_put : (address : ℕ) → place_of (pages_in setup) address ≡ address
   stays_put address = rw (is.same_place (address / 4096)) omega
 
   has_low : (address : Bits 64) (kind : AccessKind)
       → has_right (pages_in setup) kind (toNat address) ≡ true
       → IsLow address
-  has_low address kind right = let inside = is.is_kernels kind _ right in (omega, inside.1)
+  has_low address kind right = let inside = is.is_kernels kind _ right in (omega inside, omega inside)
 
   gate_is_high :
       {address : Bits 64} {access : Access} → ReadsGate address access → Bits.field address 39 9 ≢ 0
@@ -125,7 +154,7 @@ mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
   translates :
       {seen : Contents} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic}
       {address : Bits 64} {access : Access} {event : Option MemEvent} {found : Translation}
-      → HasTables seen
+      → SameStub was seen
       → IsCalm setup.boot mmu ahead apic
       → Mmu.Translate setup.chip.config.cfg.profile
           (setup.chip.config.cfg.cpu core)
@@ -141,7 +170,7 @@ mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
         × IsRight setup address access found
   translates {address} {access} tables calm looked_up (inl (never_user, _, right)) shown =
       let (reads, calm, finds) =
-        finds is.is_calm calm tables is.has_ram looked_up (shows_entries _ shown)
+        finds is_plain_there calm (tables_in tables) is.has_ram looked_up (shows_entries _ shown)
           (has_low address access.kind right)
           (is_ordinary_access (pages_in setup) access _ never_user right) in
       (reads, calm, (λ _. finds ∙ ap Translation.ok (sym (stays_put (toNat address))),
@@ -152,7 +181,7 @@ mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
       low_is_low low high = high (field_is address 39 9 omega ∙ omega)
   translates {address} {access} tables calm looked_up (inr gate) shown =
       let (reads, calm, (cause, faults)) =
-        refuses is.is_calm calm tables is.has_ram looked_up (shows_entries _ shown) is.paged
+        refuses is_plain_there calm (tables_in tables) is.has_ram looked_up (shows_entries _ shown) is.paged
           (gate_is_high gate) in
       (reads, calm,
         (λ right. absurd (
@@ -161,37 +190,37 @@ mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
         λ never. absurd (cc only (faults, never)), λ _. (cause, faults)))
 
   above_tables :
-      (address : ℕ) → (pages_in setup).is_writable address ≡ true → is_table address ≡ false
+      (address : ℕ) → (pages_in setup).is_writable address ≡ true → is_stub address ≡ false
   above_tables address writable =
       let (above, _) = is.is_kernels AccessKind.write address writable in grind_qf only above
 
   pub surroundings : Surroundings setup core
   surroundings = record {
-    is_table = is_table;
-    HasTables = HasTables;
+    is_table = is_stub;
+    HasTables = SameStub was;
     is_apart = λ address writable. rw (stays_put address) (above_tables address writable);
-    keeps_tables = keeps_tables;
+    keeps_tables = keeps_stub was;
     IsCalm = IsCalm setup.boot;
     translates = translates;
-    flushes = λ calm. drops_failed is.is_calm calm;
+    flushes = λ calm. drops_failed is_plain_there calm;
     answers = λ request calm. record {
       tidy = calm.tidy;
       settled = answered _ false request calm.settled;
       silent = calm.silent;
     };
     never_early = λ request calm. never_early _ request calm.settled;
-    walks = λ tables calm fill shown. walks is.is_calm calm tables fill (shows_entry _ _ shown);
-    marks_nothing = λ tables calm marked _. never_marks is.is_calm calm tables marked;
+    walks = λ tables calm fill shown. walks is_plain_there calm (tables_in tables) fill (shows_entry _ _ shown);
+    marks_nothing = λ tables calm marked _. never_marks is_plain_there calm (tables_in tables) marked;
     reads_ahead =
-        λ tables calm step _ shown. reads_ahead is.is_calm calm tables step (shows_entry _ _ shown);
-    evicts = λ calm evicted. evicts is.is_calm calm evicted;
-    MayArrive = λ signal. signal ≡ ApicSignal.timer;
+        λ tables calm step _ shown. reads_ahead is_plain_there calm (tables_in tables) step (shows_entry _ _ shown);
+    evicts = λ calm evicted. evicts is_plain_there calm evicted;
+    MayArrive = λ signal. signal ≡ is_timer;
     no_startup = λ page never. absurd (cc only never);
-    arrives = λ calm same. rw same (hears_timer is.is_calm calm);
-    pulses = λ {r = r} time which _ calm. ticks is.is_calm calm r time which;
-    no_interrupt = λ c it kept calm admitted up accepted.
-        no_interrupt _ c it _ (stays_calm c.regs setup.boot kept is.paged is.is_calm) calm.silent
-          admitted up accepted;
+    arrives = λ calm same. rw same (hears_timer is_plain_there calm);
+    pulses = λ {r = r} time which _ calm. ticks is_plain_there calm r time which;
+    no_interrupt = λ c _ kept calm _ _ accepted.
+        let still = stays_calm c.regs setup.boot kept is.paged is.is_calm in
+        left_alone c.regs c.apic (is_plain c.regs still) still calm.silent accepted;
   }
 
   pub is_calm_there : {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic}
@@ -201,11 +230,25 @@ mod _ (setup : Setup) (is : IsMapped setup) (core : Fin (count_of setup)) where
   is_calm_there calm = calm
 
   pub has_tables_there :
-      {contents : Contents} → HasTables contents → surroundings.HasTables contents
+      {contents : Contents} → SameStub was contents → surroundings.HasTables contents
   unfolding surroundings
   has_tables_there tables = tables
 
   pub timer_there :
-      {signal : ApicSignal} → signal ≡ ApicSignal.timer → surroundings.MayArrive signal
+      {signal : ApicSignal} → signal ≡ is_timer → surroundings.MayArrive signal
   unfolding surroundings
   timer_there same = same
+
+  pub settled_there : {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+      → surroundings.IsCalm mmu ahead apic
+      → IsCalm setup.boot mmu ahead apic
+  unfolding surroundings
+  settled_there calm = calm
+
+  pub stub_there : {contents : Contents} → surroundings.HasTables contents → SameStub was contents
+  unfolding surroundings
+  stub_there same = same
+
+  pub is_timer_there : {signal : ApicSignal} → surroundings.MayArrive signal → signal ≡ is_timer
+  unfolding surroundings
+  is_timer_there same = same

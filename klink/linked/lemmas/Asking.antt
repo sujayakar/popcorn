@@ -1,32 +1,39 @@
 -- How the stubs ask the machine for a byte through a port, as the compiler's theorem needs it.
 
 from KernelCalls.Rows use ends_at, in_name, out_name
+from Microkernel.Stub.Jumps use landing
 from Prim.Native.Nat use bit_xor, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Prim.Native.String use String
-from Rattle.assembler.specs.Assembler use HasFragment, Is, Placement
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Is, Placement
 from Rattle.assembler.specs.Follows use Chip, Follows, HasCode, Shows, core_of
 from Rattle.assembler.specs.Lemmas.Running use processor_of
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, set_register
-from Rattle.assembler.types use Rax, Rdx, Ud2, instruction-Register as Register
+from Rattle.assembler.types use
+    R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp, Ud2, instruction-Register as Register
 from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
-from Rattle.bare.specs.Lemmas.PortCalls use byte_of, got_byte, in_call, out_call, port_of, went_to
+from Rattle.bare.specs.Lemmas.PortCalls use byte_of, calls, got_byte, in_call, out_call, port_of, went_to
 from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
-from Rattle.running.specs.Lemmas.Services use Resumes, ending_by, is_at, port_service, service_by
+from Rattle.running.specs.Lemmas.Services use
+    Gate, Gate-name, Gate-place, PassesGate, Resumes, ending_by, enter, gate_answer, gate_at, gate_call,
+    gate_or, gate_there, gate_words, is_at, own_service, passed, peek, poke, port_service, service_by
 from Rattle.runtime_theory.specs.Built use first_local
-from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, Implies, before_run
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, Implies, before_run, shows_itself
 from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, SameOn
 from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
-from Rattle.stubs.specs.Code use OverflowCode, Raw, ReadCode, WriteCode
+from Rattle.stubs.specs.Code use
+    EnterCode, OverflowCode, PeekCode, PokeCode, Raw, ReadCode, WriteCode
 from Rattle.x64_refinement.specs.Interface use Interface, abi_for, symbol_in
-from Rattle.x86_processor.specs.Instruction use Host, Registers, has_byte
+from Rattle.x86_processor.specs.Instruction use Host, Registers, has_byte, is_code
 from RattleBehavior.Behavior use panicked
 from RattleFunction.Operations use is_readable
 from RattleFunction.Processor use Cpu, Image, Routine, plain
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use i64
 from RattleLanguage.Options use is_some
 from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use from_bits
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use Service, ends_process, finds_transfer
 use RattleThreads.Stubs
@@ -40,9 +47,9 @@ from X86.Std.BitVec use toNat_lt
 from native.Bits use eq_of_test_bit-eq, test_bit, test_bit-bit_xor, zero-test_bit
 from native.Bool use eqb
 from native.List use get_or, length
-from std.Bool use Bool, beq, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
-from std.Option use none, some
+from std.Bool use Bool, beq, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, map, [], ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The bytes of an instruction that the assembler does not have
@@ -119,11 +126,96 @@ pub record EndsHere (image : Image) (port byte pc : ℕ) (s : Core) : Type 0 whe
   pub has_port : s.register Rdx % 2 ^ 16 ≡ port
   pub has_byte : s.register Rax % 2 ^ 8 ≡ byte
 
+-- ## At a gate
+
+abbrev pub core_words : Gate → Core → List ℕ
+core_words poke s = [ s.register Rdi % 2 ^ 32, s.register Rsi ]
+core_words peek s = [ s.register Rdi % 2 ^ 32, s.register Rsi % 2 ^ 32 ]
+core_words enter _ = []
+
+abbrev pub core_answer : Gate → Core → ℤ
+core_answer peek s = from_bits i64 (s.register Rax)
+core_answer _ _ = pos 0
+
+abbrev pub kept_registers : List Register
+kept_registers = [ Rbx, Rbp, R12, R13, R14, R15 ]
+
+-- The processor is at the gate. What is behind it gives the processor back at the code after the jump, with
+-- only the registers that a function has to keep.
+pub record IsPassing (image : Image) (scratch : ℕ → Bool) (gate : Gate) (words : List ℕ)
+    (Next : (answer : ℤ) → Goal) (pc : ℕ) (s : Core) : Type 0 where
+  pub is_there : pc ≡ Gate-place gate
+  pub asks : core_words gate s ≡ words
+  pub back_is_code : is_code image (s.register Rcx) ≡ true
+  pub after : (next : Core)
+      → SameOn scratch s.bytes next.bytes
+      → next.register Rsp ≡ s.register Rsp
+      → map next.register kept_registers ≡ map s.register kept_registers
+      → Next (core_answer gate next) (s.register Rcx) next
+
+is_held : (image : Image) (place byte : ℕ)
+    → has_byte image place byte ≡ true
+    → is_code image place ≡ true
+is_held image place byte has = grind_qf only has
+
+toNat-landing : (target : Bits 64) → toNat (landing target) ≡ toNat target
+unfolding X86.Proofs.Unfold.all
+toNat-landing target = grind (toNat_lt target)
+
+mod _ (host : Host) (registers : Registers) where
+  words_are : (gate : Gate) (s : Core)
+      → (x86_chip host).register registers ≡ s.register
+      → gate_words registers gate ≡ core_words gate s
+  unfolding X86.Proofs.Unfold.all
+  words_are poke _ same = ap (λ register. [ register Rdi % 2 ^ 32, register Rsi ]) same
+  words_are peek _ same = ap (λ register. [ register Rdi % 2 ^ 32, register Rsi % 2 ^ 32 ]) same
+  words_are enter _ _ = refl
+
+  answers_are : (gate : Gate) (s : Core)
+      → (x86_chip host).register registers ≡ s.register
+      → gate_answer gate registers ≡ core_answer gate s
+  unfolding X86.Proofs.Unfold.all
+  answers_are poke _ _ = refl
+  answers_are peek _ same = ap (λ register. from_bits i64 (register Rax)) same
+  answers_are enter _ _ = refl
+
+  rcx_is : toNat (Table.get registers.gpr Gpr.rcx) ≡ (x86_chip host).register registers Rcx
+  unfolding X86.Proofs.Unfold.all
+  rcx_is = refl
+
+keeps_them : (host : Host) (before after : Registers)
+    → PassesGate before after
+    → ((x86_chip host).register after Rsp ≡ (x86_chip host).register before Rsp)
+      × (map ((x86_chip host).register after) kept_registers
+          ≡ map ((x86_chip host).register before) kept_registers)
+unfolding X86.Proofs.Unfold.all
+keeps_them host before after passes = (ap toNat passes.rsp,
+    λ i.
+      [ toNat (passes.rbx i), toNat (passes.rbp i), toNat (passes.r12 i), toNat (passes.r13 i),
+        toNat (passes.r14 i), toNat (passes.r15 i) ])
+
+no_other_gate : (gate other : Gate) (place : ℕ) (own : Bool)
+    → place ≡ Gate-place gate
+    → cond own none (gate_at place) ≡ some other
+    → other ≡ gate
+no_other_gate gate other place true _ never = absurd (none-ne-some _ never)
+no_other_gate gate other place false at found =
+    let there : (gate : Gate) → gate_at (Gate-place gate) ≡ some gate =
+      elim [ poke ↦ refl | peek ↦ refl | enter ↦ refl ] in
+    some-injective _ _ (sym found ∙ ap gate_at at ∙ there gate)
+
 -- ## What such an instruction asks for
 
 mod _ (image : Image) (registers : Registers) where
   abbrev place : ℕ
   place = toNat registers.rip
+
+  -- In the kernel's own code there is no gate.
+  is_own : {byte : ℕ}
+      → has_byte image place byte ≡ true
+      → port_service image registers ≡ own_service image registers
+  is_own {byte} has =
+      let inside : is_code image place ≡ true = is_held image place byte has in rw inside refl
 
   by_out :
       has_byte image place 0xEE ≡ true
@@ -132,6 +224,7 @@ mod _ (image : Image) (registers : Registers) where
         ≡ some
             (finds_transfer λ _. some (out_call out_name (port_of registers) (byte_of registers)))
   by_out writes no_end =
+      is_own writes ∙
       (λ i.
         service_by image registers (writes i) (has_byte image place 0xEC)
           (has_byte image place 0x0F && has_byte image (place + 1) 0x0B) (no_end i)
@@ -144,7 +237,8 @@ mod _ (image : Image) (registers : Registers) where
         ≡ some (finds_transfer λ _. some (in_call in_name (port_of registers)))
   by_in reads =
       let no_out : has_byte image place 0xEE ≡ false = grind_qf only reads in
-      (λ i.
+      is_own reads
+      ∙ (λ i.
         service_by image registers (no_out i) (reads i)
           (has_byte image place 0x0F && has_byte image (place + 1) 0x0B)
           (ends_at (port_of registers))
@@ -159,6 +253,7 @@ mod _ (image : Image) (registers : Registers) where
       → port_service image registers
         ≡ some (ends_process (ending_by (port_of registers) (byte_of registers)))
   by_end writes ends jumps back =
+      is_own writes ∙
       (λ i.
         service_by image registers (writes i) (has_byte image place 0xEC)
           (has_byte image place 0x0F && has_byte image (place + 1) 0x0B) (ends i)
@@ -172,11 +267,36 @@ mod _ (image : Image) (registers : Registers) where
   by_trap first second =
       let no_out : has_byte image place 0xEE ≡ false = grind_qf only first in
       let no_in : has_byte image place 0xEC ≡ false = grind_qf only first in
-      (λ i.
+      is_own first
+      ∙ (λ i.
         service_by image registers (no_out i) (no_in i) (first i && second i)
           (ends_at (port_of registers))
           (is_at image registers 1 0xEB && is_at image registers 2 0xFE))
       ∙ refl
+
+  by_gate : (gate : Gate)
+      → place ≡ Gate-place gate
+      → is_code image (Gate-place gate) ≡ false
+      → is_code image (toNat (landing (Table.get registers.gpr Gpr.rcx))) ≡ true
+      → port_service image registers
+        ≡ some (finds_transfer λ _. some (gate_call registers gate))
+  by_gate gate at outside back =
+      (λ i.
+        gate_or image registers
+          (cond (outer i) none (gate_at (at i)))
+          (back i)
+          (own_service image registers))
+      ∙ is_there gate
+    where
+      outer : is_code image place ≡ false
+      outer = ap (is_code image) at ∙ outside
+
+      is_there : (gate : Gate)
+          → gate_or image registers (gate_at (Gate-place gate)) true (own_service image registers)
+            ≡ some (finds_transfer λ _. some (gate_call registers gate))
+      is_there poke = refl
+      is_there peek = refl
+      is_there enter = refl
 
 never_both : (image : Image) (place : ℕ)
     → has_byte image place 0xEE ≡ true
@@ -206,6 +326,18 @@ low_byte word byte is_empty =
 
 -- ## The machine's answers
 
+-- A gate is not in the kernel's code.
+never_own : {image : Image} (before : Registers) (gate : Gate) {pc : ℕ}
+    → gate_there image before (is_code image (toNat before.rip)) ≡ some gate
+    → is_code image pc ≡ true
+    → toNat before.rip ≡ pc
+    → ⊥
+never_own {image} before gate there inside at =
+    none-ne-some _ (
+      ap (λ own. cond own none (gate_at (toNat before.rip)))
+        (sym (ap (is_code image) at ∙ inside))
+      ∙ there)
+
 mod _ (host : Host) {image : Image} {before : Registers} {pc : ℕ} {s : Core}
     (shows : Shows (x86_chip host) before pc s) where
   went_on : (next : Bits 64)
@@ -229,6 +361,9 @@ mod _ (host : Host) {image : Image} {before : Registers} {pc : ℕ} {s : Core}
   shows_written (Resumes.read _ _ reads _) writes _ = absurd (
       never_both image pc writes
         (subst (λ place. has_byte image place 0xEC ≡ true) shows.is_at reads))
+  shows_written (passed gate there _) writes _ = absurd (
+      never_own {image = image} before gate there
+        (is_held image pc 0xEE writes) shows.is_at)
 
   pub shows_read : {result : ℤ} {after : Registers}
       → Resumes image before result after
@@ -241,6 +376,8 @@ mod _ (host : Host) {image : Image} {before : Registers} {pc : ℕ} {s : Core}
   shows_read (Resumes.wrote _ writes _) reads _ _ = absurd (
       never_both image pc (subst (λ place. has_byte image place 0xEE ≡ true) shows.is_at writes)
         reads)
+  shows_read (passed gate there _) reads _ _ = absurd (
+      never_own {image = image} before gate there (is_held image pc 0xEC reads) shows.is_at)
   shows_read (Resumes.read next byte _ is_next) _ is_empty bytes =
       let on = went_on next is_next bytes in
       (toNat byte, toNat_lt byte, refl,
@@ -265,7 +402,27 @@ mod _ (host : Host) {image : Image} {before : Registers} {pc : ℕ} {s : Core}
             ∙ ap (λ register. register r) shows.register
       ]
 
+-- What a gate leaves.
+passes_there : (host : Host) {image : Image} {before after : Registers} {result : ℤ} (gate : Gate)
+    → Resumes image before result after
+    → toNat before.rip ≡ Gate-place gate
+    → is_code image (Gate-place gate) ≡ false
+    → PassesGate before after × (result ≡ gate_answer gate after)
+passes_there _ {image} {before} gate (Resumes.wrote _ writes _) at outside = absurd (
+    true≢false
+      (sym (is_held image _ 0xEE writes) ∙ ap (is_code image) at ∙ outside))
+passes_there _ {image} {before} gate (Resumes.read _ _ reads _) at outside = absurd (
+    true≢false
+      (sym (is_held image _ 0xEC reads) ∙ ap (is_code image) at ∙ outside))
+passes_there _ {after} gate (passed other there passes) at _ =
+    (passes, ap (λ gate. gate_answer gate after) (no_other_gate gate other _ _ at there))
+
 -- ## A build whose services are ports
+
+abbrev pub gate_code : Gate → Fragment
+gate_code poke = PokeCode
+gate_code peek = PeekCode
+gate_code enter = EnterCode
 
 mod _ (host : Host) (interface : Interface) (linked : Linked)
     (build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))) where
@@ -294,6 +451,13 @@ mod _ (host : Host) (interface : Interface) (linked : Linked)
         HasFragment linked
           (linked.address (Symbol.Runtime (Runtime.SystemCall (interface.system_call_id in_name))))
           ReadCode
+    pub gate : (gate : Gate)
+        → HasFragment linked
+            (linked.address
+              (Symbol.Runtime (Runtime.SystemCall (interface.system_call_id (Gate-name gate)))))
+            (gate_code gate)
+    -- The gates are in the boot stub.
+    pub gate_is_outside : (gate : Gate) → is_code build.host.image (Gate-place gate) ≡ false
     pub thread_pointer_offset : build.thread_pointer_offset ≡ 2 ^ 64 - first_local linked
 
 mod _ {host : Host} {interface : Interface} {linked : Linked}
@@ -382,6 +546,20 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
         ∙ ap (λ port. some (finds_transfer λ _. some (in_call in_name port)))
             (has_port_there request.has_port)
 
+    pub gates_there : {scratch : ℕ → Bool} {gate : Gate} {words : List ℕ}
+        {Next : (answer : ℤ) → Goal}
+        → IsPassing image scratch gate words Next pc s
+        → build.host.kernel.service_at registers
+          ≡ some (finds_transfer λ _. some (calls (Gate-name gate) words))
+    gates_there {gate} request =
+        let back : toNat (landing (Table.get registers.gpr Gpr.rcx)) ≡ s.register Rcx =
+          toNat-landing _ ∙ rcx_is host registers ∙ ap (λ register. register Rcx) shows.register in
+        wired.serves registers
+        ∙ by_gate image registers gate (shows.is_at ∙ request.is_there) (wired.gate_is_outside gate)
+            (ap (is_code image) back ∙ request.back_is_code)
+        ∙ ap (λ words. some (finds_transfer λ _. some (calls (Gate-name gate) words)))
+            (words_are host registers gate s shows.register ∙ request.asks)
+
     -- The processor ends the process at the end of a stub that ends the machine.
     pub ends_there : (port byte : ℕ)
         → ends_at port ≡ true
@@ -431,6 +609,20 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
           afterwards _
             (record { pc = end; s = last; shows = shows; same_bytes = refl; request = request }))
 
+    pub asks_gate : {gate : Gate} {words : List ℕ} {Next : (answer : ℤ) → Goal}
+        (Done : Stubs.Condition build)
+        → Runs image scratch scratch (IsPassing image scratch gate words Next) pc s
+        → ((cpu : Cpu Registers) → IsWaiting (IsPassing image scratch gate words Next) cpu → Done cpu)
+        → At chip
+            (Requests build scratch
+              (finds_transfer λ _. some (calls (Gate-name gate) words))
+              Done)
+            pc s
+    asks_gate Done runs afterwards = gets _ runs λ end last request registers shows.
+        (gates_there registers shows request,
+          afterwards _
+            (record { pc = end; s = last; shows = shows; same_bytes = refl; request = request }))
+
   -- What follows the answer. An `out` is always answered by 0, and an `in` by a byte.
   pub on_written :
       {scratch : ℕ → Bool} {port byte : ℕ} {Next : Goal} {cpu : Cpu Registers}
@@ -467,3 +659,33 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
           (waiting.request.after byte after.bytes small λ address inside.
             same_bytes address inside ∙ ap (λ bytes. bytes address) waiting.same_bytes)
           after.registers shown)
+
+  -- A gate's answer is what it leaves in `rax`, or nothing.
+  pub on_passed :
+      {scratch : ℕ → Bool} {gate : Gate} {words : List ℕ} {Next : (answer : ℤ) → Goal}
+      {cpu : Cpu Registers}
+      (Done : (answer : ℤ) → Stubs.Condition build)
+      → IsWaiting (IsPassing image scratch gate words Next) cpu
+      → ((answer : ℤ) (pc : ℕ) (s : Core) → Next answer pc s → At chip (Done answer) pc s)
+      → (result : ℤ) → OnResult build scratch result (Done result) cpu
+  on_passed {gate} {Next} {cpu} Done waiting afterwards result after resumes same_bytes =
+      let request = waiting.request in
+      let shows = waiting.shows in
+      let (passes, is_answer) =
+        passes_there host gate (wired.resumes cpu.registers after.registers result resumes)
+          (shows.is_at ∙ request.is_there) (wired.gate_is_outside gate) in
+      let next = core_of chip after in
+      let (same_stack, same_registers) = keeps_them host cpu.registers after.registers passes in
+      let back : toNat after.registers.rip ≡ waiting.s.register Rcx =
+        ap toNat passes.rip ∙ toNat-landing _ ∙ rcx_is host cpu.registers
+        ∙ ap (λ register. register Rcx) shows.register in
+      let goes : Next (core_answer gate next) (waiting.s.register Rcx) next =
+        request.after next
+          (λ address inside.
+            same_bytes address inside ∙ ap (λ bytes. bytes address) waiting.same_bytes)
+          (same_stack ∙ ap (λ register. register Rsp) shows.register)
+          (same_registers ∙ ap (λ register. map register kept_registers) shows.register) in
+      subst (λ answer. Done answer after)
+        (sym (is_answer ∙ answers_are host after.registers gate next refl))
+        (afterwards _ _ next goes after.registers (
+          subst (λ pc. Shows chip after.registers pc next) back (shows_itself wired.follows after)))

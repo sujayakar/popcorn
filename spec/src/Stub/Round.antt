@@ -1,0 +1,124 @@
+-- **From the kernel's call of `enter` until it returns.** The process may do anything, and the timer may
+-- interrupt it at any time. All that while the machine uses no port and traps only from ring 3, and the
+-- only way out is back to where the kernel called.
+
+from Microkernel.Boots use quiet
+from Microkernel.Handoff use the_processor
+from Microkernel.Ports use ports_used
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Duties use Doing
+from Microkernel.Stub.Entered use Entered, calling, enters
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Good use plus
+from Microkernel.Stub.Jumps use landing
+from Microkernel.Stub.Known use busy, entry_fixed, image
+use Microkernel.Stub.Laps
+from Microkernel.Stub.Laps use Lap, trip
+from Microkernel.Stub.Lifts use IsUnderWay, Went, turns
+from Microkernel.Stub.Shown use IsShown
+from Microkernel.Stub.Sight use Pinned
+from Microkernel.Stub.Starting use cleared
+from Microkernel.Stub.Stages use After, Runs
+from Microkernel.Stub.Translates use HasRam
+from Microkernel.Stub.Works use Rests, mem_of
+from Prim.Native.Nat use ℕ, ◌<◌
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Base.Lts use Steps
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Processor, ProcessorEvent, Status
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Gpr, Regs
+from X86.State.Segment use Selector-isNull, ring3
+from X86.Std.Fin use first
+from X86.Base.Address use PAddr
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
+    (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) (held : (a : PAddr) → Held a → entry_fixed a ≡ true)
+    (r : Regs) (m : Mem) (code : image m ≡ m) (marked : busy m ≡ m) (here : calling r ≡ r)
+    (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000)
+    (tiles : r.system.xcr0.tiledata ≡ false) (msrs : Bits.bit r.system.userMsrCtl 0 ≡ false)
+    (sysenter : Selector-isNull r.system.sysenter.cs ≡ true)
+    (no_ldt : toNat r.system.ldtr.table.limit < 7) where
+  abbrev pub IsAway : X86Machine 1 → Type 0
+  IsAway = IsUnderWay Held pinned (Lap cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt)
+
+  -- The kernel goes on from there, and nothing is left in the processor's store buffer.
+  pub record IsBack (t : X86Machine 1) : Type 0 where
+    pub way : IsUnderWay Held pinned (λ empty d now.
+        (empty ≡ true)
+        × (d.status ≡ Status.ready)
+        × Laps.Home cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt d.regs now
+        × Rests d) t
+
+  -- Where the kernel is about to run `enter`'s first instruction
+  pub sets_off : (empty : Bool) (d : Processor) (now : Mem) → d.status ≡ Status.ready → cleared d.regs ≡ r → now ≡ m → Rests d
+      → Lap cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt empty d now
+  sets_off empty d now ready regs same rests =
+      Laps.entering
+        (Doing.between (plus 1 (plus 8 (plus 8 (plus 16 1)))) ready
+          (subst (After Care.any_way entry_fixed (cfg.cpu (first 0)) runs (Entered r m) n d.regs) (sym same)
+            (enters (cfg.cpu (first 0)) runs r m code here d.regs regs)))
+        rests
+    where
+      n : ℕ
+      n = plus 2 (plus 8 (plus 8 (plus 16 1)))
+
+  data Next (t : X86Machine 1) : Type 0 where
+    away : IsAway t → Next t
+    back : IsBack t → Next t
+
+  next : {t : X86Machine 1}
+      → IsUnderWay Held pinned (Laps.Later cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt) t
+      → Next t
+  next {t} way = go way.processor refl
+    where
+      go : {d : Processor} → Laps.Later cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt way.empty d (mem_of way.seen)
+          → d ≡ the_processor t
+          → Next t
+      go (Laps.going lap) same = Next.away (record {
+          seen = way.seen; shown = way.shown; tables = way.tables; empty = way.empty; emptied = way.emptied;
+          processor = subst (λ d. Lap cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt way.empty d (mem_of way.seen)) same lap;
+          messages = way.messages; no_shootdowns = way.no_shootdowns;
+        })
+      go (Laps.over drained ready home rests) same = Next.back (record { way = record {
+          seen = way.seen; shown = way.shown; tables = way.tables; empty = way.empty; emptied = way.emptied;
+          processor = subst (λ d. (way.empty ≡ true) × (d.status ≡ Status.ready)
+              × Laps.Home cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt d.regs (mem_of way.seen)
+              × Rests d) same (drained, ready, home, rests);
+          messages = way.messages; no_shootdowns = way.no_shootdowns;
+        } })
+
+  -- A run that starts away, step by step, up to where the kernel goes on
+  pub data Trace : X86Machine 1 → List (Label 1) → X86Machine 1 → Type 0 where
+    away : {s : X86Machine 1} (still : IsAway s) → Trace s [] s
+    on : {s t u : X86Machine 1} {l : Label 1} {labels : List (Label 1)} (still : IsAway s)
+        (went : Went Held pinned cfg (trip cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt) s t l)
+        (later : Trace t labels u)
+        → Trace s (l ∷ labels) u
+    back : {s t : X86Machine 1} {labels : List (Label 1)} (is_back : IsBack s)
+        (rest : Steps (quiet cfg) s labels t)
+        → Trace s labels t
+
+  pub rounds : {s t : X86Machine 1} {labels : List (Label 1)}
+      → Steps (quiet cfg) s labels t
+      → IsAway s
+      → Trace s labels t
+  rounds Steps.nil way = Trace.away way
+  rounds {s} {t} (Steps.cons {t = u} {l} {ls} step path) way =
+      Trace.on way went (go (rounds path) (next went.still))
+    where
+      went : Went Held pinned cfg (trip cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt) s u l
+      went = turns Held pinned cfg (trip cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt) step way
+
+      go : (IsAway u → Trace u ls t) → Next u → Trace u ls t
+      go onwards (Next.away way) = onwards way
+      go onwards (Next.back is_back) = Trace.back is_back path

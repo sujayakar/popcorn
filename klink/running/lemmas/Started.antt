@@ -1,47 +1,57 @@
--- The kernel can start from the state in which the boot stub leaves the machine.
+-- The kernel can run on from where the boot stub, or a gate of it, leaves the machine.
 
+from Microkernel.Around use IsCalm
 from Microkernel.Boots use IsHost
 from Microkernel.Handoff use the_processor
-from Microkernel.Stub.Progress use only_one
-from Microkernel.Stub.Still use IsStill
+from Microkernel.Stub.Emptied use IsEmpty
+from Microkernel.Stub.Lifts use me, only_one
+use Microkernel.Stub.Shown
+from Microkernel.Stub.Shown use IsShown
+from Microkernel.Stub.Sight use Pinned
+from Microkernel.Stub.Silent use is_timer
+from Microkernel.Stub.Caches use IsTidy
 from Microkernel.Stub.Tables use HasTables
-from Microkernel.Stub.Theorem use IsEntered, ram
+from Microkernel.Stub.Theorem use IsEntered, Untouched, has_ram
+from Microkernel.Stub.Works use Rests, mem_of
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from Rattle.bare.specs.Lemmas.Machine use CoreIs, Cores, IsRunning
 from Rattle.bare.specs.Lemmas.Numbered use has_copies, nothing_waits, numbered, same_contents
-from Rattle.bare.specs.Lemmas.Prepared use prepared_process
-from Rattle.bare.specs.Lemmas.Relation use IsDoing
+from Rattle.bare.specs.Lemmas.Relation use IsDoing, processor_of
 from Rattle.bare.specs.Lemmas.Setting use Setup, pages_in
 from Rattle.running.specs.Lemmas.Around use
-    IsMapped, has_tables_there, is_calm_there, surroundings, timer_there
-from Rattle.running.specs.Lemmas.Setups use chip, config, setup_of
-from Rattle.x86_processor.specs.Instruction use Registers, registers_of
-from Rattle.x86_processor.specs.Kernel use KernelMode
+    IsMapped, SameStub, has_tables_there, is_calm_there, surroundings, timer_there
+from Rattle.running.specs.Lemmas.Bases use
+    IsBase, from_stub, is_calm, is_paged, is_set_up, runs_plainly
+from Rattle.x86_processor.specs.Instruction use control_state, registers_of
+from Rattle.running.specs.Lemmas.Setups use chip, setup_of
 from Rattle.x86_processor.specs.Lemmas.User.Matches use
     AreValid, BufferMatches, IsCurrent, MemoryMatches, Pages, place_of
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use is_some
-from RattleMemory.Memory use ThreadId
 from RattleThreads.Kernel use Service
-from RattleThreads.Machine use Host as Executable, code_bytes, ready
 from RattleX86Process.Memory use AllBytes, AllPrefetched
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Host as Executable, Process, absent, code_bytes, ready
 from X86.Base.Address use Contents
-from X86.Base.Bits use Bits, toNat
+from X86.Base.Bits use toNat
 use X86.Base.Table
 from X86.Config.Config use Config
-from X86.Init use eqFin, ◌#◌
+from X86.Init use ◌==◌
 from X86.Machine.Machine use X86Machine
-from X86.Machine.Memory use Agent
-from X86.State.Mode use Regs-runsPlainly
-use X86.State.Mxcsr
-from X86.State.Mxcsr use FloatException
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, Memory, eqAgent
+from X86.Machine.Processor use Status
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.State.Apic use ApicSignal
 from X86.State.Regs use Regs
 from X86.State.Translation use AccessKind
-from X86.Std.Fin use Fin, first
+from X86.Std.Fin use Fin, eqFin, first
+use X86.Std.List as L
 from std.Bool use Bool, false, true
 from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -68,7 +78,7 @@ only_first (suc _) id never = absurd (none-ne-some id never)
 pub record IsInPlace (layout : Layout) : Type 0 where
   pub is_kernels : (address : ℕ)
       → layout.is_loaded address ≡ true
-      → (0x10_4000 ≤ address) × (address < 0x410_0000)
+      → (0x10_4000 ≤ address) × (address < 0x41f_0000)
   pub writable_is_loaded :
       (address : ℕ) → layout.is_loaded_writable address ≡ true → layout.is_loaded address ≡ true
   pub code_is_constant : (address : ℕ)
@@ -81,220 +91,265 @@ HasImage layout contents =
     → code_bytes layout.image address ≡ some n
     → toNat (Table.get contents address) ≡ n
 
-default_masks : (Mxcsr.ofBits (0x1f80 # 32)).masked ≡ Table.const true
-unfolding X86.Proofs.Unfold.all
-default_masks = Table.ext _ _ (elim [
-  | FloatException.invalid ↦ refl
-  | FloatException.denormal ↦ refl
-  | FloatException.zeroDivide ↦ refl
-  | FloatException.overflow ↦ refl
-  | FloatException.underflow ↦ refl
-  | FloatException.inexact ↦ refl
-])
-
-default_floats : record (Mxcsr.ofBits (0x1f80 # 32)) { raised = Table.const false } ≡ Mxcsr.initial
-unfolding X86.Proofs.Unfold.all
-default_floats = λ i. record Mxcsr.initial { masked = default_masks i }
-
 abbrev pub in_ram : Contents → ℕ → ℕ
 in_ram contents address = toNat (Table.get contents address)
 
-mod _ (cfg : Config 1) (host : IsHost cfg) {slot : ℕ → Bits 8} {contents : Contents}
-    {s : X86Machine 1} (entered : IsEntered slot contents s) where
-  -- As the stub leaves the registers.
-  abbrev pub boot : Regs
-  boot = (the_processor s).regs
+-- What nothing writes: the stub, and the kernel's code
+abbrev pub IsHeld : Layout → ℕ → Type 0
+IsHeld layout address = Pinned address ⊎ (is_some (code_bytes layout.image address) ≡ true)
 
-  pub is_set_up : KernelMode (config cfg host) boot
-  unfolding X86.Proofs.Unfold.all
-  is_set_up = subst (KernelMode (config cfg host)) entered.registers.registers (record {
-    ring_0 = refl;
-    is_64_bit = (refl, refl, refl, refl);
-    copies_forward = refl;
-    has_floats = (refl, refl, refl);
-    has_default_floats = default_floats;
-    has_vectors = (refl, refl);
-    has_no_traps = (refl, refl);
-    no_breakpoints = refl;
-    owes_nothing = (refl, refl);
-    no_extensions = refl;
-  })
+-- The machine is where the kernel can run on, and `seen` is its memory.
+pub record IsHere (layout : Layout) (seen : Contents) (s : X86Machine 1) : Type 0 where
+  pub is_ready : (the_processor s).status ≡ Status.ready
+  pub rests : Rests (the_processor s)
+  pub base : IsBase (the_processor s).regs
+  pub shown : IsShown (IsHeld layout) me seen s.mem
+  pub is_empty : IsEmpty me s.mem
+  pub messages : (x : Fin 1 × ApicSignal) → x L.∈ s.platform.inFlight → x.1 ≡ is_timer
+  pub no_shootdowns : s.platform.shootdowns ≡ []
 
-  pub runs_plainly : Regs-runsPlainly boot ≡ true
-  unfolding X86.Proofs.Unfold.all
-  runs_plainly = subst (λ r. Regs-runsPlainly r ≡ true) entered.registers.registers refl
+nothing_drains :
+    (m : Memory (Fin 1)) → Table.get m.buffer me ≡ [] → Memory.drained m me ≡ true
+unfolding Memory.drained
+nothing_drains m empty = rw empty refl
 
-  is_paged : boot.cr0.pg ≡ true
-  unfolding X86.Proofs.Unfold.all
-  is_paged = subst (λ (r : Regs). r.cr0.pg ≡ true) entered.registers.registers refl
+mod _ (cfg : Config 1) (host : IsHost cfg) (boot : Regs) (base : IsBase boot) {was : Contents}
+    (tables : HasTables was) (abi : Abi) (executable : Executable (x86 (chip cfg host) abi))
+    (layout : Layout) (same_image : executable.image ≡ layout.image)
+    (same_loaded : executable.is_loaded ≡ layout.is_loaded)
+    (same_writable : executable.is_loaded_writable ≡ layout.is_loaded_writable)
+    (in_place : IsInPlace layout) (Serves : Service → Type 0) where
+  abbrev pub the_setup : Setup
+  the_setup =
+      setup_of cfg host abi executable boot (is_set_up cfg host boot base) (runs_plainly boot base)
+        Serves
 
-  mod _ (abi : Abi) (executable : Executable (x86 (chip cfg host) abi)) (layout : Layout)
-      (same_image : executable.image ≡ layout.image)
-      (same_loaded : executable.is_loaded ≡ layout.is_loaded)
-      (same_writable : executable.is_loaded_writable ≡ layout.is_loaded_writable)
-      (in_place : IsInPlace layout) (Serves : Service → Type 0) where
-    abbrev the_setup : Setup
-    the_setup = setup_of cfg host abi executable boot is_set_up runs_plainly Serves
+  abbrev pages : Pages
+  pages = pages_in the_setup
 
-    abbrev pages : Pages
-    pages = pages_in the_setup
+  is_loaded : (address : ℕ) → pages.is_present address ≡ true → layout.is_loaded address ≡ true
+  is_loaded address present = ap (λ it. it address) (sym same_loaded) ∙ grind_qf only present
 
-    is_loaded : (address : ℕ) → pages.is_present address ≡ true → layout.is_loaded address ≡ true
-    is_loaded address present = ap (λ it. it address) (sym same_loaded) ∙ grind_qf only present
+  is_writable :
+      (address : ℕ) → pages.is_writable address ≡ true → layout.is_loaded_writable address ≡ true
+  is_writable address writable =
+      ap (λ it. it address) (sym same_writable) ∙ grind_qf only writable
 
-    is_writable :
-        (address : ℕ) → pages.is_writable address ≡ true → layout.is_loaded_writable address ≡ true
-    is_writable address writable =
-        ap (λ it. it address) (sym same_writable) ∙ grind_qf only writable
+  present : (address : ℕ) → layout.is_loaded address ≡ true → pages.is_present address ≡ true
+  present address loaded = rw (ap (λ it. it address) same_loaded, loaded) refl
 
-    present : (address : ℕ) → layout.is_loaded address ≡ true → pages.is_present address ≡ true
-    present address loaded = rw (ap (λ it. it address) same_loaded, loaded) refl
+  constant : (address : ℕ)
+      → is_some (code_bytes executable.image address) ≡ true
+      → (layout.is_loaded address ≡ true) × (layout.is_loaded_writable address ≡ false)
+  constant address is_code =
+      in_place.code_is_constant address
+        (subst (λ image. is_some (code_bytes image address) ≡ true) same_image is_code)
 
-    constant : (address : ℕ)
-        → is_some (code_bytes executable.image address) ≡ true
-        → (layout.is_loaded address ≡ true) × (layout.is_loaded_writable address ≡ false)
-    constant address is_code =
-        in_place.code_is_constant address
-          (subst (λ image. is_some (code_bytes image address) ≡ true) same_image is_code)
+  pub is_mapped : IsMapped the_setup was
+  is_mapped = record {
+    has_tables = tables;
+    is_calm = is_calm boot base;
+    paged = is_paged boot base;
+    same_place = λ _. refl;
+    is_kernels = elim [
+      | AccessKind.read ↦ λ address right. in_place.is_kernels address (is_loaded address right)
+      | AccessKind.write ↦ λ address right.
+          in_place.is_kernels address
+            (in_place.writable_is_loaded address (is_writable address right))
+      | AccessKind.execute ↦
+          λ address right. in_place.is_kernels address (constant address (grind_qf only right)).0
+      | _ ↦ λ _ never. absurd (cc only never)
+    ];
+    has_ram = has_ram cfg host;
+  }
 
-    pub is_mapped : IsMapped the_setup
-    is_mapped = record {
-      is_calm = entered.is_calm;
-      paged = is_paged;
-      same_place = λ _. refl;
-      is_kernels = elim [
-        | AccessKind.read ↦ λ address right. in_place.is_kernels address (is_loaded address right)
-        | AccessKind.write ↦ λ address right.
-            in_place.is_kernels address
-              (in_place.writable_is_loaded address (is_writable address right))
-        | AccessKind.execute ↦
-            λ address right. in_place.is_kernels address (constant address (grind_qf only right)).0
-        | _ ↦ λ _ never. absurd (cc only never)
-      ];
-      has_ram = ram cfg host;
-    }
+  pub are_valid : AreValid pages
+  are_valid = record {
+    has_no_aliases = λ a b _ _ same. omega same;
+    in_user_space = λ address there.
+        let inside = in_place.is_kernels address (is_loaded address there) in omega inside;
+    writable_is_present = λ address writable.
+        present address (in_place.writable_is_loaded address (is_writable address writable));
+    none_is_spare = λ _ _. refl;
+    image_is_constant = λ address is_code.
+        let it = constant address is_code in
+        (present address it.0, rw (ap (λ it. it address) same_writable, it.1) refl);
+  }
 
-    pub are_valid : AreValid pages
-    are_valid = record {
-      has_no_aliases = λ a b _ _ same. omega same;
-      in_user_space = λ address there.
-          let inside = in_place.is_kernels address (is_loaded address there) in omega inside;
-      writable_is_present = λ address writable.
-          present address (in_place.writable_is_loaded address (is_writable address writable));
-      none_is_spare = λ _ _. refl;
-      image_is_constant = λ address is_code.
-          let it = constant address is_code in
-          (present address it.0, rw (ap (λ it. it address) same_writable, it.1) refl);
-    }
+  -- The process may have come this far.
+  pub record IsReady (now : Process (processor_of the_setup)) (seen : Contents) : Type 0 where
+    pub maps_nothing : now.mapped ≡ λ _. false
+    pub is_task : now.tasks 0 ≡ ready (registers_of boot.user)
+    pub no_others : (id : ThreadId) → now.tasks (suc id) ≡ absent
+    pub ram : (address : ℕ)
+        → layout.is_loaded address ≡ true
+        → in_ram seen address ≡ now.memory.ram address
+    pub has_image : (address n : ℕ)
+        → code_bytes layout.image address ≡ some n
+        → now.memory.ram address ≡ n
+    pub no_buffers : (id : ThreadId) → now.memory.buffers id ≡ []
 
-    -- What the kernel starts with.
-    abbrev pub registers : Registers
-    registers = registers_of boot.user
+  pub runs_from : (cores : Cores the_setup)
+      → cores.around ≡ surroundings the_setup was is_mapped
+      → {seen : Contents} {s : X86Machine 1}
+      → IsHere layout seen s
+      → (the_processor s).regs ≡ boot
+      → SameStub was seen
+      → {now : Process (processor_of the_setup)} → IsReady now seen
+      → IsRunning cores seat_of s now λ _. false
+  runs_from cores same_around {seen} {s} here at_boot stub {now} process = record {
+    settled = record {
+      same_mapped = process.maps_nothing;
+      matches = matches;
+      has_tables = λ core.
+          subst (λ (around : _). (around core).HasTables s.mem.contents) (sym same_around)
+            (has_tables_there the_setup was is_mapped core (subst (SameStub was) (sym still) stub));
+      no_shootdowns = here.no_shootdowns;
+      messages = λ core signal waits.
+          subst (λ (around : _). (around core).MayArrive signal) (sym same_around)
+            (timer_there the_setup was is_mapped core (here.messages (core, signal) waits));
+    };
+    unseated =
+        elim [ zero ↦ λ never. absurd (never 0 refl) | suc id ↦ λ _. process.no_others id ];
+    each = λ core. at_core core (only_one core);
+  }
+    where
+      still : s.mem.contents ≡ seen
+      still = Microkernel.Stub.Shown.settled (IsHeld layout) me here.shown
+          (nothing_drains s.mem here.is_empty)
 
-    pub started : (cores : Cores the_setup)
-        → cores.around ≡ surroundings the_setup is_mapped
-        → HasTables contents
-        → HasImage layout contents
-        → IsRunning cores seat_of s (prepared_process registers (in_ram contents)) λ _. false
-    started cores same_around tables has_image = record {
-      settled = record {
-        same_mapped = refl;
-        matches = matches;
-        has_tables = λ core.
-            subst (λ (around : _). (around core).HasTables s.mem.contents) (sym same_around)
-              (has_tables_there the_setup is_mapped core (subst HasTables (sym still.same) tables));
-        no_shootdowns = entered.no_shootdowns;
-        messages = λ core signal waits.
-            subst (λ (around : _). (around core).MayArrive signal) (sym same_around)
-              (timer_there the_setup is_mapped core (entered.messages (core, signal) waits));
-      };
-      unseated = elim [ zero ↦ λ never. absurd (never 0 refl) | suc _ ↦ λ _. refl ];
-      each = λ core. at_core core (only_one core);
-    }
-      where
-        still : IsStill contents s.mem
-        still = entered.memory
+      stays_put : (address : ℕ) → place_of pages address ≡ address
+      stays_put _ = omega
 
-        stays_put : (address : ℕ) → place_of pages address ≡ address
-        stays_put _ = omega
+      in_image : (address n : ℕ)
+          → code_bytes executable.image address ≡ some n
+          → now.memory.ram address ≡ n
+      in_image address n is_code =
+          process.has_image address n
+            (subst (λ image. code_bytes image address ≡ some n) same_image is_code)
 
-        in_image : (address n : ℕ)
-            → code_bytes executable.image address ≡ some n
-            → in_ram contents address ≡ n
-        in_image address n is_code =
-            has_image address n
-              (subst (λ image. code_bytes image address ≡ some n) same_image is_code)
+      code_there : (address n : ℕ)
+          → code_bytes executable.image address ≡ some n
+          → in_ram seen address ≡ n
+      code_there address n is_code =
+          process.ram address
+            (constant address (subst (λ it. is_some it ≡ true) (sym is_code) refl)).0
+          ∙ in_image address n is_code
 
-        copies : AllPrefetched (IsCurrent pages) (numbered s.mem).prefetched
-        copies =
-            has_copies s.mem (AllBytes (IsCurrent pages))
-              λ own copy held byte listed address n is_code here.
-                ap toNat (still.copies own copy held byte listed)
-                ∙ ap (in_ram contents) (sym here ∙ omega)
-                ∙ in_image address n is_code
+      copies : AllPrefetched (IsCurrent pages) (numbered s.mem).prefetched
+      copies =
+          has_copies s.mem (AllBytes (IsCurrent pages))
+            λ own copy held byte listed address n is_code at.
+              let same : address ≡ byte.0 = sym (stays_put address) ∙ at in
+              ap toNat
+                (here.shown.copies own copy held byte listed
+                  (subst (IsHeld layout) same
+                    (inr (
+                      subst (λ image. is_some (code_bytes image address) ≡ true) same_image
+                        (subst (λ it. is_some it ≡ true) (sym is_code) refl)))))
+              ∙ ap (in_ram seen) (sym same)
+              ∙ code_there address n is_code
 
-        matches :
-            MemoryMatches pages seat_of
-              (numbered s.mem)
-              (record { ram = in_ram contents; buffers = λ _. [] })
-        matches = record {
-          ram = λ address _.
-              ap (λ place. toNat (Table.get (numbered s.mem).contents place)) (stays_put address)
-              ∙ ap (λ all. toNat (Table.get all address)) (same_contents s.mem ∙ still.same);
-          has_image = λ address n is_code. in_image address n is_code;
-          copies = copies;
-          one_seat =
-              λ a b id first second. grind only (only_first a id first, only_first b id second);
-          buffers = λ slot id seated.
-              subst (λ (buffer : _). BufferMatches pages buffer [])
-                (sym (nothing_waits s.mem still.nothing_waits (Agent.processor slot)))
-                BufferMatches.both_empty;
-          drained = λ _ _ _ _. refl;
-          free_slots = λ slot _. nothing_waits s.mem still.nothing_waits (Agent.processor slot);
-          devices = λ device. nothing_waits s.mem still.nothing_waits (Agent.device device);
-          unseated = λ _ _. refl;
-          spare_frames = λ _ never. absurd (cc only never);
-        }
+      waits_for_none : (own : Agent (Fin 1)) → Table.get s.mem.buffer own ≡ []
+      waits_for_none own =
+          by_cases (own == me) (λ same. rw (eq_of_beq own me same) here.is_empty)
+            (here.shown.quiet own)
 
-        is_calm :
-            (cores.around (first 0)).IsCalm
-              (the_processor s).mmu
-              (the_processor s).readAhead
-              (the_processor s).apic
-        is_calm =
-            subst
-              (λ (around : _).
-                (around (first 0)).IsCalm (the_processor s).mmu (the_processor s).readAhead
-                  (the_processor s).apic)
-              (sym same_around)
-              (is_calm_there the_setup is_mapped (first 0)
-                (record { tidy = entered.tidy; settled = entered.ahead; silent = entered.silent }))
+      none_waits : (agent : Agent ℕ) → Table.get (numbered s.mem).buffer agent ≡ []
+      none_waits = nothing_waits s.mem waits_for_none
 
-        is_ready :
-            IsDoing the_setup
-              ((cores.services (first 0)).IsServing)
-              (λ _. false)
-              boot
-              (the_processor s).status
-              (ready registers)
+      matches : MemoryMatches pages seat_of (numbered s.mem) now.memory
+      matches = record {
+        ram = λ address there.
+            ap (λ place. toNat (Table.get (numbered s.mem).contents place)) (stays_put address)
+            ∙ ap (λ all. toNat (Table.get all address)) (same_contents s.mem ∙ still)
+            ∙ process.ram address (is_loaded address there);
+        has_image = λ address n is_code. in_image address n is_code;
+        copies = copies;
+        one_seat =
+            λ a b id first second. grind only (only_first a id first, only_first b id second);
+        buffers = λ slot id seated.
+            rw (none_waits (Agent.processor slot), process.no_buffers id) BufferMatches.both_empty;
+        drained = λ _ id _ _. process.no_buffers id;
+        free_slots = λ slot _. none_waits (Agent.processor slot);
+        devices = λ device. none_waits (Agent.device device);
+        unseated = λ id _. process.no_buffers id;
+        spare_frames = λ _ never. absurd (cc only never);
+      }
+
+      calm_there :
+          (cores.around (first 0)).IsCalm
+            (the_processor s).mmu
+            (the_processor s).readAhead
+            (the_processor s).apic
+      calm_there =
+          subst
+            (λ (around : _).
+              (around (first 0)).IsCalm (the_processor s).mmu (the_processor s).readAhead
+                (the_processor s).apic)
+            (sym same_around)
+            (is_calm_there the_setup was is_mapped (first 0) (record {
+              tidy = subst (λ r. IsTidy r (the_processor s).mmu) at_boot here.rests.tidy;
+              settled = here.rests.settled;
+              silent = here.rests.silent;
+            }))
+
+      is_doing :
+          IsDoing the_setup
+            ((cores.services (first 0)).IsServing)
+            (now.stable 0)
+            (the_processor s).regs
+            (the_processor s).status
+            (now.tasks 0)
+            false
+      is_doing =
+          rw (at_boot, here.is_ready, process.is_task) (IsDoing.is_between λ resumes. resumes)
+
+      at_core : (core : Fin 1)
+          → core ≡ first 0
+          → CoreIs cores seat_of core
+              (seat_of core.val)
+              (Table.get s.processors core)
+              now
               false
-        is_ready =
-            subst⁻¹
-              (λ status.
-                IsDoing the_setup ((cores.services (first 0)).IsServing) (λ _. false) boot status
-                  (ready registers) false)
-              entered.is_ready (IsDoing.is_between λ resumes. resumes)
+      at_core core same =
+          subst
+            (λ core.
+              CoreIs cores seat_of core (seat_of core.val) (Table.get s.processors core) now false)
+            (sym same)
+            (ap control_state at_boot, calm_there, is_doing)
 
-        at_core : (core : Fin 1)
-            → core ≡ first 0
-            → CoreIs cores seat_of core
-                (seat_of core.val)
-                (Table.get s.processors core)
-                (prepared_process registers (in_ram contents))
-                false
-        at_core core same =
-            subst
-              (λ core.
-                CoreIs cores seat_of core (seat_of core.val) (Table.get s.processors core)
-                  (prepared_process registers (in_ram contents)) false)
-              (sym same) (refl, is_calm, is_ready)
+-- ## After the boot stub
+
+fewer_shown : {Fixed Fewer : ℕ → Type 0} {seen : Contents} {m : Memory (Fin 1)}
+    → ((address : ℕ) → Fewer address → Fixed address)
+    → IsShown Fixed me seen m
+    → IsShown Fewer me seen m
+fewer_shown fewer shown = record {
+  same = shown.same;
+  spares = λ entry held address fixed. shown.spares entry held address (fewer address fixed);
+  quiet = shown.quiet;
+  copies = λ agent copy held byte listed fixed.
+      shown.copies agent copy held byte listed (fewer byte.0 fixed);
+}
+
+mod _ {contents : Contents} {s : X86Machine 1} (entered : IsEntered contents s) where
+  pub booted_base : IsBase (the_processor s).regs
+  booted_base = from_stub (mem_of contents) _ entered.booted.registers
+
+  pub booted_here : (layout : Layout) → IsInPlace layout → IsHere layout entered.seen s
+  booted_here layout in_place = record {
+    is_ready = entered.is_ready;
+    rests = entered.rests;
+    base = booted_base;
+    shown = fewer_shown untouched entered.shown;
+    is_empty = entered.is_empty;
+    messages = entered.messages;
+    no_shootdowns = entered.no_shootdowns;
+  }
+    where
+      untouched : (address : ℕ) → IsHeld layout address → Untouched address
+      untouched _ (inl (_, _, other)) = other
+      untouched address (inr code) =
+          let inside = in_place.is_kernels address (in_place.code_is_constant address code).0 in
+          grind_qf only inside

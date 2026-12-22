@@ -4,7 +4,8 @@
 from KernelCalls.Claim use IsCourse, session_claim
 from KernelCalls.Events use event_of, may_send, misuse, ports_used_by, uses_append
 from KernelCalls.Rows use
-    in_footprint, in_name, in_row, is_port, out_footprint, out_name, out_row, port_calls
+    enter_footprint, enter_name, enter_row, in_footprint, in_name, in_row, is_port, out_footprint, out_name,
+    out_row, peek_name, peek_row, poke_footprint, poke_name, poke_row, port_calls
 from Microkernel.Ports use PortEvent
 from Microkernel.Protocol use Protocol, after, after_all
 from Microkernel.Session use session
@@ -32,7 +33,7 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.MemoryOp use MemoryOp
 from RattleLanguage.Options use any, bind, without
-from RattleLanguage.Syntax use FunctionId, i32, u32
+from RattleLanguage.Syntax use FunctionId, i32, u32, u64
 from RattleLanguage.Target use Target, is_report, signed_word, x86_64
 from RattleLanguage.Value use Pointer, Value, fits, int, ptr
 from RattleMachine.History use Access, History, record_access
@@ -48,7 +49,7 @@ from RattleTrees.Node use op
 from RattleTrees.Tree use root
 from native.Bool use eqb
 from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.HLevel use ⊥_prop
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ∥∥₁_elim, ◌≢◌, ◌⊎◌
@@ -133,7 +134,7 @@ shown_there source {last} {status} {trace} starts steps shows =
 -- ## A call that a thread is about to make is made, and answered
 
 -- A row that loads nothing and lets the program go on.
-abbrev simple : (footprint : List Value → Option Footprint) (allows : List Event → Exchange → Bool)
+abbrev pub simple : (footprint : List Value → Option Footprint) (allows : List Event → Exchange → Bool)
     → ((trace : List Event) (request : SystemRequest)
         → (result : ℤ) × (fits i32 result ≡ true)
           × (allows trace (record { request = request; received = []; result = result }) ≡ true))
@@ -549,8 +550,10 @@ mod _ (source : Source) (is_for_x86 : source.program.declarations.target ≡ x86
 
 abbrev pub is_good : (name : String) → List Value → Bool
 is_good name [ int u32 (pos port), int u32 (pos byte) ] =
-    is_named out_name name && may_send port byte
+    (is_named out_name name && may_send port byte) || is_named peek_name name
 is_good name [ int u32 (pos port) ] = is_named in_name name && is_port port
+is_good name [ int u32 (pos _), int u64 (pos _) ] = is_named poke_name name
+is_good name [] = is_named enter_name name
 is_good _ _ = false
 
 abbrev IsOut : List Value → Footprint → Type 0
@@ -582,6 +585,28 @@ is_in [ int u32 (pos port) ] shown is =
     (port, refl, ap (λ (it : Footprint). it.arguments) same,
       ap (λ (it : Footprint). it.filled) same)
 is_in _ _ never = absurd (cc only never)
+
+-- A gate allows any words that fit, so a call of it that has a footprint is good.
+good_poke : (name : String) (operands : List Value) (shown : Footprint)
+    → is_named poke_name name ≡ true
+    → poke_footprint operands ≡ some shown
+    → is_good name operands ≡ true
+good_poke name [ int u32 (pos _), int u64 (pos _) ] _ is _ = is
+good_poke _ _ _ _ never = absurd (cc only never)
+
+good_peek : (name : String) (operands : List Value) (shown : Footprint)
+    → is_named peek_name name ≡ true
+    → out_footprint operands ≡ some shown
+    → is_good name operands ≡ true
+good_peek name [ int u32 (pos _), int u32 (pos _) ] _ is _ = grind_qf only is
+good_peek _ _ _ _ never = absurd (cc only never)
+
+good_enter : (name : String) (operands : List Value) (shown : Footprint)
+    → is_named enter_name name ≡ true
+    → enter_footprint operands ≡ some shown
+    → is_good name operands ≡ true
+good_enter name [] _ is _ = is
+good_enter _ _ _ _ never = absurd (cc only never)
 
 its_text_fills :
     (operands : List Value) (shown : Footprint) → its_text operands ≡ some shown → shown.filled ≡ []
@@ -675,12 +700,13 @@ mod _ (source : Source) (config : RuntimeConfig) (program : Given.Program) (main
       no_faults (
         faults_unlisted source name operands (ap (λ calls. calls name) same_calls ∙ unlisted) reach)
 
-  -- The only calls that a run gets to are a good byte to a good port, and a read of a port.
+  -- The only calls that a run gets to are a good byte to a good port, a read of a port, and those of
+  -- the gates.
   pub never_reached : (name : String) (operands : List Value)
       → is_good name operands ≡ false
       → ¬ MayReach source (system_call name operands)
   never_reached name operands is_bad =
-      by_name (is_named out_name name) refl (is_named in_name name) refl (is_report name) refl
+      by_name (is_named out_name name) refl (is_named in_name name) refl
     where
       wrong : (operands : List Value) (shown : Footprint) (call : Exchange)
           → IsOut operands shown
@@ -706,23 +732,62 @@ mod _ (source : Source) (config : RuntimeConfig) (program : Given.Program) (main
           let bad : is_port port ≡ false = grind_qf only (is_bad, is, is_in) in
           rw (has_name, isn't_out, is_in, has_arguments, same, bad) refl
 
+      -- Nothing with a footprint is bad.
+      no_gate : {footprint : List Value → Option Footprint}
+          {allows : List Event → Exchange → Bool}
+          {can_answer : (trace : List Event) (request : SystemRequest)
+            → (result : ℤ) × (fits i32 result ≡ true)
+              × (allows trace (record { request = request; received = []; result = result })
+                ≡ true)}
+          → port_calls name ≡ some (simple footprint allows can_answer)
+          → ((shown : Footprint)
+              → footprint operands ≡ some shown → is_good name operands ≡ true)
+          → ¬ MayReach source (system_call name operands)
+      no_gate {footprint} listed is_fine =
+          let never : (shown : Footprint) → footprint operands ≡ some shown → ⊥ =
+            λ shown is. false≢true (sym is_bad ∙ is_fine shown is) in
+          not_reached name operands listed (λ shown is. absurd (never shown is))
+            λ shown _ is _ _. absurd (never shown is)
+
+      by_other : is_named out_name name ≡ false
+          → is_named in_name name ≡ false
+          → (pokes : Bool) → is_named poke_name name ≡ pokes
+          → (peeks : Bool) → is_named peek_name name ≡ peeks
+          → (enters : Bool) → is_named enter_name name ≡ enters
+          → (reports : Bool) → is_report name ≡ reports
+          → ¬ MayReach source (system_call name operands)
+      by_other no_out no_in true is _ _ _ _ _ _ =
+          no_gate {footprint = poke_footprint} {allows = poke_row.allows} {can_answer = poke_row.can_answer}
+            (rw (no_out, no_in, is) refl) λ shown. good_poke name operands shown is
+      by_other no_out no_in false no_poke true is _ _ _ _ =
+          no_gate {footprint = out_footprint} {allows = peek_row.allows} {can_answer = peek_row.can_answer}
+            (rw (no_out, no_in, no_poke, is) refl) λ shown. good_peek name operands shown is
+      by_other no_out no_in false no_poke false no_peek true is _ _ =
+          no_gate {footprint = enter_footprint} {allows = enter_row.allows} {can_answer = enter_row.can_answer}
+            (rw (no_out, no_in, no_poke, no_peek, is) refl)
+            λ shown. good_enter name operands shown is
+      by_other no_out no_in false no_poke false no_peek false no_enter true reports =
+          let listed : port_calls name ≡ some silent_report =
+            rw (no_out, no_in, no_poke, no_peek, no_enter, reports) refl in
+          not_reached name operands listed (its_text_fills operands)
+            λ _ call _ has_name _.
+              rw (has_name, no_out, no_in, no_poke, no_peek, no_enter) refl
+      by_other no_out no_in false no_poke false no_peek false no_enter false no_report =
+          never_listed name operands
+            (rw (no_out, no_in, no_poke, no_peek, no_enter, no_report) refl)
+
       by_name : (is_out_name : Bool)
           → is_named out_name name ≡ is_out_name
           → (is_in_name : Bool) → is_named in_name name ≡ is_in_name
-          → (reports : Bool) → is_report name ≡ reports
           → ¬ MayReach source (system_call name operands)
-      by_name true out _ _ _ _ =
+      by_name true out _ _ =
           let listed : port_calls name ≡ some out_row = rw out refl in
           not_reached name operands listed (λ shown is. (is_out operands shown is).4)
             λ shown call is. wrong operands shown call (is_out operands shown is) out is_bad
-      by_name false no_out true in_it _ _ =
+      by_name false no_out true in_it =
           let listed : port_calls name ≡ some in_row = rw (no_out, in_it) refl in
           not_reached name operands listed (λ shown is. (is_in operands shown is).3)
             λ shown call is.
               wrong_read operands shown call (is_in operands shown is) no_out in_it is_bad
-      by_name false no_out false no_in true reports =
-          let listed : port_calls name ≡ some silent_report = rw (no_out, no_in, reports) refl in
-          not_reached name operands listed (its_text_fills operands)
-            λ _ call _ has_name _. rw (has_name, no_out, no_in) refl
-      by_name false no_out false no_in false no_report =
-          never_listed name operands (rw (no_out, no_in, no_report) refl)
+      by_name false no_out false no_in =
+          by_other no_out no_in _ refl _ refl _ refl _ refl
