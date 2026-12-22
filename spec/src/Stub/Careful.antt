@@ -7,6 +7,10 @@ from X86.Machine.Request use Req
 from X86.State.Regs use Regs
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 
+abbrev pub is_lock : RmwKind → Bool
+is_lock RmwKind.lock = true
+is_lock RmwKind.implicit = false
+
 pub data Care : Type 0 where
   -- An instruction may do anything.
   any_way : Care
@@ -14,10 +18,36 @@ pub data Care : Type 0 where
   storeless : Care
   -- Nor does it end before the buffer has been empty.
   settling : Care
+  -- Nor before the processor has then dropped what it fetched early.
+  renewing : Care
 
-abbrev pub is_lock : RmwKind → Bool
-is_lock RmwKind.lock = true
-is_lock RmwKind.implicit = false
+-- What an instruction must do before it ends
+pub data Need : Type 0 where
+  nothing : Need
+  settled : Need
+  fresh : Need
+
+-- What it has done: the buffer has been empty, and then what was fetched early was dropped.
+pub record So : Type 0 where
+  pub settled : Bool
+  pub fresh : Bool
+
+abbrev pub so_far : So
+so_far = record { settled = false; fresh = false }
+
+abbrev pub lacks : Need → So → Bool
+lacks Need.nothing so = false
+lacks Need.settled so = not so.settled
+lacks Need.fresh so = not so.fresh
+
+abbrev pub drains : So → So
+drains so = record so { settled = true }
+
+abbrev pub locks : RmwKind → So → So
+locks who so = record so { settled = is_lock who || so.settled }
+
+abbrev pub drops : So → So
+drops so = record so { fresh = so.settled || so.fresh }
 
 -- After such a request the buffer is empty.
 abbrev pub settles : Req → Bool
@@ -26,16 +56,19 @@ settles (Req.rmw who _ _) = is_lock who
 settles _ = false
 
 -- The same instruction, but it gets stuck where it would store, or end too early.
-abbrev pub checked : (must settled : Bool) → Prog Regs → Prog Regs
-checked must settled (Prog.ret x) = cond (must && not settled) (Prog.exit Exit.resume) (Prog.ret x)
-checked must settled (Prog.exit e) = Prog.exit e
-checked must settled (Prog.ask (Req.store _ _) k) = Prog.exit Exit.resume
-checked must settled (Prog.ask (Req.fence Fence.drain) k) = Prog.ask (Req.fence Fence.drain) λ a. checked must true (k a)
-checked must settled (Prog.ask (Req.rmw who loc f) k) =
-    Prog.ask (Req.rmw who loc f) λ a. checked must (is_lock who || settled) (k a)
-checked must settled (Prog.ask q k) = Prog.ask q λ a. checked must settled (k a)
+abbrev pub checked : Need → So → Prog Regs → Prog Regs
+checked need so (Prog.ret x) = cond (lacks need so) (Prog.exit Exit.resume) (Prog.ret x)
+checked need so (Prog.exit e) = Prog.exit e
+checked need so (Prog.ask (Req.store _ _) k) = Prog.exit Exit.resume
+checked need so (Prog.ask (Req.fence Fence.drain) k) = Prog.ask (Req.fence Fence.drain) λ a. checked need (drains so) (k a)
+checked need so (Prog.ask (Req.fence Fence.discardPrefetch) k) =
+    Prog.ask (Req.fence Fence.discardPrefetch) λ a. checked need (drops so) (k a)
+checked need so (Prog.ask (Req.rmw who loc f) k) =
+    Prog.ask (Req.rmw who loc f) λ a. checked need (locks who so) (k a)
+checked need so (Prog.ask q k) = Prog.ask q λ a. checked need so (k a)
 
 abbrev pub careful : Care → Prog Regs → Prog Regs
 careful Care.any_way p = p
-careful Care.storeless p = checked false false p
-careful Care.settling p = checked true false p
+careful Care.storeless p = checked Need.nothing so_far p
+careful Care.settling p = checked Need.settled so_far p
+careful Care.renewing p = checked Need.fresh so_far p

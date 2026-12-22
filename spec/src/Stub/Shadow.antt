@@ -6,7 +6,7 @@
 
 from Microkernel.Stub.Ahead use IsSettled, no_answer
 from Microkernel.Stub.Calm use in_kernel
-from Microkernel.Stub.Careful use Care, careful, checked, is_lock, settles
+from Microkernel.Stub.Careful use Care, Need, So, careful, checked, drains, drops, lacks, locks, so_far
 use Microkernel.Stub.Duties
 from Microkernel.Stub.Emptied use asks_store, fills_none, waits_for
 from Microkernel.Stub.Evaluate use Mem, none_of, overlay
@@ -45,92 +45,105 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-abbrev pub care_for : (must : Bool) → Care
-care_for false = Care.storeless
-care_for true = Care.settling
+abbrev pub careful_isa : Need → Isa
+careful_isa need c r entry = checked need so_far (x86Isa c r entry)
 
-abbrev pub careful_isa : (must : Bool) → Isa
-careful_isa must c r entry = checked must false (x86Isa c r entry)
+-- How an event may add to what the instruction has done
+pub record Grows (so so' : So) (e : ProcessorEvent) : Type 0 where
+  pub settled : so'.settled ≡ true → (so.settled ≡ true) ⊎ (waits_for e ≡ true)
+  pub fresh : so'.fresh ≡ true
+      → (so.fresh ≡ true)
+        ⊎ ((so.settled ≡ true) × (e ≡ ProcessorEvent.memory (MemEvent.fence Fence.discardPrefetch)))
+
+grows_not : {so : So} {e : ProcessorEvent} → Grows so so e
+grows_not = record { settled = λ h. inl h; fresh = λ h. inl h }
+
+grows_new : {so : So} {e : ProcessorEvent} → Grows so so_far e
+grows_new = record { settled = λ h. absurd (false≢true h); fresh = λ h. absurd (false≢true h) }
+
+either : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either true b h = inl refl
+either false b h = inr h
 
 -- No exception is raised.
 abbrev pub Never : Exception → Ends
 Never _ _ _ = ⊥
 
-mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
+mod _ (need : Need) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
   -- What the processor has left to do, and the same with the checks. `settled` once it has waited for its
   -- stores in this instruction.
-  pub data Shadows (settled : Bool) (actual shadow : Status) : Type 0 where
-    resting : (ready : actual ≡ Status.ready) (same : shadow ≡ Status.ready) → Shadows settled actual shadow
+  pub data Shadows (so : So) (actual shadow : Status) : Type 0 where
+    resting : (ready : actual ≡ Status.ready) (same : shadow ≡ Status.ready) → Shadows so actual shadow
     busy : (entry : EntryPoint) (rest : Prog Regs)
         (running : actual ≡ Status.running entry rest)
-        (same : shadow ≡ Status.running entry (checked must settled rest))
-        → Shadows settled actual shadow
+        (same : shadow ≡ Status.running entry (checked need so rest))
+        → Shadows so actual shadow
 
   abbrev pub Left : Status → Regs → Mem → Type 0
-  Left = Duties.Doing fixed c (careful_isa must) Never Q
+  Left = Duties.Doing fixed c (careful_isa need) Never Q
 
-  pub record Watched (settled : Bool) (d : Processor) (m : Mem) : Type 0 where
+  pub record Watched (so : So) (d : Processor) (m : Mem) : Type 0 where
     pub shadow : Status
-    pub follows : Shadows settled d.status shadow
+    pub follows : Shadows so d.status shadow
     pub doing : Left shadow d.regs m
 
   -- Before the next instruction
-  pub watched_from : (settled : Bool) {d : Processor} {m : Mem} (n : ℕ)
+  pub watched_from : (so : So) {d : Processor} {m : Mem} (n : ℕ)
       → d.status ≡ Status.ready
-      → Later calm plain calm_apic fixed (λ r. careful_isa must c r EntryPoint.instruction) Q (suc n) d.regs m
-      → Watched settled d m
-  watched_from settled n ready rest = record {
+      → Later calm plain calm_apic fixed (λ r. careful_isa need c r EntryPoint.instruction) Q (suc n) d.regs m
+      → Watched so d m
+  watched_from so n ready rest = record {
     shadow = Status.ready;
     follows = Shadows.resting ready refl;
     doing = Duties.between n refl rest;
   }
 
   -- What a step leaves
-  pub data Goes (settled : Bool) (d' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
-    goes_on : (settled' : Bool)
-        (later : settled' ≡ true → (settled ≡ true) ⊎ (waits_for e ≡ true))
-        (watched : Watched settled' d' m)
-        → Goes settled d' m e
-    is_done : (ready : d'.status ≡ Status.ready) (done : Q d'.regs m) (waited : must ≡ true → settled ≡ true)
-        → Goes settled d' m e
+  pub data Goes (so : So) (d' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
+    goes_on : (so' : So)
+        (later : Grows so so' e)
+        (watched : Watched so' d' m)
+        → Goes so d' m e
+    is_done : (ready : d'.status ≡ Status.ready) (done : Q d'.regs m) (waited : lacks need so ≡ false)
+        → Goes so d' m e
 
-  never_stores : (settled : Bool) (entry : EntryPoint) (p : Prog Regs)
-      → asks_store (Status.running entry (checked must settled p)) ≡ false
-  never_stores settled entry (Prog.ret x) = go (must && not settled)
+  never_stores : (so : So) (entry : EntryPoint) (p : Prog Regs)
+      → asks_store (Status.running entry (checked need so p)) ≡ false
+  never_stores so entry (Prog.ret x) = go (lacks need so)
     where
       go : (b : Bool) → asks_store (Status.running entry (cond b (Prog.exit Exit.resume) (Prog.ret x))) ≡ false
       go true = refl
       go false = refl
-  never_stores settled entry (Prog.exit e) = refl
-  never_stores settled entry (Prog.ask (Req.store _ _) k) = refl
-  never_stores settled entry (Prog.ask (Req.fence (Fence.buffered _)) k) = refl
-  never_stores settled entry (Prog.ask (Req.fence Fence.lfence) k) = refl
-  never_stores settled entry (Prog.ask (Req.fence Fence.drain) k) = refl
-  never_stores settled entry (Prog.ask (Req.fence Fence.discardPrefetch) k) = refl
-  never_stores settled entry (Prog.ask (Req.fence Fence.discardRewritten) k) = refl
-  never_stores settled entry (Prog.ask (Req.any _) k) = refl
-  never_stores settled entry (Prog.ask (Req.choice _) k) = refl
-  never_stores settled entry (Prog.ask (Req.translate _ _) k) = refl
-  never_stores settled entry (Prog.ask (Req.translatePhysical _ _) k) = refl
-  never_stores settled entry (Prog.ask (Req.fetch _) k) = refl
-  never_stores settled entry (Prog.ask (Req.load _) k) = refl
-  never_stores settled entry (Prog.ask (Req.rmw _ _ _) k) = refl
-  never_stores settled entry (Prog.ask (Req.persist _) k) = refl
-  never_stores settled entry (Prog.ask (Req.changeTlb _) k) = refl
-  never_stores settled entry (Prog.ask Req.readApic k) = refl
-  never_stores settled entry (Prog.ask (Req.writeApic _) k) = refl
-  never_stores settled entry (Prog.ask (Req.platform _) k) = refl
-  never_stores settled entry (Prog.ask (Req.virt _) k) = refl
+  never_stores so entry (Prog.exit e) = refl
+  never_stores so entry (Prog.ask (Req.store _ _) k) = refl
+  never_stores so entry (Prog.ask (Req.fence (Fence.buffered _)) k) = refl
+  never_stores so entry (Prog.ask (Req.fence Fence.lfence) k) = refl
+  never_stores so entry (Prog.ask (Req.fence Fence.drain) k) = refl
+  never_stores so entry (Prog.ask (Req.fence Fence.discardPrefetch) k) = refl
+  never_stores so entry (Prog.ask (Req.fence Fence.discardRewritten) k) = refl
+  never_stores so entry (Prog.ask (Req.any _) k) = refl
+  never_stores so entry (Prog.ask (Req.choice _) k) = refl
+  never_stores so entry (Prog.ask (Req.translate _ _) k) = refl
+  never_stores so entry (Prog.ask (Req.translatePhysical _ _) k) = refl
+  never_stores so entry (Prog.ask (Req.fetch _) k) = refl
+  never_stores so entry (Prog.ask (Req.load _) k) = refl
+  never_stores so entry (Prog.ask (Req.rmw _ _ _) k) = refl
+  never_stores so entry (Prog.ask (Req.persist _) k) = refl
+  never_stores so entry (Prog.ask (Req.changeTlb _) k) = refl
+  never_stores so entry (Prog.ask Req.readApic k) = refl
+  never_stores so entry (Prog.ask (Req.writeApic _) k) = refl
+  never_stores so entry (Prog.ask (Req.platform _) k) = refl
+  never_stores so entry (Prog.ask (Req.virt _) k) = refl
 
-  not_storing : {settled : Bool} {actual shadow : Status} → Shadows settled actual shadow → asks_store shadow ≡ false
+  not_storing : {so : So} {actual shadow : Status} → Shadows so actual shadow → asks_store shadow ≡ false
   not_storing (Shadows.resting _ same) = ap asks_store same
-  not_storing {settled} (Shadows.busy entry rest _ same) = ap asks_store same ∙ never_stores settled entry rest
+  not_storing {so} (Shadows.busy entry rest _ same) = ap asks_store same ∙ never_stores so entry rest
 
   -- What `Good` says of the running instruction
   abbrev pub GoodFor : Prog Regs → Regs → Mem → Type 0
   GoodFor rest r m =
       (n : ℕ) × Good calm plain calm_apic fixed Never
-        (Later calm plain calm_apic fixed (λ r. careful_isa must c r EntryPoint.instruction) Q n) r m rest
+        (Later calm plain calm_apic fixed (λ r. careful_isa need c r EntryPoint.instruction) Q n) r m rest
 
   pub good_of : {s : Status} {r : Regs} {m : Mem} {entry : EntryPoint} {rest : Prog Regs}
       → Left s r m
@@ -141,20 +154,20 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
       let same = sym running' ∙ running in
       let e : p ≡ rest = cc in
       (n, subst (λ p. Good calm plain calm_apic fixed Never
-          (Later calm plain calm_apic fixed (λ r. careful_isa must c r EntryPoint.instruction) Q n) r m p) e goes)
+          (Later calm plain calm_apic fixed (λ r. careful_isa need c r EntryPoint.instruction) Q n) r m p) e goes)
 
-  pub no_raise : {settled : Bool} {d : Processor} {m : Mem} {entry : EntryPoint} {x : Exception}
-      → Watched settled d m
+  pub no_raise : {so : So} {d : Processor} {m : Mem} {entry : EntryPoint} {x : Exception}
+      → Watched so d m
       → d.status ≡ Status.running entry (Prog.exit (Exit.raise x))
       → ⊥
-  no_raise {settled} {d} {m} {entry} {x} watched raises = go watched.follows
+  no_raise {so} {d} {m} {entry} {x} watched raises = go watched.follows
     where
-      go : Shadows settled d.status watched.shadow → ⊥
+      go : Shadows so d.status watched.shadow → ⊥
       go (Shadows.resting ready _) = let same = sym ready ∙ raises in absurd cc
       go (Shadows.busy entry' rest running same) =
           let now = sym running ∙ raises in
           let e : rest ≡ Prog.exit (Exit.raise x) = cc in
-          (good_of watched.doing (same ∙ ap (λ p. Status.running entry' (checked must settled p)) e)).1
+          (good_of watched.doing (same ∙ ap (λ p. Status.running entry' (checked need so p)) e)).1
 
   calm_of : {s : Status} {r : Regs} {m : Mem} → Left s r m → s ≡ Status.ready → calm r ≡ r
   calm_of (Duties.between n _ (is_calm, _)) ready = is_calm
@@ -162,22 +175,22 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
 
   mod _ {p : Profile} {isRam : PAddr → Bool} where
     -- The same step, of the instruction with the checks
-    record Translated (settled : Bool) (shadow : Status) (d d' : Processor) (e : ProcessorEvent) : Type 0 where
+    record Translated (so : So) (shadow : Status) (d d' : Processor) (e : ProcessorEvent) : Type 0 where
       after : Status
-      settled' : Bool
-      follows : Shadows settled' d'.status after
-      step : Processor-Step (careful_isa must) p c isRam (record d { status = shadow }) e (record d' { status = after })
-      later : settled' ≡ true → (settled ≡ true) ⊎ (waits_for e ≡ true)
-      ends : (there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → must ≡ true → settled ≡ true
+      so' : So
+      follows : Shadows so' d'.status after
+      step : Processor-Step (careful_isa need) p c isRam (record d { status = shadow }) e (record d' { status = after })
+      later : Grows so so' e
+      ends : (there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → lacks need so ≡ false
 
-    starting : (settled : Bool) (d d' : Processor) (e : ProcessorEvent)
+    starting : (so : So) (d d' : Processor) (e : ProcessorEvent)
         → d.status ≡ Status.ready
         → plain d.regs ≡ d.regs
         → calm d.regs ≡ d.regs
         → Processor-Step x86Isa p c isRam d e d'
-        → Translated settled Status.ready d d' e
+        → Translated so Status.ready d d' e
     unfolding Processor.enter
-    starting settled d d' e ready is_plain is_calm step = go step
+    starting so d d' e ready is_plain is_calm step = go step
       where
         not_running : {en : EntryPoint} {rest : Prog Regs} → d.status ≡ Status.running en rest → ⊥
         not_running e = let same = sym ready ∙ e in cc
@@ -185,27 +198,27 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
         waits : {d' : Processor} {e : ProcessorEvent}
             → d'.status ≡ d.status
             → ((there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → ⊥)
-            → Processor-Step (careful_isa must) p c isRam (record d { status = Status.ready }) e
+            → Processor-Step (careful_isa need) p c isRam (record d { status = Status.ready }) e
                 (record d' { status = Status.ready })
-            → Translated settled Status.ready d d' e
+            → Translated so Status.ready d d' e
         waits same no_end step = record {
           after = Status.ready;
-          settled' = settled;
+          so' = so;
           follows = Shadows.resting (same ∙ ready) refl;
           step = step;
-          later = λ h. inl h;
+          later = grows_not;
           ends = λ _ _ e. absurd (no_end _ _ e);
         }
 
         go : {e : ProcessorEvent} {d' : Processor}
             → Processor-Step x86Isa p c isRam d e d'
-            → Translated settled Status.ready d d' e
+            → Translated so Status.ready d d' e
         go (Processor-Step.start _) = record {
-          after = Status.running EntryPoint.instruction (careful_isa must c d.regs EntryPoint.instruction);
-          settled' = false;
+          after = Status.running EntryPoint.instruction (careful_isa need c d.regs EntryPoint.instruction);
+          so' = so_far;
           follows = Shadows.busy _ _ refl refl;
           step = Processor-Step.start refl;
-          later = λ h. absurd (false≢true h);
+          later = grows_new;
           ends = λ _ _ e. absurd cc;
         }
         go (Processor-Step.answer asking _) = absurd (not_running asking)
@@ -218,15 +231,15 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
         go (Processor-Step.interrupt {e} {a} admitted accepted) = record {
           after =
               Status.running (EntryPoint.accepted e (Processor.Status-stop? Status.ready))
-                (careful_isa must c d.regs (EntryPoint.accepted e (Processor.Status-stop? Status.ready)));
-          settled' = false;
+                (careful_isa need c d.regs (EntryPoint.accepted e (Processor.Status-stop? Status.ready)));
+          so' = so_far;
           follows =
               Shadows.busy _ _
                 (ap (λ s. Status.running (EntryPoint.accepted e (Processor.Status-stop? s))
                     (x86Isa c d.regs (EntryPoint.accepted e (Processor.Status-stop? s)))) ready)
                 refl;
           step = Processor-Step.interrupt (subst (λ s. Processor.Status-accepts s e ≡ true) ready admitted) accepted;
-          later = λ h. absurd (false≢true h);
+          later = grows_new;
           ends = λ _ _ e. absurd cc;
         }
         go Processor-Step.receive = waits refl (λ _ _ e. absurd cc) Processor-Step.receive
@@ -240,9 +253,9 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
             let none = useLease_none d (leases_plain d (Stages.is_plain d.regs is_calm)) e in absurd cc
 
     -- What is left of the instruction, with the checks
-    checks : (settled : Bool) → Status → Status
-    checks settled (Status.running entry rest) = Status.running entry (checked must settled rest)
-    checks settled s = s
+    checks : (so : So) → Status → Status
+    checks so (Status.running entry rest) = Status.running entry (checked need so rest)
+    checks so s = s
 
     translation_goes_on : (o : Option MemEvent) {there : EntryPoint} {r : Regs}
         → Processor.ProcessorEvent-ofTranslation o ≡ ProcessorEvent.commit there r → ⊥
@@ -250,27 +263,22 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
     translation_goes_on none e = absurd cc
     translation_goes_on (some _) e = absurd cc
 
-    both_true : (a b : Bool) → (a && not b) ≡ false → a ≡ true → b ≡ true
-    both_true a true h e = refl
-    both_true true false h e = sym h
-    both_true false false h e = e
-
-    mod _ (settled : Bool) (d : Processor) {entry : EntryPoint} {rest : Prog Regs}
+    mod _ (so : So) (d : Processor) {entry : EntryPoint} {rest : Prog Regs}
         (running : d.status ≡ Status.running entry rest) (m : Mem)
-        (good : GoodFor (checked must settled rest) d.regs m)
+        (good : GoodFor (checked need so rest) d.regs m)
         (ahead : IsSettled d.readAhead) where
       now_ : Status
-      now_ = Status.running entry (checked must settled rest)
+      now_ = Status.running entry (checked need so rest)
 
-      same_shadow : {s : Status} → d.status ≡ s → now_ ≡ checks settled s
+      same_shadow : {s : Status} → d.status ≡ s → now_ ≡ checks so s
       unfolding now_ checks
-      same_shadow e = ap (checks settled) (sym running ∙ e)
+      same_shadow e = ap (checks so) (sym running ∙ e)
 
       Fine : Status → Type 0
       Fine (Status.running _ p) = GoodFor p d.regs m
       Fine _ = ⊥
 
-      fine : {s : Status} → d.status ≡ s → Fine (checks settled s)
+      fine : {s : Status} → d.status ≡ s → Fine (checks so s)
       unfolding Fine now_
       fine e = subst Fine (same_shadow e) good
 
@@ -280,16 +288,16 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
       waits : {d' : Processor} {e : ProcessorEvent}
           → d'.status ≡ d.status
           → ((there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → ⊥)
-          → Processor-Step (careful_isa must) p c isRam (record d { status = now_ }) e
+          → Processor-Step (careful_isa need) p c isRam (record d { status = now_ }) e
               (record d' { status = now_ })
-          → Translated settled now_ d d' e
+          → Translated so now_ d d' e
       unfolding now_
       waits same no_end step = record {
         after = now_;
-        settled' = settled;
+        so' = so;
         follows = Shadows.busy entry rest (same ∙ running) refl;
         step = step;
-        later = λ h. inl h;
+        later = grows_not;
         ends = λ _ _ e. absurd (no_end _ _ e);
       }
 
@@ -297,7 +305,7 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
       Answers : (en : EntryPoint) (q : Req) (k : Req-Ans q → Prog Regs) (a : Req-Ans q) (e : ProcessorEvent) (c' : Processor)
           → Type 0
       Answers en q k a e c' =
-          Translated settled now_ d
+          Translated so now_ d
             (record c' {
               status = Status.running en (k a);
               readAhead =
@@ -308,16 +316,16 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
 
       reply : (en : EntryPoint) (q : Req) (k : Req-Ans q → Prog Regs) (a : Req-Ans q) (e : ProcessorEvent) (c' : Processor)
           → d.status ≡ Status.running en (Prog.ask q k)
-          → (settled' : Bool)
-          → checked must settled (Prog.ask q k) ≡ Prog.ask q (λ a. checked must settled' (k a))
-          → (settled' ≡ true → (settled ≡ true) ⊎ (waits_for e ≡ true))
+          → (so' : So)
+          → checked need so (Prog.ask q k) ≡ Prog.ask q (λ a. checked need so' (k a))
+          → Grows so so' e
           → ((there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → ⊥)
           → Processor-Answer p c isRam (record d { status = now_ }) q a e (record c' { status = now_ })
           → Answers en q k a e c'
       unfolding Answers checks
-      reply en q k a e c' asking settled' same later no_end answer = record {
-        after = Status.running en (checked must settled' (k a));
-        settled' = settled';
+      reply en q k a e c' asking so' same later no_end answer = record {
+        after = Status.running en (checked need so' (k a));
+        so' = so';
         follows = Shadows.busy en (k a) refl refl;
         step = Processor-Step.answer (same_shadow asking ∙ ap (Status.running en) same) answer;
         later = later;
@@ -327,70 +335,72 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
       answered : (en : EntryPoint) {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q} {e : ProcessorEvent} {c' : Processor}
           → d.status ≡ Status.running en (Prog.ask q k)
           → Processor-Answer p c isRam d q a e c'
-          → Fine (Status.running en (checked must settled (Prog.ask q k)))
+          → Fine (Status.running en (checked need so (Prog.ask q k)))
           → Answers en q k a e c'
       unfolding Fine Processor.changeTlb
       answered en {q} {k} {a} {e} {c'} asking (Processor-Answer.any within) h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) (Processor-Answer.any within)
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) (Processor-Answer.any within)
       answered en {q} {k} {a} {e} {c'} asking (Processor-Answer.choice ok) h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) (Processor-Answer.choice ok)
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) (Processor-Answer.choice ok)
       answered en {q} {k} {a} {e} {c'} asking (Processor-Answer.translate {e = o} answer) h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _. translation_goes_on o)
+          reply en q k a e c' asking so refl grows_not (λ _ _. translation_goes_on o)
             (Processor-Answer.translate answer)
       answered en asking (Processor-Answer.translatePhysical answer) (_, h) = absurd h
       answered en {q} {k} {a} {e} {c'} asking Processor-Answer.fetch h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.fetch
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.fetch
       answered en {q} {k} {a} {e} {c'} asking Processor-Answer.load h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.load
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.load
       answered en asking Processor-Answer.store (_, h) = absurd h
       answered en {k} {a} {e} {c'} asking (Processor-Answer.rmw {who = RmwKind.lock} {loc} {f}) h =
-          reply en (Req.rmw RmwKind.lock loc f) k a e c' asking true refl (λ _. inr refl) (λ _ _ e. absurd cc) Processor-Answer.rmw
+          reply en (Req.rmw RmwKind.lock loc f) k a e c' asking (locks RmwKind.lock so) refl (record { settled = λ _. inr refl; fresh = λ h. inl h }) (λ _ _ e. absurd cc) Processor-Answer.rmw
       answered en {k} {a} {e} {c'} asking (Processor-Answer.rmw {who = RmwKind.implicit} {loc} {f}) h =
-          reply en (Req.rmw RmwKind.implicit loc f) k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.rmw
+          reply en (Req.rmw RmwKind.implicit loc f) k a e c' asking (locks RmwKind.implicit so) refl grows_not (λ _ _ e. absurd cc) Processor-Answer.rmw
       answered en asking (Processor-Answer.fence {f = Fence.buffered _}) (_, h) = absurd h
       answered en {k} {a} {e} {c'} asking (Processor-Answer.fence {f = Fence.lfence}) h =
-          reply en (Req.fence Fence.lfence) k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.fence
+          reply en (Req.fence Fence.lfence) k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.fence
       answered en {k} {a} {e} {c'} asking (Processor-Answer.fence {f = Fence.drain}) h =
-          reply en (Req.fence Fence.drain) k a e c' asking true refl (λ _. inr refl) (λ _ _ e. absurd cc) Processor-Answer.fence
+          reply en (Req.fence Fence.drain) k a e c' asking (drains so) refl (record { settled = λ _. inr refl; fresh = λ h. inl h }) (λ _ _ e. absurd cc) Processor-Answer.fence
       answered en {k} {a} {e} {c'} asking (Processor-Answer.fence {f = Fence.discardPrefetch}) h =
-          reply en (Req.fence Fence.discardPrefetch) k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.fence
+          reply en (Req.fence Fence.discardPrefetch) k a e c' asking (drops so) refl
+            (record { settled = λ h. inl h; fresh = λ h. elim (either so.settled so.fresh h) [ inl was ↦ inr (was, refl) | inr was ↦ inl was ] })
+            (λ _ _ e. absurd cc) Processor-Answer.fence
       answered en {k} {a} {e} {c'} asking (Processor-Answer.fence {f = Fence.discardRewritten}) h =
-          reply en (Req.fence Fence.discardRewritten) k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.fence
+          reply en (Req.fence Fence.discardRewritten) k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.fence
       answered en {q} {k} {a} {e} {c'} asking Processor-Answer.persist h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.persist
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.persist
       answered en {q} {k} {a} {e} {c'} asking Processor-Answer.changeTlb h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.changeTlb
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.changeTlb
       answered en {q} {k} {a} {e} {c'} asking Processor-Answer.readApic h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.readApic
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.readApic
       answered en {q} {k} {a} {e} {c'} asking Processor-Answer.writeApic h =
-          reply en q k a e c' asking settled refl (λ h. inl h) (λ _ _ e. absurd cc) Processor-Answer.writeApic
+          reply en q k a e c' asking so refl grows_not (λ _ _ e. absurd cc) Processor-Answer.writeApic
       answered en asking Processor-Answer.platform (_, h) = absurd h
       answered en asking Processor-Answer.virt (_, h) = absurd h
 
       finishes : (there : EntryPoint) (r : Regs) (b : Bool)
           → d.status ≡ Status.running there (Prog.ret r)
-          → (must && not settled) ≡ b
+          → (lacks need so) ≡ b
           → Fine (Status.running there (cond b (Prog.exit Exit.resume) (Prog.ret r)))
-          → Translated settled now_ d (record d { regs = r; status = Status.ready }) (ProcessorEvent.commit there r)
+          → Translated so now_ d (record d { regs = r; status = Status.ready }) (ProcessorEvent.commit there r)
       unfolding Fine checks
       finishes there r true finished e (_, h) = absurd h
       finishes there r false finished e h = record {
         after = Status.ready;
-        settled' = settled;
+        so' = so;
         follows = Shadows.resting refl refl;
         step =
             Processor-Step.commit (
               same_shadow finished
               ∙ ap (λ b. Status.running there (cond b (Prog.exit Exit.resume) (Prog.ret r))) e);
-        later = λ h. inl h;
-        ends = λ _ _ _. both_true must settled e;
+        later = grows_not;
+        ends = λ _ _ _. e;
       }
 
       marks_dirty : (en : EntryPoint) (q : Req) (k : Req-Ans q → Prog Regs) (x : Lookup) (e : MemEvent) (nested : Bool) (mmu : Mmu)
           → d.status ≡ Status.running en (Prog.ask q k)
           → Mmu.SetDirty p c (Regs-paging d.regs) d.mmu x nested e mmu
           → Processor.Req-lookup q ≡ some x
-          → Translated settled now_ d (record d { mmu = mmu; readAhead = if nested then d.readAhead else none })
+          → Translated so now_ d (record d { mmu = mmu; readAhead = if nested then d.readAhead else none })
               (ProcessorEvent.speculative e)
       unfolding Processor.Req-lookup checks Fine
       marks_dirty en (Req.translate la acc) k x e nested mmu asking marked lookup =
@@ -412,7 +422,7 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
 
       onward : {e : ProcessorEvent} {d' : Processor}
           → Processor-Step x86Isa p c isRam d e d'
-          → Translated settled now_ d d' e
+          → Translated so now_ d d' e
       unfolding Processor.enter Fine Answers checks Processor.leases Processor.Status-accepts
       onward (Processor-Step.start ready) = absurd (not_ready ready refl)
       onward (Processor-Step.answer {entry = en} asking answer) = answered en asking answer (fine asking)
@@ -420,7 +430,7 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
           let still = subst IsSettled held ahead in
           let none = no_answer x q still.0 in absurd cc
       onward (Processor-Step.commit {entry = there} {r} finished) =
-          finishes there r (must && not settled) finished refl (fine finished)
+          finishes there r (lacks need so) finished refl (fine finished)
       onward (Processor-Step.stop stopping) = absurd (fine stopping).1
       onward (Processor-Step.resume resuming) = absurd (fine resuming).1
       onward (Processor-Step.wake waiting) = absurd (fine waiting)
@@ -439,43 +449,43 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
       onward (Processor-Step.lease {e} used) =
           let none = useLease_none d (subst (λ s. Processor.leases (record d { status = s }) ≡ []) (sym running) refl) e in absurd cc
 
-    translated : {settled : Bool} {d d' : Processor} {shadow : Status} {e : ProcessorEvent} (m : Mem)
-        → Shadows settled d.status shadow
+    translated : {so : So} {d d' : Processor} {shadow : Status} {e : ProcessorEvent} (m : Mem)
+        → Shadows so d.status shadow
         → Left shadow d.regs m
         → Rests d
         → Processor-Step x86Isa p c isRam d e d'
-        → Translated settled shadow d d' e
+        → Translated so shadow d d' e
     unfolding now_
-    translated {settled} {d} {d'} {shadow} {e} m (Shadows.resting ready same) left now step =
-        subst (λ s. Translated settled s d d' e) (sym same)
-          (starting settled d d' e ready now.plainly (calm_of left same) step)
-    translated {settled} {d} {d'} {e} m (Shadows.busy entry rest running same) left now step =
-        subst (λ s. Translated settled s d d' e) (sym same)
-          (onward settled d running m (good_of left same) now.settled step)
+    translated {so} {d} {d'} {shadow} {e} m (Shadows.resting ready same) left now step =
+        subst (λ s. Translated so s d d' e) (sym same)
+          (starting so d d' e ready now.plainly (calm_of left same) step)
+    translated {so} {d} {d'} {e} m (Shadows.busy entry rest running same) left now step =
+        subst (λ s. Translated so s d d' e) (sym same)
+          (onward so d running m (good_of left same) now.settled step)
 
     -- The event, and what the processor has left to do
-    pub record Followed (settled : Bool) (d' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
+    pub record Followed (so : So) (d' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
       pub quiet : keeps_quiet e ≡ true
       pub marks : spares_marks e ≡ true
       pub fills : fills_none e ≡ true
       pub spared : none_of fixed (stored e) ≡ true
       pub rests : Rests d'
-      pub goes : Goes settled d' (overlay (stored e) m) e
+      pub goes : Goes so d' (overlay (stored e) m) e
 
     mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) (has : HasTables seen)
         (ram : HasRam isRam) where
       -- **A step of an instruction that keeps its promise about stores**
-      pub followed : {settled : Bool} {d d' : Processor} {e : ProcessorEvent}
-          → Watched settled d (mem_of seen)
+      pub followed : {so : So} {d d' : Processor} {e : ProcessorEvent}
+          → Watched so d (mem_of seen)
           → Rests d
           → Processor-Step x86Isa p c isRam d e d'
           → Sees me seen e
           → Expected e
-          → Followed settled d' (mem_of seen) e
-      followed {settled} {d} {d'} {e} watched now step sees expected =
+          → Followed so d' (mem_of seen) e
+      followed {so} {d} {d'} {e} watched now step sees expected =
           let next = translated (mem_of seen) watched.follows watched.doing now step in
           let did =
-            Duties.does fixed c (careful_isa must) Never Q me seen has ram {d = record d { status = watched.shadow }}
+            Duties.does fixed c (careful_isa need) Never Q me seen has ram {d = record d { status = watched.shadow }}
               {d' = record d' { status = next.after }} watched.doing
               (record { plainly = now.plainly; tidy = now.tidy; silent = now.silent; settled = now.settled })
               next.step sees expected in
@@ -491,14 +501,14 @@ mod _ (must : Bool) (fixed : PAddr → Bool) (c : CpuModel) (Q : Ends) where
             goes = ends d' next.follows next.later next.ends did.does;
           }
         where
-          ends : {settled' : Bool} {m : Mem} {after : Status} {e : ProcessorEvent} (d' : Processor)
-              → Shadows settled' d'.status after
-              → (settled' ≡ true → (settled ≡ true) ⊎ (waits_for e ≡ true))
-              → ((there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → must ≡ true → settled ≡ true)
-              → Duties.Does fixed c (careful_isa must) Never Q (record d' { status = after }) m e
-              → Goes settled d' m e
-          ends {settled'} {after} d' follows later waited (Duties.goes_on doing) =
-              Goes.goes_on settled' later (record { shadow = after; follows = follows; doing = doing })
+          ends : {so' : So} {m : Mem} {after : Status} {e : ProcessorEvent} (d' : Processor)
+              → Shadows so' d'.status after
+              → Grows so so' e
+              → ((there : EntryPoint) (r : Regs) → e ≡ ProcessorEvent.commit there r → lacks need so ≡ false)
+              → Duties.Does fixed c (careful_isa need) Never Q (record d' { status = after }) m e
+              → Goes so d' m e
+          ends {so'} {after} d' follows later waited (Duties.goes_on doing) =
+              Goes.goes_on so' later (record { shadow = after; follows = follows; doing = doing })
           ends d' (Shadows.resting ready _) later waited (Duties.is_done _ done) = Goes.is_done ready done (waited _ _ refl)
           ends d' (Shadows.busy _ _ _ same) later waited (Duties.is_done ready done) = let e = sym same ∙ ready in absurd cc
           ends d' follows later waited (Duties.raises _ _ never) = absurd never

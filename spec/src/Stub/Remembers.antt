@@ -1,0 +1,406 @@
+-- What a processor may still have of memory as it once was: in its store buffer, or among the code that
+-- it fetched early.
+
+from Microkernel.Alone use Were
+from Microkernel.Stub.Shown use never_marks, writes
+from Prim.Native.Nat use suc, zero, ℕ
+from X86.Base.Address use Bytes, Bytes-loc, Contents-write, Loc, PAddr, byteAfter, newBytes, overlap
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use DecidableEq, !◌, eqBits, eqNat, modNat, subNat, ◌!=◌, ◌%◌, ◌-◌, ◌==◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, Fence, MemEvent, Memory, Prefetched, Prefetched-bytes,
+    Prefetched-miss, Prefetched-note, StoreKind, eqAgent
+from X86.Proofs.Basics use and_left, and_right, beq_self, by_cases, eq_of_beq, get_set_other, get_set_same, split_ne_nil
+from X86.Proofs.Bytes use Contents-get_write, drained_empty, fetch_kept, land_buffer, land_prefetched
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+in_map : {A B : Type 0} (f : A → B) (P : B → Type 0) (xs : List A)
+    → ((x : A) → x ∈ xs → P (f x))
+    → (y : B) → y ∈ List.map f xs
+    → P y
+in_map f P [] all y m = elim m [ ]
+in_map f P (x ∷ xs) all y ◌∈◌.head = all x ◌∈◌.head
+in_map f P (x ∷ xs) all y (◌∈◌.tail m) = in_map f P xs (λ x m. all x (◌∈◌.tail m)) y m
+
+either_end : {A : Type 0} (xs : List A) {x last : A} → x ∈ xs ++ [ last ] → (x ∈ xs) ⊎ (x ≡ last)
+either_end [] ◌∈◌.head = inr refl
+either_end [] (◌∈◌.tail m) = elim m [ ]
+either_end (first ∷ rest) ◌∈◌.head = inl ◌∈◌.head
+either_end (first ∷ rest) (◌∈◌.tail m) =
+    elim (either_end rest m) [ inl old ↦ inl (◌∈◌.tail old) | inr new ↦ inr new ]
+
+in_middle : {A : Type 0} (older : List A) {x gone : A} {newer : List A}
+    → x ∈ older ++ newer
+    → x ∈ older ++ gone ∷ newer
+in_middle [] m = ◌∈◌.tail m
+in_middle (first ∷ rest) ◌∈◌.head = ◌∈◌.head
+in_middle (first ∷ rest) (◌∈◌.tail m) = ◌∈◌.tail (in_middle rest m)
+
+at_middle : {A : Type 0} (older : List A) {gone : A} {newer : List A} → gone ∈ older ++ gone ∷ newer
+at_middle [] = ◌∈◌.head
+at_middle (first ∷ rest) = ◌∈◌.tail (at_middle rest)
+
+-- What is said of addresses and bytes
+abbrev pub Says : Type 1
+Says = PAddr → Byte → Type 0
+
+abbrev pub Each : Says → Bytes → Type 0
+Each P bytes = (y : PAddr × Byte) → y ∈ bytes → P y.0 y.1
+
+pub byte_after : (P : Says) (x : PAddr) (bytes : Bytes) (old : Byte)
+    → P x old → Each P bytes
+    → P x (byteAfter x old bytes)
+unfolding byteAfter
+byte_after P x [] old was all = was
+byte_after P x (first ∷ rest) old was all =
+    by_cases (x == first.0)
+      (λ e. rw e (byte_after P x rest first.1 (subst (λ x. P x first.1) (sym (eq_of_beq x first.0 e)) (all first ◌∈◌.head))
+        λ y m. all y (◌∈◌.tail m)))
+      λ e. rw e (byte_after P x rest old was λ y m. all y (◌∈◌.tail m))
+
+kept_by : {A : Type 0} (P : A → Bool) (xs : List A) (y : A) → y ∈ List.filter P xs → P y ≡ true
+kept_by P [] y h = elim h [ ]
+kept_by P (x ∷ xs) y h =
+    by_cases (P x) (λ e. here e (kept_by P xs y) (rw e at h)) λ e. kept_by P xs y (rw e at h)
+  where
+    here : {y : _} → P x ≡ true → (y ∈ List.filter P xs → P y ≡ true) → y ∈ x ∷ List.filter P xs → P y ≡ true
+    here e more ◌∈◌.head = e
+    here e more (◌∈◌.tail m) = more m
+
+some_of : {A : Type 0} (P : A → Bool) (xs : List A) → List.any xs P ≡ true
+    → (y : A) × (y ∈ xs) × (P y ≡ true)
+some_of P [] h = absurd (false≢true h)
+some_of P (x ∷ xs) h =
+    by_cases (P x) (λ e. (x, ◌∈◌.head, e))
+      λ e. let (y, inside, so) = some_of P xs (rw e at h) in (y, ◌∈◌.tail inside, so)
+
+one_of : {A : Type 0} (loc : Loc) (f : PAddr → List A) (P : A → Bool)
+    → List.any (List.flatMap f loc) P ≡ true
+    → (x : PAddr) × (x ∈ loc) × (y : A) × (y ∈ f x) × (P y ≡ true)
+one_of [] f P h = absurd (false≢true h)
+one_of (x ∷ rest) f P h =
+    elim (in_append (f x) (List.flatMap f rest) h) [
+      | inl (y, inside, so) ↦ (x, ◌∈◌.head, y, inside, so)
+      | inr more ↦
+          let (z, there, y, inside, so) = one_of rest f P more in (z, ◌∈◌.tail there, y, inside, so)
+    ]
+  where
+    in_append : (xs ys : List _) → List.any (xs ++ ys) P ≡ true
+        → ((y : _) × (y ∈ xs) × (P y ≡ true)) ⊎ (List.any ys P ≡ true)
+    in_append [] ys h = inr h
+    in_append (first ∷ xs) ys h =
+        by_cases (P first)
+          (λ e. inl (first, ◌∈◌.head, e))
+          λ e. elim (in_append xs ys (subst (λ b. (b || List.any (xs ++ ys) P) ≡ true) e h)) [
+            | inl (y, inside, so) ↦ inl (y, ◌∈◌.tail inside, so)
+            | inr later ↦ inr later
+          ]
+
+in_loc : (bytes : Bytes) (x : PAddr) → List.contains (Bytes-loc bytes) x ≡ true
+    → (y : PAddr × Byte) × (y ∈ bytes) × ((x == y.0) ≡ true)
+unfolding Bytes-loc
+in_loc [] x h = absurd (false≢true h)
+in_loc (first ∷ rest) x h =
+    by_cases (x == first.0) (λ e. (first, ◌∈◌.head, e))
+      λ e. let (y, inside, so) = in_loc rest x (rw e at h) in (y, ◌∈◌.tail inside, so)
+
+-- `May` says what a byte may have been, and `Put` what was stored.
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (May Put : Says) where
+  pub record Remembers (m : Memory π) : Type 0 where
+    pub contents : (x : PAddr) → May x (Table.get m.contents x)
+    pub entries : (entry : BufferEntry) → entry ∈ Table.get m.buffer me → Each Put (BufferEntry-bytes entry)
+    pub copies : (copy : Prefetched) → copy ∈ Table.get m.prefetched me → Each May (Prefetched-bytes copy)
+
+  -- Why a fetch may fail: something was stored there, or more than one byte may have been there.
+  abbrev pub Differs : PAddr → Type 0
+  Differs x = ((b : Byte) × Put x b) ⊎ ((b : Byte) × (c : Byte) × May x b × May x c × (b ≡ c → ⊥))
+
+  pub data Fetched (loc : Loc) : Option (List Byte) → Type 0 where
+    given : {bytes : List Byte} (were : Were May loc bytes) → Fetched loc (some bytes)
+    outdated : (x : PAddr) (inside : x ∈ loc) (differs : Differs x) → Fetched loc none
+
+  mod _ (stored : (x : PAddr) (b : Byte) → Put x b → May x b) where
+    mod _ {m : Memory π} (now : Remembers m) where
+      pub shows : (x : PAddr) → May x (Table.get (Memory.view m me) x)
+      unfolding Memory.view Memory.pending Table.get Table.ofFn
+      shows x = go (Table.get m.buffer me) (Table.get m.contents x) (now.contents x) now.entries
+        where
+          go : (entries : List BufferEntry) (old : Byte) → May x old
+              → ((entry : BufferEntry) → entry ∈ entries → Each Put (BufferEntry-bytes entry))
+              → May x (List.foldl (byteAfter x) old (List.map BufferEntry-bytes entries))
+          go [] old was all = was
+          go (first ∷ rest) old was all =
+              go rest _
+                (byte_after May x (BufferEntry-bytes first) old was λ y i. stored y.0 y.1 (all first ◌∈◌.head y i))
+                λ entry i. all entry (◌∈◌.tail i)
+
+      shows_code : (x : PAddr) → May x (Table.get (Memory.codeView m me) x)
+      unfolding Memory.codeView Memory.BufferEntry-snooped Table.get Table.ofFn
+      shows_code x = go (Table.get m.buffer me) (Table.get m.contents x) (now.contents x) now.entries
+        where
+          go : (entries : List BufferEntry) (old : Byte) → May x old
+              → ((entry : BufferEntry) → entry ∈ entries → Each Put (BufferEntry-bytes entry))
+              → May x (List.foldl (byteAfter x) old (List.map BufferEntry-bytes (List.filter Memory.BufferEntry-snooped entries)))
+          go [] old was all = was
+          go (first ∷ rest) old was all =
+              by_cases (Memory.BufferEntry-snooped first)
+                (λ e. rw e (go rest _
+                  (byte_after May x (BufferEntry-bytes first) old was λ y i. stored y.0 y.1 (all first ◌∈◌.head y i))
+                  λ entry i. all entry (◌∈◌.tail i)))
+                λ e. rw e (go rest old was λ entry i. all entry (◌∈◌.tail i))
+
+      in_list : (new : List Prefetched)
+          → ((copy : Prefetched) → copy ∈ new → Each May (Prefetched-bytes copy))
+          → Remembers (Memory.setPrefetched m me new)
+      unfolding Memory.setPrefetched
+      in_list new all = record {
+        contents = now.contents;
+        entries = now.entries;
+        copies = λ copy held. all copy (subst (copy ∈◌) (get_set_same m.prefetched me new) held);
+      }
+
+      noted : (copies : List Prefetched) (kind : StoreKind) (loc : Loc)
+          → ((copy : Prefetched) → copy ∈ copies → Each May (Prefetched-bytes copy))
+          → (copy : Prefetched) → copy ∈ List.map (λ x. Prefetched-note x kind loc) copies
+          → Each May (Prefetched-bytes copy)
+      unfolding Prefetched-note Prefetched-bytes
+      noted copies kind loc all =
+          in_map _ (λ copy. Each May (Prefetched-bytes copy)) copies λ copy held.
+            by_cases (overlap loc (Bytes-loc copy.below))
+              (λ e y inside. rw_first copy held (rw e at inside))
+              λ e y inside. all copy held y (rw e at inside)
+        where
+          rw_first : (copy : Prefetched) → copy ∈ copies
+              → {y : PAddr × Byte} → y ∈ [ (copy.addr, copy.val) ] → May y.0 y.1
+          rw_first copy held ◌∈◌.head = all copy held (copy.addr, copy.val) ◌∈◌.head
+          rw_first copy held (◌∈◌.tail m) = elim m [ ]
+
+      enqueued : (entry : BufferEntry) → Each Put (BufferEntry-bytes entry)
+          → Remembers (Memory.enqueue m me entry)
+      unfolding Memory.enqueue Memory.setBuffer
+      enqueued entry new = record {
+        contents = now.contents;
+        entries = λ e held.
+            elim (either_end (Table.get m.buffer me) (subst (e ∈◌) (get_set_same m.buffer me _) held)) [
+              | inl old ↦ now.entries e old
+              | inr is ↦ subst (λ e. Each Put (BufferEntry-bytes e)) (sym is) new
+            ];
+        copies = now.copies;
+      }
+
+      landed : (noticed : Bool) (bytes : Bytes) → Each Put bytes → Remembers (Memory.land m noticed bytes)
+      unfolding Memory.land Memory.overwrite Prefetched-miss Prefetched-bytes
+      landed noticed bytes new = record {
+        contents = λ x.
+            subst (May x) (sym (Contents-get_write m.contents bytes x))
+              (byte_after May x bytes _ (now.contents x) λ y i. stored y.0 y.1 (new y i));
+        entries = now.entries;
+        copies = λ copy held.
+            in_map _ (λ copy. Each May (Prefetched-bytes copy)) (Table.get m.prefetched me) now.copies copy
+              (subst (copy ∈◌) (land_prefetched m noticed bytes me) held);
+      }
+
+      early : (x : PAddr) → Remembers (Memory.addPrefetched m me x)
+      unfolding Memory.addPrefetched Prefetched-bytes
+      early x = in_list _ λ copy held. go copy held
+        where
+          new_bytes : {y : PAddr × Byte}
+              → y ∈ (x, Table.get (Memory.codeView m me) x)
+                ∷ List.map (λ k. (x - 1 - k, Table.get (Memory.view m me) (x - 1 - k))) (List.range (x % 8))
+              → May y.0 y.1
+          new_bytes ◌∈◌.head = shows_code x
+          new_bytes {y} (◌∈◌.tail i) =
+              in_map _ (λ y. May y.0 y.1) (List.range (x % 8)) (λ k _. shows (x - 1 - k)) y i
+
+          go : (copy : Prefetched) {streamed : Bool}
+              → copy
+                ∈ record {
+                    addr = x;
+                    val = Table.get (Memory.codeView m me) x;
+                    below = List.map (λ k. (x - 1 - k, Table.get (Memory.view m me) (x - 1 - k))) (List.range (x % 8));
+                    rewritten = streamed;
+                    missed = false;
+                    streamed = streamed;
+                  }
+                  ∷ Table.get m.prefetched me
+              → Each May (Prefetched-bytes copy)
+          go copy ◌∈◌.head = λ y i. new_bytes i
+          go copy (◌∈◌.tail held) = now.copies copy held
+
+    mod _ {m : Memory π} (now : Remembers m) where
+      fetched : {p : Profile} {loc : Loc} {b : Option (List Byte)} {after : Memory π}
+          → Memory.Serve p m me (MemEvent.fetch loc b) after
+          → Remembers after
+      fetched served =
+          let (new, from, e) = fetch_kept m me served in
+          subst Remembers (sym e) (in_list now new λ copy held. now.copies copy (from copy held))
+
+      -- **After an event of the processor**
+      pub serves : {p : Profile} {e : MemEvent} {after : Memory π}
+          → Memory.Serve p m me e after
+          → never_marks e ≡ true
+          → Each Put (writes e)
+          → Remembers after
+      unfolding Memory.noteWrites Bytes-loc BufferEntry-bytes Memory.enqueue Memory.setBuffer
+      serves (Memory.Serve.load _ _ _) _ _ = now
+      serves (Memory.Serve.store kind bytes) _ new =
+          let later = enqueued now (BufferEntry.write kind bytes) new in
+          in_list later _ (noted later (Table.get m.prefetched me) kind (Bytes-loc bytes) now.copies)
+      serves (Memory.Serve.rmw who changes ready _) _ new =
+          let later = landed now _ (newBytes changes) new in
+          in_list later _ (noted later _ StoreKind.plain _ later.copies)
+      serves (Memory.Serve.buffered k) _ _ = enqueued now (BufferEntry.fence k) λ y i. elim i [ ]
+      serves (Memory.Serve.lfence _) _ _ = now
+      serves (Memory.Serve.drain _) _ _ = now
+      serves Memory.Serve.discardPrefetch _ _ = in_list now [] λ copy held. elim held [ ]
+      serves Memory.Serve.discardRewritten _ _ = in_list now _ λ copy held. now.copies copy (X86.Proofs.Basics.mem_of_filter _ _ held)
+      serves {p} (Memory.Serve.fetch loc) _ _ = fetched {p = p} (Memory.Serve.fetch loc)
+      serves {p} (Memory.Serve.fetchEarly newer x older bytes held fresh first) _ _ =
+          fetched {p = p} (Memory.Serve.fetchEarly newer x older bytes held fresh first)
+      serves (Memory.Serve.fetchKeeping _ _) _ _ = now
+      serves (Memory.Serve.fetchPatched _ _ _) _ _ = now
+      serves (Memory.Serve.fetchRewritten _ _ _) _ _ = now
+      serves (Memory.Serve.fetchUnsettled _ _ _) _ _ = now
+      serves (Memory.Serve.prefetch x) _ _ = early now x
+      serves (Memory.Serve.walkRead _ _) _ _ = now
+      serves (Memory.Serve.walkReadPastBuffer _ _ _) _ _ = now
+      serves (Memory.Serve.walkUpdate _ _ _) marks _ = absurd (false≢true marks)
+
+      -- **After memory has moved on by itself.** The other processors have nothing in store.
+      pub leaves : {p : Profile} {after : Memory π} (a : Agent π)
+          → ((a : Agent π) → (a == me) ≡ false → Table.get m.buffer a ≡ [])
+          → Memory.Internal p m a after
+          → Remembers after
+      unfolding Memory.setBuffer Memory.land Memory.overwrite
+      leaves {p} {after} a quiet step =
+          by_cases (a == me)
+            (λ e. own (subst (λ a. Memory.Internal p m a after) (eq_of_beq a me e) step))
+            λ e. absurd (nothing (quiet a e) step)
+        where
+          nothing : {after : Memory π} → Table.get m.buffer a ≡ [] → Memory.Internal p m a after → ⊥
+          nothing empty (Memory.propagate older entry newer held _) =
+              split_ne_nil older entry newer (sym empty ∙ held)
+          nothing empty (Memory.repeatStore older entry newer held _ _ _) =
+              split_ne_nil older entry newer (sym empty ∙ held)
+
+          in_buffer : (older : List BufferEntry) (entry : BufferEntry) (newer : List BufferEntry)
+              → Table.get m.buffer me ≡ older ++ entry ∷ newer
+              → Each Put (BufferEntry-bytes entry)
+          in_buffer older entry newer held = now.entries entry (subst (entry ∈◌) (sym held) (at_middle older))
+
+          own : {after : Memory π} → Memory.Internal p m me after → Remembers after
+          own (Memory.propagate older entry newer held _) =
+              let later = landed now (Memory.Agent-isProcessor me) (BufferEntry-bytes entry) (in_buffer older entry newer held) in
+              record {
+                contents = later.contents;
+                entries = λ e left.
+                    now.entries e (
+                      subst (e ∈◌) (sym held)
+                        (in_middle older (subst (e ∈◌) (get_set_same m.buffer me (older ++ newer)) left)));
+                copies = later.copies;
+              }
+          own (Memory.repeatStore older entry newer held _ _ _) =
+              landed now (Memory.Agent-isProcessor me) (BufferEntry-bytes entry) (in_buffer older entry newer held)
+
+      viewed : (loc : Loc) → Were May loc (List.map (Table.get (Memory.view m me)) loc)
+      viewed [] = tt
+      viewed (x ∷ rest) = (shows now x, viewed rest)
+
+      stale_differs : (x : PAddr) (copy : Prefetched) → copy ∈ Memory.stale m me x → Differs x
+      unfolding Memory.stale Prefetched-bytes
+      stale_differs x copy held =
+          let kept = kept_by _ (Table.get m.prefetched me) copy held in
+          let same : (copy.addr == x) ≡ true = and_left (copy.addr == x) _ kept in
+          let other : (copy.val != Table.get (Memory.view m me) x) ≡ true = and_right (copy.addr == x) _ kept in
+          let inside = X86.Proofs.Basics.mem_of_filter _ (Table.get m.prefetched me) held in
+          inr (copy.val, Table.get (Memory.view m me) x,
+            subst (λ x. May x copy.val) (eq_of_beq copy.addr x same)
+              (now.copies copy inside (copy.addr, copy.val) ◌∈◌.head),
+            shows now x,
+            λ e. false≢true (sym (ap (!◌) (subst (λ b. (copy.val == b) ≡ true) e (beq_self copy.val))) ∙ other))
+
+      stale_in : (loc : Loc) (P : Prefetched → Bool)
+          → List.any (List.flatMap (Memory.stale m me) loc) P ≡ true
+          → Fetched loc none
+      stale_in loc P h =
+          let (x, there, copy, held, _) = one_of loc (Memory.stale m me) P h in
+          outdated x there (stale_differs x copy held)
+
+      from_view : (loc : Loc) → Fetched loc (Memory.fetched m me loc)
+      unfolding Memory.fetched
+      from_view loc =
+          by_cases (List.any (List.flatMap (Memory.stale m me) loc) λ x. x.missed)
+            (λ e. rw e (stale_in loc _ e))
+            λ e. rw e (given (viewed loc))
+
+      from_copy : (bytes all : Bytes) → bytes ≡ List.take (List.length bytes) all → Each May all
+          → Were May (Bytes-loc bytes) (List.map (λ y. y.1) bytes)
+      unfolding Bytes-loc
+      from_copy bytes all e right = subst Allowed (sym e) (taken (List.length bytes) all right)
+        where
+          Allowed : Bytes → Type 0
+          Allowed bytes = Were May (List.map (λ y. y.0) bytes) (List.map (λ y. y.1) bytes)
+
+          taken : (n : ℕ) (all : Bytes) → Each May all → Allowed (List.take n all)
+          taken zero all right = tt
+          taken (suc n) [] right = tt
+          taken (suc n) (y ∷ rest) right = (right y ◌∈◌.head, taken n rest λ z i. right z (◌∈◌.tail i))
+
+      settling_in : (loc : Loc) → Memory.unsettled m me loc ≡ true → Fetched loc none
+      unfolding Memory.unsettled overlap
+      settling_in loc h =
+          let (entry, held, so) = some_of _ (Table.get m.buffer me) h in
+          let (x, there, also) = some_of _ loc (and_right _ _ so) in
+          let (y, inside, same) = in_loc (BufferEntry-bytes entry) x also in
+          outdated x there
+            (inl (y.1, subst (λ x. Put x y.1) (sym (eq_of_beq x y.0 same)) (now.entries entry held y inside)))
+
+      -- **What code the processor may find**
+      pub fetches : {p : Profile} {loc : Loc} {b : Option (List Byte)} {after : Memory π}
+          → Memory.Serve p m me (MemEvent.fetch loc b) after
+          → Fetched loc b
+      fetches (Memory.Serve.fetch loc) = from_view loc
+      fetches (Memory.Serve.fetchEarly newer x older bytes held fresh first) =
+          given (from_copy bytes (Prefetched-bytes x) first
+            (now.copies x (subst (x ∈◌) (sym held) (at_middle newer))))
+      fetches (Memory.Serve.fetchKeeping loc _) = from_view loc
+      fetches (Memory.Serve.fetchPatched loc _ kept) = stale_in loc _ kept
+      fetches (Memory.Serve.fetchRewritten loc _ kept) = stale_in loc _ kept
+      fetches (Memory.Serve.fetchUnsettled loc _ kept) =
+          by_cases (Memory.unsettled m me loc)
+            (λ e. settling_in loc e)
+            λ e. stale_in loc _ (rw e at kept)
+
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) {May Put : Says} {m : Memory π} (now : Remembers me May Put m) where
+  -- With less said
+  pub loosens : (May' Put' : Says)
+      → ((x : PAddr) (b : Byte) → May x b → May' x b)
+      → ((x : PAddr) (b : Byte) → Put x b → Put' x b)
+      → Remembers me May' Put' m
+  loosens May' Put' may put = record {
+    contents = λ x. may x _ (now.contents x);
+    entries = λ entry held y inside. put y.0 y.1 (now.entries entry held y inside);
+    copies = λ copy held y inside. may y.0 y.1 (now.copies copy held y inside);
+  }
+
+-- **Once nothing is in store, and what was fetched early is dropped, memory is all there is.**
+pub renews : {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (May Put : Says) {p : Profile} {m after : Memory π}
+    → Memory.Serve p m me (MemEvent.fence Fence.discardPrefetch) after
+    → Table.get m.buffer me ≡ []
+    → ((x : PAddr) → May x (Table.get m.contents x))
+    → Remembers me May Put after
+unfolding Memory.setPrefetched
+renews me May Put {m} Memory.Serve.discardPrefetch empty all = record {
+  contents = all;
+  entries = λ entry held. elim (subst (entry ∈◌) empty held) [ ];
+  copies = λ copy held. elim (subst (copy ∈◌) (get_set_same m.prefetched me []) held) [ ];
+}
