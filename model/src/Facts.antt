@@ -1,0 +1,316 @@
+-- Two programs in x86's machine code, and what is true of a process that runs them, at each of their
+-- instructions. The first program starts a worker and whatever code was typed, and listens. The worker
+-- doubles whatever the typed code sends it, and sends that on to the first, which writes what it hears
+-- into its page.
+
+from PopcornModel.Code use Op, Ran, now_of, size_of, what_is_at
+from PopcornModel.Machine use cpu
+from PopcornModel.Names use Name, is_same
+from PopcornModel.System use End, Message, Processor, Side
+from PopcornModel.Tables use Table, look, set
+from PopcornModel.X86 use Page, are_same, code_start, contents_now, image_of, or_zero, r10, r8, rax, rbp, rcx, rdi, rdx, rip, rsi, trap, words_in, x86
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from native.Bool use ltb
+from native.List use get_elem?, replicate
+from std.Bool use Bool, cond, not, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+
+
+from std.Path use ◌≡◌
+
+-- What is true when a process comes to an instruction, of its registers, its handles, and how many things
+-- it has made.
+abbrev pub Fact : Type 1
+Fact = (words : ℕ → ℕ) → Table End → (made : ℕ) → Type 0
+
+-- The registers that programs work with. The others say where the process is, and in what state.
+abbrev pub general : (ℕ → ℕ) → ℕ → ℕ
+general registers i = cond (ltb i 15) (registers i) 0
+
+-- ## Places in the code
+
+-- What is typed comes first, and has 256 bytes.
+abbrev pub attack_start : ℕ
+attack_start = code_start
+
+abbrev pub first_start : ℕ
+first_start = 0x800_0100
+
+abbrev pub listen : ℕ
+listen = 0x800_0195
+
+abbrev pub rest : ℕ
+rest = 0x800_01c2
+
+abbrev pub worker_start : ℕ
+worker_start = 0x800_01c7
+
+abbrev pub worker_doubles : ℕ
+worker_doubles = 0x800_01ec
+
+abbrev pub worker_ends : ℕ
+worker_ends = 0x800_0206
+
+-- ## Names
+
+abbrev pub requests : Name
+requests = [ 0 ]
+
+abbrev pub results : Name
+results = [ 1 ]
+
+abbrev pub worker : Name
+worker = [ 3 ]
+
+abbrev pub end : Side → Name → Option End
+end side name = some (record { side = side; channel = name })
+
+abbrev pub IsEven : ℕ → Type 0
+IsEven number = number % 2 ≡ 0
+
+-- ## The programs, and what is true on the way
+
+abbrev pub Anything : Fact
+Anything _ _ _ = Unit
+
+abbrev pub IfDone : Fact → Fact
+IfDone fact words handles made = words rax ≡ 0 → fact words handles made
+
+abbrev pub HasNone : Fact
+HasNone _ handles made = (handles ≡ replicate 16 none) × (made ≡ 0)
+
+abbrev pub HasRequests : Fact
+HasRequests _ handles made =
+    (handles ≡ end Side.sending requests ∷ end Side.receiving requests ∷ replicate 14 none)
+    × (made ≡ 1)
+
+abbrev pub HasAll : Fact
+HasAll _ handles made =
+    (handles ≡ end Side.sending requests
+        ∷ end Side.receiving requests
+        ∷ end Side.sending results
+        ∷ end Side.receiving results
+        ∷ replicate 12 none)
+    × (made ≡ 2)
+
+abbrev pub HasStarted : Fact
+HasStarted _ handles made =
+    (handles ≡ none
+        ∷ end Side.receiving requests
+        ∷ end Side.sending results
+        ∷ end Side.receiving results
+        ∷ replicate 12 none)
+    × (made ≡ 3)
+
+abbrev pub Hears : Fact
+Hears _ handles _ = look 3 handles ≡ end Side.receiving results
+
+abbrev pub With : (register value : ℕ) → Fact → Fact
+With register value fact words handles made = (words register ≡ value) × fact words handles made
+
+abbrev pub WithEven : Fact → Fact
+WithEven fact words handles made = IsEven (words r10) × fact words handles made
+
+-- `jrcxz` looks at this one.
+abbrev pub HasCopied : Fact → Fact
+HasCopied fact words handles made = words rcx ≡ 0 → fact words handles made
+
+-- Register rbp counts how much of the page isn't free any more.
+abbrev pub HasRoom : Fact
+HasRoom words handles made = (words rbp < 32) × Hears words handles made
+
+abbrev pub HasWritten : Fact
+HasWritten words handles made = (words rbp < 33) × Hears words handles made
+
+abbrev pub MayGoOn : Fact
+MayGoOn words handles made = (words rcx ≡ 0 → ⊥) → HasRoom words handles made
+
+abbrev pub first_program : List (Op × Fact)
+first_program = [
+  (Op.set rdi 0, HasNone),
+  (Op.set rax 0x16, HasNone),
+  (Op.call, With rax 0x16 HasNone),
+  (Op.copy rcx rax, IfDone HasNone),
+  (Op.jump_if_zero 0x800_0116, HasCopied HasNone),
+  (Op.jump rest, Anything),
+  (Op.set rax 0x13, HasNone),
+  (Op.call, With rax 0x13 HasNone),
+  (Op.copy rcx rax, IfDone HasRequests),
+  (Op.jump_if_zero 0x800_0127, HasCopied HasRequests),
+  (Op.jump rest, Anything),
+  (Op.set rax 0x13, HasRequests),
+  (Op.call, With rax 0x13 HasRequests),
+  (Op.copy rcx rax, IfDone HasAll),
+  (Op.jump_if_zero 0x800_0138, HasCopied HasAll),
+  (Op.jump rest, Anything),
+  (Op.set rdi attack_start, HasAll),
+  (Op.set rsi 0, With rdi attack_start HasAll),
+  (Op.set rdx 0b1, With rdi attack_start HasAll),
+  (Op.set r10 64, With rdx 0b1 (With rdi attack_start HasAll)),
+  (Op.set r8 16, With rdx 0b1 (With rdi attack_start HasAll)),
+  (Op.set rax 0x14, With rdx 0b1 (With rdi attack_start HasAll)),
+  (Op.call, With rax 0x14 (With rdx 0b1 (With rdi attack_start HasAll))),
+  (Op.copy rcx rax, IfDone HasStarted),
+  (Op.jump_if_zero 0x800_0164, HasCopied HasStarted),
+  (Op.jump rest, Anything),
+  (Op.set rdi worker_start, HasStarted),
+  (Op.set rsi 0, With rdi worker_start HasStarted),
+  (Op.set rdx 0b110, With rdi worker_start HasStarted),
+  (Op.set r10 0, With rdx 0b110 (With rdi worker_start HasStarted)),
+  (Op.set r8 0, With rdx 0b110 (With rdi worker_start HasStarted)),
+  (Op.set rax 0x14, With rdx 0b110 (With rdi worker_start HasStarted)),
+  (Op.call, With rax 0x14 (With rdx 0b110 (With rdi worker_start HasStarted))),
+  (Op.copy rcx rax, IfDone Hears),
+  (Op.jump_if_zero 0x800_0190, HasCopied Hears),
+  (Op.jump rest, Anything),
+  (Op.set rbp 0, Hears),
+  (Op.set rdi 3, HasRoom),
+  (Op.set rax 0x11, With rdi 3 HasRoom),
+  (Op.call, With rax 0x11 (With rdi 3 HasRoom)),
+  (Op.copy rcx rax, IfDone (WithEven HasRoom)),
+  (Op.jump_if_zero 0x800_01ab, HasCopied (WithEven HasRoom)),
+  (Op.jump rest, Anything),
+  (Op.store r10 rbp, WithEven HasRoom),
+  (Op.add rbp rbp 1, HasRoom),
+  (Op.add rcx rbp 0xffff_ffff_ffff_ffe0, HasWritten),
+  (Op.jump_if_zero rest, MayGoOn),
+  (Op.jump listen, HasRoom),
+  (Op.jump rest, Anything),
+]
+
+abbrev pub HasBoth : Table End → Type 0
+HasBoth handles =
+    (look 1 handles ≡ end Side.receiving requests) × (look 2 handles ≡ end Side.sending results)
+
+abbrev pub Works : Fact
+Works _ handles _ = HasBoth handles
+
+-- Someone sent an end along. The worker has no use for that.
+abbrev pub MayDiscard : Fact
+MayDiscard words handles _ =
+    (words rdx ≡ 0 → HasBoth handles)
+    × ((words rdx ≡ 0 → ⊥) → HasBoth (set (words rsi) none handles))
+
+abbrev pub Discards : (register : ℕ) → Fact
+Discards register words handles _ = HasBoth (set (words register) none handles)
+
+abbrev pub MustDiscard : Fact
+MustDiscard words handles made =
+    (words rcx ≡ 0 → HasBoth handles) × ((words rcx ≡ 0 → ⊥) → Discards rsi words handles made)
+
+abbrev pub worker_program : List (Op × Fact)
+worker_program = [
+  (Op.set rdi 1, Works),
+  (Op.set rax 0x11, With rdi 1 Works),
+  (Op.call, With rax 0x11 (With rdi 1 Works)),
+  (Op.copy rcx rax, IfDone MayDiscard),
+  (Op.jump_if_zero 0x800_01dd, HasCopied MayDiscard),
+  (Op.jump worker_ends, Anything),
+  (Op.copy rcx rdx, MayDiscard),
+  (Op.jump_if_zero worker_doubles, MustDiscard),
+  (Op.copy rdi rsi, Discards rsi),
+  (Op.set rax 0x12, Discards rdi),
+  (Op.call, With rax 0x12 (Discards rdi)),
+  (Op.double r10, Works),
+  (Op.set rdi 2, WithEven Works),
+  (Op.set rdx 0, With rdi 2 (WithEven Works)),
+  (Op.set rax 0x10, With rdi 2 (With rdx 0 (WithEven Works))),
+  (Op.call, With rax 0x10 (With rdi 2 (With rdx 0 (WithEven Works)))),
+  (Op.copy rcx rax, Works),
+  (Op.jump_if_zero worker_start, Works),
+  (Op.set rax 0, Anything),
+  (Op.call, With rax 0 Anything),
+]
+
+abbrev pub Never : Fact
+Never _ _ _ = ⊥
+
+-- What each program is to a process: only its own instructions have a fact that can be true.
+abbrev pub never_there : List (Op × Fact) → List (Op × Fact)
+never_there = map λ (it : Op × Fact). (it.0, Never)
+
+abbrev pub program_of : Name → List (Op × Fact)
+program_of [] = first_program ++ never_there worker_program
+program_of (_ ∷ _) = never_there first_program ++ worker_program
+
+abbrev pub sized : List (Op × Fact) → List (ℕ × (Op × Fact))
+sized = map λ (it : Op × Fact). (size_of it.0, it)
+
+abbrev pub its_op : Op × Fact → Op
+its_op it = it.0
+
+abbrev pub programs : List (ℕ × Op)
+programs = map (λ (it : Op × Fact). (size_of it.0, it.0)) (first_program ++ worker_program)
+
+abbrev pub there : Name → (address : ℕ) → Option (Op × Fact)
+there self = what_is_at first_start (sized (program_of self))
+
+abbrev pub or_never : Option (Op × Fact) → Fact
+or_never none = Never
+or_never (some it) = it.1
+
+abbrev pub AllEven : Table Page → Type 0
+AllEven memory = (place word : ℕ) → IsEven (contents_now memory place word)
+
+abbrev pub is_proved : Name → Bool
+is_proved name = is_same [] name || is_same worker name
+
+abbrev pub is_open : Name → Bool
+is_open name = not (is_same results name)
+
+abbrev pub Holds : Name → Table Page → Type 0
+Holds [] memory = AllEven memory
+Holds (_ ∷ _) _ = Unit
+
+abbrev pub HoldsOne : Name → (word : ℕ) → Type 0
+HoldsOne [] word = IsEven word
+HoldsOne (_ ∷ _) _ = Unit
+
+abbrev pub HoldsNow : Name → (memory : ℕ → ℕ) → Type 0
+HoldsNow [] memory = (i : ℕ) → IsEven (memory i)
+HoldsNow (_ ∷ _) _ = Unit
+
+-- It is either going on or making a call.
+abbrev pub IsAbout : (registers : ℕ → ℕ) → Type 0
+IsAbout registers =
+    (registers trap ≡ 32)
+    ⊎ ((registers trap ≡ 6) × (what_is_at first_start programs (registers rip) ≡ some Op.call))
+
+-- This only has to say something of the results, since the attacker may use all others.
+abbrev pub May : Name → Message (List ℕ) → Type 0
+May _ message = IsEven (or_zero (get_elem? message.words 0)) × (message.passed ≡ none)
+
+-- ## The machine that they run on
+
+-- The programs as machine code, in words of 64 bits.
+abbrev pub machine_code : List ℕ
+machine_code = [ 0x0016b800000000bf, 0xe3c189480b0f0000, 0x13b8000000ace905, 0xc189480b0f000000,
+    0xb80000009be905e3, 0x89480b0f00000013, 0x0000008ae905e3c1, 0x0000be08000000bf,
+    0x4100000001ba0000, 0x10b84100000040ba, 0x00000014b8000000, 0xe905e3c189480b0f,
+    0x0001c7bf0000005e, 0x06ba00000000be08, 0x000000ba41000000, 0xb800000000b84100,
+    0x89480b0f00000014, 0x00000032e905e3c1, 0x0003bf00000000bd, 0x0f00000011b80000,
+    0x17e905e3c189480b, 0x00ed14894c000000, 0x48016d8d48080010, 0xffd3e905e3e04d8d,
+    0xbffffffffbe9ffff, 0x000011b800000001, 0x05e3c189480b0f00, 0xd1894800000029e9,
+    0x0012b8f789480ae3, 0x12148d4f0b0f0000, 0x0000ba00000002bf, 0x0f00000010b80000,
+    0x00b8c1e3c189480b, 0x0000000b0f000000 ]
+
+-- Every process has this for its code, whichever program it runs: what was typed, and then the two that are
+-- proved. The rest of the page is zeros.
+abbrev pub code_with : (typed : List ℕ) → List ℕ
+code_with typed = typed ++ (machine_code ++ replicate 446 0)
+
+abbrev pub running : Processor
+running = cpu x86
+
+mod _ (code : List ℕ) where
+  -- For a run that started from an image with the code in it, `Real` has to have the processor do as these
+  -- instructions say.
+  abbrev pub RunsIt : (Real : (before after : List ℕ) → Type 0) → Type 0
+  RunsIt Real =
+      (registers : ℕ → ℕ) (pages : Table Page) (before after : List ℕ)
+      → registers trap ≡ 32
+      → are_same (image_of code registers pages) (words_in before) ≡ true
+      → Real before after
+      → Ran first_start programs (now_of registers pages) (words_in after)

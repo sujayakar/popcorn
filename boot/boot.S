@@ -14,19 +14,19 @@
 .set LONG_MODE, 0x80
 .set IDT, 0x600
 .set TRAPS, 0x820
-.set GATES, 0xb80                       # klink's stubs know the three below.
-.set POKE, GATES
-.set PEEK, GATES + 0x20
-.set ENTER, GATES + 0x40
+.set PUT, 0xb80                         # klink's stubs know this,
+.set ENTER, 0xba0                       # and this.
 .set TABLES, 0x1000
-.set PAYLOAD, 0x4000                    # klink knows this too,
+.set PAYLOAD, 0x5000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
 .set STACK_BOTTOM, 0x4000000
 .set STACK_TOP, 0x41f0000
-.set WINDOW, 0x4200000                  # Ring 3 has these 2 MiB, and nothing else.
-.set WINDOW_END, 0x4400000
-.set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
-.set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
+.set WINDOW, 0x4200000                  # The process that runs: its code and its memory, a page each,
+.set PROCESS, WINDOW + 0x2000           # and its registers, where a trap from ring 3 pushes.
+.set WINDOW_END, PROCESS + 22 * 8
+.set WORDS, (WINDOW_END - WINDOW) / 8
+.set VIRTUAL, 0x8000000                 # Ring 3 has the two pages here, and nothing else.
+.set KERNEL, WINDOW - 9 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
 .set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
@@ -224,28 +224,22 @@ at_text: .asciz " at "
 end_text: .asciz "\n"
 digits: .ascii "0123456789abcdef"
 
-# The kernel's own code comes here by a jump, with the place to go on at in rcx. That code is compiled, and
-# it is proved to keep to memory of its own. The window isn't, so these are its only ways to use that.
-
-# Puts rsi into the word with the number edi of the window.
-.org POKE
-poke:
-    andl $0x3ffff, %edi                 # So it is in the window, whatever the number.
-    xchgq %rsi, WINDOW(, %rdi, 8)       # A `mov` would leave the word in the processor's store buffer.
-    jmp *%rcx
-
-# Leaves the word with the number edi in rax. It adds 0 to it, so that this waits for the processor's
-# stores too, as the other two do.
-.org PEEK
-peek:
-    andl $0x3ffff, %edi
-    xorl %eax, %eax
-    lock xaddq %rax, WINDOW(, %rdi, 8)
-    jmp *%rcx
-
-# Runs the process whose registers are at the end of the window until it traps. The registers that a
-# function must keep are then as they were.
+# The two gates. The kernel's own code comes here by a jump, with the place to go on at in rcx, and the
+# address of a process's image in rsi: its code, its memory and its registers. `put` copies that into the
+# window. `enter` runs the process there until it traps, and copies back what is in the window then. So no
+# process finds there what another has left. The registers that a function must keep are then as they were.
 #
+# The kernel's code is compiled, and it is proved to keep to memory of its own. The window isn't, so this is
+# its only way to use that.
+.org PUT
+put:
+    movq %rcx, %rdx
+    movl $WORDS, %ecx
+1:  movq -8(%rsi, %rcx, 8), %rax
+    movq %rax, WINDOW - 8(, %rcx, 8)
+    loop 1b
+    jmp *%rdx
+
 # A process gets no SSE, which the kernel's own code may use: it traps at its first instruction that would
 # touch those registers. Its registers may hold anything here. What `iretq` would trap on is replaced.
 .org ENTER
@@ -260,6 +254,7 @@ enter:
     movq %r13, KERNEL + 40
     movq %r14, KERNEL + 48
     movq %r15, KERNEL + 56
+    movq %rsi, KERNEL + 64
 
     movl PROCESS + 17 * 8, %eax         # So its code is below 4 GiB.
     movq %rax, PROCESS + 17 * 8
@@ -304,9 +299,15 @@ leave:
     movq %rdx, PROCESS + 11 * 8
     movq %rcx, PROCESS + 12 * 8
     movq %rbx, PROCESS + 13 * 8
-    xchgq %rax, PROCESS + 14 * 8        # This one waits for the others, and from here on nothing is stored.
+    movq %rax, PROCESS + 14 * 8
 
-    clts                                # This waits for those stores.
+    movq KERNEL + 64, %rsi
+    movl $WORDS, %ecx
+1:  movq WINDOW - 8(, %rcx, 8), %rax
+    movq %rax, -8(%rsi, %rcx, 8)
+    loop 1b
+
+    clts                                # This waits for all these stores.
     ldmxcsr default_mxcsr(%rip)
     movl $default_flags, %esp
     popfq
@@ -329,8 +330,9 @@ leave:
     movq KERNEL + 56, %r15
     jmp *%rcx
 
-# The first GiB in pages of 2 MiB, all for ring 0 but one. Every entry is marked as accessed, and as dirty where it maps a
-# page, so the processor never writes to these tables.
+# The first GiB in pages of 2 MiB, all for ring 0, but for one that is the process's. Of that, only the first two
+# pages of 4 KiB are there. Every entry is marked as accessed, and as dirty where it maps a page, so the
+# processor never writes to these tables.
 .org TABLES
 pml4:
     .quad pdpt + 0x27
@@ -341,12 +343,16 @@ pdpt:
 pd:
 .set i, 0
 .rept 512
-    .if 0x200000 * i == WINDOW
-    .quad 0x200000 * i + 0xe7
+    .if 0x200000 * i == VIRTUAL
+    .quad pt + 0x27
     .else
     .quad 0x200000 * i + 0xe3
     .endif
     .set i, i + 1
 .endr
+pt:
+    .quad WINDOW + 0x67
+    .quad WINDOW + 0x1000 + 0x67
+    .fill 510, 8, 0
 
 .org PAYLOAD

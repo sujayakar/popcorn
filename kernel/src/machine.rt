@@ -1,32 +1,23 @@
-//! The machine that runs the processes: the tiny one for those that are proved, and ring 3 for others.
+//! The machine that runs the processes: this one, in ring 3.
 
-use crate::process::Process;
+use crate::image;
+use crate::image::{FRAME, MEMORY, REGISTERS, RIP, VECTOR, WORDS};
+use crate::process::{Registers, TYPED};
 use crate::timer;
-use crate::window;
+use core::array::from_fn;
 use system::kernel::{Answer, Ask, Machine};
 use system::passing::PLACES;
-use system::store::PROCESSES;
+use system::store::{FRAMES, PROCESSES};
 use system::table::Table;
-use tiny::Tiny;
 
-/// Where the window has the program's text, and the pages, in words.
-pub const TEXT: usize = 32;
-const PAGES: usize = 512;
 const PAGE: usize = 32;
 
-#[derive(Clone, Copy)]
-pub enum Registers {
-    Proved(tiny::Registers),
-    Native(Process),
-}
-
 #[derive(Drop)]
-pub struct Mixed {
-    tiny: Tiny,
+pub struct Processor {
     /// By the place where the kernel keeps the process.
-    native: [Option<Process>; PROCESSES],
-    text: [u64; TEXT],
-    /// The last process in ring 3 that has ended.
+    registers: [Registers; PROCESSES],
+    memory: [[u64; PAGE]; FRAMES],
+    /// The first process that has ended.
     fault: Option<Fault>,
 }
 
@@ -37,132 +28,114 @@ pub struct Fault {
     pub at: u64,
 }
 
-impl Mixed {
-    pub fn new(text: [u64; TEXT]) -> Mixed
-        ensures { specs.registers result ≡ λ _. Some specs.tiny.blank }
-        ensures { specs.memory result ≡ λ _ _. 0 }
-    {
-        Mixed { tiny: Tiny::new(), native: [None; PROCESSES], text, fault: None }
-    }
-
-    pub fn tiny(&self) -> &Tiny
-        ensures { result.now ≡ self.now.tiny }
-    {
-        &self.tiny
+impl Processor {
+    pub fn new() -> Processor {
+        let registers = Registers { code: [0; TYPED], words: [0; REGISTERS] };
+        Processor { registers: [registers; PROCESSES], memory: [[0; PAGE]; FRAMES], fault: None }
     }
 
     pub fn fault(&self) -> Option<Fault> {
         self.fault
     }
 
+    /// Blank if there is no such page.
+    pub fn page(&self, frame: usize) -> [u64; PAGE]
+        ensures { specs.words_of result ≡ specs.memory self.now frame }
+    {
+        match self.memory.get(frame) {
+            Some(page) => *page,
+            None => [0; PAGE],
+        }
+    }
+
     /// Runs this process, which has these pages, until it asks for something or its time is up.
     pub fn run(&mut self, me: usize, pages: &Table<u32, PLACES>) -> Ask<Registers>
         requires { me < 64 }
         requires { specs.ArePages pages.now }
-        ensures { (choice : specs.Choice) × specs.HasRun choice me pages.now result self.old self.new }
 
         requires io { specs.IsRunning io.old }
         always io { specs.Own specs.IsCourse io.log }
-        ensures io { specs.IsRunning io.new }
+        ensures io {
+            specs.RunsOn io.old io.new
+            × (choice : specs.Choice) × specs.IsRun (specs.WasRun io.new) choice
+            × specs.HasRun choice me pages.now result self.old self.new
+        }
     {
-        let Some(process) = self.native[me] else { return widened(self.tiny.run(me, pages)) };
-        if !process.has_stopped() {
-            let process = self.run_native(process, pages);
-            self.native[me] = Some(process);
-            return Ask::Nothing;
-        }
-        // It stopped on an earlier turn. If there is no answer yet, it asks again on its next turn.
-        let ask = process.ask();
-        if let Ask::Exit = ask {
-            self.fault = Some(Fault { trap: process.trap(), at: process.at() });
-        }
-        ask
-    }
-
-    /// Runs a process in ring 3. Its pages are copied into the window, and back once it traps.
-    fn run_native(&mut self, process: Process, pages: &Table<u32, PLACES>) -> Process
-        requires { specs.ArePages pages.now }
-        ensures { self.new.native ≡ self.old.native }
-        ensures { specs.tiny.registers self.new.tiny ≡ specs.tiny.registers self.old.tiny }
-        ensures { specs.OnlyThose pages.now (specs.memory self.old) (specs.memory self.new) }
-
-        requires io { specs.IsRunning io.old }
-        always io { specs.Own specs.IsCourse io.log }
-        ensures io { specs.IsRunning io.new }
-    {
-        for i in 0..TEXT {
-            window::set_word(i, self.text[i]);
-        }
-        for place in 0..PLACES {
-            let page = match pages.look(place) {
-                Some(frame) => self.tiny.page(frame as usize),
-                None => [0; PAGE],
-            };
-            for i in 0..PAGE {
-                window::set_word(PAGES + PAGE * place + i, page[i]);
+        let registers = &self.registers[me];
+        if registers.has_stopped() {
+            // On an earlier turn. If there is no answer yet, it asks again on its next turn.
+            let ask = registers.ask();
+            if let Ask::Exit = ask && self.fault.is_none() {
+                self.fault = Some(Fault { trap: registers.word(VECTOR), at: registers.word(RIP) });
             }
+            return ask;
         }
-        process.load();
         timer::set();
-        window::enter();
-
-        let process = Process::save();
-        for place in 0..PLACES {
-            if let Some(frame) = pages.look(place) {
-                self.tiny.set_page(frame as usize, page_at(place));
-            }
-        }
-        if !process.has_stopped() {
+        let after = image::run(&self.image_of(registers, pages));
+        self.take(me, pages, &after);
+        if !self.registers[me].has_stopped() {
             timer::acknowledge();
         }
-        process
+        Ask::Nothing
     }
-}
 
-/// What the process has at this place now.
-fn page_at(place: usize) -> [u64; PAGE]
-    requires { place < 16 }
-
-    requires io { specs.IsRunning io.old }
-    always io { specs.Own specs.IsCourse io.log }
-    ensures io { specs.IsRunning io.new }
-{
-    let mut page = [0; PAGE];
-    for i in 0..PAGE {
-        page[i] = window::word(PAGES + PAGE * place + i);
-    }
-    page
-}
-
-/// What a proved process asks for. If it makes a process with other code, that runs in ring 3.
-fn widened(ask: Ask<tiny::Registers>) -> Ask<Registers>
-    ensures {
-        specs.to_ask specs.machine specs.seen result
-        ≡ specs.widened (specs.to_ask specs.tiny.machine specs.tiny.seen ask)
-    }
-{
-    match ask {
-        Ask::Nothing => Ask::Nothing,
-        Ask::Send { handle, words, passed } => Ask::Send { handle, words, passed },
-        Ask::Receive { handle } => Ask::Receive { handle },
-        Ask::Close { handle } => Ask::Close { handle },
-        Ask::Connect => Ask::Connect,
-        Ask::Spawn { registers, estate } => {
-            let registers = if registers.is_proved() {
-                Registers::Proved(registers)
+    fn image_of(&self, registers: &Registers, pages: &Table<u32, PLACES>) -> [u64; WORDS]
+        ensures { result ≡ specs.image_with (specs.seen registers.now) pages.now self.now }
+    {
+        from_fn(|i: usize| -> u64
+            requires { i < 1046 }
+            ensures {
+                result
+                ≡ specs.words_of (specs.image_with (specs.seen registers.now) pages.now self.now) i
+            }
+        {
+            if i < MEMORY {
+                registers.word_of_code(i)
+            } else if i < FRAME {
+                self.word_of_memory(pages, i - MEMORY)
             } else {
-                Registers::Native(Process::starting_at(window::START))
-            };
-            Ask::Spawn { registers, estate }
+                registers.word(i - FRAME)
+            }
+        })
+    }
+
+    /// What isn't there is blank.
+    fn word_of_memory(&self, pages: &Table<u32, PLACES>, i: usize) -> u64
+        ensures { result ≡ specs.flat (specs.mapped (specs.memory self.now) pages.now) i }
+    {
+        match pages.look(i / PAGE) {
+            Some(frame) => self.page(frame as usize)[i % PAGE],
+            None => 0,
         }
-        Ask::Wait { child } => Ask::Wait { child },
-        Ask::Allocate { place } => Ask::Allocate { place },
-        Ask::Free { place } => Ask::Free { place },
-        Ask::Exit => Ask::Exit,
+    }
+
+    /// The process goes on from here. What it wrote where it has no page is lost.
+    fn take(&mut self, me: usize, pages: &Table<u32, PLACES>, image: &[u64; WORDS])
+        requires { me < 64 }
+        requires { specs.ArePages pages.now }
+        ensures { specs.HasTaken image.now me pages.now self.old self.new }
+    {
+        for place in 0..pages.places() {
+            if let Some(frame) = pages.look(place) {
+                self.memory[frame as usize] = from_fn(|i: usize| -> u64
+                    requires { i < 32 }
+                    requires { place.now < 16 }
+                    ensures { result ≡ specs.words_of image.now (512 + (32 * place.now + i)) }
+                {
+                    image[MEMORY + (PAGE * place + i)]
+                });
+            }
+        }
+        self.registers[me].words = from_fn(|i: usize| -> u64
+            requires { i < 22 }
+            ensures { result ≡ specs.words_of image.now (1024 + i) }
+        {
+            image[FRAME + i]
+        });
     }
 }
 
-impl Machine for Mixed {
+impl Machine for Processor {
     type Registers = Registers;
 
     ghost machine = { specs.machine };
@@ -171,23 +144,14 @@ impl Machine for Mixed {
     ghost memory = { specs.memory };
 
     fn resume(&mut self, me: usize, answer: Answer) {
-        match self.native[me] {
-            Some(process) => self.native[me] = Some(process.with(answer)),
-            None => self.tiny.resume(me, answer),
-        }
+        self.registers[me].answer(answer);
     }
 
     fn start(&mut self, at: usize, with: Registers) {
-        match with {
-            Registers::Proved(registers) => {
-                self.native[at] = None;
-                self.tiny.start(at, registers);
-            }
-            Registers::Native(process) => self.native[at] = Some(process),
-        }
+        self.registers[at] = with;
     }
 
     fn clear(&mut self, frame: usize) {
-        self.tiny.clear(frame);
+        self.memory[frame] = [0; PAGE];
     }
 }

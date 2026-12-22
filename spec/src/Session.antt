@@ -1,22 +1,26 @@
 -- What the machine does, from the boot on. It asks at the serial port for the machine code of a process,
--- which may be any code. It runs that in ring 3, next to two processes that are proved in
--- `../../model/src/Programs.antt`, and prints what the first one has written.
+-- which may be any code. It runs that in ring 3, next to the two programs in `../../model/src/Facts.antt`,
+-- and prints what the first one has written.
 
 from Microkernel.Boots use Boots
 from Microkernel.Ports use PortEvent, exit_port, overflow_port, read, wrote_byte
 from Microkernel.Protocol use Protocol, after_all, awaits, ends, hears, sends
 from PopcornModel.Machine use budget_with
-from PopcornModel.Programs use IsEven, machine, outcome, shows_only_even
-from PopcornModel.System use Resource, Turn
-from PopcornModel.Tiny use Page
+from PopcornModel.Facts use IsEven, RunsIt, code_with
+from PopcornModel.Names use Name
+from PopcornModel.Programs use outcome, shows_only_even
+from PopcornModel.Promises use AreReal
+from PopcornModel.System use Resource
+from PopcornModel.X86 use IsRun, Page, Run, listed, words_in
 use Prim.Native.Char as Char
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, replicate, set
+from native.List use get_elem?, get_or, replicate, set
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
+
 from std.Path use ◌≡◌
 
 -- ## The serial port
@@ -67,26 +71,36 @@ abbrev pub ends_line : (key : ℕ) → Bool
 ends_line key = eqb key 10 || eqb key 13
 
 -- It takes so many keys at most, until Enter. It shows what is typed, with a space for what is no digit.
-unfoldable pub listen : (keys : ℕ) → (then : Protocol) → Protocol
-listen zero then = then
-listen (suc keys) then = awaits line_status has_key (
-    hears data_port λ key. cond (ends_line key) then (elim (digit_of key) [
-      | some _ ↦ print_byte key (listen keys then)
-      | none ↦ print_byte 32 (listen keys then)
+-- What comes next depends on the digits.
+unfoldable pub listen : (keys : ℕ) (typed : List ℕ) (then : List ℕ → Protocol) → Protocol
+listen zero typed then = then typed
+listen (suc keys) typed then = awaits line_status has_key (
+    hears data_port λ key. cond (ends_line key) (then typed) (elim (digit_of key) [
+      | some digit ↦ print_byte key (listen keys (typed ++ [ digit ]) then)
+      | none ↦ print_byte 32 (listen keys typed then)
     ]))
+
+-- Two digits make a byte. There is room for 256 of those, and what isn't typed is 0.
+abbrev pub bytes_of : (digits : List ℕ) → List ℕ
+bytes_of digits = listed 256 λ i. 16 * get_or digits (2 * i) 0 + get_or digits (2 * i + 1) 0
+
+-- What every process then has for its code.
+abbrev pub code_from : (digits : List ℕ) → List ℕ
+code_from digits = code_with (words_in (bytes_of digits))
 
 -- ## The timer
 
 -- An interrupt controller gets the vectors from this one on. `other` says how it is wired to the other
 -- controller.
 abbrev pub sets_controller : (command mask vector other : ℕ) → Protocol → Protocol
-sets_controller command mask vector other then = sends command 0x11 (
-    sends mask vector (sends mask other (sends mask 0x01 then)))
+sets_controller command mask vector other then =
+    sends command 0x11 (sends mask vector (sends mask other (sends mask 0x01 then)))
 
 -- Then the two hold back all of their interrupts but the timer's, which is the first.
 abbrev pub sets_controllers : Protocol → Protocol
-sets_controllers then = sets_controller 0x20 0x21 32 0x04 (
-    sets_controller 0xa0 0xa1 40 0x02 (sends 0x21 0xfe (sends 0xa1 0xff then)))
+sets_controllers then =
+    sets_controller 0x20 0x21 32 0x04
+      (sets_controller 0xa0 0xa1 40 0x02 (sends 0x21 0xfe (sends 0xa1 0xff then)))
 
 -- The timer interrupts once, after about a millisecond.
 abbrev pub sets_timer : Protocol → Protocol
@@ -123,8 +137,7 @@ hex_digit digit = cond (ltb digit 10) (48 + digit) (87 + digit)
 -- With exactly this many digits.
 unfoldable pub hexadecimal : (places number : ℕ) → List ℕ
 hexadecimal zero _ = []
-hexadecimal (suc places) number =
-    hexadecimal places (number / 16) ++ [ hex_digit (number % 16) ]
+hexadecimal (suc places) number = hexadecimal places (number / 16) ++ [ hex_digit (number % 16) ]
 
 abbrev pub greeting : String
 greeting = "Two proved processes are ready. Type the machine code of a third, in hex:\n"
@@ -154,10 +167,9 @@ on_trap = " on trap "
 -- Nothing is claimed of these two numbers.
 abbrev pub reports_fault : Option Fault → Protocol → Protocol
 reports_fault none then = then
-reports_fault (some fault) then =
-    print (letters it_ended) (
-      print (hexadecimal 16 fault.address)
-        (print (letters on_trap) (print (decimal 20 fault.trap) (print (letters ".\n") then))))
+reports_fault (some fault) then = print (letters it_ended) (
+    print (hexadecimal 16 fault.address)
+      (print (letters on_trap) (print (decimal 20 fault.trap) (print (letters ".\n") then))))
 
 -- ## All of it
 
@@ -165,8 +177,8 @@ reports_fault (some fault) then =
 pub record Course : Type 0 where
   -- How often it sets the timer, and how often that interrupts.
   pub timer : List Tick
-  -- Which processes have turns, one after another, and what the one in ring 3 does on each of them.
-  pub order : List (Turn machine)
+  -- Which processes have turns, one after another, and what the processor makes of each.
+  pub order : List (Name × Option Run)
   pub fault : Option Fault
 
 -- The first process may give away 256 pages, and slots for 63 processes and channels.
@@ -181,38 +193,46 @@ abbrev pub set_up : Protocol → Protocol
 set_up then = sets_line (sets_controllers then)
 
 -- After the last key.
-abbrev pub runs : Course → Protocol
-runs course =
-    ticks course.timer
-      (reports_page (outcome budget course.order) (reports_fault course.fault last_write))
+abbrev pub runs : Course → (digits : List ℕ) → Protocol
+runs course digits = ticks course.timer (
+    reports_page (outcome (code_from digits) budget course.order)
+      (reports_fault course.fault last_write))
 
 abbrev pub session : Course → Protocol
-session course = set_up (print (letters greeting) (listen 1000 (runs course)))
+session course = set_up (print (letters greeting) (listen 1000 [] (runs course)))
 
--- Whatever is typed, whichever processes have turns, and whatever the one in ring 3 does, the numbers are
--- even.
-pub all_are_even : (order : List (Turn machine)) (page : Page) (word : ℕ)
-    → outcome budget order ≡ some page
-    → IsEven (page word)
-all_are_even = shows_only_even budget
+-- What the processor can do to a process's image, which is what the `Real` below stands for, is in
+-- `Alone.antt`.
+mod _ (Real : (before after : List ℕ) → Type 0) where
+  -- Whatever is typed, whichever processes have turns, and whatever the typed code does, the numbers are
+  -- even.
+  pub all_are_even : (digits : List ℕ)
+      → RunsIt (code_from digits) Real
+      → (order : List (Name × Option Run)) → AreReal (IsRun Real) order
+      → (page : Page) (word : ℕ) → outcome (code_from digits) budget order ≡ some page
+      → IsEven (page word)
+  all_are_even digits runs_it order = shows_only_even (code_from digits) Real runs_it budget order
 
--- So far the ports have been used as `session` says, for some course.
-abbrev pub IsOnCourse : List PortEvent → Type 0
-IsOnCourse events =
-    (course : Course) × (left : Protocol) × (after_all (session course) events ≡ some left)
+  -- So far the ports have been used as `session` says, for some course that the processor can take.
+  abbrev pub IsOnCourse : List PortEvent → Type 0
+  IsOnCourse events =
+      (course : Course) × (left : Protocol) × AreReal (IsRun Real) course.order
+      × (after_all (session course) events ≡ some left)
 
--- The compiler doesn't say how much stack its code needs. So a kernel may run out of it at any point,
--- and then all that it does is to say so.
-pub data Allows (events : List PortEvent) : Type 0 where
-  goes_on : ∥ IsOnCourse events ∥₁ → Allows events
-  ran_out : (early : List PortEvent) (code : ℕ)
-      → ∥ IsOnCourse early ∥₁
-      → early ++ [ wrote_byte overflow_port code ] ≡ events
-      → Allows events
+  -- The compiler doesn't say how much stack its code needs. So a kernel may run out of it at any point,
+  -- and then all that it does is to say so.
+  pub data Allows (events : List PortEvent) : Type 0 where
+    goes_on : ∥ IsOnCourse events ∥₁ → Allows events
+    ran_out : (early : List PortEvent) (code : ℕ)
+        → ∥ IsOnCourse early ∥₁
+        → early ++ [ wrote_byte overflow_port code ] ≡ events
+        → Allows events
 
--- It has done all of it.
-abbrev pub Finishes : List PortEvent → Type 0
-Finishes events = ∥ ((course : Course) × (after_all (session course) events ≡ some ends)) ∥₁
+  -- It has done all of it.
+  abbrev pub Finishes : List PortEvent → Type 0
+  Finishes events = ∥ (
+      (course : Course) × AreReal (IsRun Real) course.order
+      × (after_all (session course) events ≡ some ends)) ∥₁
 
 -- ## What it needs of the serial port
 
@@ -233,11 +253,12 @@ Answers limit events = answers_within limit limit events ≡ true
 
 -- ## The statements about a boot image, whose bytes are `image`
 
--- Whatever its devices do, it never strays from the above. As they needn't answer, this doesn't say
--- that it gets anywhere.
-abbrev pub NeverStrays : (image : List ℕ) → Type 0
-NeverStrays = Boots (λ _. ⊥) Allows λ _. ⊥
+mod _ (Real : (before after : List ℕ) → Type 0) where
+  -- Whatever its devices do, it never strays from the above. As they needn't answer, this doesn't say
+  -- that it gets anywhere.
+  abbrev pub NeverStrays : (image : List ℕ) → Type 0
+  NeverStrays = Boots (λ _. ⊥) (Allows Real) λ _. ⊥
 
--- If the serial port answers, it also gets to the end.
-abbrev pub IsCorrect : (image : List ℕ) → Type 0
-IsCorrect image = (limit : ℕ) → Boots (Answers limit) Allows Finishes image
+  -- If the serial port answers, it also gets to the end.
+  abbrev pub IsCorrect : (image : List ℕ) → Type 0
+  IsCorrect image = (limit : ℕ) → Boots (Answers limit) (Allows Real) (Finishes Real) image

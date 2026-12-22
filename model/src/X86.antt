@@ -1,0 +1,246 @@
+-- The machine that the processes run on: an x86 processor in ring 3, as the kernel sees it. The kernel
+-- hands it the image of a process, which has its code, its memory and its registers, and gets that back
+-- once the process has trapped.
+--
+-- What a run can do to an image isn't said here. `IsRun` leaves that open, and `../../spec` has what it is.
+
+from PopcornModel.Machine use Ask, Machine
+from PopcornModel.System use Answer
+from PopcornModel.Tables use Table, look
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+
+from std.Option use Option, none, some
+
+-- ## Words
+
+abbrev pub Page : Type 0
+Page = ℕ → ℕ
+
+abbrev pub no_words : ℕ → ℕ
+no_words _ = 0
+
+abbrev pub with_word : (to value : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+with_word to value old other = cond (eqb to other) value (old other)
+
+abbrev pub page_or_blank : Option Page → Page
+page_or_blank none = no_words
+page_or_blank (some page) = page
+
+-- What the pages hold now.
+abbrev pub contents_now : Table Page → ℕ → Page
+contents_now pages place = page_or_blank (look place pages)
+
+unfoldable pub listed : (count : ℕ) → (ℕ → ℕ) → List ℕ
+listed zero _ = []
+listed (suc count) words = words 0 ∷ listed count λ i. words (suc i)
+
+unfoldable pub are_same : (one other : List ℕ) → Bool
+are_same [] [] = true
+are_same (one ∷ ones) (other ∷ others) = eqb one other && are_same ones others
+are_same _ _ = false
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero none = 0
+or_zero (some word) = word
+
+-- The least significant byte comes first.
+abbrev pub number_in : (bytes : List ℕ) → ℕ
+number_in [] = 0
+number_in (byte ∷ rest) = byte + 256 * number_in rest
+
+unfoldable pub words_in : (bytes : List ℕ) → List ℕ
+words_in (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) =
+    number_in [ a, b, c, d, e, f, g, h ] ∷ words_in rest
+words_in _ = []
+
+-- ## What it takes to go on with a process
+
+-- Its registers are by their places in its image.
+pub record Frame : Type 0 where
+  pub code : List ℕ
+  pub words : ℕ → ℕ
+
+-- Any number for a call or its answer is in one of these eight.
+abbrev pub rax : ℕ
+rax = 14
+
+abbrev pub rdi : ℕ
+rdi = 9
+
+abbrev pub rsi : ℕ
+rsi = 10
+
+abbrev pub rdx : ℕ
+rdx = 11
+
+abbrev pub r10 : ℕ
+r10 = 5
+
+abbrev pub r8 : ℕ
+r8 = 7
+
+abbrev pub r9 : ℕ
+r9 = 6
+
+abbrev pub rbx : ℕ
+rbx = 13
+
+-- No call changes this one.
+abbrev pub rbp : ℕ
+rbp = 8
+
+-- `jrcxz` looks at this one.
+abbrev pub rcx : ℕ
+rcx = 12
+
+-- Why it stopped, by the number of the trap.
+abbrev pub trap : ℕ
+trap = 15
+
+abbrev pub rip : ℕ
+rip = 17
+
+abbrev pub rsp : ℕ
+rsp = 20
+
+-- The timer's interrupt. That is no reason not to go on.
+abbrev pub is_running : (registers : ℕ → ℕ) → Bool
+is_running registers = eqb (registers trap) 32
+
+-- The trap of `ud2`, which is how a process makes a call.
+abbrev pub is_calling : (registers : ℕ → ℕ) → Bool
+is_calling registers = eqb (registers trap) 6
+
+-- ## Its image
+
+-- The code is here, for each process, and its memory right after that, in 16 pages of 32 words.
+abbrev pub code_start : ℕ
+code_start = 0x800_0000
+
+abbrev pub memory_start : ℕ
+memory_start = 0x800_1000
+
+abbrev pub starting_at : (code : List ℕ) (address : ℕ) → Frame
+starting_at code address = record {
+  code = code;
+  words = with_word trap 32 (with_word rip address (with_word rsp (code_start + 0x2000) no_words));
+}
+
+-- One page after another. What isn't there is blank, and what a process writes there is lost.
+abbrev pub flat : Table Page → ℕ → ℕ
+flat pages i = contents_now pages (i / 32) (i % 32)
+
+abbrev pub image_of : (code : List ℕ) (registers : ℕ → ℕ) → Table Page → List ℕ
+image_of code registers pages = code ++ (listed 512 (flat pages) ++ listed 22 registers)
+
+abbrev pub word_at : List ℕ → ℕ → ℕ
+word_at image i = get_or image i 0
+
+abbrev pub registers_in : (image : List ℕ) → ℕ → ℕ
+registers_in image i = cond (ltb i 22) (word_at image (1024 + i)) 0
+
+abbrev pub page_in : (image : List ℕ) (place : ℕ) → Page
+page_in image place word =
+    cond (ltb place 16 && ltb word 32) (word_at image (512 + (32 * place + word))) 0
+
+-- ## Calls
+
+abbrev pub to_pass : (registers : ℕ → ℕ) (nothing : Bool) → Option ℕ
+to_pass _ true = none
+to_pass registers false = some (registers rsi)
+
+abbrev pub pick_call : {A : Type 0} (default : A) → List (ℕ × A) → (number : ℕ) → A
+pick_call default [] _ = default
+pick_call default ((first, it) ∷ rest) number =
+    cond (eqb number first) it (pick_call default rest number)
+
+-- A process that it makes has the same code.
+abbrev pub call_of : Frame → (number : ℕ) → Ask Frame Page
+call_of (record { code = code; words = registers }) = pick_call Ask.exit [
+  (0x10,
+      Ask.send (registers rdi) [ registers r10, registers r8, registers r9, registers rbx ]
+        (to_pass registers (eqb (registers rdx) 0))),
+  (0x11, Ask.receive (registers rdi)),
+  (0x12, Ask.close (registers rdi)),
+  (0x13, Ask.connect),
+  (0x14,
+      Ask.spawn (starting_at code (registers rdi)) (record {
+        pages = registers rsi % 2 ^ 16;
+        handles = registers rdx % 2 ^ 16;
+        page_budget = registers r10;
+        slot_budget = registers r8;
+      })),
+  (0x15, Ask.wait (registers rdi)),
+  (0x16, Ask.allocate (registers rdi)),
+  (0x17, Ask.free (registers rdi)),
+]
+
+-- Any other trap is the end of a process.
+abbrev pub asks : Frame → Ask Frame Page
+asks it = cond (is_calling it.words) (call_of it (it.words rax)) Ask.exit
+
+abbrev pub answered : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
+answered Answer.done old = with_word rax 0 old
+answered Answer.refused old = with_word rax 1 old
+answered Answer.closed old = with_word rax 2 old
+answered (Answer.opened sender receiver) old =
+    with_word rax 0 (with_word rsi receiver (with_word rdi sender old))
+answered (Answer.spawned child) old = with_word rax 0 (with_word rdi child old)
+answered (Answer.received words passed) old = with_word rax 0 (
+    by_passed passed (
+      with_word rbx (or_zero (get_elem? words 3)) (
+        with_word r9 (or_zero (get_elem? words 2)) (
+          with_word r8 (or_zero (get_elem? words 1))
+            (with_word r10 (or_zero (get_elem? words 0)) old)))))
+  where
+    by_passed : Option ℕ → (ℕ → ℕ) → ℕ → ℕ
+    by_passed none old = with_word rdx 0 old
+    by_passed (some handle) old = with_word rdx 1 (with_word rsi handle old)
+
+-- It goes on after its `ud2`.
+abbrev pub resumed : (old : Frame) → Answer (List ℕ) → Frame
+resumed old it = record old {
+  words = with_word rip ((old.words rip + 2) % 2 ^ 64) (with_word trap 32 (answered it old.words));
+}
+
+-- ## The machine
+
+-- An image that the processor was handed, and what it gave back, in bytes.
+pub record Run : Type 0 where
+  pub before : List ℕ
+  pub after : List ℕ
+
+abbrev pub went : (code after : List ℕ) → Ask Frame Page
+went code after = Ask.compute (record { code = code; words = registers_in after }) (page_in after)
+
+-- If it isn't a run of this process as it is now, nothing happens.
+abbrev pub after_run : Option Run → Frame → Table Page → Ask Frame Page
+after_run none it pages = Ask.compute it (contents_now pages)
+after_run (some run) it pages =
+    cond (are_same (image_of it.code it.words pages) (words_in run.before))
+      (went it.code (words_in run.after)) (Ask.compute it (contents_now pages))
+
+abbrev pub next_for : Option Run → Frame → Table Page → Ask Frame Page
+next_for run it pages = cond (is_running it.words) (after_run run it pages) (asks it)
+
+-- Each turn has the choice of any run.
+abbrev pub x86 : Machine
+x86 = record {
+  Registers = Frame;
+  Page = Page;
+  blank = no_words;
+  no_registers = record { code = []; words = no_words };
+  Choice = Option Run;
+  next = next_for;
+  resume = resumed;
+}
+
+-- The choices that a processor makes, if it can take the one image to the other in all these runs.
+abbrev pub IsRun : (Real : (before after : List ℕ) → Type 0) → Option Run → Type 0
+IsRun _ none = Unit
+IsRun Real (some run) = Real run.before run.after

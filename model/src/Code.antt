@@ -1,0 +1,109 @@
+-- The instructions that the proved programs are made of, and what a run of them comes to. `../../spec` has
+-- the proof that the processor does this.
+
+from PopcornModel.Tables use Table
+from PopcornModel.X86 use Page, flat, rcx, rip, trap, with_word, word_at
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌%◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+
+from std.Path use ◌≡◌
+
+-- Registers are given by their places in the image. None of these is changed or read by an instruction
+-- that isn't said to. The flags may be anything.
+pub data Op : Type 0 where
+  set : (to value : ℕ) → Op  -- mov to, value
+  copy : (to from : ℕ) → Op  -- mov to, from
+  add : (to from more : ℕ) → Op  -- lea to, [from + more]
+  double : (to : ℕ) → Op  -- lea to, [to + to]
+  jump : (target : ℕ) → Op  -- jmp target
+  jump_if_zero : (target : ℕ) → Op  -- jrcxz target
+  store : (from at : ℕ) → Op  -- mov [memory_start + at * 8], from
+  call : Op  -- ud2
+
+-- In bytes. Those that only came with 64 bits, r8 to r15, take one more to name.
+abbrev pub size_of : Op → ℕ
+size_of (Op.set to _) = cond (ltb to 8) 6 5
+size_of (Op.copy _ _) = 3
+size_of (Op.add _ _ _) = 4
+size_of (Op.double _) = 4
+size_of (Op.jump _) = 5
+size_of (Op.jump_if_zero _) = 2
+size_of (Op.store _ _) = 8
+size_of Op.call = 2
+
+-- What starts so many bytes into the code.
+unfoldable pub find {ℓ} : {A : Type ℓ} (offset : ℕ) → List (ℕ × A) → Option A
+find _ [] = none
+find offset ((size, it) ∷ rest) =
+    cond (eqb offset 0) (some it) (cond (ltb offset size) none (find (offset - size) rest))
+
+-- What is at this address, if the code is at `start`.
+abbrev pub what_is_at {ℓ} : {A : Type ℓ} (start : ℕ) → List (ℕ × A) → (address : ℕ) → Option A
+what_is_at start code address = cond (ltb address start) none (find (address - start) code)
+
+-- A process while it runs.
+pub record Now : Type 0 where
+  pub at : ℕ
+  pub words : ℕ → ℕ
+  pub memory : ℕ → ℕ
+
+abbrev pub now_of : (registers : ℕ → ℕ) → Table Page → Now
+now_of registers pages = record { at = registers rip; words = registers; memory = flat pages }
+
+-- For a `ud2` or a store outside of its memory, the process traps there.
+abbrev pub does : Op → Now → Option Now
+does op now = by op
+  where
+    next : ℕ
+    next = now.at + size_of op
+
+    puts : (to value : ℕ) → Option Now
+    puts to value = some (record now { at = next; words = with_word to value now.words })
+
+    by : Op → Option Now
+    by (Op.set to value) = puts to value
+    by (Op.copy to from) = puts to (now.words from)
+    by (Op.add to from more) = puts to ((now.words from + more) % 2 ^ 64)
+    by (Op.double to) = puts to ((now.words to + now.words to) % 2 ^ 64)
+    by (Op.jump target) = some (record now { at = target })
+    by (Op.jump_if_zero target) =
+        some (record now { at = cond (eqb (now.words rcx) 0) target next })
+    by (Op.store from at) =
+        cond (ltb (now.words at) 512)
+          (some (record now {
+            at = next;
+            memory = with_word (now.words at) (now.words from) now.memory;
+          }))
+          none
+    by Op.call = none
+
+-- The image that a process leaves behind when it traps now.
+pub record Leaves (number : ℕ) (now : Now) (after : List ℕ) : Type 0 where
+  pub why : word_at after (1024 + trap) ≡ number
+  pub where_ : word_at after (1024 + rip) ≡ now.at
+  pub words : (i : ℕ) → i < 15 → word_at after (1024 + i) ≡ now.words i
+  pub memory : (i : ℕ) → i < 512 → word_at after (512 + i) ≡ now.memory i
+
+-- `code` is at `start`. The timer may interrupt the process at any instruction.
+pub data Ran (start : ℕ) (code : List (ℕ × Op)) : Now → (after : List ℕ) → Type 0 where
+  interrupted : {now : Now} {after : List ℕ} → Leaves 32 now after → Ran start code now after
+  called : {now : Now} {after : List ℕ}
+      → what_is_at start code now.at ≡ some Op.call
+      → Leaves 6 now after
+      → Ran start code now after
+  went_on : {now next : Now} {after : List ℕ} (op : Op)
+      → what_is_at start code now.at ≡ some op
+      → does op now ≡ some next
+      → Ran start code next after
+      → Ran start code now after
+  -- Nothing is said of what these do.
+  strayed : {now : Now} {after : List ℕ} (from at : ℕ)
+      → what_is_at start code now.at ≡ some (Op.store from at)
+      → 512 ≤ now.words at
+      → Ran start code now after
+  got_lost :
+      {now : Now} {after : List ℕ} → what_is_at start code now.at ≡ none → Ran start code now after
