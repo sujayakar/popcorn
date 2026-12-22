@@ -21,7 +21,8 @@ from Microkernel.Stub.Lifts use
 from Microkernel.Stub.Paging use user_fixed, window
 from Microkernel.Stub.Pasts use Past, forgets
 use Microkernel.Stub.Roams
-from Microkernel.Stub.Roams use Expected, Onwards, Roams, Sees, interrupts, its_tables, roams, stays_in
+from Microkernel.Stub.Roams use
+    Expected, Onwards, Roams, Sees, interrupts, its_tables, roams, stays_in, in_delivery, midway
 from Microkernel.Stub.Shelves use shown
 from Microkernel.Stub.Sight use Pinned
 from Microkernel.Stub.Silent use is_timer, still_waits
@@ -91,12 +92,6 @@ from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The processor
-
--- It is on its way to a handler, or on the handler's first instruction, which the hardware does by itself.
-abbrev pub delivers : Status → Bool
-delivers (Status.running (EntryPoint.exception _) _) = true
-delivers (Status.running (EntryPoint.accepted _ _) _) = true
-delivers _ = false
 
 heard : ProcessorEvent → Apic → Apic
 heard (ProcessorEvent.receive m) a = Apic-receive a m
@@ -174,42 +169,6 @@ pending_after (ProcessorEvent.speculative _) _ _ pending = pending
 pending_after (ProcessorEvent.early _) _ _ pending = pending
 pending_after ProcessorEvent.evict _ _ pending = pending
 
-same_entry : (entry : EntryPoint) (rest later : Prog Regs)
-    → delivers (Status.running entry rest) ≡ delivers (Status.running entry later)
-same_entry EntryPoint.instruction _ _ = refl
-same_entry (EntryPoint.exception _) _ _ = refl
-same_entry (EntryPoint.accepted _ _) _ _ = refl
-
--- Within a turn, no handler begins.
-midway :
-    {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor} {e : ProcessorEvent}
-    {c' : Processor}
-    → Processor-Step x86Isa p cpu isRam c e c'
-    → ((x : MemEvent) → Processor.useLease c x ≡ some c' → ⊥)
-    → stays_in e ≡ true
-    → delivers c.status ≡ false
-    → delivers c'.status ≡ false
-unfolding Processor.enter
-midway (Processor-Step.start _) no_lease stays before = refl
-midway (Processor-Step.answer {entry} asking _) no_lease stays before =
-    same_entry entry _ _ ∙ ap delivers (sym asking) ∙ before
-midway (Processor-Step.answerEarly {entry} asking _ _) no_lease stays before =
-    same_entry entry _ _ ∙ ap delivers (sym asking) ∙ before
-midway (Processor-Step.commit _) no_lease stays before = refl
-midway (Processor-Step.stop _) no_lease stays before = refl
-midway (Processor-Step.resume _) no_lease stays before = refl
-midway (Processor-Step.wake _) no_lease stays before = refl
-midway (Processor-Step.raise _) no_lease stays before = absurd (false≢true stays)
-midway (Processor-Step.interrupt _ _) no_lease stays before = absurd (false≢true stays)
-midway Processor-Step.receive no_lease stays before = before
-midway (Processor-Step.lose _ _) no_lease stays before = before
-midway (Processor-Step.walk _) no_lease stays before = before
-midway (Processor-Step.setDirty _ _ _) no_lease stays before = before
-midway (Processor-Step.readAhead _ _ _) no_lease stays before = before
-midway (Processor-Step.evict _) no_lease stays before = before
-midway (Processor-Step.prefetch _ _) no_lease stays before = before
-midway (Processor-Step.lease used) no_lease stays before = absurd (no_lease _ used)
-
 takes_it : (r : Regs) (a : Apic)
     → Traps-from r
     → a.extIntPending ≡ some (32 # 8)
@@ -274,6 +233,50 @@ none_more n = omega
 next : (n more : ℕ) → suc (n + more) ≡ n + suc more
 next n more = omega
 
+-- ## Runs
+
+-- Each step of a run
+pub step_at : {cfg : Config 1} (run : Run (quiet cfg)) (now : ℕ)
+    → quiet cfg (run.state now) (run.label now) (run.state (suc now))
+step_at {cfg} run now =
+    subst (λ next. quiet cfg (run.state now) (run.label now) (run.state next)) (add_one now)
+      (run.step now)
+
+-- ## The timer
+
+until_next :
+    (label : ℕ → Label 1) (n : ℕ) → labels_until label (suc n) ≡ labels_until label n ++ [ label n ]
+until_next label zero = refl
+until_next label (suc n) = ap (label 0 ∷◌) (until_next (λ now. label (suc now)) n)
+
+uses_nothing : (before : List (Label 1)) (last : Label 1)
+    → Unseen last
+    → ports_used (before ++ [ last ]) ≡ ports_used before
+uses_nothing [] last unseen = unseen []
+uses_nothing (l ∷ before) last unseen =
+    ap (Microkernel.Ports.before l) (uses_nothing before last unseen)
+
+-- The timer is armed at that time, if these are the steps from the start on.
+abbrev pub IsArmedAt : (label : ℕ → Label 1) → List (Label 1) → ℕ → Type 0
+IsArmedAt label before now = is_armed (ports_used (before ++ labels_until label now)) ≡ true
+
+pub at_the_start : (label : ℕ → Label 1) (before : List (Label 1))
+    → is_armed (ports_used before) ≡ true
+    → IsArmedAt label before 0
+at_the_start label before armed =
+    ap (λ labels. is_armed (ports_used labels)) (append-nil before) ∙ armed
+
+pub still_armed : (label : ℕ → Label 1) (before : List (Label 1)) (now : ℕ)
+    → Unseen (label now)
+    → IsArmedAt label before now
+    → IsArmedAt label before (suc now)
+still_armed label before now unseen armed =
+    ap is_armed (
+      ap (λ labels. ports_used (before ++ labels)) (until_next label now)
+      ∙ ap ports_used (sym (append_assoc before (labels_until label now) [ label now ]))
+      ∙ uses_nothing (before ++ labels_until label now) (label now) unseen)
+    ∙ armed
+
 -- ## The machine
 
 abbrev the_tick : Fin 1 × ApicSignal
@@ -296,7 +299,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
 
   -- The process runs, and no handler has begun.
   pub record InTurn (d : Processor) (now : Mem) : Type 0 where
-    pub no_handler : delivers d.status ≡ false
+    pub no_handler : in_delivery d.status ≡ false
     pub same : Unchanged user_fixed m0 now
     pub roams : Roams (shown m0) its d
 
@@ -304,7 +307,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
   Stays_so _ _ d now = InTurn d now
 
   abbrev pub Unless_ended : Bool → Past → Processor → Mem → Type 0
-  Unless_ended _ _ d now = delivers d.status ≡ false → InTurn d now
+  Unless_ended _ _ d now = in_delivery d.status ≡ false → InTurn d now
 
   traps_from : (x : Regs) → Holds (world its) x → Traps-from x
   traps_from =
@@ -317,7 +320,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) d e d'
       → Sees me seen e
       → Expected e
-      → Carries Held pinned Unless_ended empty past d d' (mem_of seen) e
+      → Carries Held pinned (λ _. Unless_ended) empty past d d' (mem_of seen) e
   unfolding Table.get Table.ofFn
   steps {empty} {past} {d} {d'} {e} seen has turn step sees expected =
       let (marks, harmless, onwards) =
@@ -354,7 +357,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       go : {e : ProcessorEvent} {now : Mem}
           → Onwards (shown m0) its (cfg.cpu (first 0)) d' e
           → Unchanged user_fixed m0 now
-          → delivers d'.status ≡ false
+          → in_delivery d'.status ≡ false
           → InTurn d' now
       go (Onwards.stays _ still) same no_handler = record {
         no_handler = no_handler;
@@ -362,11 +365,11 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         roams = still;
       }
       go (Onwards.faults _ left) same no_handler =
-          absurd (false≢true (sym no_handler ∙ ap delivers left.begins))
+          absurd (false≢true (sym no_handler ∙ ap in_delivery left.begins))
       go (Onwards.timed _ left) same no_handler =
-          absurd (false≢true (sym no_handler ∙ ap delivers left.begins))
+          absurd (false≢true (sym no_handler ∙ ap in_delivery left.begins))
 
-  goes_on : IsKept Held pinned cfg Stays_so Unless_ended
+  goes_on : IsKept Held pinned cfg Stays_so λ _. Unless_ended
   goes_on = record {
     steps = λ seen has turn step sees expected _. steps seen has turn step sees expected;
     silent = λ turn. turn.roams.silent;
@@ -390,7 +393,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
   IsNear s = (the_tick ∈ s.platform.inFlight) ⊎ has_tick s
 
   record Moved (s t : X86Machine 1) (l : Label 1) : Type 0 where
-    no_handler : delivers (the_processor t).status ≡ false
+    no_handler : in_delivery (the_processor t).status ≡ false
     keeps : has_tick s → has_tick t
     nears : the_tick ∈ s.platform.inFlight → IsNear t
     receives : l ≡ Label.processor (first 0) (ProcessorEvent.receive is_timer) → has_tick t
@@ -490,7 +493,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       → (l ≡ Label.processor (first 0) (ProcessorEvent.receive is_timer) → ⊥)
       → Moved s t l
   as_before way same stay never = record {
-    no_handler = ap (λ c. delivers c.status) same ∙ way.processor.no_handler;
+    no_handler = ap (λ c. in_delivery c.status) same ∙ way.processor.no_handler;
     keeps = λ pending. ap (λ c. c.apic.extIntPending) same ∙ pending;
     nears = λ flies. inl (stay flies);
     receives = λ is. absurd (never is);
@@ -534,7 +537,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
           let waits : Table.get (Table.set s.processors (first 0) c) (first 0) ≡ c = sym there in
           record {
             no_handler =
-                ap (λ c. delivers c.status) waits
+                ap (λ c. in_delivery c.status) waits
                 ∙ midway step
                     (λ x used.
                       no_lease (its_tables (shown m0) its) (the_processor s) turn.roams.regs x used)
@@ -570,7 +573,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
               (record c { apic = (Apic-pulse c.apic c.regs time which).0 }) in
           let turn : InTurn c (mem_of way.seen) = way.processor in
           record {
-            no_handler = ap (λ c. delivers c.status) there ∙ turn.no_handler;
+            no_handler = ap (λ c. in_delivery c.status) there ∙ turn.no_handler;
             keeps = λ pending.
                 ap (λ c. c.apic.extIntPending) there
                 ∙ still_waits c.apic c.regs time which turn.roams.silent
@@ -697,27 +700,20 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       go (Status.running EntryPoint.instruction (Prog.ask _ _)) is _ =
           absurd (false≢true (sym (ap Status-atRest is) ∙ rests))
       go (Status.running (EntryPoint.exception _) _) is _ =
-          absurd (false≢true (sym turn.no_handler ∙ ap delivers is))
+          absurd (false≢true (sym turn.no_handler ∙ ap in_delivery is))
       go (Status.running (EntryPoint.accepted _ _) _) is _ =
-          absurd (false≢true (sym turn.no_handler ∙ ap delivers is))
-
-  until_next : (label : ℕ → Label 1) (n : ℕ)
-      → labels_until label (suc n) ≡ labels_until label n ++ [ label n ]
-  until_next label zero = refl
-  until_next label (suc n) = ap (label 0 ∷◌) (until_next (λ now. label (suc now)) n)
-
-  uses_nothing : (before : List (Label 1)) (last : Label 1)
-      → Unseen last
-      → ports_used (before ++ [ last ]) ≡ ports_used before
-  uses_nothing [] last unseen = unseen []
-  uses_nothing (l ∷ before) last unseen =
-      ap (Microkernel.Ports.before l) (uses_nothing before last unseen)
+          absurd (false≢true (sym turn.no_handler ∙ ap in_delivery is))
 
   mod _ (run : Run (quiet cfg)) where
-    step_at : (now : ℕ) → quiet cfg (run.state now) (run.label now) (run.state (suc now))
-    step_at now =
-        subst (λ next. quiet cfg (run.state now) (run.label now) (run.state next)) (add_one now)
-          (run.step now)
+    -- The turn ends at some time from `now` on.
+    abbrev pub EndsFrom : ℕ → Type 0
+    EndsFrom now =
+        (later : ℕ) × now ≤ later
+        × in_a_process (run.state later)
+        × ((ends_turn (run.label later) ≡ true) ⊎ IsBeyond (run.state later))
+
+    sooner : {now later : ℕ} → now ≤ later → EndsFrom later → EndsFrom now
+    sooner after (last, beyond, user, ends) = (last, omega (after, beyond), user, ends)
 
     -- What holds at each time of the turn, if a step within the turn keeps it
     looks_until : (P : ℕ → Type 0)
@@ -725,14 +721,14 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         → ((now : ℕ) → P now → ends_turn (run.label now) ≡ false → P (suc now))
         → {now : ℕ} → P now
         → (later : ℕ) → now ≤ later
-        → TurnEnds run ⊎ P later
+        → EndsFrom now ⊎ P later
     looks_until P is_on keeps {now} start later after =
-        subst (λ later. TurnEnds run ⊎ P later) there (go (later - now))
+        subst (λ later. EndsFrom now ⊎ P later) there (go (later - now))
       where
         there : now + (later - now) ≡ later
         there = omega only after
 
-        go : (more : ℕ) → TurnEnds run ⊎ P (now + more)
+        go : (more : ℕ) → EndsFrom now ⊎ P (now + more)
         go zero = inr (subst P (none_more now) start)
         go (suc more) = elim (go more) [
           | inl ends ↦ inl ends
@@ -742,8 +738,8 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             by_label : (ends : Bool)
                 → ends_turn (run.label (now + more)) ≡ ends
                 → P (now + more)
-                → TurnEnds run ⊎ P (now + suc more)
-            by_label true ends still = inl (now + more, in_ring_3 (is_on _ still), inl ends)
+                → EndsFrom now ⊎ P (now + suc more)
+            by_label true ends still = inl (now + more, omega, in_ring_3 (is_on _ still), inl ends)
             by_label false on still = inr (subst P (next now more) (keeps _ still on))
 
     -- The interrupt waits.
@@ -751,21 +747,21 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         → IsFair before run
         → (now : ℕ) → IsOn (run.state now)
         → has_tick (run.state now)
-        → TurnEnds run
+        → EndsFrom now
     taken fair now way pending =
         let (later, after, then) = fair.takes_timers now in
         elim (looks_until (λ now. IsOn (run.state now) × has_tick (run.state now))
           (λ _ (way, _). way)
           (λ now (way, pending) on.
-            (still_on (step_at now) way on, (moved (step_at now) way on).keeps pending))
+            (still_on (step_at run now) way on, (moved (step_at run now) way on).keeps pending))
           (way, pending) later after) [
             | inl ends ↦ ends
             | inr (way, pending) ↦ elim then [
               | inl (rests, never) ↦ elim (must_take way pending rests) [
                 | inl urgent ↦ absurd (never urgent)
-                | inr beyond ↦ (later, in_ring_3 way, inr beyond)
+                | inr beyond ↦ (later, after, in_ring_3 way, inr beyond)
               ]
-              | inr takes ↦ (later, in_ring_3 way, inl (ap ends_turn takes))
+              | inr takes ↦ (later, after, in_ring_3 way, inl (ap ends_turn takes))
             ]
           ]
 
@@ -774,65 +770,61 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         → IsFair before run
         → (now : ℕ) → IsOn (run.state now)
         → IsNear (run.state now)
-        → TurnEnds run
+        → EndsFrom now
     arrives fair now way near =
         let (later, after, then) = fair.fair.receives (first 0) is_timer now in
         elim (looks_until (λ now. IsOn (run.state now) × IsNear (run.state now)) (λ _ (way, _). way)
           (λ now (way, near) on.
-            let it = moved (step_at now) way on in
-            (still_on (step_at now) way on,
+            let it = moved (step_at run now) way on in
+            (still_on (step_at run now) way on,
               elim near [ inl flies ↦ it.nears flies | inr pending ↦ inr (it.keeps pending) ]))
           (way, near) later after) [
             | inl ends ↦ ends
-            | inr (way, inr pending) ↦ taken fair later way pending
+            | inr (way, inr pending) ↦ sooner after (taken fair later way pending)
             | inr (way, inl flies) ↦ elim then [
               | inl never ↦ absurd (never flies)
               | inr receives ↦
                   let on : ends_turn (run.label later) ≡ false = ap ends_turn receives in
-                  let step = step_at later in
-                  taken fair (suc later) (still_on step way on)
-                    ((moved step way on).receives receives)
+                  let step = step_at run later in
+                  sooner (omega after) (
+                    taken fair (suc later) (still_on step way on)
+                      ((moved step way on).receives receives))
             ]
           ]
 
     -- **Every turn ends, once the timer is armed.**
+    pub ends_from : {before : List (Label 1)}
+        → IsFair before run
+        → (now : ℕ) → IsOn (run.state now)
+        → IsArmedAt run.label before now
+        → EndsFrom now
+    ends_from {before} fair now way armed =
+        let (later, after, then) = fair.ticks now in
+        elim (looks_until (λ now. IsOn (run.state now) × IsArmedAt run.label before now)
+          (λ _ (way, _). way)
+          (λ now (way, armed) on.
+            let step = step_at run now in
+            (still_on step way on,
+              still_armed run.label before now (turns Held pinned cfg goes_on step way).unseen
+                armed))
+          (way, armed) later after) [
+            | inl found ↦ found
+            | inr (way, armed) ↦ elim then [
+              | inl off ↦ absurd (false≢true (sym off ∙ armed))
+              | inr (inl pending) ↦ sooner after (taken fair later way pending)
+              | inr (inr (message, reaches, sends)) ↦
+                  let step = step_at run later in
+                  sooner (omega after) (
+                    arrives fair (suc later) (still_on step way (ap ends_turn sends))
+                      (inl (comes_near step sends reaches)))
+            ]
+          ]
+
     pub ends : {before : List (Label 1)}
         → IsFair before run
         → IsOn (run.state 0)
         → is_armed (ports_used before) ≡ true
         → TurnEnds run
     ends {before} fair way armed =
-        let (later, _, then) = fair.ticks 0 in
-        elim (looks_until
-          (λ now.
-            IsOn (run.state now)
-            × (is_armed (ports_used (before ++ labels_until run.label now)) ≡ true))
-          (λ _ (way, _). way)
-          (λ now (way, armed) on.
-            let step = step_at now in
-            (still_on step way on,
-              still_armed now (turns Held pinned cfg goes_on step way).unseen armed))
-          (way, ap (λ labels. is_armed (ports_used labels)) (append-nil before) ∙ armed) later
-          omega) [
-            | inl found ↦ found
-            | inr (way, armed) ↦ elim then [
-              | inl off ↦ absurd (false≢true (sym off ∙ armed))
-              | inr (inl pending) ↦ taken fair later way pending
-              | inr (inr (message, reaches, sends)) ↦
-                  let step = step_at later in
-                  arrives fair (suc later) (still_on step way (ap ends_turn sends))
-                    (inl (comes_near step sends reaches))
-            ]
-          ]
-      where
-        still_armed : (now : ℕ)
-            → Unseen (run.label now)
-            → is_armed (ports_used (before ++ labels_until run.label now)) ≡ true
-            → is_armed (ports_used (before ++ labels_until run.label (suc now))) ≡ true
-        still_armed now unseen armed =
-            ap is_armed (
-              ap (λ labels. ports_used (before ++ labels)) (until_next run.label now)
-              ∙ ap ports_used
-                  (sym (append_assoc before (labels_until run.label now) [ run.label now ]))
-              ∙ uses_nothing (before ++ labels_until run.label now) (run.label now) unseen)
-            ∙ armed
+        let (later, _, user, there) = ends_from fair 0 way (at_the_start run.label before armed) in
+        (later, user, there)

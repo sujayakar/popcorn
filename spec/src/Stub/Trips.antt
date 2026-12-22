@@ -1,7 +1,7 @@
 -- A trip through a gate, from the kernel's call to where the kernel goes on: by way of the window, or of a
 -- process in ring 3.
 
-from Microkernel.Boots use IsFair, TurnEnds, in_a_process, quiet
+from Microkernel.Boots use IsBeyond, IsFair, TurnEnds, ends_turn, in_a_process, quiet
 from Microkernel.Handoff use the_processor
 from Microkernel.Ports use ports_used
 from Microkernel.Stub.Emptied use IsEmpty
@@ -12,7 +12,8 @@ from Microkernel.Stub.Ended use Brought
 from Microkernel.Stub.Entered use Entered, Renewing, calling, enters, framed, own_mem
 from Microkernel.Stub.Good use plus
 from Microkernel.Stub.Evaluate use Mem
-from Microkernel.Stub.Fine use lap_fine, lap_in_turn, pass_fine, pass_in_kernel
+from Microkernel.Stub.Ending use Arrives, Nears, Stands, gets_there, trap_nears
+from Microkernel.Stub.Fine use lap_fine, lap_in_turn, lap_stands, pass_fine, pass_in_kernel, pass_stands
 from Microkernel.Stub.Fits use Fits, resting
 from Microkernel.Stub.Gates use Did, Way-start
 from Microkernel.Stub.Swaps use Way
@@ -21,13 +22,13 @@ from Microkernel.Stub.Jumps use landing
 from Microkernel.Stub.Keeps use Unchanged, written
 from Microkernel.Stub.Known use busy, entry_fixed, image, trip_entry, trip_fixed
 use Microkernel.Stub.Laps
-from Microkernel.Stub.Laps use Lap, trip
+from Microkernel.Stub.Laps use Lap, rank, trip
 use Microkernel.Stub.Lifts
-from Microkernel.Stub.Lifts use Heedless, IsUnderWay, Unseen, Went, me, turns
+from Microkernel.Stub.Lifts use Falls, Heedless, IsUnderWay, Unseen, event_of, me, turns
 from Microkernel.Stub.Paging use user_fixed
 use Microkernel.Stub.Passes
 from Microkernel.Stub.Pasts use Past
-from Microkernel.Stub.Passes use Pass, passing
+from Microkernel.Stub.Passes use Pass, pass_rank, passing
 from Microkernel.Stub.Shown use IsShown
 from Microkernel.Stub.Sight use Pinned
 from Microkernel.Stub.Silent use is_timer
@@ -35,12 +36,12 @@ from Microkernel.Stub.Stages use Runs
 from Microkernel.Stub.Starting use cleared, frame_bytes, own_bytes
 from Microkernel.Stub.Tables use HasTables
 from Microkernel.Stub.Theorem use IsFine
-from Microkernel.Stub.Ticking use IsOn, ends
+from Microkernel.Stub.Ticking use IsArmedAt, IsOn, ends, ends_from, still_armed, step_at
 from Microkernel.Stub.Translates use HasRam
 from Microkernel.Stub.Trip use Comes
-from Microkernel.Stub.Works use Rests, mem_of
+from Microkernel.Stub.Works use Rests, is_trap, mem_of
 from Microkernel.Timer use is_armed
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌<◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use toNat
@@ -108,6 +109,25 @@ still_fits r y fits = record {
   sysenter = fits.sysenter;
   ldtr = fits.ldtr;
 }
+
+is_a_trap : (l : Label 1) → ends_turn l ≡ true → is_trap (event_of l) ≡ true
+is_a_trap (Label.processor _ (ProcessorEvent.raise _)) _ = refl
+is_a_trap (Label.processor _ (ProcessorEvent.interrupt _)) _ = refl
+is_a_trap (Label.processor _ ProcessorEvent.tau) never = absurd (false≢true never)
+is_a_trap (Label.processor _ (ProcessorEvent.memory _)) never = absurd (false≢true never)
+is_a_trap (Label.processor _ (ProcessorEvent.platform _ _)) never = absurd (false≢true never)
+is_a_trap (Label.processor _ (ProcessorEvent.receive _)) never = absurd (false≢true never)
+is_a_trap (Label.processor _ (ProcessorEvent.commit _ _)) never = absurd (false≢true never)
+is_a_trap (Label.processor _ (ProcessorEvent.speculative _)) never = absurd (false≢true never)
+is_a_trap (Label.processor _ (ProcessorEvent.early _)) never = absurd (false≢true never)
+is_a_trap (Label.processor _ ProcessorEvent.evict) never = absurd (false≢true never)
+is_a_trap Label.silent never = absurd (false≢true never)
+is_a_trap (Label.memory _) never = absurd (false≢true never)
+is_a_trap (Label.device _ _) never = absurd (false≢true never)
+is_a_trap (Label.deviceInterrupt _) never = absurd (false≢true never)
+is_a_trap (Label.tick _) never = absurd (false≢true never)
+is_a_trap (Label.timer _ _) never = absurd (false≢true never)
+is_a_trap (Label.shootdown _) never = absurd (false≢true never)
 
 -- What the kernel asks for
 pub data Errand : Type 0 where
@@ -276,73 +296,118 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
     no_shootdowns = none;
   }
 
-  pub data Next (errand : Errand) (t : X86Machine 1) : Type 0 where
-    away : IsAway t errand → Next errand t
-    home_again : IsHome errand t → Next errand t
+  -- How far it is
+  abbrev pub away_rank : {s : X86Machine 1} {errand : Errand} → IsAway s errand → ℕ
+  away_rank (IsAway.at_window {way} on_way) =
+      pass_rank cfg runs ram Held pinned held way r m on_way.processor.0
+  away_rank (IsAway.with_process here way) =
+      rank cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter no_ldt
+        way.processor.0
 
-  pub record Goes (errand : Errand) (s t : X86Machine 1) (l : Label 1) : Type 0 where
+  -- After a step, before which there were `left` to go
+  pub data Next (left : ℕ) (e : ProcessorEvent) (errand : Errand) (t : X86Machine 1) : Type 0 where
+    away : (still : IsAway t errand) (falls : Falls left e (away_rank still)) → Next left e errand t
+    home_again : IsHome errand t → Next left e errand t
+
+  pub record Goes (left : ℕ) (errand : Errand) (s t : X86Machine 1) (l : Label 1) : Type 0 where
     pub unseen : Unseen l
     pub traps : (i : Fin 1) (x : Exception)
         → l ≡ Label.processor i (ProcessorEvent.raise x)
         → (the_processor s).regs.system.cpl ≡ ring3
-    pub next : Next errand t
+    pub next : Next left (event_of l) errand t
 
-  passes_on : (which : Way) {t : X86Machine 1}
+  passes_on : (which : Way) {left : ℕ} {e : ProcessorEvent} {t : X86Machine 1}
       → IsUnderWay Held pinned
           (Holding Held m
-            (Heedless Held pinned (Passes.Later cfg runs ram Held pinned held which r m)))
+            (Heedless Held pinned (Passes.Later cfg runs ram Held pinned held which r m left e)))
           t
-      → Next (Errand.window which) t
-  passes_on which {t} way = go way.processor.0 refl
+      → Next left e (Errand.window which) t
+  passes_on which {left} {e} {t} way = go way.processor.0
     where
-      go : {d : Processor}
-          → Passes.Later cfg runs ram Held pinned held which r m way.empty d (mem_of way.seen)
-          → d ≡ the_processor t
-          → Next (Errand.window which) t
-      go (Passes.going pass) same = Next.away (IsAway.at_window (record {
-        seen = way.seen;
-        shown = way.shown;
-        tables = way.tables;
-        empty = way.empty;
-        emptied = way.emptied;
-        past = way.past;
-        remembers = way.remembers;
-        processor =
-            (subst (λ d. Pass cfg runs ram Held pinned held which r m way.empty d (mem_of way.seen))
-                same pass,
-              way.processor.1);
-        messages = way.messages;
-        no_shootdowns = way.no_shootdowns;
-      }))
-      go (Passes.over drained ready (comes, fits, unchanged, did) rests) same = Next.home_again (
-          subst (λ d. (the_processor t ≡ d) → IsHome (Errand.window which) t) same
-            (λ e.
-              home way.seen way.shown way.processor.1 (way.emptied drained)
-                (ap (λ d. d.status) e ∙ ready) (subst Rests (sym e) rests)
-                (subst (λ d. Comes r d.regs) (sym e) comes)
-                (subst (λ d. Fits r d.regs) (sym e) fits)
-                (λ a here. unchanged a (Laps.outside a (fixed_twice a here).0))
-                (subst (λ d. Did which r d.regs m (mem_of way.seen)) (sym e) did) way.messages
-                way.no_shootdowns)
-            refl)
+      go :
+          Passes.Later cfg runs ram Held pinned held which r m left e way.empty
+            (the_processor t)
+            (mem_of way.seen)
+          → Next left e (Errand.window which) t
+      go (Passes.going pass falls) =
+          Next.away
+            (IsAway.at_window (record {
+              seen = way.seen;
+              shown = way.shown;
+              tables = way.tables;
+              empty = way.empty;
+              emptied = way.emptied;
+              past = way.past;
+              remembers = way.remembers;
+              processor = (pass, way.processor.1);
+              messages = way.messages;
+              no_shootdowns = way.no_shootdowns;
+            }))
+            falls
+      go (Passes.over drained ready (comes, fits, unchanged, did) rests) = Next.home_again (
+          home way.seen way.shown way.processor.1 (way.emptied drained) ready rests comes fits
+            (λ a here. unchanged a (Laps.outside a (fixed_twice a here).0)) did way.messages
+            way.no_shootdowns)
 
-  goes_round : {t : X86Machine 1} (here : calling w ≡ w)
+  goes_round : {left : ℕ} {e : ProcessorEvent} {t : X86Machine 1} (here : calling w ≡ w)
       → IsUnderWay Held pinned
           (Holding Held m (
             Laps.Later cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
-              no_ldt))
+              no_ldt left e))
           t
-      → Next Errand.process t
-  goes_round {t} here way = go way.processor.0 refl
+      → Next left e Errand.process t
+  goes_round {left} {e} {t} here way = go way.processor.0
     where
-      go : {d : Processor}
-          → Laps.Later cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
-              no_ldt way.empty way.past d
-              (mem_of way.seen)
-          → d ≡ the_processor t
-          → Next Errand.process t
-      go (Laps.going lap) same = Next.away (
-          IsAway.with_process here (record {
+      go :
+          Laps.Later cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+            no_ldt left e way.empty way.past
+            (the_processor t)
+            (mem_of way.seen)
+          → Next left e Errand.process t
+      go (Laps.going lap falls) =
+          Next.away
+            (IsAway.with_process here (record {
+              seen = way.seen;
+              shown = way.shown;
+              tables = way.tables;
+              empty = way.empty;
+              emptied = way.emptied;
+              past = way.past;
+              remembers = way.remembers;
+              processor = (lap, way.processor.1);
+              messages = way.messages;
+              no_shootdowns = way.no_shootdowns;
+            }))
+            falls
+      go (Laps.over drained ready back_home rests) =
+          let (comes, fits, unchanged, brought) = back_home.back in
+          Next.home_again (
+            home way.seen way.shown way.processor.1 (way.emptied drained) ready rests
+              (still_comes r _ comes) (still_fits r _ fits)
+              (λ a here.
+                let (entry, user) = fixed_twice a here in
+                let (_, _, _, _, framed_so, _) = back_home.entered in
+                unchanged a user ∙ ap (λ m. m a) framed_so ∙ frames w m a (trip_entry a entry))
+              (record {
+                x0 = back_home.x0;
+                m0 = back_home.m0;
+                entered = back_home.entered;
+                brought = brought;
+              })
+              way.messages way.no_shootdowns)
+
+  -- **Any step of the machine leads on, or home.**
+  pub next : {s t : X86Machine 1} {l : Label 1}
+      → quiet cfg s l t
+      → {errand : Errand} (away : IsAway s errand) → Goes (away_rank away) errand s t l
+  next step (IsAway.at_window {way = which} way) =
+      let went =
+        turns Held pinned cfg
+          (holding Held m pinned cfg (
+            passing cfg runs ram Held pinned held which r m
+              (pass_rank cfg runs ram Held pinned held which r m way.processor.0)))
+          step
+          (record {
             seen = way.seen;
             shown = way.shown;
             tables = way.tables;
@@ -350,55 +415,31 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             emptied = way.emptied;
             past = way.past;
             remembers = way.remembers;
-            processor =
-                (subst
-                    (λ d.
-                      Lap cfg runs ram Held pinned held w m code marked here low_ tiles msrs
-                        sysenter no_ldt way.empty way.past d (mem_of way.seen))
-                    same lap,
-                  way.processor.1);
+            processor = ((way.processor.0, refl), way.processor.1);
             messages = way.messages;
             no_shootdowns = way.no_shootdowns;
-          }))
-      go (Laps.over drained ready back_home rests) same =
-          let (comes, fits, unchanged, brought) = back_home.back in
-          Next.home_again (
-            subst (λ d. (the_processor t ≡ d) → IsHome Errand.process t) same
-              (λ e.
-                home way.seen way.shown way.processor.1 (way.emptied drained)
-                  (ap (λ d. d.status) e ∙ ready) (subst Rests (sym e) rests)
-                  (subst (λ d. Comes r d.regs) (sym e) (still_comes r _ comes))
-                  (subst (λ d. Fits r d.regs) (sym e) (still_fits r _ fits))
-                  (λ a here.
-                    let (entry, user) = fixed_twice a here in
-                    let (_, _, _, _, framed_so, _) = back_home.entered in
-                    unchanged a user ∙ ap (λ m. m a) framed_so ∙ frames w m a (trip_entry a entry))
-                  (record {
-                    x0 = back_home.x0;
-                    m0 = back_home.m0;
-                    entered = back_home.entered;
-                    brought = brought;
-                  })
-                  way.messages way.no_shootdowns)
-              refl)
-
-  -- **Any step of the machine leads on, or home.**
-  pub next : {s t : X86Machine 1} {l : Label 1}
-      → quiet cfg s l t
-      → {errand : Errand} → IsAway s errand
-      → Goes errand s t l
-  next step (IsAway.at_window {way = which} way) =
-      let went =
-        turns Held pinned cfg
-          (holding Held m pinned cfg (passing cfg runs ram Held pinned held which r m)) step way in
+          }) in
       record { unseen = went.unseen; traps = went.traps; next = passes_on which went.still }
   next step (IsAway.with_process here way) =
       let went =
         turns Held pinned cfg
           (holding Held m pinned cfg (
-            trip cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
-              no_ldt))
-          step way in
+            trip cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter no_ldt
+              (rank cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+                no_ldt way.processor.0)))
+          step
+          (record {
+            seen = way.seen;
+            shown = way.shown;
+            tables = way.tables;
+            empty = way.empty;
+            emptied = way.emptied;
+            past = way.past;
+            remembers = way.remembers;
+            processor = ((way.processor.0, refl), way.processor.1);
+            messages = way.messages;
+            no_shootdowns = way.no_shootdowns;
+          }) in
       record { unseen = went.unseen; traps = went.traps; next = goes_round here went.still }
 
   -- **Whatever a process does, its turn ends, once the timer is armed.**
@@ -435,3 +476,106 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             no_shootdowns = way.no_shootdowns;
           }))
         armed
+
+  -- ## The way home
+
+  abbrev pub Arms : Errand → (label : ℕ → Label 1) → List (Label 1) → ℕ → Type 0
+  Arms (Errand.window _) label before now = Unit
+  Arms Errand.process label before now = IsArmedAt label before now
+
+  -- Where the stub stands on its way, unless the process runs
+  away_stands : {s : X86Machine 1} {errand : Errand} (away : IsAway s errand)
+      → Stands s (away_rank away)
+        ⊎ ((same : errand ≡ Errand.process) × (here : calling w ≡ w) × (x0 : Regs) × (m0 : Mem)
+            × (entered : Entered w m x0 m0) × IsOn cfg runs ram Held pinned held w m code marked
+                here low_ tiles msrs sysenter no_ldt entered s)
+  away_stands {s} (IsAway.at_window {way} on_way) =
+      let (paced, none) =
+        pass_stands cfg runs ram Held pinned held way r m (the_processor s) on_way.processor.0 in
+      inl (record {
+        paced = paced;
+        no_leases = none;
+        no_shootdowns = on_way.no_shootdowns;
+        fine = pass_fine cfg runs ram Held pinned held way r m on_way.processor.0;
+      })
+  away_stands {s} (IsAway.with_process here way) =
+      elim (lap_stands cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+        no_ldt (the_processor s) way.processor.0) [
+          | inl (paced, none) ↦ inl (record {
+            paced = paced;
+            no_leases = none;
+            no_shootdowns = way.no_shootdowns;
+            fine =
+                lap_fine cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+                  no_ldt way.processor.0;
+          })
+          | inr (x0, m0, entered, turn) ↦ inr (refl, here, x0, m0, entered,
+              record {
+                seen = way.seen;
+                shown = way.shown;
+                tables = way.tables;
+                empty = way.empty;
+                emptied = way.emptied;
+                past = way.past;
+                remembers = way.remembers;
+                processor = turn;
+                messages = way.messages;
+                no_shootdowns = way.no_shootdowns;
+              })
+        ]
+
+  -- **The processor always comes back to the kernel.**
+  pub comes_home : {errand : Errand} (run : Run (quiet cfg)) {before : List (Label 1)}
+      → IsAway (run.state 0) errand
+      → Arms errand run.label before 0
+      → IsFair before run
+      → (later : ℕ) × (IsHome errand (run.state later) ⊎ IsBeyond (run.state later))
+  comes_home {errand} run {before} on_trip armed fair =
+      let (later, _, there) =
+        gets_there run fair.fair {Done = IsHome errand} far onward stands 0 (on_trip, armed) in
+      (later, there)
+    where
+      Goes_on : ℕ → Type 0
+      Goes_on now = IsAway (run.state now) errand × Arms errand run.label before now
+
+      far : (now : ℕ) → Goes_on now → ℕ
+      far now (on_trip, _) = away_rank on_trip
+
+      still_arms : (errand : Errand) (now : ℕ)
+          → Unseen (run.label now)
+          → Arms errand run.label before now
+          → Arms errand run.label before (suc now)
+      still_arms (Errand.window _) now unseen _ = tt
+      still_arms Errand.process now unseen armed = still_armed run.label before now unseen armed
+
+      onward : (now : ℕ) (way : Goes_on now)
+          → ((next : Goes_on (suc now)) × Falls
+                (far now way)
+                (event_of (run.label now))
+                (far (suc now) next))
+            ⊎ IsHome errand (run.state (suc now))
+      onward now (on_trip, armed) =
+          let went = next (step_at run now) on_trip in
+          elim went.next [
+            | Next.away still falls ↦ inl ((still, still_arms errand now went.unseen armed), falls)
+            | Next.home_again back ↦ inr back
+          ]
+
+      stands : (now : ℕ) (way : Goes_on now)
+          → Stands (run.state now) (far now way)
+            ⊎ Arrives run fair.fair {Done = IsHome errand} far onward now
+            ⊎ Nears run fair.fair {Done = IsHome errand} far onward now (far now way)
+      stands now (on_trip, armed) = elim (away_stands on_trip) [
+        | inl it ↦ inl it
+        | inr (same, here, _, _, entered, on) ↦
+            let (later, after, _, how) =
+              ends_from cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+                no_ldt entered run fair now on
+                (subst (λ errand. Arms errand run.label before now) same armed) in
+            inr (elim how [
+              | inl ended ↦
+                  trap_nears run fair.fair {Done = IsHome errand} far onward now (on_trip, armed)
+                    later after (is_a_trap (run.label later) ended)
+              | inr beyond ↦ inl (later, after, inr beyond)
+            ])
+      ]
