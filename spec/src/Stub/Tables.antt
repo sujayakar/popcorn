@@ -29,6 +29,7 @@ from native.Nat use div-le_self, min-eq_left, mod-eq_of_lt
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
 from std.Logic use ◌≢◌
+
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What may differ. A process runs with `ts` on.
@@ -62,17 +63,16 @@ pub is_on : (r : Regs) → plain r ≡ r → r.cr0.pg ≡ true → Regs-paging r
 unfolding X86.Proofs.Unfold.all
 is_on r e pg = ap Regs-paging (sym e) ∙ ap Regs-paging (pick_true r.cr0.pg _ _ pg)
 
--- The large page that is ring 3's.
-abbrev pub is_window : ℕ → Bool
-is_window i = eqb i 33
-
-abbrev pub rights : ℕ → ℕ
-rights i = cond (is_window i) 0xe7 0xe3
+-- The large page that the kernel leaves to ring 3, by a table of small ones.
+abbrev pub is_split : ℕ → Bool
+is_split i = eqb i 64
 
 abbrev pub entry : (level : PageLevel) (i : ℕ) → PageEntry
 entry PageLevel.pml4 zero = 0x102027 # 64
 entry PageLevel.pdpt zero = 0x103027 # 64
-entry PageLevel.pd i = (0x20_0000 * i + rights i) # 64
+entry PageLevel.pd i = cond (is_split i) (0x104027 # 64) ((0x20_0000 * i + 0xe3) # 64)
+entry PageLevel.pt zero = 0x4200067 # 64
+entry PageLevel.pt (suc zero) = 0x4201067 # 64
 entry _ _ = 0 # 64
 
 abbrev pub perms : (present user : Bool) → Permissions
@@ -108,6 +108,10 @@ large_page k = record {
   key = 0 # 4;
 }
 
+-- Ring 3 has two of these.
+abbrev pub small_page : ℕ → Page
+small_page k = record (large_page 0) { toPhysFrame = frame (0x420_0000 + 0x1000 * k) }
+
 abbrev upto : ℕ → List ℕ
 upto zero = []
 upto (suc n) = n ∷ upto n
@@ -120,8 +124,13 @@ pub data Cached : Walk → Type 0 where
   first : Cached root
   second : Cached (walk PageLevel.pdpt 0 true true (WalkResult.table (frame 0x10_2000)))
   third : Cached (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000)))
-  page : (k : ℕ) (within : k < 512)
-      → Cached (walk PageLevel.pd k true (is_window k) (WalkResult.page (large_page k)))
+  page : (k : ℕ) (within : k < 512) (whole : is_split k ≡ false)
+      → Cached (walk PageLevel.pd k true false (WalkResult.page (large_page k)))
+  fourth : Cached (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+  ours : (k : ℕ) (within : k < 2)
+      → Cached (walk PageLevel.pt (0x8000 + k) true true (WalkResult.page (small_page k)))
+  absent : (k : ℕ) (beyond : 2 ≤ k) (within : k < 512)
+      → Cached (walk PageLevel.pt (0x8000 + k) false false (WalkResult.failed false))
   beyond : (k : ℕ) → Cached (walk PageLevel.pml4 (suc k) false false (WalkResult.failed false))
   between : (k : ℕ) → Cached (walk PageLevel.pdpt (suc k) false false (WalkResult.failed false))
 
@@ -141,13 +150,6 @@ no_high n p small big =
     let low : 2 ^ 32 ≤ 2 ^ min p 64 = two-pow-le-two-pow 32 (min p 64) omega in
     rw (mod-eq_of_lt {n = n} {m = 2 ^ 64} omega, small_quotient n (2 ^ min p 64) omega)
       (rw (nothing_left (52 - p)) omega)
-
-few_rights : (i : ℕ) → rights i ≤ 0xe7
-few_rights i = go (is_window i)
-  where
-    go : (b : Bool) → cond b 0xe7 0xe3 ≤ 0xe7
-    go true = omega
-    go false = omega
 
 index : {A : Type 0} (f g : ℕ → A) (n : ℕ)
     → map f (upto n) ≡ map g (upto n)
@@ -188,16 +190,29 @@ expected i = record {
   apart = false;
   no_execute = false;
   large = true;
-  rights = perms true (is_window i);
+  rights = perms true false;
   leads_to = large_page i;
 }
 
-pages_are : (u : Free) → map (facts u) (upto 512) ≡ map expected (upto 512)
+pages_are : (u : Free)
+    → map (facts u) (upto 512) ≡ map (λ i. cond (is_split i) (facts u i) (expected i)) (upto 512)
 unfolding X86.Proofs.Unfold.all
 pages_are u = refl
 
-page_facts : (u : Free) (i : ℕ) → i < 512 → facts u i ≡ expected i
-page_facts u = index (facts u) expected 512 (pages_are u)
+pick_false : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+pick_false true x y e = absurd (false≢true (sym e))
+pick_false false x y e = refl
+
+page_facts : (u : Free) (i : ℕ) → i < 512 → is_split i ≡ false → facts u i ≡ expected i
+page_facts u i small whole =
+    index (facts u) (λ i. cond (is_split i) (facts u i) (expected i)) 512 (pages_are u) i small
+    ∙ pick_false (is_split i) _ _ whole
+
+pub whole_entry : (i : ℕ) → is_split i ≡ false → entry PageLevel.pd i ≡ (0x20_0000 * i + 0xe3) # 64
+whole_entry i = pick_false (is_split i) _ _
+
+pub split_entry : (i : ℕ) → is_split i ≡ true → entry PageLevel.pd i ≡ 0x104027 # 64
+split_entry i = pick_true (is_split i) _ _
 
 is_long : (Efer-known (0x500 # 64)).lma ≡ true
 unfolding X86.Proofs.Unfold.all
@@ -209,21 +224,23 @@ no_pse = refl
 
 next_page : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ)
     → i < 512
+    → is_split i ≡ false
     → Walk.next
         (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000)))
         cpu
         (on u)
         la
         (entry PageLevel.pd i)
-      ≡ walk PageLevel.pd (Walk.tagOf (on u) la 21) true (is_window i) (WalkResult.page (large_page i))
+      ≡ walk PageLevel.pd (Walk.tagOf (on u) la 21) true false (WalkResult.page (large_page i))
 unfolding Walk.next Walk.PageEntry-follow Walk.PageEntry-hasReservedBit PageEntry.trim
     PageEntry.PageLevel-is32 Walk.PageEntry-isLarge PageEntry.PageLevel-shift
     Walk.PageLevel-allowsLarge PageEntry.PageLevel-below X86.Std.BitVec.ofNat Walk.tagOf
     Walk.PageEntry-page Bits.field Walk.PhysFrame-typed Bits.bit Bits.slice
-next_page cpu u la i l =
-    let f = page_facts u i l in
-    rw (no_high (0x20_0000 * i + rights i) (CpuModel-physBits cpu) (omega (few_rights i))
-          (wide cpu),
+next_page cpu u la i l whole =
+    let f = page_facts u i l whole in
+    rw
+      (ap (λ e. PageEntry.frame e (CpuModel-physBits cpu)) (whole_entry i whole)
+          ∙ no_high (0x20_0000 * i + 0xe3) (CpuModel-physBits cpu) omega (wide cpu),
         ap (λ (x : Facts). x.present) f, ap (λ (x : Facts). x.no_execute) f,
         ap (λ (x : Facts). x.apart) f, ap (λ (x : Facts). x.large) f,
         ap (λ (x : Facts). x.rights) f, is_long, no_pse, ap (λ (x : Facts). x.leads_to) f)
@@ -233,19 +250,25 @@ next_page cpu u la i l =
 only_address : (cpu : CpuModel) (u : Free) (n : ℕ) (level : PageLevel)
     → n < 2 ^ 32
     → Walk.PageEntry-hasReservedBit (n # 64) cpu (on u) level ≡ (
-        if PageEntry.PageLevel-is32 level
-        then Walk.PageEntry-reserved32 (n # 64) cpu (on u) level
-        else (! (Efer-known (0x500 # 64)).lma && Bits.field (n # 64) 52 11 != 0)
-          || (level == PageLevel.paePdpt && n # 64 &&& Walk.pdpteReserved != 0 # 64)
-          || (PageEntry.noExecute (n # 64) && ! (Efer-known (0x500 # 64)).nxe)
-          || (level != PageLevel.pt
-              && PageEntry.large (n # 64)
-              && (! Walk.PageLevel-allowsLarge cpu level
-                  || PageEntry.frame (n # 64) 13
-                    != PageEntry.frame (n # 64) (PageEntry.PageLevel-shift level)))
-          || ((level == PageLevel.pml4 || level == PageLevel.pml5)
-              && PageEntry.global (n # 64)
-              && CpuModel-hasQuirk cpu Quirk.topLevelGlobalReserved))
+        if PageEntry.PageLevel-is32 level then Walk.PageEntry-reserved32
+          (n # 64)
+          cpu
+          (on u)
+          level else
+          (! (Efer-known (0x500 # 64)).lma && Bits.field (n # 64) 52 11 != 0)
+        || (level == PageLevel.paePdpt && n # 64 &&& Walk.pdpteReserved != 0 # 64)
+        || (PageEntry.noExecute (n # 64) && ! (Efer-known (0x500 # 64)).nxe)
+        || (level != PageLevel.pt
+            && PageEntry.large (n # 64)
+            && (! Walk.PageLevel-allowsLarge cpu level
+                || PageEntry.frame
+                    (n # 64)
+                    13 != PageEntry.frame
+                    (n # 64)
+                    (PageEntry.PageLevel-shift level)))
+        || ((level == PageLevel.pml4 || level == PageLevel.pml5)
+            && PageEntry.global (n # 64)
+            && CpuModel-hasQuirk cpu Quirk.topLevelGlobalReserved))
 unfolding Walk.PageEntry-hasReservedBit
 only_address cpu u n level l = rw (no_high n (CpuModel-physBits cpu) l (wide cpu)) refl
 
@@ -258,6 +281,11 @@ third_ok : (cpu : CpuModel) (u : Free)
     → Walk.PageEntry-hasReservedBit (0x103027 # 64) cpu (on u) PageLevel.pdpt ≡ false
 unfolding X86.Proofs.Unfold.all
 third_ok cpu u = only_address cpu u 0x103027 PageLevel.pdpt omega
+
+fourth_ok : (cpu : CpuModel) (u : Free)
+    → Walk.PageEntry-hasReservedBit (0x104027 # 64) cpu (on u) PageLevel.pd ≡ false
+unfolding X86.Proofs.Unfold.all
+fourth_ok cpu u = only_address cpu u 0x104027 PageLevel.pd omega
 
 next_second : (cpu : CpuModel) (u : Free) (la : Bits 64)
     → Walk.next root cpu (on u) la (0x102027 # 64)
@@ -284,6 +312,54 @@ unfolding Walk.next Walk.PageEntry-follow PageEntry.trim X86.Std.BitVec.ofNat Bi
     PageEntry.tableType Cr0-ofBits X86.Std.BitVec.setWidth Bits.lane
 next_third cpu u la = rw (third_ok cpu u) refl
 
+next_fourth : (cpu : CpuModel) (u : Free) (la : Bits 64)
+    → Walk.next
+        (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000)))
+        cpu
+        (on u)
+        la
+        (0x104027 # 64)
+      ≡ walk PageLevel.pt (Walk.tagOf (on u) la 21) true true (WalkResult.table (frame 0x10_4000))
+unfolding Walk.next Walk.PageEntry-follow PageEntry.trim X86.Std.BitVec.ofNat Bits.bit Walk.tagOf
+    Walk.Permissions-meet X86.Std.BitVec.getLsbD Bits.field X86.Std.BitVec.toNat
+    X86.Std.BitVec.◌>>>◌ Bits.slice PageEntry.PageLevel-is32 Bits.zext PageEntry.PageLevel-below
+    PageEntry.PageLevel-shift Walk.PageEntry-isLarge Walk.PhysFrame-typed PageEntry.frame
+    PageEntry.tableType Cr0-ofBits X86.Std.BitVec.setWidth Bits.lane
+next_fourth cpu u la = rw (fourth_ok cpu u) refl
+
+small_ok : (cpu : CpuModel) (u : Free) (k : ℕ)
+    → k < 2
+    → Walk.PageEntry-hasReservedBit (entry PageLevel.pt k) cpu (on u) PageLevel.pt ≡ false
+unfolding X86.Proofs.Unfold.all
+small_ok cpu u zero _ = only_address cpu u 0x4200067 PageLevel.pt omega
+small_ok cpu u (suc zero) _ = only_address cpu u 0x4201067 PageLevel.pt omega
+small_ok cpu u (suc (suc _)) l = absurd omega
+
+next_small : (cpu : CpuModel) (u : Free) (la : Bits 64) (k : ℕ)
+    → k < 2
+    → Walk.next
+        (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+        cpu
+        (on u)
+        la
+        (entry PageLevel.pt k)
+      ≡ walk PageLevel.pt (Walk.tagOf (on u) la 12) true true (WalkResult.page (small_page k))
+unfolding X86.Proofs.Unfold.all
+next_small cpu u la zero l = rw (small_ok cpu u 0 l) refl
+next_small cpu u la (suc zero) l = rw (small_ok cpu u 1 l) refl
+next_small cpu u la (suc (suc _)) l = absurd omega
+
+next_absent : (cpu : CpuModel) (u : Free) (la : Bits 64)
+    → Walk.next
+        (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+        cpu
+        (on u)
+        la
+        (0 # 64)
+      ≡ walk PageLevel.pt (Walk.tagOf (on u) la 12) false false (WalkResult.failed false)
+unfolding X86.Proofs.Unfold.all
+next_absent cpu u la = refl
+
 next_beyond : (cpu : CpuModel) (u : Free) (la : Bits 64)
     → Walk.next root cpu (on u) la (0 # 64)
       ≡ walk PageLevel.pml4 (Walk.tagOf (on u) la 39) false false (WalkResult.failed false)
@@ -306,7 +382,8 @@ next_between cpu u la = refl
 abbrev pub table_at : PageLevel → ℕ
 table_at PageLevel.pml4 = 0x10_1000
 table_at PageLevel.pdpt = 0x10_2000
-table_at _ = 0x10_3000
+table_at PageLevel.pd = 0x10_3000
+table_at _ = 0x10_4000
 
 abbrev pub word : Contents → PAddr → Bits 64
 word contents a = Contents-read contents 64 (range' a 8)
@@ -315,6 +392,7 @@ pub record HasTables (contents : Contents) : Type 0 where
   pub fourth_level : (i : ℕ) → i < 512 → word contents (0x10_1000 + 8 * i) ≡ entry PageLevel.pml4 i
   pub third_level : (i : ℕ) → i < 512 → word contents (0x10_2000 + 8 * i) ≡ entry PageLevel.pdpt i
   pub second_level : (i : ℕ) → i < 512 → word contents (0x10_3000 + 8 * i) ≡ entry PageLevel.pd i
+  pub first_level : (i : ℕ) → i < 512 → word contents (0x10_4000 + 8 * i) ≡ entry PageLevel.pt i
 
 field_lt : (la : Bits 64) (lo len : ℕ) → Bits.field la lo len < 2 ^ len
 unfolding Bits.field
@@ -329,8 +407,7 @@ field_is la lo len l =
     rw (X86.Std.BitVec.toNat_ofNat len, X86.Std.BitVec.toNat_ofNat 64, min-eq_left l,
       mod-eq_of_lt small)
 
-pub tag_is :
-    (u : Free) (la : Bits 64) (n : ℕ) → Walk.tagOf (on u) la n ≡ Bits.field la n (48 - n)
+pub tag_is : (u : Free) (la : Bits 64) (n : ℕ) → Walk.tagOf (on u) la n ≡ Bits.field la n (48 - n)
 unfolding X86.Proofs.Unfold.all
 tag_is u la n = refl
 
@@ -347,6 +424,14 @@ tag_third la h = omega (field_is la 39 9 omega, field_is la 30 9 omega, field_is
 tag_second : (la : Bits 64) → Bits.field la 30 18 ≡ 0 → Bits.field la 21 27 ≡ Bits.field la 21 9
 tag_second la h = omega (field_is la 30 18 omega, field_is la 21 9 omega, field_is la 21 27 omega,
     low_second (toNat la / 2 ^ 21))
+
+low_first : (n : ℕ) → n / 512 % 0x800_0000 ≡ 64 → n % 0x10_0000_0000 ≡ 0x8000 + n % 512
+low_first n h = omega
+
+tag_first :
+    (la : Bits 64) → Bits.field la 21 27 ≡ 64 → Bits.field la 12 36 ≡ 0x8000 + Bits.field la 12 9
+tag_first la h = omega (field_is la 21 27 omega, field_is la 12 9 omega, field_is la 12 36 omega,
+    low_first (toNat la / 2 ^ 12))
 
 -- ## Extending a walk
 
@@ -386,7 +471,32 @@ cached_second : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ)
           la
           (entry PageLevel.pd i))
 cached_second cpu u la i l top e =
-    rw (next_page cpu u la i l, tag_is u la 21, tag_second la top, e) (page i l)
+    by_cases (is_split i)
+      (λ split.
+        let is_64 : i ≡ 64 = (eqb-eq-true_iff i 64).0 split in
+        rw (split_entry i split, next_fourth cpu u la, tag_is u la 21, tag_second la top, e, is_64)
+          fourth)
+      λ whole.
+        rw (next_page cpu u la i l whole, tag_is u la 21, tag_second la top, e) (page i l whole)
+
+cached_first : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ)
+    → i < 512
+    → Bits.field la 21 27 ≡ 64
+    → Bits.field la 12 9 ≡ i
+    → Cached (
+        Walk.next
+          (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+          cpu
+          (on u)
+          la
+          (entry PageLevel.pt i))
+cached_first cpu u la zero l top e =
+    rw (next_small cpu u la 0 omega, tag_is u la 12, tag_first la top, e) (ours 0 omega)
+cached_first cpu u la (suc zero) l top e =
+    rw (next_small cpu u la 1 omega, tag_is u la 12, tag_first la top, e) (ours 1 omega)
+cached_first cpu u la (suc (suc i)) l top e =
+    rw (next_absent cpu u la, tag_is u la 12, tag_first la top, e)
+      (absent (suc (suc i)) omega omega)
 
 pub table_inj : {f g : PhysFrame} → WalkResult.table f ≡ WalkResult.table g → f ≡ g
 table_inj e = cc
@@ -400,11 +510,19 @@ second_covers u la h =
     sym (eq_of_beq 0 (Walk.tagOf (on u) la 39) (and_right _ _ h) ∙ tag_is u la 39)
 
 third_covers : (u : Free) (la : Bits 64)
-    → Walk.covers (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000))) (on u) la ≡ true
+    → Walk.covers (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000))) (on u) la
+      ≡ true
     → Bits.field la 30 18 ≡ 0
 unfolding Walk.covers Walk.shift PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
-third_covers u la h =
-    sym (eq_of_beq 0 (Walk.tagOf (on u) la 30) (and_right _ _ h) ∙ tag_is u la 30)
+third_covers u la h = sym (eq_of_beq 0 (Walk.tagOf (on u) la 30) (and_right _ _ h) ∙ tag_is u la 30)
+
+fourth_covers : (u : Free) (la : Bits 64)
+    → Walk.covers (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000))) (on u) la
+      ≡ true
+    → Bits.field la 21 27 ≡ 64
+unfolding Walk.covers Walk.shift PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
+fourth_covers u la h =
+    sym (eq_of_beq 64 (Walk.tagOf (on u) la 21) (and_right _ _ h) ∙ tag_is u la 21)
 
 own_space : (u : Free) → (0 # 12 == Paging.pcid (on u)) ≡ true
 unfolding X86.Proofs.Unfold.all
@@ -460,7 +578,26 @@ covers_second : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ)
         la
       ≡ true
 unfolding Walk.shift PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
-covers_second cpu u la i l = rw (next_page cpu u la i l) (covers_own u la _ refl refl)
+covers_second cpu u la i l =
+    by_cases (is_split i)
+      (λ split. rw (split_entry i split, next_fourth cpu u la) (covers_own u la _ refl refl))
+      λ whole. rw (next_page cpu u la i l whole) (covers_own u la _ refl refl)
+
+covers_first : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ)
+    → Walk.covers
+        (Walk.next
+          (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+          cpu
+          (on u)
+          la
+          (entry PageLevel.pt i))
+        (on u)
+        la
+      ≡ true
+unfolding Walk.shift PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
+covers_first cpu u la zero = rw (next_small cpu u la 0 omega) (covers_own u la _ refl refl)
+covers_first cpu u la (suc zero) = rw (next_small cpu u la 1 omega) (covers_own u la _ refl refl)
+covers_first cpu u la (suc (suc i)) = rw (next_absent cpu u la) (covers_own u la _ refl refl)
 
 pub extended : (cpu : CpuModel) (u : Free) (contents : Contents)
     → HasTables contents
@@ -481,7 +618,13 @@ extended cpu u contents tables third t e la c =
     rw (← table_inj e, tables.second_level (Bits.field la 21 9) (field_lt la 21 9))
       (cached_second cpu u la _ (field_lt la 21 9) (third_covers u la c) refl,
         covers_second cpu u la _ (field_lt la 21 9))
-extended cpu u contents tables (page k l) t e la c = absurd cc
+extended cpu u contents tables fourth t e la c =
+    rw (← table_inj e, tables.first_level (Bits.field la 12 9) (field_lt la 12 9))
+      (cached_first cpu u la _ (field_lt la 12 9) (fourth_covers u la c) refl,
+        covers_first cpu u la _)
+extended cpu u contents tables (page k l _) t e la c = absurd cc
+extended cpu u contents tables (ours k l) t e la c = absurd cc
+extended cpu u contents tables (absent k _ l) t e la c = absurd cc
 extended cpu u contents tables (beyond k) t e la c = absurd cc
 extended cpu u contents tables (between k) t e la c = absurd cc
 
@@ -505,13 +648,18 @@ same_entry was is second t e la =
 same_entry was is third t e la =
     let small = field_lt la 21 9 in
     rw (← table_inj e) (was.second_level _ small ∙ sym (is.second_level _ small))
-same_entry was is (page k l) t e la = absurd cc
+same_entry was is fourth t e la =
+    let small = field_lt la 12 9 in
+    rw (← table_inj e) (was.first_level _ small ∙ sym (is.first_level _ small))
+same_entry was is (page k l _) t e la = absurd cc
+same_entry was is (ours k l) t e la = absurd cc
+same_entry was is (absent k _ l) t e la = absurd cc
 same_entry was is (beyond k) t e la = absurd cc
 same_entry was is (between k) t e la = absurd cc
 
 -- Where the tables are.
 abbrev pub is_table : PAddr → Bool
-is_table a = leb 0x10_1000 a && ltb a 0x10_4000
+is_table a = leb 0x10_1000 a && ltb a 0x10_5000
 
 pub keeps_tables : (before after : Contents)
     → ((a : PAddr) → is_table a ≡ true → Table.get after a ≡ Table.get before a)
@@ -522,33 +670,33 @@ keeps_tables before after same tables = record {
   fourth_level = λ i small. unchanged 0x10_1000 i small omega omega ∙ tables.fourth_level i small;
   third_level = λ i small. unchanged 0x10_2000 i small omega omega ∙ tables.third_level i small;
   second_level = λ i small. unchanged 0x10_3000 i small omega omega ∙ tables.second_level i small;
+  first_level = λ i small. unchanged 0x10_4000 i small omega omega ∙ tables.first_level i small;
 }
   where
-    inside : (a : PAddr) → 0x10_1000 ≤ a → a < 0x10_4000 → Table.get after a ≡ Table.get before a
-    inside a above below =
-        same a (
-          and_both _ _ ((leb-eq-true_iff 0x10_1000 a).1 above)
-            ((ltb-eq-true_iff a 0x10_4000).1 below))
+    inside : (a : PAddr) → 0x10_1000 ≤ a → a < 0x10_5000 → Table.get after a ≡ Table.get before a
+    inside a above below = same a (
+        and_both _ _ ((leb-eq-true_iff 0x10_1000 a).1 above)
+          ((ltb-eq-true_iff a 0x10_5000).1 below))
 
     bytes : (n a : ℕ)
         → 0x10_1000 ≤ a
-        → a + n ≤ 0x10_4000
+        → a + n ≤ 0x10_5000
         → map (Table.get after) (range' a n) ≡ map (Table.get before) (range' a n)
     bytes zero a _ _ = refl
-    bytes (suc n) a low high =
-        rw (inside a low omega, bytes n (suc a) omega omega) refl
+    bytes (suc n) a low high = rw (inside a low omega, bytes n (suc a) omega omega) refl
 
     unchanged : (base i : ℕ)
         → i < 512
         → 0x10_1000 ≤ base
-        → base ≤ 0x10_3000
+        → base ≤ 0x10_4000
         → word after (base + 8 * i) ≡ word before (base + 8 * i)
     unchanged base i small low high = ap (Bits.ofBytes 64) (bytes 8 (base + 8 * i) omega omega)
 
 -- ## No page is clean
 
 marked_pages :
-    map (λ i. PageEntry.dirty (entry PageLevel.pd i)) (upto 512) ≡ map (λ _. true) (upto 512)
+    map (λ i. is_split i || PageEntry.dirty (entry PageLevel.pd i)) (upto 512)
+    ≡ map (λ _. true) (upto 512)
 unfolding X86.Proofs.Unfold.all
 marked_pages = refl
 
@@ -568,8 +716,35 @@ marked_third : (cpu : CpuModel) (u : Free) (la : Bits 64) (leaf : Page)
         (PageEntry.setDirty (0x103027 # 64))).result
       ≢ WalkResult.page leaf
 unfolding X86.Proofs.Unfold.all
-marked_third cpu u la leaf =
-    rw (only_address cpu u 0x103067 PageLevel.pdpt omega) λ never. cc never
+marked_third cpu u la leaf = rw (only_address cpu u 0x103067 PageLevel.pdpt omega) λ never. cc never
+
+marked_fourth : (cpu : CpuModel) (u : Free) (la : Bits 64) (leaf : Page)
+    → (Walk.next
+        (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000)))
+        cpu
+        (on u)
+        la
+        (PageEntry.setDirty (0x104027 # 64))).result
+      ≢ WalkResult.page leaf
+unfolding X86.Proofs.Unfold.all
+marked_fourth cpu u la leaf = rw (only_address cpu u 0x104067 PageLevel.pd omega) λ never. cc never
+
+clean_first : (cpu : CpuModel) (u : Free) (la : Bits 64) (leaf : Page)
+    → (Walk.next
+        (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+        cpu
+        (on u)
+        la
+        (PageEntry.setDirty (0 # 64))).result
+      ≢ WalkResult.page leaf
+unfolding X86.Proofs.Unfold.all
+clean_first cpu u la leaf never = cc never
+
+small_marked : (k : ℕ) → k < 2 → PageEntry.dirty (entry PageLevel.pt k) ≡ true
+unfolding X86.Proofs.Unfold.all
+small_marked zero _ = refl
+small_marked (suc zero) _ = refl
+small_marked (suc (suc _)) l = absurd omega
 
 clean_third : (cpu : CpuModel) (u : Free) (la : Bits 64) (leaf : Page)
     → (Walk.next
@@ -604,6 +779,39 @@ at_third : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ) (leaf : Page)
 at_third cpu u la zero leaf = marked_third cpu u la leaf
 at_third cpu u la (suc i) leaf = clean_third cpu u la leaf
 
+at_second : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ) (leaf : Page)
+    → i < 512
+    → PageEntry.dirty (entry PageLevel.pd i) ≡ false
+    → (Walk.next
+        (walk PageLevel.pd 0 true true (WalkResult.table (frame 0x10_3000)))
+        cpu
+        (on u)
+        la
+        (PageEntry.setDirty (entry PageLevel.pd i))).result
+      ≢ WalkResult.page leaf
+at_second cpu u la i leaf small clean =
+    by_cases (is_split i) (λ split. rw (split_entry i split) (marked_fourth cpu u la leaf))
+      λ whole. absurd (false≢true (
+          sym (ap2 whole clean)
+          ∙ index (λ i. is_split i || PageEntry.dirty (entry PageLevel.pd i)) (λ _. true) 512
+              marked_pages i small))
+  where
+    ap2 : {a b : Bool} → a ≡ false → b ≡ false → (a || b) ≡ false
+    ap2 one other = rw (one, other) refl
+
+at_first : (cpu : CpuModel) (u : Free) (la : Bits 64) (i : ℕ) (leaf : Page)
+    → PageEntry.dirty (entry PageLevel.pt i) ≡ false
+    → (Walk.next
+        (walk PageLevel.pt 64 true true (WalkResult.table (frame 0x10_4000)))
+        cpu
+        (on u)
+        la
+        (PageEntry.setDirty (entry PageLevel.pt i))).result
+      ≢ WalkResult.page leaf
+at_first cpu u la zero leaf clean = absurd (false≢true (sym clean ∙ small_marked 0 omega))
+at_first cpu u la (suc zero) leaf clean = absurd (false≢true (sym clean ∙ small_marked 1 omega))
+at_first cpu u la (suc (suc _)) leaf _ = clean_first cpu u la leaf
+
 -- So a write never has to mark one.
 pub never_clean : (cpu : CpuModel) (u : Free) (contents : Contents)
     → HasTables contents
@@ -623,11 +831,12 @@ never_clean cpu u contents tables second t e la leaf =
       λ _. at_third cpu u la _ leaf
 never_clean cpu u contents tables third t e la leaf =
     rw (← table_inj e, tables.second_level (Bits.field la 21 9) (field_lt la 21 9))
-      λ clean.
-        absurd (false≢true (
-          sym clean
-          ∙ index (λ i. PageEntry.dirty (entry PageLevel.pd i)) (λ _. true) 512 marked_pages _
-              (field_lt la 21 9)))
-never_clean cpu u contents tables (page k l) t e la leaf = absurd cc
+      (at_second cpu u la _ leaf (field_lt la 21 9))
+never_clean cpu u contents tables fourth t e la leaf =
+    rw (← table_inj e, tables.first_level (Bits.field la 12 9) (field_lt la 12 9))
+      (at_first cpu u la _ leaf)
+never_clean cpu u contents tables (page k l _) t e la leaf = absurd cc
+never_clean cpu u contents tables (ours k l) t e la leaf = absurd cc
+never_clean cpu u contents tables (absent k _ l) t e la leaf = absurd cc
 never_clean cpu u contents tables (beyond k) t e la leaf = absurd cc
 never_clean cpu u contents tables (between k) t e la leaf = absurd cc

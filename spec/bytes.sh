@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes the boot stub, a file of four pages, as src/Stub/Bytes.antt.
+# Writes the boot stub, a file of five pages, as src/Stub/Bytes.antt.
 set -euo pipefail
 
 cat <<'HEAD'
@@ -9,7 +9,7 @@ cat <<'HEAD'
 from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌
 HEAD
-for page in 0 1 2 3; do
+for page in 0 1 2 3 4; do
     echo
     echo "unfoldable pub page$page : List ℕ"
     echo "page$page ="

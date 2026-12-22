@@ -1,12 +1,11 @@
--- Popcorn's tables of pages, as the proof of ring 3 takes them: the first GiB for the kernel, in
--- pages of 2 MiB where each address is its own, and one of those pages, the window, for ring 3 too.
+-- Popcorn's tables of pages, as the proof of ring 3 takes them: the kernel's memory in pages of 2 MiB
+-- where each address is its own, and for ring 3, two small pages of the window at an address of their own.
 
 from Microkernel.Stub.Entered use leb_false
 from Microkernel.Stub.Known use is_window
 from Microkernel.Stub.Tables use is_table
 from Ring3.Entries use nothing_there, shifted, upper_is
-from Ring3.Space use number
-from Ring3.Window use Window
+from Ring3.Space use Space, number
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use X86.Base.Bits
 from X86.Base.Address use Contents, PAddr
@@ -18,7 +17,9 @@ from X86.Machine.PageEntry.PageLevel use pd, pdpt, pml4, pt
 use X86.Std.BitVec
 from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from native.Nat use mod-eq_of_lt
+from std.Option use Option, none, some
 from std.Bool use Bool, false, not, true, false≢true, ◌&&◌
+
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- What stays as it is in ring 3: all but the window, and the tables, where the processor may mark
@@ -29,11 +30,30 @@ user_fixed a = not (is_window a) && not (is_table a)
 unfoldable pub spot : PageLevel → ℕ
 spot pml4 = 0x101
 spot pdpt = 0x102
-spot _ = 0x103
+spot pd = 0x103
+spot _ = 0x104
 
 unfoldable pub way : PageLevel → ℕ
-way pd = 33
+way pd = 64
 way _ = 0
+
+-- Ring 3's pages, by number
+unfoldable pub ours : ℕ → Option ℕ
+ours zero = some 0x4200
+ours (suc zero) = some 0x4201
+ours _ = none
+
+pub ours_are : (i : ℕ) {p : ℕ} → ours i ≡ some p → (0x4200 ≤ p) × (p ≤ 0x4201)
+unfolding ours
+ours_are zero {p} h = let e : 0x4200 ≡ p = cc in rw (← e) (omega, omega)
+ours_are (suc zero) {p} h = let e : 0x4201 ≡ p = cc in rw (← e) (omega, omega)
+ours_are (suc (suc _)) h = absurd cc
+
+pub ours_at : (k : ℕ) → k < 2 → ours k ≡ some (0x4200 + k)
+unfolding ours
+ours_at zero _ = refl
+ours_at (suc zero) _ = refl
+ours_at (suc (suc _)) never = absurd omega
 
 unfoldable pub kernel : PageLevel → ℕ → PageEntry
 kernel pd i = Bits.ofNat 64 (i * 2 ^ 21 + 0xe3)
@@ -44,9 +64,12 @@ pub kernel_value : (i : ℕ) → Bits.toNat (kernel pd i) ≡ (i * 2 ^ 21 + 0xe3
 unfolding kernel
 kernel_value i = BitVec.toNat_ofNat 64 _
 
-pub kernel_bit : (i k : ℕ) → Nat.min k 64 ≡ k → Bits.bit (kernel pd i) k ≡ ((i * 2 ^ 21 + 0xe3) % 2 ^ 64 / 2 ^ k % 2 == 1)
+pub kernel_bit : (i k : ℕ)
+    → Nat.min k 64 ≡ k
+    → Bits.bit (kernel pd i) k ≡ ((i * 2 ^ 21 + 0xe3) % 2 ^ 64 / 2 ^ k % 2 == 1)
 unfolding Bits.bit BitVec.getLsbD
-kernel_bit i k small = ap (λ x. x % 2 == 1) (shifted (kernel pd i) k small ∙ ap (λ x. x / 2 ^ k) (kernel_value i))
+kernel_bit i k small =
+    ap (λ x. x % 2 == 1) (shifted (kernel pd i) k small ∙ ap (λ x. x / 2 ^ k) (kernel_value i))
 
 pub kernel_user : (i : ℕ) → PageEntry.user (kernel pd i) ≡ false
 kernel_user i =
@@ -60,7 +83,9 @@ kernel_large i =
 
 pub kernel_base : (i : ℕ) → i < 512 → PageEntry.pageBase (kernel pd i) pd ≡ i * 2 ^ 21
 unfolding PageEntry.pageBase PageEntry.frame PageLevel-shift
-kernel_base i small = ap (λ x. x * 2 ^ 21) (upper_is (kernel pd i) 21 31 refl ∙ ap (λ x. x / 2 ^ 21 % 2 ^ 31) (kernel_value i) ∙ omega)
+kernel_base i small =
+    ap (λ x. x * 2 ^ 21)
+      (upper_is (kernel pd i) 21 31 refl ∙ ap (λ x. x / 2 ^ 21 % 2 ^ 31) (kernel_value i) ∙ omega)
 
 pub guarded : (level : PageLevel) (i : ℕ)
     → PageEntry.present (kernel level i) ≡ true
@@ -76,7 +101,7 @@ guarded PageLevel.pt32 i there = absurd (false≢true (sym nothing_there ∙ the
 guarded PageLevel.pd32 i there = absurd (false≢true (sym nothing_there ∙ there))
 
 pub flat : (level : PageLevel) (i : ℕ) {la : ℕ}
-    → la < 2 ^ 30
+    → la < 2 ^ 27
     → la / 2 ^ PageLevel-shift level ≡ number way level * 512 + i
     → PageEntry.present (kernel level i) ≡ true
     → PageEntry.pageBase (kernel level i) level + la % 2 ^ PageLevel-shift level ≡ la
@@ -93,11 +118,14 @@ flat PageLevel.pd32 i home for_it there = absurd (false≢true (sym nothing_ther
 -- ## Which memory is which
 
 pub window_moves : (a : PAddr) → 0x420_0000 ≤ a → a < 0x440_0000 → user_fixed a ≡ false
-window_moves a low high = rw ((leb-eq-true_iff 0x420_0000 a).1 low, (ltb-eq-true_iff a 0x440_0000).1 high) refl
+window_moves a low high =
+    rw ((leb-eq-true_iff 0x420_0000 a).1 low, (ltb-eq-true_iff a 0x440_0000).1 high) refl
 
-pub table_moves : (a : PAddr) → 0x10_1000 ≤ a → a < 0x10_4000 → user_fixed a ≡ false
+pub table_moves : (a : PAddr) → 0x10_1000 ≤ a → a < 0x10_5000 → user_fixed a ≡ false
 table_moves a low high =
-    rw (leb_false 0x420_0000 a omega, (leb-eq-true_iff 0x10_1000 a).1 low, (ltb-eq-true_iff a 0x10_4000).1 high) refl
+    rw (leb_false 0x420_0000 a omega, (leb-eq-true_iff 0x10_1000 a).1 low,
+        (ltb-eq-true_iff a 0x10_5000).1 high)
+      refl
 
 pub kernel_stays : (a : PAddr) → a < 0x10_1000 → user_fixed a ≡ true
 kernel_stays a high = rw (leb_false 0x420_0000 a omega, leb_false 0x10_1000 a high) refl
@@ -124,36 +152,40 @@ near PageLevel.paePdpt = omega
 near PageLevel.pt32 = omega
 near PageLevel.pd32 = omega
 
-pub clear : (level : PageLevel) → spot level / 512 ≡ 33 → ⊥
+below_ours : (level : PageLevel) → 0x4200 ≤ spot level → ⊥
 unfolding spot
-clear pml4 h = omega h
-clear pdpt h = omega h
-clear pd h = omega h
-clear pt h = omega h
-clear PageLevel.pml5 h = omega h
-clear PageLevel.paePdpt h = omega h
-clear PageLevel.pt32 h = omega h
-clear PageLevel.pd32 h = omega h
+below_ours pml4 h = omega h
+below_ours pdpt h = omega h
+below_ours pd h = omega h
+below_ours pt h = omega h
+below_ours PageLevel.pml5 h = omega h
+below_ours PageLevel.paePdpt h = omega h
+below_ours PageLevel.pt32 h = omega h
+below_ours PageLevel.pd32 h = omega h
+
+pub clear : (level : PageLevel) {i p : ℕ} → ours i ≡ some p → p ≡ spot level → ⊥
+clear level {i} there same = below_ours level (omega ((ours_are i there).0, same))
 
 -- Popcorn's tables, with `image` in memory
-unfoldable pub window : Contents → Window
+unfoldable pub window : Contents → Space
 unfolding number way
 window image = record {
   spot = spot;
   way = way;
-  page = 33;
+  frame = ours;
   kernel = kernel;
   guarded = guarded;
-  home = λ la. la < 2 ^ 30;
+  home = λ la. la < 2 ^ 27;
   low = λ home. omega home;
   flat = flat;
-  flat_page = λ home for_it. omega (home, for_it);
+  elsewhere = λ home there. omega (home, there);
   fixed = λ a. user_fixed a ≡ true;
   image = image;
-  safe = λ {a} fixed there. false≢true (sym (window_moves a omega omega) ∙ fixed);
+  safe = λ {a} {i} fixed there.
+      let (low, high) = ours_are i there in false≢true (sym (window_moves a omega omega) ∙ fixed);
   loose = loose;
   near = near;
-  page_near = omega;
+  frame_near = λ {i} there. omega (ours_are i there);
   clear = clear;
 }
 
