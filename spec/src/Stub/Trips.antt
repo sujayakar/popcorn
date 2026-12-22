@@ -5,7 +5,11 @@ from Microkernel.Boots use quiet
 from Microkernel.Handoff use the_processor
 from Microkernel.Ports use before
 from Microkernel.Stub.Emptied use IsEmpty
-from Microkernel.Stub.Entered use calling, framed, own_mem
+from Microkernel.Stub.Blanked use still_calling, still_cleared, wiped, wipes
+from Microkernel.Stub.Blanks use vectors
+from Microkernel.Stub.Duties use Doing
+from Microkernel.Stub.Entered use Entered, calling, enters, framed, own_mem
+from Microkernel.Stub.Good use plus
 from Microkernel.Stub.Evaluate use Mem
 from Microkernel.Stub.Fine use lap_fine, pass_fine
 from Microkernel.Stub.Fits use Fits, resting
@@ -22,7 +26,6 @@ from Microkernel.Stub.Lifts use IsUnderWay, Unseen, Went, me, turns
 from Microkernel.Stub.Paging use user_fixed
 use Microkernel.Stub.Passes
 from Microkernel.Stub.Passes use Pass, passing
-use Microkernel.Stub.Round
 from Microkernel.Stub.Shown use IsShown
 from Microkernel.Stub.Sight use Pinned
 from Microkernel.Stub.Silent use is_timer
@@ -33,19 +36,20 @@ from Microkernel.Stub.Theorem use IsFine
 from Microkernel.Stub.Translates use HasRam
 from Microkernel.Stub.Trip use Comes
 from Microkernel.Stub.Works use Rests, mem_of
-from Prim.Native.Nat use ◌<◌
+from Prim.Native.Nat use ℕ, ◌<◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use toNat
 use X86.Base.Table
 use X86.Config.Config
-from X86.Config.Config use Config
+from X86.Config.Config use Config, CpuModel
 from X86.Proofs.Basics use and_left, and_right
 from X86.Init use Fin, eqFin, ◌#◌
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Processor use Processor, ProcessorEvent, Status
 from X86.State.Apic use ApicSignal
+from X86.State.Control use Xcr0
 from X86.State.Interrupt use Exception
 from X86.State.Regs use Gpr, Regs
 from X86.State.Segment use Selector-isNull, ring3
@@ -54,6 +58,7 @@ from X86.Std.List use ◌∈◌
 from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from std.List use []
 from std.Logic use inl, inr, ◌⊎◌
+
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- The kernel's own memory, but for the marks in the page tables
@@ -68,16 +73,58 @@ frames r m a here =
     ∙ written entry_fixed (own_bytes r) m refl a here
 
 fixed_twice : (a : PAddr) → kernel_fixed a ≡ true → (entry_fixed a ≡ true) × (user_fixed a ≡ true)
-fixed_twice a both = (and_left (entry_fixed a) (user_fixed a) both, and_right (entry_fixed a) (user_fixed a) both)
+fixed_twice a both =
+    (and_left (entry_fixed a) (user_fixed a) both, and_right (entry_fixed a) (user_fixed a) both)
+
+-- Of the registers that the caller finds again, `enter` erases none.
+still_rcx : (r : Regs) → Table.get (wiped r).gpr Gpr.rcx ≡ Table.get r.gpr Gpr.rcx
+unfolding Table.get Table.set
+still_rcx r = refl
+
+still_comes : (r y : Regs) → Comes (wiped r) y → Comes r y
+unfolding Table.get Table.set
+still_comes r y comes = record {
+  rip = comes.rip;
+  rsp = comes.rsp;
+  rbx = comes.rbx;
+  rbp = comes.rbp;
+  r12 = comes.r12;
+  r13 = comes.r13;
+  r14 = comes.r14;
+  r15 = comes.r15;
+}
+
+still_fits : (r y : Regs) → Fits (wiped r) y → Fits r y
+still_fits r y fits = record {
+  is_set = fits.is_set;
+  xcr0 = fits.xcr0;
+  msrs = fits.msrs;
+  sysenter = fits.sysenter;
+  ldtr = fits.ldtr;
+}
 
 mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
-    (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) (held : (a : PAddr) → Held a → entry_fixed a ≡ true)
+    (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a)
+    (held : (a : PAddr) → Held a → entry_fixed a ≡ true)
     -- The registers and memory as the kernel makes the call
     (r : Regs) (m : Mem) (settled : resting r ≡ r) (code : image m ≡ m) (marked : busy m ≡ m)
     (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000)
-    (tiles : r.system.xcr0.tiledata ≡ false) (msrs : Bits.bit r.system.userMsrCtl 0 ≡ false)
+    (vec : r.system.xcr0 ≡ vectors) (msrs : Bits.bit r.system.userMsrCtl 0 ≡ false)
     (sysenter : Selector-isNull r.system.sysenter.cs ≡ true)
     (no_ldt : toNat r.system.ldtr.table.limit < 7) where
+  -- What `enter` has in its registers once it has erased them
+  abbrev w : Regs
+  w = wiped r
+
+  abbrev tiles : w.system.xcr0.tiledata ≡ false
+  tiles = ap (λ (it : Xcr0). it.tiledata) vec
+
+  pub low_ : toNat (landing (Table.get w.gpr Gpr.rcx)) < 0x1_0000_0000
+  low_ = subst (λ v. toNat (landing v) < 0x1_0000_0000) (sym (still_rcx r)) low
+
+  abbrev c : CpuModel
+  c = cfg.cpu (first 0)
+
   -- The kernel goes on from here, with its memory as it was.
   pub record IsHome (t : X86Machine 1) : Type 0 where
     pub is_ready : (the_processor t).status ≡ Status.ready
@@ -96,14 +143,19 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
     at_window :
         (way : IsUnderWay Held pinned (Holding Held m (Pass cfg runs ram Held pinned held r m)) s)
         → IsAway s
-    with_process : (here : calling r ≡ r)
-        (way : IsUnderWay Held pinned (Holding Held m (Lap cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt)) s)
+    with_process :
+        (here : calling w ≡ w)
+        (way : IsUnderWay Held pinned
+          (Holding Held m (
+            Lap cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter no_ldt))
+          s)
         → IsAway s
 
   pub away_fine : {s : X86Machine 1} → IsAway s → IsFine (the_processor s)
   away_fine (IsAway.at_window way) = pass_fine cfg runs ram Held pinned held r m way.processor.0
   away_fine (IsAway.with_process here way) =
-      lap_fine cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt way.processor.0
+      lap_fine cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter no_ldt
+        way.processor.0
 
   -- What the machine shows as the kernel is about to run a gate's first instruction
   pub record IsLeaving (s : X86Machine 1) : Type 0 where
@@ -133,20 +185,30 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
     no_shootdowns = leaving.no_shootdowns;
   }
 
-  pub to_window : {s : X86Machine 1} (way : Way) → r.rip ≡ Way-start way # 64 → IsLeaving s → IsAway s
+  pub to_window :
+      {s : X86Machine 1} (way : Way) → r.rip ≡ Way-start way # 64 → IsLeaving s → IsAway s
   to_window {s} way there leaving = IsAway.at_window (
       under_way leaving (
-        Passes.sets_off cfg runs ram Held pinned held r m way settled code there low (the_processor s)
-          leaving.is_ready leaving.regs leaving.rests))
+        Passes.sets_off cfg runs ram Held pinned held r m way settled code there low
+          (the_processor s) leaving.is_ready leaving.regs leaving.rests))
 
-  pub to_process : {s : X86Machine 1} → calling r ≡ r → IsLeaving s → IsAway s
-  to_process {s} here leaving = IsAway.with_process here (
+  pub to_process : {s : X86Machine 1} → r.rip ≡ 0x100e00 # 64 → IsLeaving s → IsAway s
+  to_process {s} there leaving = IsAway.with_process here (
       under_way leaving (
-        Round.sets_off cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
-          false (the_processor s) m leaving.is_ready leaving.regs refl leaving.rests))
+        Laps.entering
+          (Doing.between n leaving.is_ready (
+            wipes c runs (Entered w m) (plus 2 (plus 8 (plus 8 (plus 16 1)))) (the_processor s).regs
+              r m leaving.regs settled there vec code
+              (enters c runs w m code here w (still_cleared r settled))))
+          leaving.rests))
+    where
+      here : calling w ≡ w
+      here = still_calling r settled
 
-  home : {t : X86Machine 1}
-      (seen : Contents) (shown : IsShown Held me seen t.mem)
+      n : ℕ
+      n = plus 4 (plus 8 (plus 3 (plus 2 (plus 8 (plus 8 (plus 16 1))))))
+
+  home : {t : X86Machine 1} (seen : Contents) (shown : IsShown Held me seen t.mem)
       → AsBefore Held m (mem_of seen)
       → IsEmpty me t.mem
       → (the_processor t).status ≡ Status.ready
@@ -158,8 +220,16 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       → t.platform.shootdowns ≡ []
       → IsHome t
   home seen shown held_same is_empty ready rests comes fits same messages none = record {
-    is_ready = ready; rests = rests; comes = comes; fits = fits; seen = seen; shown = shown;
-    same = same; held_same = held_same; is_empty = is_empty; messages = messages;
+    is_ready = ready;
+    rests = rests;
+    comes = comes;
+    fits = fits;
+    seen = seen;
+    shown = shown;
+    same = same;
+    held_same = held_same;
+    is_empty = is_empty;
+    messages = messages;
     no_shootdowns = none;
   }
 
@@ -169,7 +239,8 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
 
   pub record Goes (s t : X86Machine 1) (l : Label 1) : Type 0 where
     pub unseen : Unseen l
-    pub traps : (i : Fin 1) (x : Exception) → l ≡ Label.processor i (ProcessorEvent.raise x)
+    pub traps : (i : Fin 1) (x : Exception)
+        → l ≡ Label.processor i (ProcessorEvent.raise x)
         → (the_processor s).regs.system.cpl ≡ ring3
     pub next : Next t
 
@@ -178,54 +249,94 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       → Next t
   passes_on {t} way = go way.processor.0 refl
     where
-      go : {d : Processor} → Passes.Later cfg runs ram Held pinned held r m way.empty d (mem_of way.seen)
+      go : {d : Processor}
+          → Passes.Later cfg runs ram Held pinned held r m way.empty d (mem_of way.seen)
           → d ≡ the_processor t
           → Next t
       go (Passes.going pass) same = Next.away (IsAway.at_window (record {
-          seen = way.seen; shown = way.shown; tables = way.tables; empty = way.empty; emptied = way.emptied;
-          processor = (subst (λ d. Pass cfg runs ram Held pinned held r m way.empty d (mem_of way.seen)) same pass, way.processor.1);
-          messages = way.messages; no_shootdowns = way.no_shootdowns;
-        }))
-      go (Passes.over drained ready (comes, fits, unchanged) rests) same =
-          Next.home_again (
-            subst (λ d. (the_processor t ≡ d) → IsHome t) same (λ e.
+        seen = way.seen;
+        shown = way.shown;
+        tables = way.tables;
+        empty = way.empty;
+        emptied = way.emptied;
+        processor =
+            (subst (λ d. Pass cfg runs ram Held pinned held r m way.empty d (mem_of way.seen)) same
+                pass,
+              way.processor.1);
+        messages = way.messages;
+        no_shootdowns = way.no_shootdowns;
+      }))
+      go (Passes.over drained ready (comes, fits, unchanged) rests) same = Next.home_again (
+          subst (λ d. (the_processor t ≡ d) → IsHome t) same
+            (λ e.
               home way.seen way.shown way.processor.1 (way.emptied drained)
                 (ap (λ d. d.status) e ∙ ready) (subst Rests (sym e) rests)
-                (subst (λ d. Comes r d.regs) (sym e) comes) (subst (λ d. Fits r d.regs) (sym e) fits)
-                (λ a here. unchanged a (Laps.entry_window a (fixed_twice a here).0))
-                way.messages way.no_shootdowns) refl)
+                (subst (λ d. Comes r d.regs) (sym e) comes)
+                (subst (λ d. Fits r d.regs) (sym e) fits)
+                (λ a here. unchanged a (Laps.entry_window a (fixed_twice a here).0)) way.messages
+                way.no_shootdowns)
+            refl)
 
-  goes_round : {t : X86Machine 1} (here : calling r ≡ r)
-      → IsUnderWay Held pinned (Holding Held m (Laps.Later cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt)) t
+  goes_round : {t : X86Machine 1} (here : calling w ≡ w)
+      → IsUnderWay Held pinned
+          (Holding Held m (
+            Laps.Later cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+              no_ldt))
+          t
       → Next t
   goes_round {t} here way = go way.processor.0 refl
     where
-      go : {d : Processor} → Laps.Later cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt way.empty d (mem_of way.seen)
+      go : {d : Processor}
+          → Laps.Later cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+              no_ldt way.empty d
+              (mem_of way.seen)
           → d ≡ the_processor t
           → Next t
-      go (Laps.going lap) same = Next.away (IsAway.with_process here (record {
-          seen = way.seen; shown = way.shown; tables = way.tables; empty = way.empty; emptied = way.emptied;
-          processor = (subst (λ d. Lap cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt way.empty d (mem_of way.seen)) same lap, way.processor.1);
-          messages = way.messages; no_shootdowns = way.no_shootdowns;
-        }))
+      go (Laps.going lap) same = Next.away (
+          IsAway.with_process here (record {
+            seen = way.seen;
+            shown = way.shown;
+            tables = way.tables;
+            empty = way.empty;
+            emptied = way.emptied;
+            processor =
+                (subst
+                    (λ d.
+                      Lap cfg runs ram Held pinned held w m code marked here low_ tiles msrs
+                        sysenter no_ldt way.empty d (mem_of way.seen))
+                    same lap,
+                  way.processor.1);
+            messages = way.messages;
+            no_shootdowns = way.no_shootdowns;
+          }))
       go (Laps.over drained ready back_home rests) same =
           let (comes, fits, unchanged) = back_home.back in
           Next.home_again (
-            subst (λ d. (the_processor t ≡ d) → IsHome t) same (λ e.
-              home way.seen way.shown way.processor.1 (way.emptied drained)
-                (ap (λ d. d.status) e ∙ ready) (subst Rests (sym e) rests)
-                (subst (λ d. Comes r d.regs) (sym e) comes) (subst (λ d. Fits r d.regs) (sym e) fits)
-                (λ a here.
-                  let (entry, user) = fixed_twice a here in
-                  let (_, _, _, _, framed_so, _) = back_home.entered in
-                  unchanged a user ∙ ap (λ m. m a) framed_so ∙ frames r m a entry)
-                way.messages way.no_shootdowns) refl)
+            subst (λ d. (the_processor t ≡ d) → IsHome t) same
+              (λ e.
+                home way.seen way.shown way.processor.1 (way.emptied drained)
+                  (ap (λ d. d.status) e ∙ ready) (subst Rests (sym e) rests)
+                  (subst (λ d. Comes r d.regs) (sym e) (still_comes r _ comes))
+                  (subst (λ d. Fits r d.regs) (sym e) (still_fits r _ fits))
+                  (λ a here.
+                    let (entry, user) = fixed_twice a here in
+                    let (_, _, _, _, framed_so, _) = back_home.entered in
+                    unchanged a user ∙ ap (λ m. m a) framed_so ∙ frames w m a entry)
+                  way.messages way.no_shootdowns)
+              refl)
 
   -- **Any step of the machine leads on, or home.**
   pub next : {s t : X86Machine 1} {l : Label 1} → quiet cfg s l t → IsAway s → Goes s t l
   next step (IsAway.at_window way) =
-      let went = turns Held pinned cfg (holding Held m pinned cfg (passing cfg runs ram Held pinned held r m)) step way in
+      let went =
+        turns Held pinned cfg
+          (holding Held m pinned cfg (passing cfg runs ram Held pinned held r m)) step way in
       record { unseen = went.unseen; traps = went.traps; next = passes_on went.still }
   next step (IsAway.with_process here way) =
-      let went = turns Held pinned cfg (holding Held m pinned cfg (trip cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt)) step way in
+      let went =
+        turns Held pinned cfg
+          (holding Held m pinned cfg (
+            trip cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+              no_ldt))
+          step way in
       record { unseen = went.unseen; traps = went.traps; next = goes_round here went.still }

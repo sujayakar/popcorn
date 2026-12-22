@@ -17,7 +17,7 @@
 .set GATES, 0xb80                       # klink's stubs know the three below.
 .set POKE, GATES
 .set PEEK, GATES + 0x20
-.set ENTER, GATES + 0x40
+.set ENTER, 0xe00
 .set TABLES, 0x1000
 .set PAYLOAD, 0x5000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
@@ -247,10 +247,9 @@ peek:
 # Runs the process whose registers are at the end of the window until it traps. The registers that a
 # function must keep are then as they were.
 #
-# A process gets no SSE, which the kernel's own code may use: it traps at its first instruction that would
-# touch those registers. Its registers may hold anything here. What `iretq` would trap on is replaced.
-.org ENTER
-enter:
+# Its registers may hold anything here. What `iretq` would trap on is replaced.
+.org GATES + 0x40
+cleared:
     movl $0x8001003b, %eax              # As above, and TS. This waits for the kernel's own stores, too.
     movq %rax, %cr0
     movq %rcx, KERNEL
@@ -329,6 +328,28 @@ leave:
     movq KERNEL + 48, %r14
     movq KERNEL + 56, %r15
     jmp *%rcx
+
+# A process gets no SSE, which the kernel's own code uses: it traps at its first instruction that would
+# touch those registers. What the kernel left in them, in the x87's, and in cr2 is erased all the same, so
+# that there is nothing of the kernel's for a process to find.
+.org ENTER
+enter:
+    vzeroall
+    movl $0, %eax
+    movq %rax, %cr2
+    cmpl %eax, %eax                     # That left the flags undefined.
+    fninit
+    movd %eax, %mm0
+    movd %eax, %mm1
+    movd %eax, %mm2
+    movd %eax, %mm3
+    movd %eax, %mm4
+    movd %eax, %mm5
+    movd %eax, %mm6
+    movd %eax, %mm7
+    fninit
+    ldmxcsr default_mxcsr(%rip)
+    jmp cleared
 
 # The first GiB in pages of 2 MiB, all for ring 0, but for one that is the process's. Of that, only the first two
 # pages of 4 KiB are there. Every entry is marked as accessed, and as dirty where it maps a page, so the

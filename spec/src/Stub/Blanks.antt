@@ -1,0 +1,146 @@
+-- The first part of `enter`: it erases what the kernel left in registers that it doesn't load.
+
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use at, claim, holds, lefts, rights, same_at
+from Microkernel.Stub.Jumps use settled
+from Microkernel.Stub.Known use entry_fixed, image
+from Microkernel.Stub.Stages use Evaluates, Piece
+from Microkernel.Stub.Starting use cleared
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqBits, ◌#◌, ◌+++◌
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Control use Flags, Xcr0
+use X86.State.Mxcsr
+use X86.Config.Feature
+use X86.State.X87
+from X86.State.X87 use X87
+from std.Bool use Bool
+from std.List use List
+use X86.Std.List
+from Microkernel.Stub.States use given
+from std.Bool use true, false
+
+from std.Path use refl, ◌≡◌
+
+-- What the kernel's own code may use: x87, SSE and AVX
+abbrev pub vectors : Xcr0
+vectors = record {
+  x87 = true;
+  sse = true;
+  avx = true;
+  bndregs = false;
+  bndcsr = false;
+  opmask = false;
+  zmmHi256 = false;
+  hi16Zmm = false;
+  pkru = false;
+  tilecfg = false;
+  tiledata = false;
+  apx = false;
+}
+
+-- The registers that SSE and AVX have
+abbrev pub vectors_blanked : Table (Bits 5) (Bits 512) → Table (Bits 5) (Bits 512)
+vectors_blanked v =
+    List.foldl
+      (λ v n. Table.set v (Bits.ofNat 5 n) (
+        Bits.splice (Table.get v (Bits.ofNat 5 n)) 0
+          (Bits.zext 256 (Bits.splice (0 # 512) 0 (Bits.zext 0 (Table.get v (Bits.ofNat 5 n)))))))
+      v (List.range 16)
+
+-- The x87's registers go by the names of MMX's here.
+abbrev pub mmx_blanked : Table (Bits 3) (Bits 80) → Table (Bits 3) (Bits 80)
+mmx_blanked t =
+    List.foldl (λ t n. Table.set t (Bits.ofNat 3 n) (Bits.allOnes 16 +++ (0 # 64))) t (List.range 8)
+
+abbrev pub blanking : (rip : ℕ) → List Bool → Regs → Regs
+blanking rip bits r = record (settled rip r) {
+  systemFlags.vif = at bits 0;
+  systemFlags.vip = at bits 1;
+  xcr0 = vectors;
+}
+
+-- How `cmpl %eax, %eax` leaves them
+abbrev pub equal_flags : Flags
+equal_flags = record {
+  cf = false;
+  pf = true;
+  af = false;
+  zf = true;
+  sf = false;
+  of = false;
+  df = false;
+}
+
+abbrev pub blanked1 : Regs → Regs
+blanked1 r = record r {
+  rip = 0x100e0f # 64;
+  flags = equal_flags;
+  gpr = Table.set r.gpr Gpr.rax (0 # 64);
+  cr2 = 0 # 64;
+  x87 = record X87.initial { reg = r.x87.reg };
+  vec = vectors_blanked r.vec;
+}
+
+abbrev pub blanks1 : PAddr → Piece
+blanks1 place = record {
+  n = 5;
+  start =
+      λ bits r. record (blanking 0x100e00 bits r) { systemFlags.rf = at bits 2; flags.df = false };
+  on = λ _ c. c;
+  last =
+      λ r m a x m'. claim (blanked1 (cleared r), a) (x, a) (same_at place (image m) m' x a holds);
+}
+
+abbrev pub blanked2 : Regs → Regs
+blanked2 r = record r {
+  rip = 0x100e27 # 64;
+  x87 = record X87.initial { reg = mmx_blanked r.x87.reg; inUse = Table.const true };
+}
+
+abbrev pub blanks2 : PAddr → Piece
+blanks2 place = record {
+  n = 8;
+  start = λ bits r. record (blanking 0x100e0f bits r) {
+    gpr = Table.set r.gpr Gpr.rax (0 # 64);
+    x87 = record X87.initial { reg = r.x87.reg };
+  };
+  on = λ _ c. c;
+  last = λ r m a x m'. claim (blanked2 r, a) (x, a) (same_at place (image m) m' x a holds);
+}
+
+abbrev pub blanked3 : Regs → Regs
+blanked3 r = record r {
+  rip = 0x100bc0 # 64;
+  mxcsr = Mxcsr.ofBits (0x1f80 # 32);
+  x87 = record X87.initial { reg = r.x87.reg };
+}
+
+abbrev pub blanks3 : PAddr → Piece
+blanks3 place = record {
+  n = 3;
+  start = blanking 0x100e27;
+  on = λ bits. given Feature.misalignedSse (at bits 2);
+  last = λ r m a x m'. claim (blanked3 r, a) (x, a) (same_at place (image m) m' x a holds);
+}
+
+pub blanks1_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 3 (blanks1 place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
+    Microkernel.Stub.Code.block14 lefts rights
+blanks1_works place cpu r m a o = refl
+
+pub blanks2_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 2 (blanks2 place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
+    Microkernel.Stub.Code.block14 lefts rights
+blanks2_works place cpu r m a o = refl
+
+pub blanks3_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 3 (blanks3 place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
+    Microkernel.Stub.Code.block14 lefts rights
+blanks3_works place cpu r m a o = refl
