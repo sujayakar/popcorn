@@ -1,0 +1,385 @@
+-- What an instruction comes to on the processor is what it does by `Code.antt` of the model.
+
+from Microkernel.Alone use standard, word_in
+from Microkernel.Stub.Evaluate use Mem, none_of, overlay
+from Microkernel.Stub.Walked use AllAt, at_each, is_store
+from Microkernel.Stub.Walks use Out, comes_to, cut, held, is_code, is_zero, named, with_held
+from Microkernel.Stub.Window use put_word, read_back, read_other
+from Microkernel.Stub.Words use same_width
+from PopcornModel.Code use Now, Op, does, size_of, what_is_at
+from PopcornModel.Facts use first_start, programs
+from PopcornModel.X86 use rcx, with_word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Bytes, Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use ◌#◌, ◌==◌
+from X86.Proofs.Basics use get_set_other, get_set_same
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Std.List use range'
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Tests of a few numbers
+
+abbrev pub every : (count : ℕ) → (ℕ → Bool) → Bool
+every zero _ = true
+every (suc count) test = test count && every count test
+
+pub both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b e = (refl, e)
+both_true false b e = absurd (cc only e)
+
+pub is_every :
+    (count : ℕ) (test : ℕ → Bool) → every count test ≡ true → (i : ℕ) → i < count → test i ≡ true
+is_every zero test all i small = absurd (omega small)
+is_every (suc count) test all i small =
+    let (here, others) = both_true (test count) (every count test) all in
+    go (eqb i count) (eqb-eq-true_iff i count) here (is_every count test others i)
+  where
+    go : (last : Bool)
+        → ((last ≡ true → i ≡ count) × (i ≡ count → last ≡ true))
+        → test count ≡ true
+        → (i < count → test i ≡ true)
+        → test i ≡ true
+    go true is_last here _ = ap test (is_last.0 refl) ∙ here
+    go false is_last _ earlier =
+        earlier (omega (small, λ (e : i ≡ count). false≢true (is_last.1 e)))
+
+abbrev same_test : Bool → Bool → Bool
+same_test true b = b
+same_test false b = not b
+
+are_same_tests : (a b : Bool) → same_test a b ≡ true → a ≡ b
+are_same_tests true true _ = refl
+are_same_tests true false e = absurd (cc only e)
+are_same_tests false true e = absurd (cc only e)
+are_same_tests false false _ = refl
+
+-- ## Registers
+
+names_differ : (i j : ℕ) → i < 15 → j < 15 → (named i == named j) ≡ eqb j i
+names_differ i j small small' = are_same_tests _ _ (
+    is_every 15 (λ j. same_test (named i == named j) (eqb j i))
+      (is_every 15 (λ i. every 15 λ j. same_test (named i == named j) (eqb j i)) refl i small) j
+      small')
+
+pub cuts : (times n : ℕ) → toNat (cut times n) ≡ n % 2 ^ 64
+unfolding BitVec.toNat BitVec.ofNat
+cuts zero n = refl
+cuts (suc times) n = ap (λ n. n % 2 ^ 64) (cuts times n) ∙ omega
+
+added : (v : Bits 64) (more : ℕ)
+    → toNat (cut 4 (toNat ((toNat v + 0) # 64) + more)) ≡ (toNat v + more) % 2 ^ 64
+unfolding BitVec.toNat BitVec.ofNat
+added v more = cuts 4 _ ∙ omega (BitVec.toNat_lt v)
+
+doubled : (v : Bits 64)
+    → toNat (cut 4 (toNat ((toNat v + toNat ((toNat v * 1) # 64)) # 64) + 0))
+      ≡ (toNat v + toNat v) % 2 ^ 64
+unfolding BitVec.toNat BitVec.ofNat
+doubled v = cuts 4 _ ∙ omega (BitVec.toNat_lt v)
+
+same_value : (v : Bits 64) → (toNat (cut 0 (toNat v)) / 1) # 64 ≡ v
+unfolding BitVec.toNat BitVec.ofNat
+same_value v = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+puts : (r : Regs) (words : ℕ → ℕ) (to next value : ℕ) (v : Bits 64)
+    → to < 15
+    → ((i : ℕ) → i < 15 → toNat (held r i) ≡ words i)
+    → toNat v ≡ value
+    → (i : ℕ) → i < 15
+    → toNat (held (with_held to v next r) i) ≡ with_word to value words i
+puts r words to next value v small are is i small' = go (eqb to i) refl
+  where
+    go : (b : Bool) → eqb to i ≡ b → toNat (held (with_held to v next r) i) ≡ cond b value (words i)
+    go true e =
+        let same : i ≡ to = sym ((eqb-eq-true_iff to i).0 e) in
+        subst (λ i. toNat (held (with_held to v next r) i) ≡ value) (sym same)
+          (ap toNat (get_set_same r.gpr (named to) v) ∙ is)
+    go false e =
+        ap toNat (get_set_other r.gpr (named to) (named i) v (names_differ i to small' small ∙ e))
+        ∙ are i small'
+
+-- ## Instructions that make sense
+
+abbrev pub is_sound : (at : ℕ) → Op → Bool
+is_sound at op = ltb (at + size_of op) (2 ^ 32) && by op
+  where
+    by : Op → Bool
+    by (Op.set to value) = ltb to 15 && ltb value (2 ^ 64)
+    by (Op.copy to from) = ltb to 15 && ltb from 15
+    by (Op.add to from more) = ltb to 15 && ltb from 15
+    by (Op.double to) = ltb to 15
+    by (Op.jump target) = ltb target (2 ^ 32)
+    by (Op.jump_if_zero target) = ltb target (2 ^ 32)
+    by (Op.store from at) = ltb from 15 && eqb at 8
+    by Op.call = true
+
+abbrev are_sound : (at : ℕ) → List (ℕ × Op) → Bool
+are_sound at [] = true
+are_sound at ((size, op) ∷ rest) = is_sound at op && are_sound (at + size) rest
+
+each_sound : (at : ℕ) (code : List (ℕ × Op))
+    → are_sound at code ≡ true
+    → AllAt (λ at op. is_sound at op ≡ true) at code
+each_sound at [] _ = tt
+each_sound at ((size, op) ∷ rest) all =
+    let (here, more) = both_true (is_sound at op) (are_sound (at + size) rest) all in
+    (here, each_sound (at + size) rest more)
+
+pub all_sound :
+    (at : ℕ) (op : Op) → what_is_at first_start programs at ≡ some op → is_sound at op ≡ true
+all_sound =
+    at_each (λ at op. is_sound at op ≡ true) first_start programs
+      (each_sound first_start programs refl)
+
+-- ## A process between two instructions
+
+abbrev pub memory_word : ℕ → PAddr
+memory_word i = 0x420_1000 + 8 * i
+
+pub record Rests (now : Now) (r : Regs) (m : Mem) (written : Bytes) : Type 0 where
+  pub is_standard : standard r ≡ r
+  pub small : now.at < 2 ^ 32
+  pub rip : r.rip ≡ now.at # 64
+  pub words : (i : ℕ) → i < 15 → toNat (held r i) ≡ now.words i
+  pub memory : (i : ℕ) → i < 512 → toNat (word_in m (memory_word i)) ≡ now.memory i
+  -- It never writes to its code.
+  pub clean : none_of is_code written ≡ true
+
+-- `op` has gone well.
+pub record Moves (now : Now) (op : Op) (r : Regs) (m : Mem) (written : Bytes) : Type 0 where
+  pub next : Now
+  pub does_it : does op now ≡ some next
+  pub rests : Rests next r m written
+
+out_regs : Regs → Out → Regs
+out_regs r (Out.done x _) = x
+out_regs r (Out.raised _ _ _) = r
+
+out_bytes : Out → Bytes
+out_bytes (Out.done _ bytes) = bytes
+out_bytes (Out.raised _ _ _) = []
+
+is_done : Out → Bool
+is_done (Out.done _ _) = true
+is_done (Out.raised _ _ _) = false
+
+pub never_done : {e : Exception} {r : Regs} {bytes : Bytes} (x : Regs) (wrote : Bytes)
+    → Out.raised e r bytes ≡ Out.done x wrote
+    → ⊥
+unfolding is_done
+never_done x wrote e = false≢true (ap is_done e)
+
+mod _ (now : Now) (r : Regs) (m : Mem) (written : Bytes) (was : Rests now r m written) where
+  -- For an instruction that writes nothing
+  quietly : (op : Op) (next : Now) (y x : Regs) (wrote : Bytes)
+      → does op now ≡ some next
+      → next.memory ≡ now.memory
+      → standard y ≡ y
+      → next.at < 2 ^ 32
+      → y.rip ≡ next.at # 64
+      → ((i : ℕ) → i < 15 → toNat (held y i) ≡ next.words i)
+      → Out.done y [] ≡ Out.done x wrote
+      → Moves now op x (overlay wrote m) (wrote ++ written)
+  unfolding out_regs out_bytes
+  quietly op next y x wrote does_it memory is_standard small rip words e =
+      subst (λ wrote. Moves now op x (overlay wrote m) (wrote ++ written)) (ap out_bytes e)
+        (subst (λ x. Moves now op x m written) (ap (out_regs r) e)
+          (record {
+            next = next;
+            does_it = does_it;
+            rests = record {
+              is_standard = is_standard;
+              small = small;
+              rip = rip;
+              words = words;
+              memory = λ i small. was.memory i small ∙ ap (λ memory. memory i) (sym memory);
+              clean = was.clean;
+            };
+          }))
+
+  still_standard : (rip : Bits 64) (gpr : Table Gpr (Bits 64))
+      → standard (record r { rip = rip; gpr = gpr }) ≡ record r { rip = rip; gpr = gpr }
+  still_standard rip gpr = ap (λ r. record r { rip = rip; gpr = gpr }) was.is_standard
+
+  less : (a b : ℕ) → ltb a b ≡ true → a < b
+  less a b = (ltb-eq-true_iff a b).0
+
+  -- A new value for a register
+  sets : (op : Op) (to value next : ℕ) (v : Bits 64) (x : Regs) (wrote : Bytes)
+      → next < 2 ^ 32
+      → to < 15
+      → does op now ≡ some (record now { at = next; words = with_word to value now.words })
+      → toNat v ≡ value
+      → Out.done (with_held to v next r) [] ≡ Out.done x wrote
+      → Moves now op x (overlay wrote m) (wrote ++ written)
+  sets op to value next v x wrote small small_to does_it is =
+      quietly op (record now { at = next; words = with_word to value now.words })
+        (with_held to v next r) x wrote does_it refl
+        (still_standard (next # 64) (Table.set r.gpr (named to) v)) small refl
+        (puts r now.words to next value v small_to was.words is)
+
+  goes_to : (op : Op) (next : ℕ) (x : Regs) (wrote : Bytes)
+      → next < 2 ^ 32
+      → does op now ≡ some (record now { at = next })
+      → Out.done (record r { rip = next # 64 }) [] ≡ Out.done x wrote
+      → Moves now op x (overlay wrote m) (wrote ++ written)
+  goes_to op next x wrote small does_it =
+      quietly op (record now { at = next }) (record r { rip = next # 64 }) x wrote does_it refl
+        (still_standard (next # 64) r.gpr) small refl was.words
+
+  outside : (b : PAddr) → 0x420_1000 ≤ b → is_code b ≡ false
+  outside b high = go (ltb b 0x420_1000) (ltb-eq-true_iff b 0x420_1000).0 (leb 0x420_0100 b)
+    where
+      go : (below : Bool) → (below ≡ true → b < 0x420_1000) → (c : Bool) → (c && below) ≡ false
+      go true is_below _ = absurd (omega (is_below refl, high))
+      go false _ true = refl
+      go false _ false = refl
+
+  still_clean : (slot : ℕ) (v : Bits 64)
+      → none_of is_code (Loc-place (range' (memory_word slot) 8) v ++ written) ≡ true
+  unfolding Loc-place
+  still_clean slot v =
+      let a = memory_word slot in
+      rw (outside a omega, outside (suc a) omega, outside (suc (suc a)) omega,
+          outside (suc (suc (suc a))) omega, outside (suc (suc (suc (suc a)))) omega,
+          outside (suc (suc (suc (suc (suc a))))) omega,
+          outside (suc (suc (suc (suc (suc (suc a)))))) omega,
+          outside (suc (suc (suc (suc (suc (suc (suc a))))))) omega)
+        was.clean
+
+  one_of : (b : Bool) (n k : ℕ) → n < 2 ^ 32 → k < 2 ^ 32 → cond b n k < 2 ^ 32
+  one_of true n k small _ = small
+  one_of false n k _ small = small
+
+  apart :
+      (i j : ℕ) → i ≢ j → (memory_word i + 8 ≤ memory_word j) ⊎ (memory_word j + 8 ≤ memory_word i)
+  apart i j other = go (ltb i j) (ltb-eq-true_iff i j)
+    where
+      go : (b : Bool)
+          → ((b ≡ true → i < j) × (i < j → b ≡ true))
+          → (memory_word i + 8 ≤ memory_word j) ⊎ (memory_word j + 8 ≤ memory_word i)
+      go true is_less = inl (omega (is_less.0 refl))
+      go false is_less = inr (omega (other, λ (l : i < j). false≢true (is_less.1 l)))
+
+  stored : (slot value : ℕ) (v : Bits 64)
+      → toNat v ≡ value
+      → (i : ℕ) → i < 512
+      → toNat (word_in (put_word (memory_word slot) v m) (memory_word i))
+        ≡ with_word slot value now.memory i
+  stored slot value v is i small = go (eqb slot i) refl
+    where
+      after : Mem
+      after = put_word (memory_word slot) v m
+
+      go : (b : Bool)
+          → eqb slot i ≡ b
+          → toNat (word_in after (memory_word i)) ≡ cond b value (now.memory i)
+      go true e =
+          subst (λ i. toNat (word_in after (memory_word i)) ≡ value) ((eqb-eq-true_iff slot i).0 e)
+            (ap toNat (sym (same_width _) ∙ read_back (memory_word slot) v m) ∙ is)
+      go false e =
+          ap toNat (
+            sym (same_width _)
+            ∙ read_other (memory_word slot) v m (memory_word i)
+                (apart i slot λ same. false≢true (sym e ∙ (eqb-eq-true_iff slot i).1 (sym same)))
+            ∙ same_width _)
+          ∙ was.memory i small
+
+  stores : (slot from : ℕ)
+      → slot < 512
+      → from < 15
+      → now.at + 8 < 2 ^ 32
+      → now.words 8 ≡ slot
+      → (x : Regs) (wrote : Bytes)
+      → comes_to r now.at slot (is_zero r) (Op.store from 8) ≡ Out.done x wrote
+      → Moves now (Op.store from 8) x (overlay wrote m) (wrote ++ written)
+  unfolding out_regs out_bytes
+  stores slot from small small_from next is_slot x wrote e =
+      let v = (toNat (cut 0 (toNat (held r from))) / 1) # 64 in
+      let value : toNat v ≡ now.words from =
+        ap toNat (same_value (held r from)) ∙ was.words from small_from in
+      let y = record r { rip = (now.at + 8) # 64 } in
+      let after = with_word (now.words 8) (now.words from) now.memory in
+      let there : ltb (now.words 8) 512 ≡ true =
+        ap (λ n. ltb n 512) is_slot ∙ (ltb-eq-true_iff slot 512).1 small in
+      subst (λ wrote. Moves now (Op.store from 8) x (overlay wrote m) (wrote ++ written))
+        (ap out_bytes e)
+        (subst
+          (λ x.
+            Moves now (Op.store from 8) x (put_word (memory_word slot) v m)
+              (Loc-place (range' (memory_word slot) 8) v ++ written))
+          (ap (out_regs r) e)
+          (record {
+            next = record now { at = now.at + 8; memory = after };
+            does_it = rw there refl;
+            rests = record {
+              is_standard = still_standard ((now.at + 8) # 64) r.gpr;
+              small = next;
+              rip = refl;
+              words = was.words;
+              memory = λ i small_i.
+                  stored slot (now.words from) v value i small_i
+                  ∙ ap (λ slot. with_word slot (now.words from) now.memory i) (sym is_slot);
+              clean = still_clean slot v;
+            };
+          }))
+
+  pub moves : (slot : ℕ) (op : Op)
+      → is_sound now.at op ≡ true
+      → slot < 512
+      → (is_store op ≡ true → now.words 8 ≡ slot)
+      → (x : Regs) (wrote : Bytes) → comes_to r now.at slot (is_zero r) op ≡ Out.done x wrote
+      → Moves now op x (overlay wrote m) (wrote ++ written)
+  moves slot (Op.set to value) sound _ _ x wrote e =
+      let (next, more) = both_true _ _ sound in
+      let (small, fits) = both_true _ _ more in
+      sets (Op.set to value) to value _ (value # 64) x wrote (less _ _ next) (less _ _ small) refl
+        (cuts 0 value ∙ omega (less _ _ fits)) e
+  moves slot (Op.copy to from) sound _ _ x wrote e =
+      let (next, more) = both_true _ _ sound in
+      let (small, is_from) = both_true _ _ more in
+      sets (Op.copy to from) to (now.words from) _ (cut 1 (toNat (held r from))) x wrote
+        (less _ _ next) (less _ _ small) refl
+        (cuts 1 _ ∙ omega (BitVec.toNat_lt (held r from)) ∙ was.words from (less _ _ is_from)) e
+  moves slot (Op.add to from more) sound _ _ x wrote e =
+      let (next, rest) = both_true _ _ sound in
+      let (small, is_from) = both_true _ _ rest in
+      sets (Op.add to from more) to ((now.words from + more) % 2 ^ 64) _ _ x wrote (less _ _ next)
+        (less _ _ small) refl
+        (added (held r from) more
+          ∙ ap (λ w. (w + more) % 2 ^ 64) (was.words from (less _ _ is_from)))
+        e
+  moves slot (Op.double to) sound _ _ x wrote e =
+      let (next, small) = both_true _ _ sound in
+      sets (Op.double to) to ((now.words to + now.words to) % 2 ^ 64) _ _ x wrote (less _ _ next)
+        (less _ _ small) refl
+        (doubled (held r to) ∙ ap (λ w. (w + w) % 2 ^ 64) (was.words to (less _ _ small))) e
+  moves slot (Op.jump target) sound _ _ x wrote e =
+      let (_, small) = both_true _ _ sound in
+      goes_to (Op.jump target) target x wrote (less _ _ small) refl e
+  moves slot (Op.jump_if_zero target) sound _ _ x wrote e =
+      let (next, small) = both_true _ _ sound in
+      let value : toNat (cut 0 (toNat (held r rcx))) ≡ now.words rcx =
+        cuts 0 _ ∙ omega (BitVec.toNat_lt (held r rcx)) ∙ was.words rcx omega in
+      goes_to (Op.jump_if_zero target) (cond (is_zero r) target (now.at + 2)) x wrote
+        (one_of (is_zero r) _ _ (less _ _ small) (less _ _ next))
+        (ap (λ n. some (record now { at = cond (eqb n 0) target (now.at + 2) })) (sym value)) e
+  moves slot (Op.store from at) sound small is_slot x wrote e =
+      let (next, rest) = both_true _ _ sound in
+      let (is_from, is_at) = both_true _ _ rest in
+      subst (λ at. Moves now (Op.store from at) x (overlay wrote m) (wrote ++ written))
+        (sym ((eqb-eq-true_iff at 8).0 is_at))
+        (stores slot from small (less _ _ is_from) (less _ _ next) (is_slot refl) x wrote e)
+  moves slot Op.call sound _ _ x wrote e = absurd (never_done x wrote e)

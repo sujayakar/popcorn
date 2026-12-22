@@ -1,0 +1,741 @@
+-- A process that runs the two programs does what `Code.antt` of the model says, on any processor that the
+-- kernel boots on.
+
+use Microkernel.Alone
+from Microkernel.Alone use
+    Answers, Begins, Finds, Process, Real, Says, Step, Steps, Stops, Was, Were, at_first, is_own,
+    leads_to, page_word, place, recorded, standard, word_in
+from Microkernel.Stub.Evaluate use Mem, all_of, none_of, overlay
+from Microkernel.Stub.Moves use
+    Moves, Rests, all_sound, both_true, every, is_every, is_sound, memory_word, moves, never_done
+from Microkernel.Stub.Really use below_16
+from Microkernel.Stub.Stages use Runs
+from Microkernel.Stub.Walked use comes_true, hold_both, hold_each, is_store
+from Microkernel.Stub.Walks use
+    Claims, Hold, Out, Outs, code_at, comes_to, each, held, if_there, is_code, is_cycled, is_plain,
+    is_there, is_zero, named, starting, walk
+from Microkernel.Stub.Window use same_bytes
+from Microkernel.Stub.Words use same_width
+from PopcornModel.Code use Leaves, Now, Op, Ran, does, now_of, size_of, what_is_at
+from PopcornModel.Facts use RunsIt, code_with, first_start, machine_code, programs
+from PopcornModel.Tables use Table as ModelTable
+from PopcornModel.X86 use Page, are_same, flat, image_of, listed, rip, word_at
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Bytes, Bytes-loc, Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.Init use ◌#◌
+from X86.Isa use x86Isa
+from X86.Machine.Accept use Accepted
+from X86.Machine.Processor use EntryPoint, Status, Status-accepts
+from X86.Machine.Prog use Prog, Stop
+from X86.Machine.Request use Req, Req-Ans, VirtReq
+use X86.Proofs.Unfold
+use X86.State.Interrupt
+from X86.State.Interrupt use Exception, Interrupt
+from X86.State.Mode use Regs-in64BitMode, Regs-runsPlainly
+from X86.State.Regs use Regs
+from X86.State.Translation use Translation
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, eqb-eq-true_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or-append, get_or-append_right, length, length-append, replicate
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the processor fetches
+
+not_written : (a : PAddr) (b : Bits 8) (written : Bytes)
+    → none_of is_code written ≡ true
+    → (a, b) ∈ written
+    → is_code a ≡ true
+    → ⊥
+not_written a b [] clean inside here = elim inside [ ]
+not_written a b (y ∷ rest) clean ◌∈◌.head here =
+    false≢true (sym (ap not here) ∙ (both_true _ _ clean).0)
+not_written a b (y ∷ rest) clean (◌∈◌.tail more) here =
+    not_written a b rest (both_true _ _ clean).1 more here
+
+not_there : (a : PAddr) (loc : Loc) (written : Bytes)
+    → none_of is_code written ≡ true
+    → all_of is_code loc ≡ true
+    → a ∈ loc
+    → a ∈ Bytes-loc written
+    → ⊥
+unfolding Bytes-loc
+not_there a loc written clean code inside changed =
+    go written clean changed (of_all loc code inside)
+  where
+    of_all : (loc : Loc) → all_of is_code loc ≡ true → a ∈ loc → is_code a ≡ true
+    of_all [] code inside = elim inside [ ]
+    of_all (x ∷ rest) code ◌∈◌.head = (both_true _ _ code).0
+    of_all (x ∷ rest) code (◌∈◌.tail more) = of_all rest (both_true _ _ code).1 more
+
+    go : (written : Bytes)
+        → none_of is_code written ≡ true
+        → a ∈ Bytes-loc written
+        → is_code a ≡ true
+        → ⊥
+    go [] clean changed here = elim changed [ ]
+    go (y ∷ rest) clean ◌∈◌.head here = false≢true (sym (ap not here) ∙ (both_true _ _ clean).0)
+    go (y ∷ rest) clean (◌∈◌.tail more) here = go rest (both_true _ _ clean).1 more here
+
+still_clean : (new old : Bytes)
+    → none_of is_code new ≡ true
+    → none_of is_code old ≡ true
+    → none_of is_code (new ++ old) ≡ true
+still_clean [] old _ clean = clean
+still_clean (y ∷ rest) old new clean =
+    let (here, more) = both_true (not (is_code y.0)) (none_of is_code rest) new in
+    rw here (still_clean rest old more clean)
+
+-- ## Reading statuses
+
+prog_of : Prog Regs → Status → Prog Regs
+prog_of default (Status.running _ prog) = prog
+prog_of default _ = default
+
+is_running : Status → Bool
+is_running (Status.running _ _) = true
+is_running _ = false
+
+is_ready : Status → Bool
+is_ready Status.ready = true
+is_ready _ = false
+
+same_prog : {e e' : EntryPoint} {prog prog' : Prog Regs}
+    → Status.running e prog ≡ Status.running e' prog'
+    → prog ≡ prog'
+unfolding prog_of
+same_prog {prog = prog} e = ap (prog_of prog) e
+
+not_running : {e : EntryPoint} {prog : Prog Regs} → Status.ready ≡ Status.running e prog → ⊥
+unfolding is_running
+not_running e = false≢true (ap is_running e)
+
+not_waiting : {e : EntryPoint} {prog : Prog Regs} {stop : Stop}
+    → Status.running e prog ≡ Status.stopped stop
+    → ⊥
+unfolding is_running
+not_waiting e = false≢true (sym (ap is_running e))
+
+not_stopped : {stop : Stop} → Status.ready ≡ Status.stopped stop → ⊥
+unfolding is_ready
+not_stopped e = false≢true (sym (ap is_ready e))
+
+the_out : Out → Outs → Out
+the_out default (Outs.this out) = out
+the_out default _ = default
+
+same_out : {a b : Out} → Outs.this a ≡ Outs.this b → a ≡ b
+unfolding the_out
+same_out {a} e = ap (the_out a) e
+
+from_number : (v : Bits 64) (n : ℕ) → toNat v ≡ n → v ≡ n # 64
+unfolding BitVec.toNat BitVec.ofNat
+from_number v n e = BitVec.ext _ _ (omega (e, BitVec.toNat_lt v))
+
+second_page : (i : ℕ) → page_word (512 + i) ≡ memory_word i
+second_page i = omega
+
+below_15 : (P : ℕ → Type 0)
+    → P 0
+    → P 1
+    → P 2
+    → P 3
+    → P 4
+    → P 5
+    → P 6
+    → P 7
+    → P 8
+    → P 9
+    → P 10
+    → P 11
+    → P 12
+    → P 13
+    → P 14
+    → (i : ℕ) → i < 15
+    → P i
+below_15 P p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 i small =
+    below_16 (λ i. i < 15 → P i) (λ _. p0) (λ _. p1) (λ _. p2) (λ _. p3) (λ _. p4) (λ _. p5)
+      (λ _. p6) (λ _. p7) (λ _. p8) (λ _. p9) (λ _. p10) (λ _. p11) (λ _. p12) (λ _. p13) (λ _. p14)
+      (λ (l : 15 < 15). absurd (omega l)) i (omega small) small
+
+never_accepts : {e : EntryPoint} {prog : Prog Regs} {it : Accepted}
+    → Status-accepts (Status.running e prog) it ≡ true
+    → ⊥
+unfolding Status-accepts
+never_accepts may = false≢true may
+
+is_wide : (r : Regs) → standard r ≡ r → Regs-in64BitMode r ≡ true
+unfolding X86.Proofs.Unfold.all
+is_wide r same = subst (λ r. Regs-in64BitMode r ≡ true) same refl
+
+the_exception : Out → Exception
+the_exception (Out.raised e _ _) = e
+the_exception _ = Exception.divideError
+
+the_regs : Regs → Out → Regs
+the_regs r (Out.raised _ x _) = x
+the_regs r _ = r
+
+the_bytes : Out → Bytes
+the_bytes (Out.raised _ _ bytes) = bytes
+the_bytes _ = []
+
+-- Only `ud2` raises anything.
+raised_call :
+    (r : Regs) (at slot : ℕ) (zero_ : Bool) (op : Op) {e : Exception} {x : Regs} {wrote : Bytes}
+    → comes_to r at slot zero_ op ≡ Out.raised e x wrote
+    → (op ≡ Op.call) × (Exception.invalidOpcode ≡ e) × (r ≡ x) × ([] ≡ wrote)
+unfolding the_exception the_regs the_bytes
+raised_call r at slot zero_ (Op.set _ _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ (Op.copy _ _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ (Op.add _ _ _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ (Op.double _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ (Op.jump _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ (Op.jump_if_zero _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ (Op.store _ _) e = absurd (never_done _ _ (sym e))
+raised_call r at slot zero_ Op.call e =
+    (refl, ap the_exception e, ap (the_regs r) e, ap the_bytes e)
+
+mod _ (start : Mem) (code_is : (a : PAddr) → is_code a ≡ true → start a ≡ code_at a) where
+  fetched : (p : Process)
+      → none_of is_code p.written ≡ true
+      → (loc : Loc) (bytes : List (Bits 8)) → all_of is_code loc ≡ true
+      → Were (Was start p) loc bytes
+      → bytes ≡ map code_at loc
+  fetched p clean [] [] _ _ = refl
+  fetched p clean [] (_ ∷ _) _ were = absurd were
+  fetched p clean (_ ∷ _) [] _ were = absurd were
+  fetched p clean (a ∷ loc) (b ∷ bytes) code (here, more) =
+      let (is_here, others) = both_true (is_code a) (all_of is_code loc) code in
+      λ i. one here is_here i ∷ fetched p clean loc bytes others more i
+    where
+      one : Was start p a b → is_code a ≡ true → b ≡ code_at a
+      one (inl same) here = same ∙ code_is a here
+      one (inr written) here = absurd (not_written a b p.written clean written here)
+
+  -- ## One answer
+
+  hold_cond : (b : Bool) (c : Claims) → Hold (cond b c none) → (b ≡ true) × Hold c
+  hold_cond true c h = (refl, h)
+  hold_cond false c h = absurd h
+
+  mod _ (want : Out) (m0 : Mem) (w0 : Bytes) (clean0 : none_of is_code w0 ≡ true) where
+    -- What an instruction has done so far, and what it has left to do
+    record Going (p : Process) (prog : Prog Regs) : Type 0 where
+      wrote : Bytes
+      memory : p.memory ≡ overlay wrote m0
+      written : p.written ≡ wrote ++ w0
+      clean : none_of is_code p.written ≡ true
+      hold : Hold (walk want p.regs wrote prog)
+
+    -- An answer that changes nothing of the process
+    same_place : (p : Process) (next : Prog Regs) {before : Prog Regs} (going : Going p before)
+        → Hold (walk want p.regs going.wrote next)
+        → Going p next
+    same_place p next going hold = record {
+      wrote = going.wrote;
+      memory = going.memory;
+      written = going.written;
+      clean = going.clean;
+      hold = hold;
+    }
+
+    answered : (p : Process) (q : Req) (k : Req-Ans q → Prog Regs) (a : Req-Ans q) (p' : Process)
+        → Answers start p q a p'
+        → Going p (Prog.ask q k)
+        → Going p' (k a)
+    answered p _ k _ _ (Answers.any {bound} {v} within) going =
+        same_place p (k v) going (go (ltb bound 64) going.hold)
+      where
+        go : (narrow : Bool)
+            → Hold (cond narrow (each bound λ i. walk want p.regs going.wrote (k i)) none)
+            → Hold (walk want p.regs going.wrote (k v))
+        go true h = hold_each bound _ h v within
+        go false h = absurd h
+    answered p _ k _ _ (Answers.choice {b = true}) going =
+        same_place p (k true) going (hold_both _ _ going.hold).1
+    answered p _ k _ _ (Answers.choice {b = false}) going =
+        same_place p (k false) going (hold_both _ _ going.hold).0
+    answered p _ k _ _ (Answers.translate {la} {acc} {a} leads) going =
+        same_place p (k (Translation.ok a)) going
+          (hold_cond (is_there a) _ (
+            subst
+              (λ to. Hold (if_there to λ a. walk want p.regs going.wrote (k (Translation.ok a))))
+              leads going.hold)).1
+    answered p _ k _ _ (Answers.faults {la} {acc} {cause} nowhere) going = absurd (
+        subst (λ to. Hold (if_there to λ a. walk want p.regs going.wrote (k (Translation.ok a))))
+          nowhere going.hold)
+    answered p _ k _ _ (Answers.nowhere_near {la} {acc} {a} leads outside) going = absurd (
+        false≢true (
+          sym outside
+          ∙ (hold_cond (is_there a) _ (
+              subst
+                (λ to. Hold (if_there to λ a. walk want p.regs going.wrote (k (Translation.ok a))))
+                leads going.hold)).0))
+    answered p _ k _ _ (Answers.fetch {loc} {bytes} own were) going =
+        let (code, hold) = hold_cond (all_of is_code loc) _ going.hold in
+        same_place p (k (some bytes)) going (
+          subst (λ bytes. Hold (walk want p.regs going.wrote (k (some bytes))))
+            (sym (fetched p going.clean loc bytes code were)) hold)
+    answered p _ k _ _ (Answers.outdated {loc} {a} own inside changed) going = absurd (
+        not_there a loc p.written going.clean (hold_cond (all_of is_code loc) _ going.hold).0 inside
+          changed)
+    answered p _ k _ _ (Answers.load there) going = absurd going.hold
+    answered p _ k _ _ (Answers.store {kind} {bytes} own) going =
+        go going.wrote going.memory going.written going.hold
+      where
+        go : (wrote : Bytes)
+            → p.memory ≡ overlay wrote m0
+            → p.written ≡ wrote ++ w0
+            → Hold (walk want p.regs wrote (Prog.ask (Req.store kind bytes) k))
+            → Going (Alone.writes bytes p) (k tt)
+        go [] memory written h =
+            let (clean, hold) = hold_cond (none_of is_code bytes) _ h in
+            record {
+              wrote = bytes;
+              memory = ap (overlay bytes) memory;
+              written = ap (bytes ++◌) written;
+              clean = still_clean bytes p.written clean going.clean;
+              hold = hold;
+            }
+        go (_ ∷ _) _ _ h = absurd h
+    answered p _ k _ _ (Answers.rmw own) going = absurd going.hold
+    answered p _ k _ _ Answers.fence going = same_place p (k tt) going going.hold
+    answered p _ k _ _ (Answers.persist {f}) going = record {
+      wrote = going.wrote;
+      memory = going.memory;
+      written = going.written;
+      clean = going.clean;
+      hold = going.hold;
+    }
+    answered p _ k _ _ Answers.changeTlb going = same_place p (k tt) going going.hold
+    answered p _ k _ _ (Answers.readApic silent) going = absurd going.hold
+    answered p _ k _ _ (Answers.platform asks) going = absurd going.hold
+    answered p _ k _ _ (Answers.virt {q = VirtReq.notify _} says) going =
+        same_place p (k tt) going going.hold
+    answered p _ k _ _ (Answers.virt {q = VirtReq.isRam _} says) going = absurd going.hold
+    answered p _ k _ _ (Answers.virt {q = VirtReq.unflushed} {a} says) going =
+        same_place p (k a) going
+          (subst (λ a. Hold (walk want p.regs going.wrote (k a))) (sym says) going.hold)
+    answered p _ k _ _ (Answers.virt {q = VirtReq.caches _} {a} says) going =
+        same_place p (k a) going
+          (subst (λ a. Hold (walk want p.regs going.wrote (k a))) (sym says) going.hold)
+    answered p _ k _ _ (Answers.virt {q = VirtReq.logged} {a} says) going =
+        same_place p (k a) going
+          (subst (λ a. Hold (walk want p.regs going.wrote (k a))) (sym says) going.hold)
+
+  -- ## Its steps
+
+  mod _ (c : CpuModel) (runs : Runs c) (from : Now) where
+    -- Whatever comes of `now` comes of where it began.
+    abbrev Leads : Now → Type 0
+    Leads now =
+        (after : List ℕ) → Ran first_start programs now after → Ran first_start programs from after
+
+    data Is (p : Process) : Type 0 where
+      resting :
+          (now : Now) (leads : Leads now) (ready : p.status ≡ Status.ready)
+          (rests : Rests now p.regs p.memory p.written)
+          → Is p
+      working :
+          (now : Now) (leads : Leads now) (op : Op)
+          (there : what_is_at first_start programs now.at ≡ some op) (r0 : Regs) (m0 : Mem)
+          (w0 : Bytes) (rests : Rests now r0 m0 w0) (slot : ℕ) (small : slot < 512)
+          (stored : is_store op ≡ true → now.words 8 ≡ slot) {entry : EntryPoint} {prog : Prog Regs}
+          (status : p.status ≡ Status.running entry prog)
+          (going : Going (comes_to r0 now.at slot (is_zero r0) op) m0 w0 rests.clean p prog)
+          → Is p
+      -- Nothing is said of it any more.
+      anything : ((after : List ℕ) → Ran first_start programs from after) → Is p
+
+    begins_one : (p : Process) (now : Now)
+        → Leads now
+        → Rests now p.regs p.memory p.written
+        → Is (record p {
+          status = Status.running EntryPoint.instruction (x86Isa c p.regs EntryPoint.instruction);
+        })
+    begins_one p now leads rests = go (what_is_at first_start programs now.at) refl
+      where
+        starts : starting now.at p.regs ≡ p.regs
+        starts = ap (λ r. record r { rip = now.at # 64 }) rests.is_standard ∙ λ i. record p.regs {
+          rip = sym rests.rip i;
+        }
+
+        works : (op : Op)
+            → what_is_at first_start programs now.at ≡ some op
+            → (slot : ℕ) → slot < 512
+            → (is_store op ≡ true → now.words 8 ≡ slot)
+            → Is (record p {
+              status =
+                  Status.running EntryPoint.instruction (x86Isa c p.regs EntryPoint.instruction);
+            })
+        works op there slot small stored =
+            Is.working now leads op there p.regs p.memory p.written rests slot small stored refl
+              (record {
+                wrote = [];
+                memory = refl;
+                written = refl;
+                clean = rests.clean;
+                hold =
+                    subst
+                      (λ prog.
+                        Hold
+                          (walk (comes_to p.regs now.at slot (is_zero p.regs) op) p.regs [] prog))
+                      (sym (
+                        is_cycled c p.regs
+                          (subst (λ r. Regs-runsPlainly r ≡ true) starts (is_plain now.at p.regs))))
+                      (comes_true c runs p.regs now.at slot op there rests.is_standard rests.rip
+                        small λ is. from_number _ _ (rests.words 8 omega ∙ stored is));
+              })
+
+        by_slot : (from at : ℕ)
+            → what_is_at first_start programs now.at ≡ some (Op.store from at)
+            → at ≡ 8
+            → (b : Bool) → ltb (now.words 8) 512 ≡ b
+            → Is (record p {
+              status =
+                  Status.running EntryPoint.instruction (x86Isa c p.regs EntryPoint.instruction);
+            })
+        by_slot from at there _ true e =
+            works (Op.store from at) there (now.words 8) ((ltb-eq-true_iff _ 512).0 e) λ _. refl
+        by_slot from at there is false e = Is.anything λ after. leads after (
+            Ran.strayed from at there (
+              subst (λ at. 512 ≤ now.words at) (sym is)
+                (omega
+                  λ (l : now.words 8 < 512). false≢true (sym e ∙ (ltb-eq-true_iff _ 512).1 l))))
+
+        by_op : (op : Op)
+            → what_is_at first_start programs now.at ≡ some op
+            → Is (record p {
+              status =
+                  Status.running EntryPoint.instruction (x86Isa c p.regs EntryPoint.instruction);
+            })
+        by_op (Op.store from at) there =
+            by_slot from at there
+              ((eqb-eq-true_iff at 8).0
+                (both_true _ _ (both_true _ _ (all_sound now.at (Op.store from at) there)).1).1)
+              (ltb (now.words 8) 512) refl
+        by_op (Op.set a b) there = works (Op.set a b) there 0 omega λ is. absurd (false≢true is)
+        by_op (Op.copy a b) there = works (Op.copy a b) there 0 omega λ is. absurd (false≢true is)
+        by_op (Op.add a b n) there = works (Op.add a b n) there 0 omega λ is. absurd (false≢true is)
+        by_op (Op.double a) there = works (Op.double a) there 0 omega λ is. absurd (false≢true is)
+        by_op (Op.jump a) there = works (Op.jump a) there 0 omega λ is. absurd (false≢true is)
+        by_op (Op.jump_if_zero a) there =
+            works (Op.jump_if_zero a) there 0 omega λ is. absurd (false≢true is)
+        by_op Op.call there = works Op.call there 0 omega λ is. absurd (false≢true is)
+
+        go : (it : Option Op)
+            → what_is_at first_start programs now.at ≡ it
+            → Is (record p {
+              status =
+                  Status.running EntryPoint.instruction (x86Isa c p.regs EntryPoint.instruction);
+            })
+        go none e = Is.anything λ after. leads after (Ran.got_lost e)
+        go (some op) e = by_op op e
+
+    one_step : (p p' : Process) → Is p → Step c start p p' → Is p'
+    one_step p _ (Is.anything any) _ = Is.anything any
+    one_step p _ (Is.resting now leads ready rests) (Step.starts _) = begins_one p now leads rests
+    one_step p _ (Is.resting now leads ready rests) (Step.asks asking _) =
+        absurd (not_running (sym ready ∙ asking))
+    one_step p _ (Is.resting now leads ready rests) (Step.commits done) =
+        absurd (not_running (sym ready ∙ done))
+    one_step p _ (Is.resting now leads ready rests) (Step.goes_on done) =
+        absurd (not_running (sym ready ∙ done))
+    one_step p _ (Is.resting now leads ready rests) (Step.waits done) =
+        absurd (not_running (sym ready ∙ done))
+    one_step p _ (Is.resting now leads ready rests) (Step.wakes waiting) =
+        absurd (not_stopped (sym ready ∙ waiting))
+    one_step p _ (Is.working now leads op there r0 m0 w0 rests slot small stored status going)
+          (Step.starts ready) =
+        absurd (not_running (sym ready ∙ status))
+    one_step p _ (Is.working now leads op there r0 m0 w0 rests slot small stored status going)
+          (Step.asks {entry} {q} {k} {a} {p'} asking answers) =
+        let want = comes_to r0 now.at slot (is_zero r0) op in
+        let next =
+          answered want m0 w0 rests.clean p q k a p' answers
+            (subst (Going want m0 w0 rests.clean p) (same_prog (sym status ∙ asking)) going) in
+        Is.working now leads op there r0 m0 w0 rests slot small stored refl (record {
+          wrote = next.wrote;
+          memory = next.memory;
+          written = next.written;
+          clean = next.clean;
+          hold = next.hold;
+        })
+    one_step p _ (Is.working now leads op there r0 m0 w0 rests slot small stored status going)
+          (Step.commits {r} done) =
+        let want = comes_to r0 now.at slot (is_zero r0) op in
+        let hold =
+          subst (λ prog. Hold (walk want p.regs going.wrote prog)) (same_prog (sym status ∙ done))
+            going.hold in
+        let moved =
+          moves now r0 m0 w0 rests slot op (all_sound now.at op there) small stored r going.wrote
+            (sym (same_out hold)) in
+        Is.resting moved.next (λ after ran. leads after (Ran.went_on op there moved.does_it ran))
+          refl
+          (subst (λ m. Rests moved.next r m p.written) (sym going.memory)
+            (subst (λ w. Rests moved.next r (overlay going.wrote m0) w) (sym going.written)
+              moved.rests))
+    one_step p _ (Is.working now leads op there r0 m0 w0 rests slot small stored status going)
+          (Step.goes_on done) =
+        absurd (
+          subst
+            (λ prog. Hold (walk (comes_to r0 now.at slot (is_zero r0) op) p.regs going.wrote prog))
+            (same_prog (sym status ∙ done)) going.hold)
+    one_step p _ (Is.working now leads op there r0 m0 w0 rests slot small stored status going)
+          (Step.waits done) =
+        absurd (
+          subst
+            (λ prog. Hold (walk (comes_to r0 now.at slot (is_zero r0) op) p.regs going.wrote prog))
+            (same_prog (sym status ∙ done)) going.hold)
+    one_step p _ (Is.working now leads op there r0 m0 w0 rests slot small stored status going)
+          (Step.wakes waiting) =
+        absurd (not_waiting (sym status ∙ waiting))
+
+    all_steps : (p p' : Process) → Is p → Steps c start p p' → Is p'
+    all_steps p _ is Steps.none = is
+    all_steps p _ is (Steps.more {q} {r} before step) = one_step q r (all_steps p q is before) step
+
+    -- ## How it stops
+
+    leaves : (now : Now) (p : Process)
+        → Rests now p.regs p.memory p.written
+        → (number : ℕ) → number < 2 ^ 64
+        → (after : List ℕ) → Finds after number false p
+        → Leaves number now after
+    unfolding BitVec.toNat BitVec.ofNat
+    leaves now p rests number fits after finds =
+        let same : finds.left ≡ p.regs.gpr =
+          finds.is_left.whole (is_wide p.regs rests.is_standard) in
+        let word : (i : ℕ) (small : i < 15) (at : ℕ)
+            → word_at after at ≡ toNat (Table.get finds.left (named i))
+            → word_at after at ≡ now.words i =
+          λ i small at e.
+            e ∙ ap (λ gpr. toNat (Table.get gpr (named i))) same ∙ rests.words i small in
+        record {
+          why = finds.stopped_for ∙ omega fits;
+          where_ = finds.rip refl ∙ ap toNat rests.rip ∙ omega rests.small;
+          words =
+              below_15 (λ i. word_at after (1024 + i) ≡ now.words i) (word 0 omega _ finds.r15)
+                (word 1 omega _ finds.r14) (word 2 omega _ finds.r13) (word 3 omega _ finds.r12)
+                (word 4 omega _ finds.r11) (word 5 omega _ finds.r10) (word 6 omega _ finds.r9)
+                (word 7 omega _ finds.r8) (word 8 omega _ finds.rbp) (word 9 omega _ finds.rdi)
+                (word 10 omega _ finds.rsi) (word 11 omega _ finds.rdx) (word 12 omega _ finds.rcx)
+                (word 13 omega _ finds.rbx) (word 14 omega _ finds.rax);
+          memory = λ i small.
+              sym (finds.pages (512 + i) (omega small))
+              ∙ ap (λ a. toNat (word_in p.memory a)) (second_page i)
+              ∙ rests.memory i small;
+        }
+
+    ends : (p : Process)
+        → Is p
+        → (number : ℕ) (lost : Bool) → Stops p.status number lost
+        → (after : List ℕ) → Finds after number lost p
+        → Ran first_start programs from after
+    unfolding BitVec.toNat X86.State.Interrupt.Exception-vector BitVec.ofNat
+    ends p (Is.anything any) _ _ _ after _ = any after
+    ends p (Is.resting now leads ready rests) _ _ (Stops.faults e raises) after finds =
+        absurd (not_running (sym ready ∙ raises))
+    ends p (Is.resting now leads ready rests) _ _ (Stops.timer may) after finds =
+        leads after (Ran.interrupted (leaves now p rests 32 omega after finds))
+    ends p (Is.working now leads op there r0 m0 w0 rests slot small stored status going) _ _
+          (Stops.timer may) after finds =
+        absurd (never_accepts (
+          subst (λ s. Status-accepts s (Accepted.deliver (Interrupt.external (32 # 8))) ≡ true)
+            status may))
+    ends p (Is.working now leads op there r0 m0 w0 rests slot small stored status going) _ _
+          (Stops.faults e raises) after finds =
+        let hold =
+          subst
+            (λ prog. Hold (walk (comes_to r0 now.at slot (is_zero r0) op) p.regs going.wrote prog))
+            (same_prog (sym status ∙ raises)) going.hold in
+        let (is_call, is_ud, same, nothing) =
+          raised_call r0 now.at slot (is_zero r0) op (sym (same_out hold)) in
+        let found = subst (λ e. Finds after (recorded e) (Alone.is_lost e) p) (sym is_ud) finds in
+        let still : Rests now p.regs p.memory p.written =
+          subst (λ r. Rests now r p.memory p.written) same
+            (subst (λ m. Rests now r0 m p.written)
+              (sym (going.memory ∙ ap (λ wrote. overlay wrote m0) (sym nothing)))
+              (subst (λ w. Rests now r0 m0 w)
+                (sym (going.written ∙ ap (λ wrote. wrote ++ w0) (sym nothing))) rests)) in
+        leads after (Ran.called (there ∙ ap some is_call) (leaves now p still 6 omega after found))
+
+-- ## How it begins
+
+same_lists : (one other : List ℕ) → are_same one other ≡ true → one ≡ other
+unfolding are_same
+same_lists [] [] _ = refl
+same_lists [] (_ ∷ _) e = absurd (false≢true e)
+same_lists (_ ∷ _) [] e = absurd (false≢true e)
+same_lists (a ∷ as_) (b ∷ bs) e =
+    let (here, more) = both_true (eqb a b) (are_same as_ bs) e in
+    λ i. (eqb-eq-true_iff a b).0 here i ∷ same_lists as_ bs more i
+
+long : (count : ℕ) (words : ℕ → ℕ) → length (listed count words) ≡ count
+unfolding listed
+long zero words = refl
+long (suc count) words = ap suc (long count λ i. words (suc i))
+
+at_listed :
+    (count : ℕ) (words : ℕ → ℕ) (i : ℕ) → i < count → word_at (listed count words) i ≡ words i
+unfolding listed
+at_listed zero words i small = absurd (omega small)
+at_listed (suc count) words zero small = refl
+at_listed (suc count) words (suc i) small = at_listed count (λ i. words (suc i)) i (omega small)
+
+-- What is typed is followed by the two programs.
+its_words : List ℕ
+its_words = machine_code ++ replicate 446 0
+
+abbrev fits_in : Mem → List ℕ → ℕ → Bool
+fits_in m words j = eqb (toNat (word_in m (page_word (32 + j)))) (word_at words j)
+
+code_words : every 480 (fits_in code_at its_words) ≡ true
+unfolding its_words Bits.ofBytes Bits.ofList BitVec.toNat BitVec.ofNat replicate
+code_words = refl
+
+below_all : (at : ℕ) (op : Op) → is_sound at op ≡ true → at < 2 ^ 32
+below_all at op sound =
+    omega ((ltb-eq-true_iff (at + size_of op) (2 ^ 32)).0 (both_true _ _ sound).0)
+
+its_length : length its_words ≡ 480
+unfolding its_words replicate
+its_length = refl
+
+same_number : (v w : Bits 64) → toNat v ≡ toNat w → v ≡ w
+unfolding BitVec.toNat
+same_number v w e = BitVec.ext v w e
+
+same_word_there : (m : Mem) (a b : PAddr)
+    → word_in m a ≡ word_in code_at a
+    → (k : ℕ) → k < 8
+    → b ≡ a + k
+    → m b ≡ code_at b
+same_word_there m a b same k small is =
+    same_bytes m code_at a b k small is (same_width _ ∙ same ∙ sym (same_width _))
+
+mod _ (typed : List ℕ) (is_long : length typed ≡ 32) where
+  abbrev code : List ℕ
+  code = typed ++ its_words
+
+  mod _ (registers : ℕ → ℕ) (pages : ModelTable Page) where
+    abbrev image : List ℕ
+    image = image_of code registers pages
+
+    code_long : length code ≡ 512
+    unfolding its_words
+    code_long =
+        length-append typed its_words ∙ ap (◌+ length its_words) is_long ∙ ap (32 +◌) its_length
+
+    memory_long : length (listed 512 (flat pages)) ≡ 512
+    memory_long = long 512 (flat pages)
+
+    in_code : (j : ℕ) → j < 480 → word_at image (32 + j) ≡ word_at its_words j
+    in_code j small =
+        get_or-append code _ 0 (32 + j) (omega (code_long, small))
+        ∙ get_or-append_right typed its_words 0 (32 + j) (omega is_long)
+        ∙ ap (word_at its_words) (omega is_long)
+
+    in_memory : (i : ℕ) → i < 512 → word_at image (512 + i) ≡ flat pages i
+    in_memory i small =
+        get_or-append_right code _ 0 (512 + i) (omega code_long)
+        ∙ ap (word_at (listed 512 (flat pages) ++ listed 22 registers)) (omega code_long)
+        ∙ get_or-append (listed 512 (flat pages)) _ 0 i (omega (memory_long, small))
+        ∙ at_listed 512 (flat pages) i small
+
+    in_registers : (i : ℕ) → i < 22 → word_at image (1024 + i) ≡ registers i
+    in_registers i small =
+        get_or-append_right code _ 0 (1024 + i) (omega code_long)
+        ∙ ap (word_at (listed 512 (flat pages) ++ listed 22 registers)) (omega code_long)
+        ∙ get_or-append_right (listed 512 (flat pages)) (listed 22 registers) 0 (512 + i)
+            (omega memory_long)
+        ∙ ap (word_at (listed 22 registers)) (omega memory_long)
+        ∙ at_listed 22 registers i small
+
+    mod _ (r : Regs) (m : Mem) (begins : Begins image r m) where
+      holds_code : (a : PAddr) → is_code a ≡ true → m a ≡ code_at a
+      holds_code a here =
+          let (low, high) = both_true _ _ here in
+          let low = (leb-eq-true_iff 0x420_0100 a).0 low in
+          let high = (ltb-eq-true_iff a 0x420_1000).0 high in
+          let j = (a - 0x420_0100) / 8 in
+          let small : j < 480 = omega (low, high) in
+          same_word_there m (page_word (32 + j)) a
+            (same_number _ _ (
+              begins.pages (32 + j) (omega small)
+              ∙ in_code j small
+              ∙ sym (
+                  (eqb-eq-true_iff _ _).0
+                    (is_every 480 (fits_in code_at its_words) code_words j small))))
+            ((a - 0x420_0100) % 8) omega (omega (low, high))
+
+      word_of :
+          (v : Bits 64) (i : ℕ) → i < 22 → v ≡ word_at image (1024 + i) # 64 → toNat v ≡ registers i
+      unfolding BitVec.toNat BitVec.ofNat
+      word_of v i small e =
+          ap toNat e ∙ omega (begins.sizes (1024 + i) (omega small)) ∙ in_registers i small
+
+      begins_well : registers rip < 2 ^ 32 → Rests (now_of registers pages) r m []
+      begins_well small = record {
+        is_standard = begins.is_standard;
+        small = small;
+        rip =
+            begins.rip
+            ∙ ap (λ n. n # 64) (ap (λ n. n % 2 ^ 32) (in_registers 17 omega) ∙ omega small);
+        words =
+            below_15 (λ i. toNat (held r i) ≡ registers i) (word_of _ 0 omega begins.r15)
+              (word_of _ 1 omega begins.r14) (word_of _ 2 omega begins.r13)
+              (word_of _ 3 omega begins.r12) (word_of _ 4 omega begins.r11)
+              (word_of _ 5 omega begins.r10) (word_of _ 6 omega begins.r9)
+              (word_of _ 7 omega begins.r8) (word_of _ 8 omega begins.rbp)
+              (word_of _ 9 omega begins.rdi) (word_of _ 10 omega begins.rsi)
+              (word_of _ 11 omega begins.rdx) (word_of _ 12 omega begins.rcx)
+              (word_of _ 13 omega begins.rbx) (word_of _ 14 omega begins.rax);
+        memory = λ i small.
+            ap (λ a. toNat (word_in m a)) (sym (second_page i))
+            ∙ begins.pages (512 + i) (omega small)
+            ∙ in_memory i small;
+        clean = refl;
+      }
+
+    is_somewhere :
+        (registers rip < 2 ^ 32) ⊎ (what_is_at first_start programs (registers rip) ≡ none)
+    is_somewhere = go (what_is_at first_start programs (registers rip)) refl
+      where
+        go : (it : Option Op)
+            → what_is_at first_start programs (registers rip) ≡ it
+            → (registers rip < 2 ^ 32) ⊎ (what_is_at first_start programs (registers rip) ≡ none)
+        go none e = inr e
+        go (some op) e = inl (below_all (registers rip) op (all_sound (registers rip) op e))
+
+  -- Whatever a processor makes of an image with this code, these instructions make of it.
+  pub obeys : (c : CpuModel) → Runs c → RunsIt (code_with typed) (Real c)
+  unfolding its_words
+  obeys c runs registers pages before after ready same real =
+      let real' = subst (λ image. Real c image after) (sym (same_lists _ _ same)) real in
+      let now = now_of registers pages in
+      elim (is_somewhere registers pages) [
+        | inr lost ↦ Ran.got_lost lost
+        | inl small ↦
+            ends real'.memory (holds_code registers pages real'.regs real'.memory real'.begins) c
+              runs now real'.last
+              (all_steps real'.memory
+                (holds_code registers pages real'.regs real'.memory real'.begins) c runs now
+                (at_first real'.regs real'.memory) real'.last
+                (Is.resting now (λ after ran. ran) refl
+                  (begins_well registers pages real'.regs real'.memory real'.begins small))
+                real'.steps)
+              real'.vector real'.lost real'.stops after real'.finds
+      ]

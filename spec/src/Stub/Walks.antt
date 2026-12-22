@@ -1,0 +1,210 @@
+-- Runs an instruction of a process, on every choice that the model leaves open.
+
+from Microkernel.Alone use leads_to, standard
+from Microkernel.Stub.Checks use Writes, cycle, own, within
+from Microkernel.Stub.Cycle use own_cycle
+from Microkernel.Stub.Evaluate use all_of, none_of
+from PopcornModel.Code use Op, size_of
+from PopcornModel.Facts use machine_code
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from X86.Base.Address use Bytes, Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Size use Size16Up-size
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.Init use BitVec, eqNat, ◌#◌, ◌==◌
+use X86.Insn.General.Branch
+from X86.Insn.General.Branch use jumpIf
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, VirtReq
+from X86.Proofs.Bare use x86Isa_plain
+use X86.Proofs.Unfold
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-runsPlainly
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use Translation
+use X86.Std.BitVec
+from X86.Std.List use range'
+from X86.Syntax.General use Branch
+from native.Bool use leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What an instruction has come to: its registers, and what it has written.
+pub data Out : Type 0 where
+  done : Regs → Bytes → Out
+  raised : Exception → Regs → Bytes → Out
+
+pub data Outs : Type 0 where
+  nothing : Outs
+  this : Out → Outs
+  either : Outs → Outs → Outs
+
+-- All that it may come to, and the same tree with what it should. None if it does what isn't covered.
+abbrev pub Claims : Type 0
+Claims = Option (Outs × Outs)
+
+abbrev pub both : Claims → Claims → Claims
+both none _ = none
+both (some _) none = none
+both (some (l, r)) (some (l', r')) = some (Outs.either l l', Outs.either r r')
+
+abbrev pub each : (bound : ℕ) → (ℕ → Claims) → Claims
+each zero f = f 0
+each (suc bound) f = both (f (suc bound)) (each bound f)
+
+abbrev pub Hold : Claims → Type 0
+Hold none = ⊥
+Hold (some (l, r)) = l ≡ r
+
+unfoldable pub lefts : Claims → Outs
+lefts none = Outs.nothing
+lefts (some (l, _)) = l
+
+unfoldable pub rights : Claims → Outs
+rights none = Outs.either Outs.nothing Outs.nothing
+rights (some (_, r)) = r
+
+-- ## The code of the two programs
+
+-- They are there from the first of them to the end of the page.
+abbrev pub is_code : PAddr → Bool
+is_code a = leb 0x420_0100 a && ltb a 0x420_1000
+
+abbrev pub code_at : PAddr → Bits 8
+code_at a = (get_or machine_code ((a - 0x420_0100) / 8) 0 / 256 ^ (a % 8)) # 8
+
+abbrev pub is_there : PAddr → Bool
+is_there a = leb 0x10_0000 a && ltb a 0x440_0000
+
+abbrev pub if_there : Option PAddr → (PAddr → Claims) → Claims
+if_there none _ = none
+if_there (some a) rest = cond (is_there a) (rest a) none
+
+mod _ (want : Out) where
+  abbrev pub walk : (r : Regs) (wrote : Bytes) → Prog Regs → Claims
+  walk r wrote (Prog.ret x) = some (Outs.this (Out.done x wrote), Outs.this want)
+  walk r wrote (Prog.exit (Exit.raise e)) = some (Outs.this (Out.raised e r wrote), Outs.this want)
+  walk r wrote (Prog.exit _) = none
+  walk r wrote (Prog.ask (Req.any bound) k) =
+      cond (ltb bound 64) (each bound λ i. walk r wrote (k i)) none
+  walk r wrote (Prog.ask (Req.choice d) k) = both (walk r wrote (k false)) (walk r wrote (k true))
+  walk r wrote (Prog.ask (Req.translate la acc) k) =
+      if_there (leads_to acc (toNat la)) λ a. walk r wrote (k (Translation.ok a))
+  walk r wrote (Prog.ask (Req.fetch loc) k) =
+      cond (all_of is_code loc) (walk r wrote (k (some (map code_at loc)))) none
+  -- One store is enough, and the code stays as it is.
+  walk r [] (Prog.ask (Req.store _ bytes) k) =
+      cond (none_of is_code bytes) (walk r bytes (k tt)) none
+  walk r (_ ∷ _) (Prog.ask (Req.store _ _) k) = none
+  walk r wrote (Prog.ask (Req.persist f) k) = walk (f r) wrote (k tt)
+  walk r wrote (Prog.ask (Req.changeTlb _) k) = walk r wrote (k tt)
+  walk r wrote (Prog.ask (Req.fence _) k) = walk r wrote (k tt)
+  walk r wrote (Prog.ask (Req.virt (VirtReq.notify _)) k) = walk r wrote (k tt)
+  walk r wrote (Prog.ask (Req.virt VirtReq.unflushed) k) = walk r wrote (k false)
+  walk r wrote (Prog.ask (Req.virt (VirtReq.caches _)) k) = walk r wrote (k false)
+  walk r wrote (Prog.ask (Req.virt VirtReq.logged) k) = walk r wrote (k [])
+  walk r wrote (Prog.ask _ k) = none
+
+-- ## What an instruction should come to
+
+-- A register by its place in the image
+abbrev pub named : ℕ → Gpr
+named i =
+    get_or [ Gpr.r15, Gpr.r14, Gpr.r13, Gpr.r12, Gpr.r11, Gpr.r10, Gpr.r9, Gpr.r8, Gpr.rbp, Gpr.rdi,
+        Gpr.rsi, Gpr.rdx, Gpr.rcx, Gpr.rbx, Gpr.rax ]
+      i Gpr.rsp
+
+abbrev pub held : Regs → ℕ → Bits 64
+held r i = Table.get r.gpr (named i)
+
+abbrev pub with_held : (to : ℕ) (value : Bits 64) (at : ℕ) → Regs → Regs
+with_held to value at r = record r { rip = at # 64; gpr = Table.set r.gpr (named to) value }
+
+-- A number is cut to 64 bits several times on its way.
+abbrev pub cut : (times : ℕ) → ℕ → Bits 64
+cut zero n = n # 64
+cut (suc times) n = toNat (cut times n) # 64
+
+-- For a store, `slot` is the word of memory that it is to.
+abbrev pub comes_to : (r : Regs) (at slot : ℕ) (is_zero : Bool) → Op → Out
+comes_to r at slot is_zero op = by op
+  where
+    next : ℕ
+    next = at + size_of op
+
+    by : Op → Out
+    by (Op.set to value) = Out.done (with_held to (value # 64) next r) []
+    by (Op.copy to from) = Out.done (with_held to (cut 1 (toNat (held r from))) next r) []
+    by (Op.add to from more) =
+        Out.done (with_held to (cut 4 (toNat ((toNat (held r from) + 0) # 64) + more)) next r) []
+    by (Op.double to) =
+        Out.done
+          (with_held to
+            (cut 4 (toNat ((toNat (held r to) + toNat ((toNat (held r to) * 1) # 64)) # 64) + 0))
+            next r)
+          []
+    by (Op.jump target) = Out.done (record r { rip = target # 64 }) []
+    by (Op.jump_if_zero target) = Out.done (record r { rip = cond is_zero target next # 64 }) []
+    by (Op.store from _) =
+        Out.done (record r { rip = next # 64 })
+          (Loc-place (range' (0x420_1000 + 8 * slot) 8)
+            ((toNat (cut 0 (toNat (held r from))) / 1) # 64))
+    by Op.call = Out.raised Exception.invalidOpcode r []
+
+abbrev pub starting : (at : ℕ) → Regs → Regs
+starting at r = record (standard r) { rip = at # 64 }
+
+-- ## A jump that depends on a register
+
+-- The same instructions, but such a jump goes by `taken`.
+abbrev pub going : (taken : Bool) → Env → Writes
+going taken env = record (own env) {
+  jump = λ i. within env (elim i [
+    | Branch.jrcxz _ size offset ↦ jumpIf taken (Size16Up-size size) offset
+    | other ↦ Branch.run other
+  ]);
+}
+
+abbrev pub after_cycle : Writes → (c : CpuModel) (r : Regs) → Prog Regs
+after_cycle w c r = Prog.bind (cycle w (record { cpu = c; start = r }) r) λ x. Prog.ret x.1
+
+abbrev pub goes : (taken : Bool) (c : CpuModel) (r : Regs) (at : ℕ) (op : Op) → Claims
+goes taken c r at op =
+    walk (comes_to r at 0 taken op) r []
+      (after_cycle (going taken (record { cpu = c; start = r })) c r)
+
+abbrev pub is_zero : Regs → Bool
+is_zero r = toNat (cut 0 (toNat (Table.get r.gpr Gpr.rcx))) == 0
+
+-- By the register, as the model has it. The slot of a store is its 9th register.
+abbrev pub comes : (c : CpuModel) (r : Regs) (at slot : ℕ) (op : Op) → Claims
+comes c r at slot op =
+    walk (comes_to r at slot (is_zero r) op) r []
+      (after_cycle (own (record { cpu = c; start = r })) c r)
+
+abbrev pub at_slot : (slot : ℕ) → Regs → Regs
+at_slot slot r = record r { gpr = Table.set r.gpr (named 8) (slot # 64) }
+
+pub is_cycled : (c : CpuModel) (r : Regs)
+    → Regs-runsPlainly r ≡ true
+    → x86Isa c r EntryPoint.instruction ≡ after_cycle (own (record { cpu = c; start = r })) c r
+unfolding Sem.run
+is_cycled c r plain =
+    x86Isa_plain r plain c
+    ∙ ap (λ p. Prog.bind p λ x. Prog.ret x.1) (sym (own_cycle (record { cpu = c; start = r }) r))
+
+pub is_plain : (at : ℕ) (r : Regs) → Regs-runsPlainly (starting at r) ≡ true
+unfolding X86.Proofs.Unfold.all
+is_plain at r = refl

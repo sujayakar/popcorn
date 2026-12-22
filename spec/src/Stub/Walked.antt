@@ -1,0 +1,277 @@
+-- Each instruction of the two programs does what is said of it, whatever the registers.
+
+from Microkernel.Alone use standard
+from Microkernel.Stub.Stages use Runs, is_host, set_same
+from Microkernel.Stub.States use host
+from Microkernel.Stub.Walks use
+    Claims, Hold, Outs, at_slot, both, comes, each, goes, is_zero, lefts, named, rights, starting
+from PopcornModel.Code use Op, find, what_is_at
+from PopcornModel.Facts use first_start, programs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel, Vendor
+from X86.Init use ◌#◌
+from X86.Proofs.Basics use eq_of_beq
+use X86.Proofs.Unfold
+from X86.State.Regs use Regs, eqGpr
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Reading claims
+
+left_of : Outs → Outs
+left_of (Outs.either a _) = a
+left_of side = side
+
+right_of : Outs → Outs
+right_of (Outs.either _ b) = b
+right_of side = side
+
+is_nothing : Outs → Type 0
+is_nothing Outs.nothing = Unit {0}
+is_nothing _ = ⊥
+
+pub evaluated : (c : Claims) → lefts c ≡ rights c → Hold c
+unfolding lefts rights is_nothing
+evaluated none h = subst is_nothing h tt
+evaluated (some (l, r)) h = h
+
+pub hold_both : (a b : Claims) → Hold (both a b) → Hold a × Hold b
+unfolding left_of right_of
+hold_both none b h = absurd h
+hold_both (some (l, r)) none h = absurd h
+hold_both (some (l, r)) (some (l', r')) h = (ap left_of h, ap right_of h)
+
+pub hold_each :
+    (bound : ℕ) (f : ℕ → Claims) → Hold (each bound f) → (i : ℕ) → i ≤ bound → Hold (f i)
+hold_each zero f h i l = let e : 0 ≡ i = omega l in subst (λ i. Hold (f i)) e h
+hold_each (suc bound) f h i l =
+    go (leb i bound) (leb-eq-true_iff i bound)
+      (hold_each bound f (hold_both (f (suc bound)) (each bound f) h).1 i)
+  where
+    go : (b : Bool)
+        → ((b ≡ true → i ≤ bound) × (i ≤ bound → b ≡ true))
+        → (i ≤ bound → Hold (f i))
+        → Hold (f i)
+    go true less earlier = earlier (less.0 refl)
+    go false less _ =
+        let last : suc bound ≡ i = omega (l, λ (m : i ≤ bound). false≢true (less.1 m)) in
+        subst (λ i. Hold (f i)) last (hold_both (f (suc bound)) (each bound f) h).0
+
+-- ## All of the code
+
+-- Something of each instruction, by its address
+abbrev pub AllAt : (P : ℕ → Op → Type 0) (at : ℕ) → List (ℕ × Op) → Type 0
+AllAt P at [] = Unit
+AllAt P at ((size, op) ∷ rest) = P at op × AllAt P (at + size) rest
+
+found : (P : ℕ → Op → Type 0) (at : ℕ) (code : List (ℕ × Op))
+    → AllAt P at code
+    → (offset : ℕ) (op : Op) → find offset code ≡ some op
+    → P (at + offset) op
+unfolding find
+found P at [] all offset op e = absurd (cc only e)
+found P at ((size, it) ∷ rest) (first, more) offset op e =
+    go (eqb offset 0) (eqb-eq-true_iff offset 0).0 (ltb offset size) (ltb-eq-true_iff offset size).1
+      (found P (at + size) rest more (offset - size) op) e
+  where
+    go : (here : Bool)
+        → (here ≡ true → offset ≡ 0)
+        → (within : Bool) → (offset < size → within ≡ true)
+        → (find (offset - size) rest ≡ some op → P (at + size + (offset - size)) op)
+        → cond here (some it) (cond within none (find (offset - size) rest)) ≡ some op
+        → P (at + offset) op
+    go true is_here _ _ _ e =
+        let there : at ≡ at + offset = omega (is_here refl) in
+        subst (P (at + offset)) (cc only e) (subst (λ a. P a it) there first)
+    go false _ true _ _ e = absurd (cc only e)
+    go false _ false inside later e =
+        let there : at + size + (offset - size) ≡ at + offset =
+          omega λ (l : offset < size). false≢true (inside l) in
+        subst (λ a. P a op) there (later e)
+
+pub at_each : (P : ℕ → Op → Type 0) (start : ℕ) (code : List (ℕ × Op))
+    → AllAt P start code
+    → (at : ℕ) (op : Op) → what_is_at start code at ≡ some op
+    → P at op
+at_each P start code all at op = go (ltb at start) (ltb-eq-true_iff at start).1
+  where
+    go : (before : Bool)
+        → (at < start → before ≡ true)
+        → cond before none (find (at - start) code) ≡ some op
+        → P at op
+    go true _ e = absurd (cc only e)
+    go false inside e =
+        let there : start + (at - start) ≡ at = omega λ (l : at < start). false≢true (inside l) in
+        subst (λ a. P a op) there (found P start code all (at - start) op e)
+
+-- ## The evaluation
+
+abbrev pub is_store : Op → Bool
+is_store (Op.store _ _) = true
+is_store _ = false
+
+mod _ (c : CpuModel) (r : Regs) where
+  abbrev one : (at : ℕ) (op : Op) → Claims
+  one at op =
+      cond (is_store op) (each 511 λ slot. comes c (at_slot slot (starting at r)) at slot op)
+        (both (goes true c (starting at r) at op) (goes false c (starting at r) at op))
+
+  abbrev all : (at : ℕ) → List (ℕ × Op) → Claims
+  all at [] = some (Outs.nothing, Outs.nothing)
+  all at ((size, op) ∷ rest) = both (one at op) (all (at + size) rest)
+
+  each_holds : (at : ℕ) (code : List (ℕ × Op))
+      → Hold (all at code)
+      → AllAt (λ at op. Hold (one at op)) at code
+  each_holds at [] h = tt
+  each_holds at ((size, op) ∷ rest) h =
+      let (a, b) = hold_both (one at op) (all (at + size) rest) h in
+      (a, each_holds (at + size) rest b)
+
+  -- The same, before the jumps are decided
+  abbrev by_register : (at : ℕ) → List (ℕ × Op) → List Claims
+  by_register at [] = []
+  by_register at ((size, op) ∷ rest) =
+      cond (is_store op) none (goes (is_zero (starting at r)) c (starting at r) at op)
+      ∷ by_register (at + size) rest
+
+  abbrev by_model : (at : ℕ) → List (ℕ × Op) → List Claims
+  by_model at [] = []
+  by_model at ((size, op) ∷ rest) =
+      cond (is_store op) none (comes c (starting at r) at 0 op) ∷ by_model (at + size) rest
+
+  abbrev Same : ℕ → Op → Type 0
+  Same at op =
+      cond (is_store op) none (goes (is_zero (starting at r)) c (starting at r) at op)
+      ≡ cond (is_store op) none (comes c (starting at r) at 0 op)
+
+works_intel : (c : CpuModel) (r : Regs)
+    → lefts (all (host Vendor.intel c) r first_start programs)
+      ≡ rights (all (host Vendor.intel c) r first_start programs)
+unfolding X86.Proofs.Unfold.all lefts rights
+works_intel c r = refl
+
+works_amd : (c : CpuModel) (r : Regs)
+    → lefts (all (host Vendor.amd c) r first_start programs)
+      ≡ rights (all (host Vendor.amd c) r first_start programs)
+unfolding X86.Proofs.Unfold.all lefts rights
+works_amd c r = refl
+
+same_intel : (c : CpuModel) (r : Regs)
+    → by_register (host Vendor.intel c) r first_start programs
+      ≡ by_model (host Vendor.intel c) r first_start programs
+unfolding X86.Proofs.Unfold.all
+same_intel c r = refl
+
+same_amd : (c : CpuModel) (r : Regs)
+    → by_register (host Vendor.amd c) r first_start programs
+      ≡ by_model (host Vendor.amd c) r first_start programs
+unfolding X86.Proofs.Unfold.all
+same_amd c r = refl
+
+-- ## Of one instruction
+
+first_of : List Claims → Claims
+first_of [] = none
+first_of (one ∷ _) = one
+
+rest_of : List Claims → List Claims
+rest_of [] = []
+rest_of (_ ∷ rest) = rest
+
+each_same : (c : CpuModel) (r : Regs) (at : ℕ) (code : List (ℕ × Op))
+    → by_register c r at code ≡ by_model c r at code
+    → AllAt (Same c r) at code
+unfolding first_of rest_of
+each_same c r at [] e = tt
+each_same c r at ((size, op) ∷ rest) e =
+    (ap first_of e, each_same c r (at + size) rest (ap rest_of e))
+
+any_slot : (c : CpuModel) (r : Regs) (at slot : ℕ) (op : Op)
+    → is_store op ≡ false
+    → comes c r at 0 op ≡ comes c r at slot op
+any_slot c r at slot (Op.set _ _) _ = refl
+any_slot c r at slot (Op.copy _ _) _ = refl
+any_slot c r at slot (Op.add _ _ _) _ = refl
+any_slot c r at slot (Op.double _) _ = refl
+any_slot c r at slot (Op.jump _) _ = refl
+any_slot c r at slot (Op.jump_if_zero _) _ = refl
+any_slot c r at slot (Op.store _ _) never = absurd (cc only never)
+any_slot c r at slot Op.call _ = refl
+
+mod _ (c : CpuModel) (r : Regs) (at slot : ℕ) (op : Op) (starts : starting at r ≡ r) where
+  of_one :
+      slot < 512
+      → (is_store op ≡ true → Table.get r.gpr (named 8) ≡ slot # 64)
+      → Hold (one c r at op)
+      → Same c r at op
+      → Hold (comes c r at slot op)
+  of_one small slot_is = go (is_store op) refl
+    where
+      either_way : (b : Bool)
+          → Hold (goes true c (starting at r) at op)
+          → Hold (goes false c (starting at r) at op)
+          → Hold (goes b c (starting at r) at op)
+      either_way true yes_ no_ = yes_
+      either_way false yes_ no_ = no_
+
+      go : (b : Bool)
+          → is_store op ≡ b
+          → Hold (
+              cond b
+                (each 511 λ slot. comes c (at_slot slot (starting at r)) at slot op)
+                (both (goes true c (starting at r) at op) (goes false c (starting at r) at op)))
+          → cond b none (goes (is_zero (starting at r)) c (starting at r) at op)
+            ≡ cond b none (comes c (starting at r) at 0 op)
+          → Hold (comes c r at slot op)
+      go true is h _ =
+          let there : at_slot slot (starting at r) ≡ r =
+            ap (at_slot slot) starts
+            ∙ ap (λ gpr. record r { gpr = gpr })
+                (set_same r.gpr (named 8) (slot # 64) (λ x y. eq_of_beq x y) (slot_is is)) in
+          subst (λ r. Hold (comes c r at slot op)) there
+            (hold_each 511 (λ slot. comes c (at_slot slot (starting at r)) at slot op) h slot
+              (omega small))
+      go false is h same =
+          let (yes_, no_) = hold_both _ _ h in
+          subst Hold (ap (λ r. comes c r at 0 op) starts ∙ any_slot c r at slot op is)
+            (subst Hold same (either_way (is_zero (starting at r)) yes_ no_))
+
+pub comes_true : (c : CpuModel)
+    → Runs c
+    → (r : Regs) (at slot : ℕ) (op : Op) → what_is_at first_start programs at ≡ some op
+    → standard r ≡ r
+    → r.rip ≡ at # 64
+    → slot < 512
+    → (is_store op ≡ true → Table.get r.gpr (named 8) ≡ slot # 64)
+    → Hold (comes c r at slot op)
+comes_true c runs r at slot op there is_standard rip small slot_is =
+    subst (λ c. Hold (comes c r at slot op)) (is_host c runs) (by_vendor c.vendor)
+  where
+    starts : starting at r ≡ r
+    starts = ap (λ r'. record r' { rip = at # 64 }) is_standard ∙ λ i. record r { rip = sym rip i }
+
+    by_vendor : (v : Vendor) → Hold (comes (host v c) r at slot op)
+    by_vendor Vendor.intel =
+        of_one (host Vendor.intel c) r at slot op starts small slot_is
+          (at_each (λ at op. Hold (one (host Vendor.intel c) r at op)) _ _
+            (each_holds (host Vendor.intel c) r first_start programs
+              (evaluated _ (works_intel c r)))
+            at op there)
+          (at_each (Same (host Vendor.intel c) r) _ _
+            (each_same (host Vendor.intel c) r first_start programs (same_intel c r)) at op there)
+    by_vendor Vendor.amd =
+        of_one (host Vendor.amd c) r at slot op starts small slot_is
+          (at_each (λ at op. Hold (one (host Vendor.amd c) r at op)) _ _
+            (each_holds (host Vendor.amd c) r first_start programs (evaluated _ (works_amd c r))) at
+            op there)
+          (at_each (Same (host Vendor.amd c) r) _ _
+            (each_same (host Vendor.amd c) r first_start programs (same_amd c r)) at op there)
