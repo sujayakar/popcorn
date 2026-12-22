@@ -32,6 +32,11 @@ Proved here so far, for one processor:
   pages and segments that the trip through ring 3 needs, and with nothing left in the store
   buffer (`Booted.antt`). The steps are in `Booting.antt`.
 
+- `spec/src/Stub/Gates.antt` and `Passes.antt`: `poke` and `peek`, which the kernel calls to reach
+  the window. From the call until the return the kernel gets its registers back, and only the
+  window has changed. The one instruction that uses an address of the kernel's choosing is in
+  `Swaps.antt`.
+
 `spec/src/Boots.antt` now says what this version promises. The timer may interrupt a process, so
 an exception is allowed in ring 3 and nowhere else. A machine that runs a process may meet an
 instruction that the model leaves out, and then nothing is claimed about it. Only safety is
