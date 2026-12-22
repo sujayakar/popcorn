@@ -3,26 +3,26 @@
 from Microkernel.Stub.Ahead use IsSettled
 from Microkernel.Stub.Caches use IsTidy, evict_tidy, fill_tidy
 from Microkernel.Stub.Calm use in_kernel, is_bare, no_interrupts
+from Microkernel.Stub.Emptied use asks_store, fills_none
 from Microkernel.Stub.Evaluate use Mem, none_of, overlay
-from Microkernel.Stub.Good use Ends, Good, goes_map
+from Microkernel.Stub.Good use Ends, Good, Later, goes_map
 from Microkernel.Stub.Roams use Expected, Sees, read_never_marks, spares_marks
 from Microkernel.Stub.Shown use Tells
 from Microkernel.Stub.Sight use Pinned, sight
 from Microkernel.Stub.Silent use IsSilent, timer_arrives
 use Microkernel.Stub.Stages
-from Microkernel.Stub.Stages use Runs
 from Microkernel.Stub.States use calm, calm_apic, plain
 from Microkernel.Stub.Tables use HasTables
 from Microkernel.Stub.Translates use HasRam
 use Microkernel.Stub.Works
-from Microkernel.Stub.Works use Rests, keeps_quiet, mem_of, read_stores_nothing, stored
+from Microkernel.Stub.Works use Rests, keeps_quiet, mem_of, read_fills_nothing, read_stores_nothing, stored
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Config.Config use CpuModel
 from X86.Config.Profile use Profile
 from X86.Init use DecidableEq, eqBits, ◌==◌
-from X86.Isa use x86Isa
+from X86.Machine.Processor use Isa
 from X86.Machine.Accept use Accept, Accepted, Regs-takesInterrupts, Regs-takesUser
 from X86.Machine.ApicRules use Apic-receive
 from X86.Machine.Guest.Route use Regs-interruptFlag
@@ -86,9 +86,10 @@ left_alone r a is_plain is_calm silent (Accept.sipi _ _ received _) =
 left_alone r a is_plain is_calm silent (Accept.diverted x diverts) =
     false≢true (sym (diverts_bare r (ap Virt.isBare (is_bare r is_plain)) a x) ∙ diverts)
 
-mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception → Ends) (Q : Ends) where
+-- `isa` says what each instruction does.
+mod _ (fixed : PAddr → Bool) (c : CpuModel) (isa : Isa) (F : Exception → Ends) (Q : Ends) where
   abbrev After : ℕ → Regs → Mem → Type 0
-  After = Stages.After fixed c runs Q
+  After = Later calm plain calm_apic fixed (λ r. isa c r EntryPoint.instruction) Q
 
   -- `Q` holds once it is done with these instructions. `F` says which exceptions there may be now, in
   -- what is running.
@@ -101,24 +102,26 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
   -- What a step leaves
   pub data Does (c' : Processor) (m : Mem) : ProcessorEvent → Type 0 where
     goes_on : {e : ProcessorEvent} (doing : Doing c'.status c'.regs m) → Does c' m e
-    is_done : {e : ProcessorEvent} (ready : c'.status ≡ Status.ready) (done : Q c'.regs m) → Does c' m e
+    is_done : {there : EntryPoint} {r : Regs} (ready : c'.status ≡ Status.ready) (done : Q c'.regs m)
+        → Does c' m (ProcessorEvent.commit there r)
     raises : (e : Exception)
-        (begins : c'.status ≡ Status.running (EntryPoint.exception e) (x86Isa c c'.regs (EntryPoint.exception e)))
+        (begins : c'.status ≡ Status.running (EntryPoint.exception e) (isa c c'.regs (EntryPoint.exception e)))
         (caught : F e c'.regs m)
         → Does c' m (ProcessorEvent.raise e)
 
-  pub record Did (c' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
+  pub record Did (s : Status) (c' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
     pub quiet : keeps_quiet e ≡ true
     pub marks : spares_marks e ≡ true
+    pub fills : asks_store s ≡ false → fills_none e ≡ true
     pub spared : none_of fixed (stored e) ≡ true
     pub rests : Rests c'
     pub does : Does c' (overlay (stored e) m) e
 
   -- What to do after an instruction
-  next_up : (n : ℕ) (c' : Processor) (m : Mem) {e : ProcessorEvent}
+  next_up : (n : ℕ) (c' : Processor) (m : Mem) {there : EntryPoint} {r : Regs}
       → c'.status ≡ Status.ready
       → After n c'.regs m
-      → Does c' m e
+      → Does c' m (ProcessorEvent.commit there r)
   next_up zero c' m ready h = Does.is_done ready h
   next_up (suc n) c' m ready h = Does.goes_on (Doing.between n ready h)
 
@@ -126,17 +129,17 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
       {p : Profile} {isRam : PAddr → Bool} (ram : HasRam isRam) where
     of_ready : {d : Processor} (n : ℕ) → d.status ≡ Status.ready → After (suc n) d.regs (mem_of seen) → Rests d
         → {e : ProcessorEvent} {d' : Processor}
-        → Processor-Step x86Isa p c isRam d e d'
+        → Processor-Step isa p c isRam d e d'
         → Sees me seen e
         → Expected e
-        → Did d' (mem_of seen) e
+        → Did d.status d' (mem_of seen) e
     unfolding Processor.enter
     of_ready {d} n ready (is_calm, h) now step sees expected = go step sees expected
       where
-        begun : Good calm plain calm_apic fixed F (After n) d.regs (mem_of seen) (x86Isa c d.regs EntryPoint.instruction)
+        begun : Good calm plain calm_apic fixed F (After n) d.regs (mem_of seen) (isa c d.regs EntryPoint.instruction)
         begun =
             goes_map calm plain calm_apic fixed _ _ _ _ (λ _ _ _ never. absurd never) (λ _ _ _ h. h)
-              (x86Isa c d.regs EntryPoint.instruction) d.regs (mem_of seen) h
+              (isa c d.regs EntryPoint.instruction) d.regs (mem_of seen) h
 
         not_running : {en : EntryPoint} {rest : Prog Regs} → d.status ≡ Status.running en rest → ⊥
         not_running e = let same = sym ready ∙ e in cc
@@ -154,10 +157,12 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
             → keeps_quiet e ≡ true
             → spares_marks e ≡ true
             → stored e ≡ []
-            → Did d' (mem_of seen) e
-        waits d' e status regs rests quiet marks nothing = record {
+            → fills_none e ≡ true
+            → Did d.status d' (mem_of seen) e
+        waits d' e status regs rests quiet marks nothing fills = record {
           quiet = quiet;
           marks = marks;
+          fills = λ _. fills;
           spared = subst (λ b. none_of fixed b ≡ true) (sym nothing) refl;
           rests = rests;
           does = Does.goes_on (Doing.between n (status ∙ ready)
@@ -166,12 +171,12 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
         }
 
         go : {e : ProcessorEvent} {d' : Processor}
-            → Processor-Step x86Isa p c isRam d e d'
+            → Processor-Step isa p c isRam d e d'
             → Sees me seen e
             → Expected e
-            → Did d' (mem_of seen) e
+            → Did d.status d' (mem_of seen) e
         go (Processor-Step.start _) sees expected = record {
-          quiet = refl; marks = refl; spared = refl;
+          quiet = refl; marks = refl; spared = refl; fills = λ _. refl;
           rests = record { plainly = now.plainly; tidy = now.tidy; silent = now.silent; settled = now.settled };
           does = Does.goes_on (Doing.during n refl begun);
         }
@@ -192,14 +197,14 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
                 silent = subst (λ m. IsSilent (Apic-receive d.apic m)) (sym expected) (timer_arrives d.apic now.silent);
                 settled = now.settled;
               })
-              refl refl refl
+              refl refl refl refl
         go (Processor-Step.lose _ _) sees expected = absurd cc
         go {d'} (Processor-Step.walk {e} fill) sees expected =
             let (contents, there, shows) = sight me seen has e sees in
             let (reads, tidy) = fill_tidy now.plainly now.tidy contents there fill shows in
             waits d' (ProcessorEvent.speculative e) refl refl
               (record { plainly = now.plainly; tidy = tidy; silent = now.silent; settled = now.settled })
-              refl (read_never_marks e reads) (read_stores_nothing e reads)
+              refl (read_never_marks e reads) (read_stores_nothing e reads) (read_fills_nothing e reads)
         go (Processor-Step.setDirty asking _ _) sees expected = absurd (not_running asking)
         go (Processor-Step.readAhead _ asking _) sees expected = absurd (not_running asking)
         go {d'} (Processor-Step.evict evicted) sees expected =
@@ -208,8 +213,8 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
                 plainly = now.plainly; tidy = evict_tidy now.plainly now.tidy evicted;
                 silent = now.silent; settled = now.settled;
               })
-              refl refl refl
-        go {e} {d'} (Processor-Step.prefetch _ _) sees expected = waits d' e refl refl now refl refl refl
+              refl refl refl refl
+        go {e} {d'} (Processor-Step.prefetch _ _) sees expected = waits d' e refl refl now refl refl refl refl
         go (Processor-Step.lease {e} used) sees expected =
             let none = useLease_none d no_leases e in absurd cc
 
@@ -217,23 +222,24 @@ mod _ (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c) (F : Exception →
     pub does : {d d' : Processor} {e : ProcessorEvent}
         → Doing d.status d.regs (mem_of seen)
         → Rests d
-        → Processor-Step x86Isa p c isRam d e d'
+        → Processor-Step isa p c isRam d e d'
         → Sees me seen e
         → Expected e
-        → Did d' (mem_of seen) e
+        → Did d.status d' (mem_of seen) e
     does (Doing.between n ready rest) now step sees expected = of_ready n ready rest now step sees expected
     does {d'} (Doing.during n running goes) now step sees expected =
-        let next = Works.works me seen has fixed ram x86Isa F (After n) now running goes step sees expected in
+        let next = Works.works me seen has fixed ram isa F (After n) now running goes step sees expected in
         record {
           quiet = next.quiet;
           marks = next.marks;
+          fills = next.fills;
           spared = next.spared;
           rests = next.rests;
           does = onwards next.becomes;
         }
       where
         onwards : {entry : EntryPoint} {m : Mem} {e : ProcessorEvent}
-            → Works.Becomes me seen has fixed {p = p} {cpu = c} ram x86Isa F (After n) entry d' m e
+            → Works.Becomes me seen has fixed {p = p} {cpu = c} ram isa F (After n) entry d' m e
             → Does d' m e
         onwards (Works.onwards rest status goes) = Does.goes_on (Doing.during n status goes)
         onwards {m} (Works.ends status done) = next_up n d' m status done

@@ -235,11 +235,13 @@ poke:
     xchgq %rsi, WINDOW(, %rdi, 8)       # A `mov` would leave the word in the processor's store buffer.
     jmp *%rcx
 
-# Leaves the word with the number edi in rax.
+# Leaves the word with the number edi in rax. It adds 0 to it, so that this waits for the processor's
+# stores too, as the other two do.
 .org PEEK
 peek:
     andl $0x3ffff, %edi
-    movq WINDOW(, %rdi, 8), %rax
+    xorl %eax, %eax
+    lock xaddq %rax, WINDOW(, %rdi, 8)
     jmp *%rcx
 
 # Runs the process whose registers are at the end of the window until it traps. The registers that a
@@ -303,7 +305,7 @@ leave:
     movq %rdx, PROCESS + 11 * 8
     movq %rcx, PROCESS + 12 * 8
     movq %rbx, PROCESS + 13 * 8
-    movq %rax, PROCESS + 14 * 8
+    xchgq %rax, PROCESS + 14 * 8        # This one waits for the others, and from here on nothing is stored.
 
     clts                                # This waits for those stores.
     ldmxcsr default_mxcsr(%rip)

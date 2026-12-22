@@ -1,0 +1,447 @@
+-- The boot stub from its first instruction to where it loads the task register, by evaluation. `ring3.S`
+-- has the source.
+
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use Claims, Mem, at, is_task, claim, holds, lefts, overlay, rights, shown
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Piece
+from Microkernel.Stub.States use at0, calm, given, loaded
+from Prim.Native.Nat use ℕ, ◌*◌
+from X86.Base.Address use Bytes, PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+use X86.Config.Feature
+from X86.Base.Size use Size16To32
+use X86.Base.Bits
+from X86.Init use ◌#◌, ◌<<<◌, ◌|||◌
+use X86.Proofs.Unfold
+from X86.State.Apic use Apic
+from X86.State.Control use Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.State.Segment
+from X86.State.Segment use
+    CodeSize, Segment, SegmentKind, Selector-ofBits, SystemSegment-empty, ring0
+from std.Bool use Bool, cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ## The registers after each part
+
+abbrev pub at1 : Regs → Regs
+at1 r = record (at0 r) { rip = 0x100029 # 64; flags.df = false; cr3 = Cr3-ofBits (0x101000 # 64) }
+
+abbrev pub at2 : Regs → Regs
+at2 r = record (at1 r) { rip = 0x100031 # 64; cr4 = Cr4-ofBits (0x40620 # 64) }
+
+abbrev pub at3 : Regs → Regs
+at3 r = record (at2 r) { rip = 0x100042 # 64; efer = Efer-known (0x100 # 64) }
+
+abbrev pub at4 : Regs → Regs
+at4 r = record (at3 r) { rip = 0x100050 # 64; pat = 0x7040600070406 # 64 }
+
+abbrev pub at5 : Regs → Regs
+at5 r = record (at4 r) {
+  rip = 0x100058 # 64;
+  efer = Efer-known (0x500 # 64);
+  cr0 = Cr0-ofBits (0x80010033 # 64);
+}
+
+abbrev pub at6 : Regs → Regs
+at6 r = record (at5 r) {
+  rip = 0x100080 # 64;
+  gdtr = record { base = 0x100108 # 64; limit = 0x37 # 16 };
+  cs = loaded (SegmentKind.codeSegment CodeSize.code64 true false) 8 0x8001;
+}
+
+abbrev pub at7 : Regs → Regs
+at7 r =
+    let d = loaded (SegmentKind.dataSegment true true false) 16 0x8001 in
+    record (at6 r) {
+      rip = 0x100094 # 64;
+      ds = d;
+      es = d;
+      ss = d;
+      fs = Segment.null ring0;
+      gs = Segment.null ring0;
+    }
+
+abbrev pub at8 : Regs → Regs
+at8 r = record (at7 r) {
+  rip = 0x10009b # 64;
+  idtr = record { base = 0x100600 # 64; limit = 0x20f # 16 };
+}
+
+abbrev pub at9 : Regs → Regs
+at9 r = record (at8 r) {
+  rip = 0x1000ad # 64;
+  xcr0 = record {
+    x87 = true;
+    sse = true;
+    avx = true;
+    bndregs = false;
+    bndcsr = false;
+    opmask = false;
+    zmmHi256 = false;
+    hi16Zmm = false;
+    pkru = false;
+    tilecfg = false;
+    tiledata = false;
+    apx = false;
+  };
+}
+
+abbrev pub at10 : Regs → Regs
+at10 r = record (at9 r) { rip = 0x1000b4 # 64; mxcsr = Mxcsr.ofBits (0x1f80 # 32) }
+
+abbrev pub at11 : Regs → Regs
+at11 r = record (at10 r) {
+  rip = 0x1000bb # 64;
+  gpr = Table.set r.gpr Gpr.rsp (0x1000e8 # 64);
+  flags = record { cf = false; pf = true; af = false; zf = true; sf = false; of = false; df = false };
+}
+
+abbrev pub at12 : Regs → Regs
+at12 r = record (at11 r) {
+  rip = 0x1000bc # 64;
+  gpr = r.gpr;
+  flags = record { cf = false; pf = false; af = false; zf = false; sf = false; of = false; df = false };
+  systemFlags.id = false;
+  systemFlags.nt = false;
+  systemFlags.rf = false;
+  systemFlags.iopl = 0 # 2;
+}
+
+abbrev pub at13 : Regs → Regs
+at13 r = record (at12 r) { rip = 0x1000ce # 64; ldtr = SystemSegment-empty (Selector-ofBits (0 # 16)) }
+
+abbrev pub at14 : Regs → Regs
+at14 r = record (at13 r) {
+  rip = 0x1000d6 # 64;
+  tr = record {
+    toSystemSegment = record {
+      selector = Selector-ofBits (0x28 # 16);
+      table = record { base = 0x10015c # 64; limit = 0x65 # 32 };
+      accessRights = 0x89 # 16;
+    };
+    size = Size16To32.b32;
+  };
+}
+
+abbrev pub at15 : Regs → Regs
+at15 r = record (at14 r) { rip = 0x1000dc # 64 }
+
+-- klink puts the address of the kernel's entry in the slot.
+abbrev pub loaded_from : Mem → Bits 64
+loaded_from m =
+    let word = shown m [ 0x100100, 0x100101, 0x100102, 0x100103 ] in
+    Bits.zext 64 (0 # 32 ||| (Bits.zext 32 word <<< (8 * 0)))
+
+-- ## Memory
+
+-- Loading the task register is all that writes.
+abbrev pub boot_fixed : PAddr → Bool
+boot_fixed a = not (is_task a)
+
+-- ## The parts
+
+-- Until then, nothing does.
+abbrev pub all_fixed : PAddr → Bool
+all_fixed _ = true
+
+abbrev pub Evaluates : (k : ℕ) → Piece → Type 0
+Evaluates = Stages.Evaluates Care.storeless all_fixed
+
+abbrev are : (at : Regs → Regs) → Apic → Regs → Mem → Claims
+are at a x _ = claim (at x, a) (x, a) holds
+
+abbrev pub part0 : Piece
+part0 = record {
+  n = 3;
+  start = λ bits r. record (at0 r) {
+    cr4.de = at bits 0;
+    cr4.lass = at bits 1;
+    cr4.pae = at bits 2;
+    efer.uaie = at bits 3;
+    systemFlags.vif = at bits 4;
+    systemFlags.vip = at bits 5;
+  };
+  on = λ bits. given Feature.lam (at bits 6);
+  last = λ r _ a. are at1 a;
+}
+
+abbrev pub part1 : (de lass : Bool) → Piece
+part1 de lass = record {
+  n = 2;
+  start = λ bits r. record (at1 r) {
+    cr4.de = de;
+    cr4.lass = lass;
+    cr4.pae = at bits 0;
+    cr4.pge = at bits 1;
+    cr4.pse = at bits 2;
+    cr4.smep = at bits 3;
+    efer.uaie = at bits 4;
+    systemFlags.vif = at bits 5;
+    systemFlags.vip = at bits 6;
+  };
+  on = λ bits. given Feature.hypervisor (at bits 7);
+  last = λ r _ a. are at2 a;
+}
+
+abbrev pub part2 : Piece
+part2 = record {
+  n = 4;
+  start = λ bits r. record (at2 r) {
+    efer.lme = at bits 0;
+    efer.nxe = at bits 1;
+    efer.uaie = at bits 2;
+    systemFlags.vif = at bits 3;
+    systemFlags.vip = at bits 4;
+  };
+  on = λ bits. given Feature.hypervisor (at bits 5);
+  last = λ r _ a. are at3 a;
+}
+
+abbrev pub part3 : Piece
+part3 = record {
+  n = 4;
+  start = λ bits r. record (at3 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ _ c. c;
+  last = λ r _ a. are at4 a;
+}
+
+abbrev pub part4 : Piece
+part4 = record {
+  n = 2;
+  start = λ bits r. record (at4 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ bits. given Feature.hypervisor (at bits 2);
+  last = λ r _ a. are at5 a;
+}
+
+abbrev pub part5 : Piece
+part5 = record {
+  n = 3;
+  start = λ bits r. record (at5 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ bits. given Feature.la57 (at bits 2);
+  last = λ r _ a. are at6 a;
+}
+
+abbrev pub part6 : Piece
+part6 = record {
+  n = 7;
+  start = λ bits r. record (at6 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ bits. given Feature.nullSelectorClearsBase (at bits 2);
+  last = λ r _ a. are at7 a;
+}
+
+abbrev pub part7 : Piece
+part7 = record {
+  n = 1;
+  start = λ bits r. record (at7 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ bits. given Feature.la57 (at bits 2);
+  last = λ r _ a. are at8 a;
+}
+
+abbrev pub part8 : Piece
+part8 = record {
+  n = 4;
+  start = λ bits r. record (at8 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ _ c. c;
+  last = λ r _ a. are at9 a;
+}
+
+abbrev pub part9 : Piece
+part9 = record {
+  n = 1;
+  start = λ bits r. record (at9 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+  };
+  on = λ bits. given Feature.misalignedSse (at bits 2);
+  last = λ r _ a. are at10 a;
+}
+
+abbrev pub has : (g : Gpr) → Bits 64 → Regs → Apic → Claims → Claims
+has g v x a rest = claim (record x { rip = Table.get x.gpr g }, a) (record x { rip = v }, a) rest
+
+-- The stack is where the flags are, for a moment.
+abbrev pub part10 : Piece
+part10 = record {
+  n = 2;
+  start = λ bits r. record (at10 r) { systemFlags.vif = at bits 0; systemFlags.vip = at bits 1 };
+  on = λ _ c. c;
+  last = λ r _ a x _.
+    claim (record (at11 x) { gpr = x.gpr }, a) (x, a) (has Gpr.rsp (0x1000e8 # 64) x a holds);
+}
+
+-- A number of two bits
+abbrev pub two : (low high : Bool) → Bits 2
+two low high = cond high (cond low (3 # 2) (2 # 2)) (cond low (1 # 2) (0 # 2))
+
+abbrev pub part11 : Piece
+part11 = record {
+  n = 1;
+  start = λ bits r. record (at11 r) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+    systemFlags.id = at bits 2;
+    systemFlags.nt = at bits 3;
+    systemFlags.iopl = two (at bits 4) (at bits 5);
+  };
+  on = λ _ c. c;
+  last = λ r _ a x _. claim (at12 x, a) (x, a) holds;
+}
+
+abbrev pub part12 : Piece
+part12 = record {
+  n = 4;
+  start = λ bits r. record (at12 r) { systemFlags.vif = at bits 0; systemFlags.vip = at bits 1 };
+  on = λ _ c. c;
+  last = λ r _ a x _.
+    claim (at13 x, a) (x, a)
+      (has Gpr.rbx (0x400_0000 # 64) x a (has Gpr.rsp (0x41f_0000 # 64) x a holds));
+}
+
+-- The task's descriptor is busy now.
+abbrev pub marked : Mem → Regs → Apic → Claims
+marked m x a =
+    claim (record x { rip = Bits.zext 64 (m 0x100130) }, a) (record x { rip = Bits.zext 64 (0x65 # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100131) }, a) (record x { rip = Bits.zext 64 (0x0 # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100132) }, a) (record x { rip = Bits.zext 64 (0x5c # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100133) }, a) (record x { rip = Bits.zext 64 (0x1 # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100134) }, a) (record x { rip = Bits.zext 64 (0x10 # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100135) }, a) (record x { rip = Bits.zext 64 (0x8b # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100136) }, a) (record x { rip = Bits.zext 64 (0x0 # 8) }, a)
+      (claim (record x { rip = Bits.zext 64 (m 0x100137) }, a) (record x { rip = Bits.zext 64 (0x0 # 8) }, a)
+      holds)))))))
+
+abbrev pub part13 : Piece
+part13 = record {
+  n = 2;
+  start = λ bits r. record (at13 r) { systemFlags.vif = at bits 0; systemFlags.vip = at bits 1 };
+  on = λ bits c. given Feature.la57 (at bits 2) (given Feature.hypervisor (at bits 3) c);
+  last = λ r _ a x m'.
+    claim (at14 x, a) (x, a)
+      (has Gpr.rbx (Table.get r.gpr Gpr.rbx) x a (has Gpr.rsp (Table.get r.gpr Gpr.rsp) x a (marked m' x a)));
+}
+
+abbrev pub part14 : Piece
+part14 = record {
+  n = 1;
+  start = λ bits r. record (at14 r) { systemFlags.vif = at bits 0; systemFlags.vip = at bits 1 };
+  on = λ _ c. c;
+  last = λ r m a x _.
+    claim (at15 x, a) (x, a)
+      (has Gpr.rbx (Table.get r.gpr Gpr.rbx) x a
+        (has Gpr.rsp (Table.get r.gpr Gpr.rsp) x a (has Gpr.rbp (loaded_from m) x a holds)));
+}
+
+-- The task register. Loading it finds the descriptor as it is in the image.
+abbrev pub task_bytes : Bytes
+task_bytes =
+    [ (0x100130, 0x65 # 8), (0x100131, 0 # 8), (0x100132, 0x5c # 8), (0x100133, 0x01 # 8),
+      (0x100134, 0x10 # 8), (0x100135, 0x89 # 8), (0x100136, 0 # 8), (0x100137, 0 # 8) ]
+
+abbrev pub task : Mem → Mem
+task m = overlay task_bytes m
+
+-- ## By evaluation
+
+pub works0 : Evaluates 7 part0
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works0 cpu r m a o = refl
+
+works1_ff : Evaluates 8 (part1 false false)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works1_ff cpu r m a o = refl
+
+works1_ft : Evaluates 8 (part1 false true)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works1_ft cpu r m a o = refl
+
+works1_tf : Evaluates 8 (part1 true false)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works1_tf cpu r m a o = refl
+
+works1_tt : Evaluates 8 (part1 true true)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works1_tt cpu r m a o = refl
+
+pub works1 : (de lass : Bool) → Evaluates 8 (part1 de lass)
+works1 false false = works1_ff
+works1 false true = works1_ft
+works1 true false = works1_tf
+works1 true true = works1_tt
+
+pub works2 : Evaluates 6 part2
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works2 cpu r m a o = refl
+
+pub works3 : Evaluates 2 part3
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works3 cpu r m a o = refl
+
+pub works4 : Evaluates 3 part4
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works4 cpu r m a o = refl
+
+pub works5 : Evaluates 3 part5
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block1 lefts rights
+works5 cpu r m a o = refl
+
+pub works6 : Evaluates 3 part6
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block1 lefts rights
+works6 cpu r m a o = refl
+
+pub works7 : Evaluates 3 part7
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block1 lefts rights
+works7 cpu r m a o = refl
+
+pub works8 : Evaluates 2 part8
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works8 cpu r m a o = refl
+
+pub works9 : Evaluates 3 part9
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works9 cpu r m a o = refl
+
+pub works10 : Evaluates 2 part10
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works10 cpu r m a o = refl
+
+pub works11 : Evaluates 6 part11
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works11 cpu r m a o = refl
+
+pub works12 : Evaluates 2 part12
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 lefts rights
+works12 cpu r m a o = refl
+
+pub works14 : Evaluates 2 part14
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block1 lefts rights
+works14 cpu r m a o = refl
+
+pub works13 : (cpu : CpuModel) (r : Regs) (m : Mem) (a : Apic) (o : ℕ → ℕ)
+    → lefts (Stages.pieces Care.storeless boot_fixed part13 cpu r (task m) a o 4)
+      ≡ rights (Stages.pieces Care.storeless boot_fixed part13 cpu r (task m) a o 4)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0 Microkernel.Stub.Code.block1 lefts rights
+works13 cpu r m a o = refl

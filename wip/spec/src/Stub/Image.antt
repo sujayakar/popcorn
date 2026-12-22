@@ -1,26 +1,30 @@
 -- What the proof needs of an image, and what the loader's memory then holds.
 
 from Microkernel.Boots use base_of, entry_of
-from Microkernel.Stub.States use code, known
-from Microkernel.Stub.Steps use Agrees
+from Microkernel.Stub.Booting use task, task_bytes
+from Microkernel.Stub.Enters use Has, overlay_same
+from Microkernel.Stub.Evaluate use Mem, is_task
+use Microkernel.Stub.Known
+from Microkernel.Stub.Known use byte_at, is_slot
 use Microkernel.Stub.Tables
 from Microkernel.Stub.Tables use HasTables, word
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
 from X86.Base.Address use Contents, Contents-holds, Loc-place, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
-from X86.Init use eqBits, ◌==◌
+from X86.Init use eqBits, ◌==◌, ◌#◌
 use X86.Machine.PageEntry
 from X86.Machine.PageEntry use PageEntry, PageLevel
-from X86.Proofs.Basics use beq_self
+from X86.Proofs.Basics use and_left, and_right, beq_self
 from X86.Proofs.Bytes use Contents-holds_place
 use X86.Std.BitVec
 from X86.Std.List use range'
-from native.Bool use leb, leb-eq-true_iff
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -37,9 +41,8 @@ HasTable image offset level =
 pub record HasStub (slot : ℕ → Bits 8) (image : List ℕ) : Type 0 where
   pub base : base_of image ≡ 0x10_0000
   pub entry : entry_of image ≡ 0x10_0020
-  pub has_code : (i : ℕ) (b : Bits 8)
-      → get_elem? (code slot) i ≡ some b
-      → get_elem? image (0x20 + i) ≡ some (toNat b)
+  pub has_code : (i : ℕ) → 0x20 ≤ i → i < 0xe00 → (i < 0x100) ⊎ (0x104 ≤ i) → get_elem? image i ≡ some (byte_at i)
+  pub has_slot : (i : ℕ) → i < 4 → get_elem? image (0x100 + i) ≡ some (toNat (slot i))
   pub fourth_level : HasTable image 0x1000 PageLevel.pml4
   pub third_level : HasTable image 0x2000 PageLevel.pdpt
   pub second_level : HasTable image 0x3000 PageLevel.pd
@@ -52,21 +55,58 @@ IsAt base image contents =
 
 mod _ {slot : ℕ → Bits 8} {image : List ℕ} (has : HasStub slot image) {contents : Contents}
     (there : IsAt 0x10_0000 image contents) where
-  pub agrees : Agrees (known slot) contents
-  unfolding known
-  agrees a b e = go (leb 0x100020 a) refl e
+  abbrev mem : Mem
+  mem a = Table.get contents a
+
+  byte_is : (i : ℕ) → 0x20 ≤ i → i < 0xe00 → (i < 0x100) ⊎ (0x104 ≤ i) → mem (0x10_0000 + i) ≡ byte_at i # 8
+  unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  byte_is i low high around =
+      let e : toNat (mem (0x10_0000 + i)) ≡ byte_at i = there i (byte_at i) (has.has_code i low high around) in
+      X86.Std.BitVec.ext _ _ (omega (e, X86.Std.BitVec.toNat_lt (mem (0x10_0000 + i))))
+
+  -- The slot is all that the image leaves open.
+  outside_slot : (a : PAddr) → is_slot a ≡ false → (a < 0x10_0100) ⊎ (0x10_0104 ≤ a)
+  outside_slot a h = go (leb 0x10_0100 a) (ltb a 0x10_0104) refl refl h
     where
-      go : (test : Bool)
-          → leb 0x100020 a ≡ test
-          → cond test (get_elem? (code slot) (a - 0x100020)) none ≡ some b
-          → Table.get contents a ≡ b
-      go false _ e = absurd cc
-      go true above e =
-          let above : 0x100020 ≤ a = (leb-eq-true_iff 0x100020 a).0 above in
-          let place : 0x10_0000 + (0x20 + (a - 0x100020)) ≡ a = omega in
-          X86.Std.BitVec.ext _ _ (
-            subst (λ a. toNat (Table.get contents a) ≡ toNat b) place
-              (there (0x20 + (a - 0x100020)) (toNat b) (has.has_code (a - 0x100020) b e)))
+      go : (b c : Bool) → leb 0x10_0100 a ≡ b → ltb a 0x10_0104 ≡ c → (b && c) ≡ false
+          → (a < 0x10_0100) ⊎ (0x10_0104 ≤ a)
+      go false c e _ _ = inl (grind (leb-eq-true_iff 0x10_0100 a))
+      go true false _ e _ = inr (grind (ltb-eq-true_iff a 0x10_0104))
+      go true true _ _ h = absurd (cc only h)
+
+  pub holds_code : Known.image mem ≡ mem
+  holds_code = λ i a. at_ a i
+    where
+      either_false : (b c : Bool) → (b || c) ≡ false → b ≡ false
+      either_false false c h = refl
+      either_false true c h = absurd (cc only h)
+
+      inside_ : (a : PAddr) → is_slot a ≡ false → (leb 0x10_0020 a && ltb a 0x10_0e00) ≡ true
+          → byte_at (a - 0x10_0000) # 8 ≡ mem a
+      inside_ a open_ h =
+          let above : 0x10_0020 ≤ a = (leb-eq-true_iff 0x10_0020 a).0 (and_left _ (ltb a 0x10_0e00) h) in
+          let below : a < 0x10_0e00 = (ltb-eq-true_iff a 0x10_0e00).0 (and_right (leb 0x10_0020 a) _ h) in
+          let place : 0x10_0000 + (a - 0x10_0000) ≡ a = omega in
+          sym (byte_is (a - 0x10_0000) omega omega (split (outside_slot a open_)))
+          ∙ ap mem place
+        where
+          split : (a < 0x10_0100) ⊎ (0x10_0104 ≤ a) → (a - 0x10_0000 < 0x100) ⊎ (0x104 ≤ a - 0x10_0000)
+          split (inl l) = inl omega
+          split (inr l) = inr omega
+
+      at_ : (a : PAddr) → Known.image mem a ≡ mem a
+      at_ a = go (is_slot a || is_task a) refl (leb 0x10_0020 a && ltb a 0x10_0e00) refl
+        where
+          go : (b : Bool) → (is_slot a || is_task a) ≡ b → (c : Bool) → (leb 0x10_0020 a && ltb a 0x10_0e00) ≡ c
+              → cond b (mem a) (cond c (byte_at (a - 0x10_0000) # 8) (mem a)) ≡ mem a
+          go true _ c _ = refl
+          go false _ false _ = refl
+          go false open_ true h = inside_ a (either_false _ _ open_) h
+
+  pub holds_task : task mem ≡ mem
+  unfolding Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block1
+  holds_task =
+      overlay_same mem task_bytes (byte_is 0x130 omega omega (inr omega), (byte_is 0x131 omega omega (inr omega), (byte_is 0x132 omega omega (inr omega), (byte_is 0x133 omega omega (inr omega), (byte_is 0x134 omega omega (inr omega), (byte_is 0x135 omega omega (inr omega), (byte_is 0x136 omega omega (inr omega), (byte_is 0x137 omega omega (inr omega), tt))))))))
 
   word_is : (a : PAddr) (v : Bits 64)
       → ((k : ℕ) → k < 8 → Table.get contents (a + k) ≡ Bits.lane v 8 k)

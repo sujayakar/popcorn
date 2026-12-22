@@ -1,13 +1,16 @@
 -- The machine follows its processor: whatever memory, timers and devices do, a claim about the processor
 -- that each of its own steps keeps is still so. The timer may interrupt at any time.
 
+from Microkernel.Boots use is_tick, quiet
 from Microkernel.Handoff use the_processor
 from Microkernel.Ports use PortEvent, before
+from Microkernel.Stub.Emptied use
+    IsEmpty, becomes_empty, empty_by_itself, fills_none, fills_nothing, stays_empty, waits_for, waits_for_all
 from Microkernel.Stub.Evaluate use Mem, none_of, overlay
 from Microkernel.Stub.Roams use Expected, Sees, spares_marks
 use Microkernel.Stub.Shown
 from Microkernel.Stub.Shown use IsShown, Spares, Tells
-from Microkernel.Stub.Sight use Pinned
+from Microkernel.Stub.Sight use Pinned, table_pinned
 from Microkernel.Stub.Silent use IsSilent, is_timer, pulses
 from Microkernel.Stub.Tables use HasTables, is_table, keeps_tables
 from Microkernel.Stub.Works use mem_of, mem_write, stored
@@ -41,17 +44,9 @@ from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from std.Bool use Bool, false, false≢true, true
 from std.List use List, [], ◌++◌, ◌∷◌
 use X86.Std.Option
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
--- ## What devices may do
-
--- They start no access to memory, and all they send is the timer's interrupt, vector 32 of the 8259.
-abbrev pub is_tick : ApicMessage → Bool
-is_tick m = m.signal == is_timer
-
-abbrev pub timed_only : Config 1 → Lts (Label 1) (X86Machine 1)
-timed_only cfg = Lts-closed (x86 cfg) is_tick
 
 pub only_one : (i : Fin 1) → i ≡ first 0
 only_one i = X86.Std.Fin.ext i (first 0) omega
@@ -139,242 +134,313 @@ local_sees seen (ProcessorEvent.speculative _) h = absurd (false≢true h)
 local_sees seen (ProcessorEvent.early _) h = (tt, tt, refl)
 local_sees seen ProcessorEvent.evict h = (tt, tt, refl)
 
-access_sees : (seen : Contents) (e : ProcessorEvent) (x : MemEvent)
-    → ProcessorEvent-access e ≡ some x
-    → Tells Pinned me seen x
-    → Sees me seen e × Expected e × (stored e ≡ Shown.writes x) × (spares_marks e ≡ Shown.never_marks x)
+local_waits : (e : ProcessorEvent) → ProcessorEvent-isLocal e ≡ true → waits_for e ≡ true → ⊥
+unfolding ProcessorEvent-isLocal
+local_waits ProcessorEvent.tau h w = false≢true w
+local_waits (ProcessorEvent.memory _) h w = false≢true h
+local_waits (ProcessorEvent.platform _ _) h w = false≢true w
+local_waits (ProcessorEvent.receive _) h w = false≢true w
+local_waits (ProcessorEvent.commit _ _) h w = false≢true w
+local_waits (ProcessorEvent.raise _) h w = false≢true w
+local_waits (ProcessorEvent.interrupt _) h w = false≢true w
+local_waits (ProcessorEvent.speculative _) h w = false≢true w
+local_waits (ProcessorEvent.early _) h w = false≢true w
+local_waits ProcessorEvent.evict h w = false≢true w
+
+access_fills : (e : ProcessorEvent) (x : MemEvent) → ProcessorEvent-access e ≡ some x
+    → (fills_none e ≡ true → fills_nothing x ≡ true) × (waits_for e ≡ true → waits_for_all x ≡ true)
 unfolding ProcessorEvent-access
-access_sees seen ProcessorEvent.tau x h tells = absurd cc
-access_sees seen (ProcessorEvent.memory y) x h tells =
-    let e : x ≡ y = cc in
-    (subst (Tells Pinned me seen) e tells, tt, ap Shown.writes (sym e), ap Shown.never_marks (sym e))
-access_sees seen (ProcessorEvent.platform _ _) x h tells = absurd cc
-access_sees seen (ProcessorEvent.receive _) x h tells = absurd cc
-access_sees seen (ProcessorEvent.commit _ _) x h tells = absurd cc
-access_sees seen (ProcessorEvent.raise _) x h tells = absurd cc
-access_sees seen (ProcessorEvent.interrupt _) x h tells = absurd cc
-access_sees seen (ProcessorEvent.speculative y) x h tells =
-    let e : x ≡ y = cc in
-    (subst (Tells Pinned me seen) e tells, tt, ap Shown.writes (sym e), ap Shown.never_marks (sym e))
-access_sees seen (ProcessorEvent.early _) x h tells = absurd cc
-access_sees seen ProcessorEvent.evict x h tells = absurd cc
+access_fills ProcessorEvent.tau x h = absurd cc
+access_fills (ProcessorEvent.memory y) x h =
+    let e : y ≡ x = cc in (subst (λ x. fills_nothing x ≡ true) e, subst (λ x. waits_for_all x ≡ true) e)
+access_fills (ProcessorEvent.platform _ _) x h = absurd cc
+access_fills (ProcessorEvent.receive _) x h = absurd cc
+access_fills (ProcessorEvent.commit _ _) x h = absurd cc
+access_fills (ProcessorEvent.raise _) x h = absurd cc
+access_fills (ProcessorEvent.interrupt _) x h = absurd cc
+access_fills (ProcessorEvent.speculative y) x h =
+    let e : y ≡ x = cc in (subst (λ x. fills_nothing x ≡ true) e, λ w. absurd (false≢true w))
+access_fills (ProcessorEvent.early _) x h = absurd cc
+access_fills ProcessorEvent.evict x h = absurd cc
 
--- ## What the kernel stores never lands there
+-- `Held` holds where nothing is stored: at least the stub and its tables.
+mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) where
+  -- What is known of more addresses is known of fewer.
+  narrower : (seen : Contents) (x : MemEvent) → Tells Held me seen x → Tells Pinned me seen x
+  narrower seen (MemEvent.load _) tells = tells
+  narrower seen (MemEvent.store _ _) tells = tells
+  narrower seen (MemEvent.rmw _ _) tells = tells
+  narrower seen (MemEvent.fence _) tells = tells
+  narrower seen (MemEvent.fetch _ _) tells = λ fixed. tells λ x inside. pinned x (fixed x inside)
+  narrower seen (MemEvent.prefetch _) tells = tells
+  narrower seen (MemEvent.walkRead _ _) (contents, agrees, holds) =
+      (contents, record { at = λ x fixed. agrees.at x (pinned x fixed) }, holds)
+  narrower seen (MemEvent.walkUpdate _) (contents, agrees, holds) =
+      (contents, record { at = λ x fixed. agrees.at x (pinned x fixed) }, holds)
 
-pub tables_kept : (seen : Contents) (bytes : X86.Base.Address.Bytes)
-    → Spares Pinned bytes
-    → HasTables seen
-    → HasTables (Contents-write seen bytes)
-tables_kept seen bytes spares =
-    keeps_tables seen (Contents-write seen bytes) λ a h.
-      Microkernel.Stub.Buffers.keeps seen bytes a (spares a
-        (omega ((leb-eq-true_iff 0x10_1000 a).0 (and_left _ (ltb a 0x10_4000) h)),
-          (ltb-eq-true_iff a 0x10_4000).0 (and_right (leb 0x10_1000 a) _ h)))
+  access_sees : (seen : Contents) (e : ProcessorEvent) (x : MemEvent)
+      → ProcessorEvent-access e ≡ some x
+      → Tells Held me seen x
+      → Sees me seen e × Expected e × (stored e ≡ Shown.writes x) × (spares_marks e ≡ Shown.never_marks x)
+  unfolding ProcessorEvent-access
+  access_sees seen ProcessorEvent.tau x h tells = absurd cc
+  access_sees seen (ProcessorEvent.memory y) x h tells =
+      let e : x ≡ y = cc in
+      (subst (Tells Pinned me seen) e (narrower seen x tells), tt, ap Shown.writes (sym e), ap Shown.never_marks (sym e))
+  access_sees seen (ProcessorEvent.platform _ _) x h tells = absurd cc
+  access_sees seen (ProcessorEvent.receive _) x h tells = absurd cc
+  access_sees seen (ProcessorEvent.commit _ _) x h tells = absurd cc
+  access_sees seen (ProcessorEvent.raise _) x h tells = absurd cc
+  access_sees seen (ProcessorEvent.interrupt _) x h tells = absurd cc
+  access_sees seen (ProcessorEvent.speculative y) x h tells =
+      let e : x ≡ y = cc in
+      (subst (Tells Pinned me seen) e (narrower seen x tells), tt, ap Shown.writes (sym e), ap Shown.never_marks (sym e))
+  access_sees seen (ProcessorEvent.early _) x h tells = absurd cc
+  access_sees seen ProcessorEvent.evict x h tells = absurd cc
 
--- ## The machine
+  -- ## What the kernel stores never lands there
 
--- After one event of the processor. `R` is the claim then.
-pub record Carries (R : Processor → Mem → Type 0) (c c' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
-  pub aside : is_aside e ≡ true
-  pub marks : spares_marks e ≡ true
-  pub spares : Spares Pinned (stored e)
-  pub traps : (x : Exception) → e ≡ ProcessorEvent.raise x → c.regs.system.cpl ≡ ring3
-  pub next : R c' (overlay (stored e) m)
-
--- From where `P` holds, `R` does after any step.
-pub record IsKept (cfg : Config 1) (P R : Processor → Mem → Type 0) : Type 0 where
-  pub steps : {c c' : Processor} {e : ProcessorEvent} (seen : Contents)
+  pub tables_kept : (seen : Contents) (bytes : X86.Base.Address.Bytes)
+      → Spares Held bytes
       → HasTables seen
-      → P c (mem_of seen)
-      → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) c e c'
-      → Sees me seen e
-      → Expected e
-      → Carries R c c' (mem_of seen) e
-  pub silent : {c : Processor} {m : Mem} → P c m → IsSilent c.apic
-  pub retimed : {c : Processor} {m : Mem} (a : Apic) → P c m → IsSilent a → R (record c { apic = a }) m
+      → HasTables (Contents-write seen bytes)
+  tables_kept seen bytes spares =
+      keeps_tables seen (Contents-write seen bytes) λ a h.
+        Microkernel.Stub.Buffers.keeps seen bytes a (spares a (pinned a (table_pinned a h)))
 
-pub record IsUnderWay (P : Processor → Mem → Type 0) (s : X86Machine 1) : Type 0 where
-  pub seen : Contents
-  pub shown : IsShown Pinned me seen s.mem
-  pub tables : HasTables seen
-  pub processor : P (the_processor s) (mem_of seen)
-  pub messages : (x : Fin 1 × ApicSignal) → x ∈ s.platform.inFlight → x.1 ≡ is_timer
-  pub no_shootdowns : s.platform.shootdowns ≡ []
+  -- ## The machine
 
-mod _ (cfg : Config 1) {P R : Processor → Mem → Type 0} (kept : IsKept cfg P R) where
-  pub record Went (s t : X86Machine 1) (l : Label 1) : Type 0 where
-    pub unseen : Unseen l
-    pub traps : (i : Fin 1) (x : Exception) → l ≡ Label.processor i (ProcessorEvent.raise x)
-        → (the_processor s).regs.system.cpl ≡ ring3
-    pub still : IsUnderWay R t
+  -- After one event of the processor. `R` is the claim then.
+  pub record Carries (R : Bool → Processor → Mem → Type 0) (empty : Bool) (c c' : Processor) (m : Mem) (e : ProcessorEvent) : Type 0 where
+    pub aside : is_aside e ≡ true
+    pub marks : spares_marks e ≡ true
+    pub spares : Spares Held (stored e)
+    pub traps : (x : Exception) → e ≡ ProcessorEvent.raise x → c.regs.system.cpl ≡ ring3
+    -- Whether its store buffer is known to be empty now
+    pub empty' : Bool
+    pub still_empty : empty' ≡ true → ((empty ≡ true) × (fills_none e ≡ true)) ⊎ (waits_for e ≡ true)
+    pub next : R empty' c' (overlay (stored e) m)
 
-  event_of : Label 1 → ProcessorEvent
-  event_of (Label.processor _ e) = e
-  event_of _ = ProcessorEvent.tau
+  -- From where `P` holds, `R` does after any step.
+  pub record IsKept (cfg : Config 1) (P R : Bool → Processor → Mem → Type 0) : Type 0 where
+    pub steps : {empty : Bool} {c c' : Processor} {e : ProcessorEvent} (seen : Contents)
+        → HasTables seen
+        → P empty c (mem_of seen)
+        → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) c e c'
+        → Sees me seen e
+        → Expected e
+        → Carries R empty c c' (mem_of seen) e
+    pub silent : {empty : Bool} {c : Processor} {m : Mem} → P empty c m → IsSilent c.apic
+    pub retimed : {empty : Bool} {c : Processor} {m : Mem} (a : Apic) → P empty c m → IsSilent a → R empty (record c { apic = a }) m
 
-  settle : (s t : X86Machine 1) (e : ProcessorEvent) (c : Processor) (seen : Contents)
-      → Carries R (the_processor s) c (mem_of seen) e
-      → HasTables seen
-      → IsShown Pinned me (Contents-write seen (stored e)) t.mem
-      → ((x : Fin 1 × ApicSignal) → x ∈ t.platform.inFlight → x.1 ≡ is_timer)
-      → t.platform.shootdowns ≡ []
-      → Went s (record t { processors = Table.set s.processors (first 0) c }) (Label.processor (first 0) e)
-  unfolding event_of
-  settle s t e c seen went tables shown messages no_shootdowns = record {
-    unseen = aside_unseen (first 0) e went.aside;
-    traps = λ i x h. went.traps x (ap event_of h);
-    still = record {
-      seen = Contents-write seen (stored e);
-      shown = shown;
-      tables = tables_kept seen (stored e) went.spares tables;
-      processor =
-          subst (λ c. R c (mem_of (Contents-write seen (stored e)))) (sym (get_set_same s.processors (first 0) c))
-            (subst (R c) (sym (mem_write seen (stored e))) went.next);
-      messages = messages;
-      no_shootdowns = no_shootdowns;
-    };
-  }
+  pub record IsUnderWay (P : Bool → Processor → Mem → Type 0) (s : X86Machine 1) : Type 0 where
+    pub seen : Contents
+    pub shown : IsShown Held me seen s.mem
+    pub tables : HasTables seen
+    pub empty : Bool
+    pub emptied : empty ≡ true → IsEmpty me s.mem
+    pub processor : P empty (the_processor s) (mem_of seen)
+    pub messages : (x : Fin 1 × ApicSignal) → x ∈ s.platform.inFlight → x.1 ≡ is_timer
+    pub no_shootdowns : s.platform.shootdowns ≡ []
 
-  platform_same : {i : Fin 1} {s : X86.Machine.Platform.Platform 1} {q : PlatformReq} {a : PlatformReq-Ans q} {t : X86.Machine.Platform.Platform 1}
-      → Platform-Serve cfg s i q a t
-      → is_aside (ProcessorEvent.platform q a) ≡ true
-      → t ≡ s
-  platform_same Platform-Serve.tlbsync h = refl
-  platform_same Platform-Serve.readMsr h = refl
-  platform_same Platform-Serve.random h = refl
-  platform_same Platform-Serve.clock h = refl
-  platform_same Platform-Serve.invlpgb h = absurd (false≢true h)
-  platform_same Platform-Serve.writeMsr h = absurd (false≢true h)
-  platform_same Platform-Serve.ipi h = absurd (false≢true h)
-  platform_same Platform-Serve.eoi h = absurd (false≢true h)
-  platform_same Platform-Serve.portIn h = absurd (false≢true h)
-  platform_same Platform-Serve.portOut h = absurd (false≢true h)
+  mod _ (cfg : Config 1) {P R : Bool → Processor → Mem → Type 0} (kept : IsKept cfg P R) where
+    pub record Went (s t : X86Machine 1) (l : Label 1) : Type 0 where
+      pub unseen : Unseen l
+      pub traps : (i : Fin 1) (x : Exception) → l ≡ Label.processor i (ProcessorEvent.raise x)
+          → (the_processor s).regs.system.cpl ≡ ring3
+      pub still : IsUnderWay R t
 
-  same_after : (seen : Contents) (bytes : X86.Base.Address.Bytes) {m : Memory (Fin 1)} → bytes ≡ []
-      → IsShown Pinned me seen m
-      → IsShown Pinned me (Contents-write seen bytes) m
-  unfolding Contents-write
-  same_after seen bytes {m} e shown = subst (λ b. IsShown Pinned me (Contents-write seen b) m) (sym e) shown
+    event_of : Label 1 → ProcessorEvent
+    event_of (Label.processor _ e) = e
+    event_of _ = ProcessorEvent.tau
 
-  serve : (s t : X86Machine 1) (e : ProcessorEvent) (c : Processor)
-      → IsUnderWay P s
-      → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) (the_processor s) e c
-      → Machine-Serve cfg (x86Memory cfg.profile) s (first 0) e t
-      → Went s (record t { processors = Table.set s.processors (first 0) c }) (Label.processor (first 0) e)
-  serve s t e c way step (Machine-Serve.alone is_local) =
-      let (sees, expected, nothing) = local_sees way.seen e is_local in
-      settle s s e c way.seen (kept.steps way.seen way.tables way.processor step sees expected) way.tables
-        (same_after way.seen (stored e) nothing way.shown) way.messages way.no_shootdowns
-  serve s t e c way step (Machine-Serve.memory {x} {m} access served) =
-      let (sees, expected, writes, marks) =
-        access_sees way.seen e x access (Shown.tells Pinned me way.shown {p = cfg.profile} served) in
-      let went = kept.steps way.seen way.tables way.processor step sees expected in
-      settle s (record s { mem = m }) e c way.seen went way.tables
-        (subst (λ b. IsShown Pinned me (Contents-write way.seen b) m) (sym writes)
-          (Shown.serves Pinned me way.shown {p = cfg.profile} served (sym marks ∙ went.marks)
-            (subst (Spares Pinned) writes went.spares)))
-        way.messages way.no_shootdowns
-  serve s t e c way step (Machine-Serve.platform {q} {a} {t = p'} served) =
-      let went = kept.steps way.seen way.tables way.processor step tt tt in
-      let same = platform_same served went.aside in
-      settle s (record s { platform = p' }) e c way.seen went way.tables
-        (same_after way.seen [] refl way.shown)
-        (λ x inside. way.messages x (subst (λ t. x ∈ t.inFlight) same inside))
-        (ap (λ t. t.shootdowns) same ∙ way.no_shootdowns)
-  serve s t e c way step (Machine-Serve.receive earlier later {m} sent _) =
-      let is : m ≡ is_timer =
-        way.messages (first 0, m) (subst ((first 0, m) ∈◌) (sym sent) (in_the_middle earlier later _)) in
-      settle s (record s { platform.inFlight = earlier ++ later }) e c way.seen
-        (kept.steps way.seen way.tables way.processor step tt is) way.tables
-        (same_after way.seen [] refl way.shown)
-        (λ x inside. way.messages x (subst (x ∈◌) (sym sent) (from_part earlier later _ inside)))
-        way.no_shootdowns
+    settle : (s t : X86Machine 1) (e : ProcessorEvent) (c : Processor) (seen : Contents) (empty : Bool)
+        → (went : Carries R empty (the_processor s) c (mem_of seen) e)
+        → (went.empty' ≡ true → IsEmpty me t.mem)
+        → HasTables seen
+        → IsShown Held me (Contents-write seen (stored e)) t.mem
+        → ((x : Fin 1 × ApicSignal) → x ∈ t.platform.inFlight → x.1 ≡ is_timer)
+        → t.platform.shootdowns ≡ []
+        → Went s (record t { processors = Table.set s.processors (first 0) c }) (Label.processor (first 0) e)
+    unfolding event_of
+    settle s t e c seen empty went emptied tables shown messages no_shootdowns = record {
+      unseen = aside_unseen (first 0) e went.aside;
+      traps = λ i x h. went.traps x (ap event_of h);
+      still = record {
+        seen = Contents-write seen (stored e);
+        shown = shown;
+        empty = went.empty';
+        emptied = emptied;
+        tables = tables_kept seen (stored e) went.spares tables;
+        processor =
+            subst (λ c. R went.empty' c (mem_of (Contents-write seen (stored e)))) (sym (get_set_same s.processors (first 0) c))
+              (subst (R went.empty' c) (sym (mem_write seen (stored e))) went.next);
+        messages = messages;
+        no_shootdowns = no_shootdowns;
+      };
+    }
 
-  timed : (s : X86Machine 1) (which : TimerKind)
-      → IsUnderWay P s
-      → Went s (Machine-timerStep s (first 0) which) (Label.timer (first 0) which)
-  unfolding Machine-timerStep Platform.post
-  timed s which way =
-      let c = the_processor s in
-      let time = Table.get s.platform.time (first 0) in
-      let (silent, nothing) = pulses c.apic c.regs time which (kept.silent way.processor) in
-      let there = sym (
-        get_set_same s.processors (first 0)
-          (record c { apic = (Apic-pulse c.apic c.regs time which).0 })) in
-      record {
-        unseen = λ later. refl;
-        traps = λ i x h. absurd cc;
-        still = record {
-          seen = way.seen;
-          shown = way.shown;
-          tables = way.tables;
-          processor = subst (λ c. R c (mem_of way.seen)) there (kept.retimed _ way.processor silent);
-          messages =
-              from_append (λ x. x.1 ≡ is_timer) s.platform.inFlight _ way.messages
-                (from_map (λ signal. (first 0, signal)) (λ x. x.1 ≡ is_timer) _
-                  (λ signal inside. absurd (none_in (subst (λ o. signal ∈ (elim o [ some x ↦ [ x ] | none ↦ [] ])) nothing inside))));
-          no_shootdowns = way.no_shootdowns;
-        };
-      }
-    where
-      none_in : {x : ApicSignal} → x ∈ [] → ⊥
-      none_in m = elim m [ ]
+    platform_same : {i : Fin 1} {s : X86.Machine.Platform.Platform 1} {q : PlatformReq} {a : PlatformReq-Ans q} {t : X86.Machine.Platform.Platform 1}
+        → Platform-Serve cfg s i q a t
+        → is_aside (ProcessorEvent.platform q a) ≡ true
+        → t ≡ s
+    platform_same Platform-Serve.tlbsync h = refl
+    platform_same Platform-Serve.readMsr h = refl
+    platform_same Platform-Serve.random h = refl
+    platform_same Platform-Serve.clock h = refl
+    platform_same Platform-Serve.invlpgb h = absurd (false≢true h)
+    platform_same Platform-Serve.writeMsr h = absurd (false≢true h)
+    platform_same Platform-Serve.ipi h = absurd (false≢true h)
+    platform_same Platform-Serve.eoi h = absurd (false≢true h)
+    platform_same Platform-Serve.portIn h = absurd (false≢true h)
+    platform_same Platform-Serve.portOut h = absurd (false≢true h)
 
-  -- **A step of the machine**
-  pub turns : {s t : X86Machine 1} {l : Label 1} → timed_only cfg s l t → IsUnderWay P s → Went s t l
-  unfolding X86.Machine.Label.closed Platform.tick Platform.post Platform.targets
-  turns {s} (Machine-Step.processor {i} {e} {c} {t} step served, closed) way =
-      subst
-        (λ i.
-          Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) (Table.get s.processors i) e c
-          → Machine-Serve cfg (x86Memory cfg.profile) s i e t
-          → Went s (record t { processors = Table.set s.processors i c }) (Label.processor i e))
-        (sym (only_one i)) (serve s t e c way) step served
-  turns (Machine-Step.memory {a} step, closed) way = record {
-    unseen = λ later. refl;
-    traps = λ i x h. absurd cc;
-    still = record {
-      seen = way.seen;
-      shown = Shown.leaves Pinned me way.shown {p = cfg.profile} a step;
-      tables = way.tables;
-      processor = kept.retimed _ way.processor (kept.silent way.processor);
-      messages = way.messages;
-      no_shootdowns = way.no_shootdowns;
-    };
-  }
-  turns (Machine-Step.device served, closed) way = absurd (false≢true closed)
-  turns {s} (Machine-Step.deviceInterrupt {m}, closed) way = record {
-    unseen = λ later. refl;
-    traps = λ i x h. absurd cc;
-    still = record {
-      seen = way.seen;
-      shown = way.shown;
-      tables = way.tables;
-      processor = kept.retimed _ way.processor (kept.silent way.processor);
-      messages =
-          from_append (λ x. x.1 ≡ is_timer) s.platform.inFlight _ way.messages
-            (from_map (λ i. (i, m.signal)) (λ x. x.1 ≡ is_timer) _ (λ _ _. eq_of_beq m.signal is_timer closed));
-      no_shootdowns = way.no_shootdowns;
-    };
-  }
-  turns (Machine-Step.tick {i}, closed) way = record {
-    unseen = λ later. refl;
-    traps = λ i x h. absurd cc;
-    still = record {
-      seen = way.seen;
-      shown = way.shown;
-      tables = way.tables;
-      processor = kept.retimed _ way.processor (kept.silent way.processor);
-      messages = way.messages;
-      no_shootdowns = way.no_shootdowns;
-    };
-  }
-  turns {s} (Machine-Step.timer {i} {which}, closed) way =
-      subst (λ i. Went s (Machine-timerStep s i which) (Label.timer i which)) (sym (only_one i))
-        (timed s which way)
-  turns (Machine-Step.shootdown before after sent _ _ _ _, closed) way =
-      absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
-  turns (Machine-Step.skipShootdown before after sent _ _ _, closed) way =
-      absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
-  turns (Machine-Step.splitShootdown before after sent _ _ _, closed) way =
-      absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
+    same_after : (seen : Contents) (bytes : X86.Base.Address.Bytes) {m : Memory (Fin 1)} → bytes ≡ []
+        → IsShown Held me seen m
+        → IsShown Held me (Contents-write seen bytes) m
+    unfolding Contents-write
+    same_after seen bytes {m} e shown = subst (λ b. IsShown Held me (Contents-write seen b) m) (sym e) shown
+
+    serve : (s t : X86Machine 1) (e : ProcessorEvent) (c : Processor)
+        → IsUnderWay P s
+        → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) (the_processor s) e c
+        → Machine-Serve cfg (x86Memory cfg.profile) s (first 0) e t
+        → Went s (record t { processors = Table.set s.processors (first 0) c }) (Label.processor (first 0) e)
+    serve s t e c way step (Machine-Serve.alone is_local) =
+        let (sees, expected, nothing) = local_sees way.seen e is_local in
+        let went = kept.steps way.seen way.tables way.processor step sees expected in
+        settle s s e c way.seen way.empty went
+          (λ h. elim (went.still_empty h) [ inl (was, _) ↦ way.emptied was | inr waits ↦ absurd (local_waits e is_local waits) ])
+          way.tables
+          (same_after way.seen (stored e) nothing way.shown) way.messages way.no_shootdowns
+    serve s t e c way step (Machine-Serve.memory {x} {m} access served) =
+        let (sees, expected, writes, marks) =
+          access_sees way.seen e x access (Shown.tells Held me way.shown {p = cfg.profile} served) in
+        let went = kept.steps way.seen way.tables way.processor step sees expected in
+        let (fills, waits) = access_fills e x access in
+        settle s (record s { mem = m }) e c way.seen way.empty went
+          (λ h. elim (went.still_empty h) [
+            | inl (was, filled) ↦ stays_empty me {p = cfg.profile} served (fills filled) (way.emptied was)
+            | inr w ↦ becomes_empty me {p = cfg.profile} served (waits w)
+          ])
+          way.tables
+          (subst (λ b. IsShown Held me (Contents-write way.seen b) m) (sym writes)
+            (Shown.serves Held me way.shown {p = cfg.profile} served (sym marks ∙ went.marks)
+              (subst (Spares Held) writes went.spares)))
+          way.messages way.no_shootdowns
+    serve s t e c way step (Machine-Serve.platform {q} {a} {t = p'} served) =
+        let went = kept.steps way.seen way.tables way.processor step tt tt in
+        let same = platform_same served went.aside in
+        settle s (record s { platform = p' }) e c way.seen way.empty went
+          (λ h. elim (went.still_empty h) [ inl (was, _) ↦ way.emptied was | inr waits ↦ absurd (false≢true waits) ])
+          way.tables
+          (same_after way.seen [] refl way.shown)
+          (λ x inside. way.messages x (subst (λ t. x ∈ t.inFlight) same inside))
+          (ap (λ t. t.shootdowns) same ∙ way.no_shootdowns)
+    serve s t e c way step (Machine-Serve.receive earlier later {m} sent _) =
+        let is : m ≡ is_timer =
+          way.messages (first 0, m) (subst ((first 0, m) ∈◌) (sym sent) (in_the_middle earlier later _)) in
+        let went = kept.steps way.seen way.tables way.processor step tt is in
+        settle s (record s { platform.inFlight = earlier ++ later }) e c way.seen way.empty went
+          (λ h. elim (went.still_empty h) [ inl (was, _) ↦ way.emptied was | inr waits ↦ absurd (false≢true waits) ])
+          way.tables
+          (same_after way.seen [] refl way.shown)
+          (λ x inside. way.messages x (subst (x ∈◌) (sym sent) (from_part earlier later _ inside)))
+          way.no_shootdowns
+
+    timed : (s : X86Machine 1) (which : TimerKind)
+        → IsUnderWay P s
+        → Went s (Machine-timerStep s (first 0) which) (Label.timer (first 0) which)
+    unfolding Machine-timerStep Platform.post
+    timed s which way =
+        let c = the_processor s in
+        let time = Table.get s.platform.time (first 0) in
+        let (silent, nothing) = pulses c.apic c.regs time which (kept.silent way.processor) in
+        let there = sym (
+          get_set_same s.processors (first 0)
+            (record c { apic = (Apic-pulse c.apic c.regs time which).0 })) in
+        record {
+          unseen = λ later. refl;
+          traps = λ i x h. absurd cc;
+          still = record {
+            seen = way.seen;
+            shown = way.shown;
+            tables = way.tables;
+            empty = way.empty;
+            emptied = way.emptied;
+            processor = subst (λ c. R way.empty c (mem_of way.seen)) there (kept.retimed _ way.processor silent);
+            messages =
+                from_append (λ x. x.1 ≡ is_timer) s.platform.inFlight _ way.messages
+                  (from_map (λ signal. (first 0, signal)) (λ x. x.1 ≡ is_timer) _
+                    (λ signal inside. absurd (none_in (subst (λ o. signal ∈ (elim o [ some x ↦ [ x ] | none ↦ [] ])) nothing inside))));
+            no_shootdowns = way.no_shootdowns;
+          };
+        }
+      where
+        none_in : {x : ApicSignal} → x ∈ [] → ⊥
+        none_in m = elim m [ ]
+
+    -- **A step of the machine**
+    pub turns : {s t : X86Machine 1} {l : Label 1} → quiet cfg s l t → IsUnderWay P s → Went s t l
+    unfolding X86.Machine.Label.closed Platform.tick Platform.post Platform.targets
+    turns {s} (Machine-Step.processor {i} {e} {c} {t} step served, closed) way =
+        subst
+          (λ i.
+            Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) (Table.get s.processors i) e c
+            → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+            → Went s (record t { processors = Table.set s.processors i c }) (Label.processor i e))
+          (sym (only_one i)) (serve s t e c way) step served
+    turns (Machine-Step.memory {a} step, closed) way = record {
+      unseen = λ later. refl;
+      traps = λ i x h. absurd cc;
+      still = record {
+        seen = way.seen;
+        shown = Shown.leaves Held me way.shown {p = cfg.profile} a step;
+        tables = way.tables;
+        empty = way.empty;
+        emptied = λ h. empty_by_itself me {p = cfg.profile} step (way.emptied h);
+        processor = kept.retimed _ way.processor (kept.silent way.processor);
+        messages = way.messages;
+        no_shootdowns = way.no_shootdowns;
+      };
+    }
+    turns (Machine-Step.device served, closed) way = absurd (false≢true closed)
+    turns {s} (Machine-Step.deviceInterrupt {m}, closed) way = record {
+      unseen = λ later. refl;
+      traps = λ i x h. absurd cc;
+      still = record {
+        seen = way.seen;
+        shown = way.shown;
+        tables = way.tables;
+        empty = way.empty;
+        emptied = way.emptied;
+        processor = kept.retimed _ way.processor (kept.silent way.processor);
+        messages =
+            from_append (λ x. x.1 ≡ is_timer) s.platform.inFlight _ way.messages
+              (from_map (λ i. (i, m.signal)) (λ x. x.1 ≡ is_timer) _ (λ _ _. eq_of_beq m.signal is_timer closed));
+        no_shootdowns = way.no_shootdowns;
+      };
+    }
+    turns (Machine-Step.tick {i}, closed) way = record {
+      unseen = λ later. refl;
+      traps = λ i x h. absurd cc;
+      still = record {
+        seen = way.seen;
+        shown = way.shown;
+        tables = way.tables;
+        empty = way.empty;
+        emptied = way.emptied;
+        processor = kept.retimed _ way.processor (kept.silent way.processor);
+        messages = way.messages;
+        no_shootdowns = way.no_shootdowns;
+      };
+    }
+    turns {s} (Machine-Step.timer {i} {which}, closed) way =
+        subst (λ i. Went s (Machine-timerStep s i which) (Label.timer i which)) (sym (only_one i))
+          (timed s which way)
+    turns (Machine-Step.shootdown before after sent _ _ _ _, closed) way =
+        absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
+    turns (Machine-Step.skipShootdown before after sent _ _ _, closed) way =
+        absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))
+    turns (Machine-Step.splitShootdown before after sent _ _ _, closed) way =
+        absurd (split_ne_nil before _ after (sym way.no_shootdowns ∙ sent))

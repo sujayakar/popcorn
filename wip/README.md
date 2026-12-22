@@ -27,6 +27,14 @@ Proved here so far, for one processor:
   steps are in `Roams.antt` (ring 3), `Works.antt` and `Duties.antt` (the kernel's own code),
   `Lifts.antt` (from the processor to the machine) and `Laps.antt` (one trip).
 
-Still to do: prove the new boot code, join the result with the kernel's theorem, and adapt the
-modules of `spec/src` that the old top-level theorem uses (`Around`, `Cases`, `Theorem` and
-others). Those don't check at the moment.
+- `spec/src/Stub/Theorem.antt`: the boot code, `boot/ring3.S`. From the loader's handoff on, the
+  whole machine does no harm until it is at the kernel's first instruction, with the tables of
+  pages and segments that the trip through ring 3 needs, and with nothing left in the store
+  buffer (`Booted.antt`). The steps are in `Booting.antt`.
+
+`spec/src/Boots.antt` now says what this version promises. The timer may interrupt a process, so
+an exception is allowed in ring 3 and nowhere else. A machine that runs a process may meet an
+instruction that the model leaves out, and then nothing is claimed about it. Only safety is
+claimed, not that the image gets anywhere.
+
+Still to do: join the result with the kernel's own theorem, which compiled code gets from Rattle.
