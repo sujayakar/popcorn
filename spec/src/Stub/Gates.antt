@@ -14,7 +14,8 @@ use Microkernel.Stub.Stages
 from Microkernel.Stub.Stages use Piece, Runs, fits
 from Microkernel.Stub.States use calm, calm_apic, host, plain
 from Microkernel.Stub.Starting use cleared
-from Microkernel.Stub.Swaps use Way, Way-place, after_swap, swaps
+use Microkernel.Stub.Swaps
+from Microkernel.Stub.Swaps use Way, Way-place, after_swap, change, swaps, way_out
 from Microkernel.Stub.Trip use Comes
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌<◌, ◌≤◌
 from X86.Base.Address use PAddr
@@ -22,12 +23,16 @@ use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
 from X86.Config.Config use CpuModel
-from X86.Init use ◌#◌, ◌&&&◌
+from Microkernel.Stub.Words use same_width
+from X86.Init use addBits, ◌#◌, ◌&&&◌
+use X86.Std.BitVec
 use X86.Proofs.Unfold
 from X86.State.Apic use Apic
 from X86.State.Regs use Gpr, Regs, eqGpr
 from native.Bits use bit_and-le_right
 from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from Microkernel.Stub.Wider use later_wider
+from Microkernel.Stub.Window use in_window, put_same, put_word, window_word, word_from
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -48,12 +53,17 @@ Way-before s = suc (Way-more s)
 abbrev pub number : Regs → Bits 64
 number r = Bits.zext 64 (Bits.zext 32 (Table.get r.gpr Gpr.rdi) &&& 0x3ffff # 32)
 
+-- The registers just before the instruction that reaches the window. `peek` adds 0 to the word.
 abbrev pub masked : Way → (r x : Regs) → Regs
 masked Way.poke r x = record (settled 0x100b86 r) { gpr = Table.set r.gpr Gpr.rdi (number r); flags = record x.flags { df = r.flags.df } }
-masked Way.peek r x = record (settled 0x100ba8 r) {
-  gpr = Table.set (Table.set r.gpr Gpr.rdi (number r)) Gpr.rax (Table.get x.gpr Gpr.rax);
+masked Way.peek r x = record (settled 0x100bab r) {
+  gpr = Table.set (Table.set r.gpr Gpr.rdi (number r)) Gpr.rax (0 # 64);
   flags = record x.flags { df = r.flags.df };
 }
+
+-- Nothing is stored before that, nor after it.
+abbrev everywhere : PAddr → Bool
+everywhere _ = true
 
 abbrev pub masks : Way → Piece
 masks s = record {
@@ -63,7 +73,7 @@ masks s = record {
   last = λ r _ a x _. claim (masked s (cleared r) x, a) (x, a) holds;
 }
 
-pub masks_works : (s : Way) → Evaluates 3 (masks s)
+pub masks_works : (s : Way) → Stages.Evaluates Care.any_way everywhere 3 (masks s)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block11 lefts rights
 masks_works Way.poke cpu r m a o = refl
 masks_works Way.peek cpu r m a o = refl
@@ -90,7 +100,7 @@ mod _ (r : Regs) where
       → (settled (Way-place s) x ≡ x) × (toNat (Table.get x.gpr Gpr.rdi) < 0x4_0000)
   unfolding Table.set Table.get
   second_starts Way.poke x e = subst (λ x. (settled 0x100b86 x ≡ x) × (toNat (Table.get x.gpr Gpr.rdi) < 0x4_0000)) e (refl, masked_low)
-  second_starts Way.peek x e = subst (λ x. (settled 0x100ba8 x ≡ x) × (toNat (Table.get x.gpr Gpr.rdi) < 0x4_0000)) e (refl, masked_low)
+  second_starts Way.peek x e = subst (λ x. (settled 0x100bab x ≡ x) × (toNat (Table.get x.gpr Gpr.rdi) < 0x4_0000)) e (refl, masked_low)
 
   abbrev landed : Way → Regs → Regs
   landed s x = record (settled (Site-place (Way-site s)) x) { rip = landing (Table.get x.gpr Gpr.rcx) }
@@ -99,7 +109,7 @@ mod _ (r : Regs) where
       → (settled (Site-place (Way-site s)) y ≡ y) × (Table.get y.gpr Gpr.rcx ≡ Table.get r.gpr Gpr.rcx)
   unfolding Table.set Table.get
   third_starts Way.poke x y old e f = subst (λ y. (settled 0x100b8e y ≡ y) × (Table.get y.gpr Gpr.rcx ≡ Table.get r.gpr Gpr.rcx)) f (refl, sym (ap (λ x. Table.get x.gpr Gpr.rcx) e))
-  third_starts Way.peek x y old e f = subst (λ y. (settled 0x100bb2 y ≡ y) × (Table.get y.gpr Gpr.rcx ≡ Table.get r.gpr Gpr.rcx)) f (refl, sym (ap (λ x. Table.get x.gpr Gpr.rcx) e))
+  third_starts Way.peek x y old e f = subst (λ y. (settled 0x100bb5 y ≡ y) × (Table.get y.gpr Gpr.rcx ≡ Table.get r.gpr Gpr.rcx)) f (refl, sym (ap (λ x. Table.get x.gpr Gpr.rcx) e))
 
 -- Where it leaves the registers
 abbrev left : Way → (r x : Regs) (old : Bits 64) → Regs
@@ -126,13 +136,88 @@ comes s r x y old e f g =
       (subst (λ x. let y = after_swap s x old in Comes r (landed r s y) × Fits r (landed r s y)) e
         (subst (λ r. Comes r (left s r x old) × Fits r (left s r x old)) g (comes_back s r x old)))
 
+-- The number of the word that the kernel names
+abbrev pub slot : Regs → ℕ
+slot r = toNat (number r)
+
+-- What it does with the word
+abbrev pub Done : Way → (rsi : Bits 64) (n : ℕ) (y : Regs) (m m' : Mem) → Type 0
+Done Way.poke rsi n y m m' = m' ≡ put_word (in_window n) rsi m
+Done Way.peek _ n y m m' = (m' ≡ m) × (Table.get y.gpr Gpr.rax ≡ window_word m n)
+
+abbrev pub Did : Way → (r y : Regs) (m m' : Mem) → Type 0
+Did s r = Done s (Table.get r.gpr Gpr.rsi) (slot r)
+
+-- The register that it stores
+abbrev given : Way → Bits 64 → Bits 64
+given Way.poke rsi = Bits.zext 64 rsi
+given Way.peek _ = Bits.zext 64 (0 # 64)
+
 open_window : (a : PAddr) → 0x420_0000 ≤ a → a < 0x440_0000 → fixed a ≡ false
 open_window a l h = rw ((leb-eq-true_iff 0x420_0000 a).1 l, (ltb-eq-true_iff a 0x440_0000).1 h) refl
 
-mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem) where
+all_same : (m m' : Mem) → Unchanged everywhere m m' → m' ≡ m
+all_same m m' u = λ i a. u a refl i
+
+only_window : (m m' : Mem) → Unchanged everywhere m m' → Unchanged fixed m m'
+only_window m m' u a _ = u a refl
+
+-- What the instruction does to memory, of the word that it names
+plus_none : (v : Bits 64) → Bits.zext 64 (X86.Init.◌+◌ v (Bits.zext 64 (0 # 64))) ≡ v
+unfolding Bits.zext X86.Std.BitVec.setWidth X86.Std.BitVec.toNat X86.Std.BitVec.ofNat BitVec.add
+plus_none v = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+stores_it : (s : Way) (r : Regs) (rsi : Bits 64) (old : Bits 64) (a n : ℕ) (m m' : Mem) → a ≡ in_window n → old ≡ word_from m a
+    → (y : Regs) → Table.get y.gpr (way_out s) ≡ old
+    → m' ≡ put_word a (Bits.zext 64 (change s (given s rsi) old)) m → Done s rsi n y m m'
+stores_it Way.poke r rsi old a n m m' at is y _ stored =
+    stored ∙ λ i. put_word (at i) ((same_width (Bits.zext 64 rsi) ∙ same_width rsi) i) m
+stores_it Way.peek r rsi old a n m m' at is y out stored =
+    (stored ∙ ap (λ v. put_word a v m) (plus_none old ∙ is) ∙ put_same a m, out ∙ is ∙ ap (word_from m) at)
+
+named : (s : Way) (r x : Regs) → Table.get (masked s r x).gpr Gpr.rdi ≡ number r
+unfolding Table.set Table.get
+named Way.poke r x = refl
+named Way.peek r x = refl
+
+gives : (s : Way) (r x : Regs) → masked s r x ≡ x
+    → Bits.zext 64 (Table.get x.gpr (way_out s)) ≡ given s (Table.get r.gpr Gpr.rsi)
+unfolding Table.set Table.get
+gives Way.poke r x e = ap (λ x. Bits.zext 64 (Table.get x.gpr Gpr.rsi)) (sym e)
+gives Way.peek r x e = ap (λ x. Bits.zext 64 (Table.get x.gpr Gpr.rax)) (sym e)
+
+comes_out : (s : Way) (x : Regs) (old : Bits 64) → Table.get (after_swap s x old).gpr (way_out s) ≡ old
+unfolding Table.set Table.get
+comes_out Way.poke x old = same_width old
+comes_out Way.peek x old = same_width old
+
+did : (s : Way) (c : CpuModel) (r x y : Regs) (m m' : Mem) → masked s r x ≡ x → image m ≡ m
+    → (low : toNat (Table.get x.gpr Gpr.rdi) < 0x4_0000)
+    → after_swap s x (Swaps.old fixed open_window c x m low) ≡ y → m' ≡ Swaps.swapped_mem fixed open_window c x m low s
+    → Did s r (landed r s y) m m'
+did s c r x y m m' e code low f stored =
+    let there : in_window (toNat (Table.get x.gpr Gpr.rdi)) ≡ in_window (slot r) =
+      ap (λ v. in_window (toNat v)) (sym (ap (λ x. Table.get x.gpr Gpr.rdi) e) ∙ named s r x) in
+    stores_it s r (Table.get r.gpr Gpr.rsi) (Swaps.old fixed open_window c x m low)
+      (toNat (Swaps.la fixed open_window c x m low)) (slot r) m m'
+      (Swaps.is_there fixed open_window c x m low ∙ there)
+      (λ i. word_from (code i) (toNat (Swaps.la fixed open_window c x m low)))
+      (landed r s y) (sym (ap (λ y. Table.get y.gpr (way_out s)) f) ∙ comes_out s x (Swaps.old fixed open_window c x m low))
+      (stored ∙ λ i. put_word (toNat (Swaps.la fixed open_window c x m low))
+        (Bits.zext 64 (change s (gives s r x e i) (Swaps.old fixed open_window c x m low))) (code i))
+
+-- Code that stores nowhere leaves all of memory.
+quietly : (care : Care) (c : CpuModel) (runs : Runs c) (Q : Ends) (n : ℕ) (r : Regs) (m : Mem)
+    → Stages.After care everywhere c runs Q n r m
+    → Stages.After care fixed c runs (λ x m'. Q x m' × Unchanged everywhere m m') n r m
+quietly care c runs Q n r m h =
+    later_wider everywhere fixed (λ _ _. refl) calm plain calm_apic (Stages.isa care everywhere c runs) _ n r m
+      (Stages.kept care everywhere c runs Q n r m h)
+
+mod _ (s : Way) (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem) where
   -- The kernel goes on, and only the window has changed.
   abbrev pub Passed : Ends
-  Passed y m' = Comes r y × Fits r y × Unchanged fixed m m'
+  Passed y m' = Comes r y × Fits r y × Unchanged fixed m m' × Did s r y m m'
 
   abbrev A : Care → Ends → ℕ → Regs → Mem → Type 0
   A care = Stages.After care fixed c runs
@@ -142,21 +227,22 @@ mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem) where
   Finishing x m' = A Care.settling (λ y m''. A Care.storeless Passed 1 y m'') 1 x m'
 
   mod _ (rests : resting r ≡ r) (code : image m ≡ m) (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000) where
-    jumps_back : (s : Way) (x y : Regs) (old : Bits 64) (m' : Mem) → masked s r x ≡ x → after_swap s x old ≡ y
-        → image m' ≡ m' → Unchanged fixed m m'
+    jumps_back : (x y : Regs) (old : Bits 64) (m' : Mem) → masked s r x ≡ x → after_swap s x old ≡ y
+        → image m' ≡ m' → Unchanged fixed m m' → Did s r (landed r s y) m m'
         → A Care.storeless Passed 1 y m'
-    jumps_back s x y old m' e f code' u =
+    jumps_back x y old m' e f code' u done =
         let (starts, rcx) = third_starts r s x y old e f in
         Stages.after_map Care.storeless fixed c runs
-          (λ z m'' (h, u').
+          (λ z m'' (h, all).
             let ends : landed r s y ≡ z = (fits (landed r s y) z (λ _. holds) (as_landed s y z h)).0 in
             let (a, b) = subst (λ z. Comes r z × Fits r z) ends (comes s r x y old e f rests) in
-            (a, b, Stages.changes fixed m m' m'' u u'))
+            (a, b, Stages.changes fixed m m' m'' u (only_window m' m'' all),
+              subst (λ z. Did s r z m m'') ends (subst (Did s r (landed r s y) m) (sym (all_same m' m'' all)) done)))
           1 y m'
-          (Stages.kept Care.storeless fixed c runs _ 1 y m'
-            (Stages.runs_on Care.storeless fixed c runs (has_jumped (Way-site s) y) 1 y m' code' λ a o.
-              subst (λ x. Hold (run calm plain calm_apic fixed a (λ r. careful Care.storeless (fast_isa (host c.vendor c) r)) (has_jumped (Way-site s) y a) 1 o x (image m')))
-                starts (jumps_there true fixed c.vendor (Way-site s) c y m' o a (at_rcx s y (subst (λ v. toNat (landing v) < 0x1_0000_0000) (sym rcx) low)))))
+          (quietly Care.storeless c runs _ 1 y m'
+            (Stages.runs_on Care.storeless everywhere c runs (has_jumped (Way-site s) y) 1 y m' code' λ a o.
+              subst (λ x. Hold (run calm plain calm_apic everywhere a (λ r. careful Care.storeless (fast_isa (host c.vendor c) r)) (has_jumped (Way-site s) y a) 1 o x (image m')))
+                starts (jumps_there true everywhere c.vendor (Way-site s) c y m' o a (at_rcx s y (subst (λ v. toNat (landing v) < 0x1_0000_0000) (sym rcx) low)))))
       where
         at_rcx : (s : Way) (y : Regs) → toNat (landing (Table.get y.gpr Gpr.rcx)) < 0x1_0000_0000
             → toNat (landing (Table.get y.gpr (Site-register (Way-site s)))) < 0x1_0000_0000
@@ -168,27 +254,29 @@ mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem) where
         as_landed Way.poke y z h = h
         as_landed Way.peek y z h = h
 
-    finishes : (s : Way) (x : Regs) (m' : Mem) → masked s r x ≡ x → image m' ≡ m' → Unchanged fixed m m' → Finishing x m'
-    finishes s x m' e code' u =
+    finishes : (x : Regs) (m' : Mem) → masked s r x ≡ x → image m' ≡ m' → m' ≡ m → Finishing x m'
+    finishes x m' e code' same =
         let (starts, small) = second_starts r s x e in
         Stages.after_map Care.settling fixed c runs
-          (λ y m'' ((old, f), u').
-            jumps_back s x y old m'' e f (Stages.keeps_image fixed code_is_fixed m' m'' u' code') (Stages.changes fixed m m' m'' u u'))
+          (λ y m'' ((f, stored), u').
+            jumps_back x y (Swaps.old fixed open_window c x m' small) m'' e f
+              (Stages.keeps_image fixed code_is_fixed m' m'' u' code') (subst (λ m. Unchanged fixed m m'') same u')
+              (subst (λ m. Did s r (landed r s y) m m'') same (did s c r x y m' m'' e code' small f stored)))
           1 x m'
           (Stages.kept Care.settling fixed c runs _ 1 x m'
             (swaps fixed open_window c x m' small runs s starts code'))
 
     -- **`poke` or `peek`, from its first instruction to where the kernel goes on**
-    pub passes : (s : Way) → r.rip ≡ Way-start s # 64 → (r0 : Regs) → cleared r0 ≡ r
+    pub passes : r.rip ≡ Way-start s # 64 → (r0 : Regs) → cleared r0 ≡ r
         → A Care.any_way Finishing (Way-before s) r0 m
-    passes s at_start r0 same =
+    passes at_start r0 same =
         Stages.after_map Care.any_way fixed c runs
-          (λ x m' (h, u).
+          (λ x m' (h, all).
             let masked_there = subst (λ r. masked s r x ≡ x) same (fits (masked s (cleared r0) x) x (λ _. holds) h).0 in
-            finishes s x m' masked_there (Stages.keeps_image fixed code_is_fixed m m' u code) u)
+            finishes x m' masked_there (subst (λ m. image m ≡ m) (sym (all_same m m' all)) code) (all_same m m' all))
           (Way-before s) r0 m
-          (Stages.kept Care.any_way fixed c runs _ (Way-before s) r0 m
-            (Stages.stage Care.any_way fixed c runs (masks s) [ r0.systemFlags.vif, r0.systemFlags.vip, r0.systemFlags.rf ]
+          (quietly Care.any_way c runs _ (Way-before s) r0 m
+            (Stages.stage Care.any_way everywhere c runs (masks s) [ r0.systemFlags.vif, r0.systemFlags.vip, r0.systemFlags.rf ]
               (masks_works s) r0 m starts refl code))
       where
         starts : (masks s).start [ r0.systemFlags.vif, r0.systemFlags.vip, r0.systemFlags.rf ] r0 ≡ r0

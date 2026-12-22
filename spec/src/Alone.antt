@@ -1,0 +1,154 @@
+-- A process by itself: a plain program for x86-64, in ring 3, with two pages of memory. This is what
+-- `Real` in `Session.antt` stands for. It runs by the model's own instructions, one request after the
+-- other, and nothing here speaks of the kernel or of another process. So nothing of theirs can show in
+-- what it does, but for when the timer stops it, and what a clock or a random number generator answers.
+
+from Microkernel.Stub.Evaluate use Mem, all_of, overlay, shown
+from Microkernel.Stub.Arrive use trapping
+from Microkernel.Stub.Blanks use blanked_vectors, vectors
+from Microkernel.Stub.Known use busy, image
+from Microkernel.Stub.Returns use user_code, user_data
+from Microkernel.Stub.Silent use IsSilent
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from PopcornModel.X86 use word_at
+from X86.Base.Address use Bytes, Bytes-loc, Loc, Loc-place, PAddr, newBytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Init use ◌#◌, ◌&&&◌, ◌|||◌
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint, Status
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, Req, Req-Ans
+from X86.State.Interrupt use Exception, Exception-vector
+from X86.State.Regs use Gpr, Regs, eqGpr, rflags
+from X86.State.Translation use Access, AccessKind, Privilege, Translation
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Its memory
+
+-- Where its two pages are in physical memory. It finds them at 0x800_0000 and 0x800_1000.
+abbrev pub place : PAddr
+place = 0x420_0000
+
+abbrev pub is_own : PAddr → Bool
+is_own a = leb place a && ltb a (place + 0x2000)
+
+-- The only other memory that it can learn of. The processor itself looks there, when the process loads a
+-- segment or asks for an interrupt. There is the code of `../../boot/boot.S`, and no data but the
+-- processor's tables.
+abbrev pub is_shared : PAddr → Bool
+is_shared a = eqb (a / 4096) 0x100
+
+-- Where an address leads, if anywhere. An access by the processor itself may also reach other memory.
+abbrev pub leads_to : Access → ℕ → Option PAddr
+leads_to acc la =
+    let page = la / 4096 % 2 ^ 36 in
+    cond (is_odd acc) none
+      (cond (leb 0x8000 page && ltb page 0x8002) (some (place + (page - 0x8000) * 4096 + la % 4096))
+        (cond (not (is_user acc) && (ltb page 0x4_0000 && not (eqb (page / 512) 64)))
+          (some (page * 4096 + la % 4096)) none))
+  where
+    -- To a shadow stack, which no one has here
+    is_odd : Access → Bool
+    is_odd acc = elim acc.kind [
+      | AccessKind.shadowRead ↦ true
+      | AccessKind.shadowWrite ↦ true
+      | _ ↦ false
+    ]
+
+    is_user : Access → Bool
+    is_user acc = elim acc.privilege [ Privilege.user ↦ true | _ ↦ false ]
+
+pub record Process : Type 0 where
+  -- The instruction that it is in, if any
+  pub status : Status
+  pub regs : Regs
+  pub memory : Mem
+  -- What it has written since it began
+  pub written : Bytes
+
+-- `start` is memory as it began. The processor may have fetched code early, so what it runs may be what
+-- was there at some time since then.
+abbrev pub Was : (start : Mem) → Process → PAddr → Bits 8 → Type 0
+Was start p a b = (b ≡ start a) ⊎ ((a, b) ∈ p.written)
+
+abbrev pub Were : (start : Mem) → Process → Loc → List (Bits 8) → Type 0
+Were start p [] [] = Unit
+Were start p (a ∷ loc) (b ∷ bytes) = Was start p a b × Were start p loc bytes
+Were start p _ _ = ⊥
+
+-- What the rest of the computer may answer
+abbrev pub is_question : PlatformReq → Bool
+is_question PlatformReq.tlbsync = true
+is_question (PlatformReq.readMsr _) = true
+is_question PlatformReq.random = true
+is_question PlatformReq.clock = true
+is_question _ = false
+
+-- ## What its instructions ask for
+
+abbrev pub writes : Bytes → Process → Process
+writes bytes p = record p { memory = overlay bytes p.memory; written = bytes ++ p.written }
+
+-- `p` gets an answer, and is then another. What isn't here can't happen.
+pub data Answers (start : Mem) (p : Process) : (q : Req) → Req-Ans q → Process → Type 0 where
+  any : {bound v : ℕ} (within : v ≤ bound) → Answers start p (Req.any bound) v p
+  choice : {d : _} {b : Bool} → Answers start p (Req.choice d) b p
+  translate : {la : Bits 64} {acc : Access} {a : PAddr} (leads : leads_to acc (toNat la) ≡ some a)
+      → Answers start p (Req.translate la acc) (Translation.ok a) p
+  faults : {la : Bits 64} {acc : Access} {cause : _} (nowhere : leads_to acc (toNat la) ≡ none)
+      → Answers start p (Req.translate la acc) (Translation.pageFault cause) p
+  fetch : {loc : Loc} {bytes : List (Bits 8)} (own : all_of is_own loc ≡ true)
+      (were : Were start p loc bytes)
+      → Answers start p (Req.fetch loc) (some bytes) p
+  -- It has changed its own code, and the model doesn't say what happens.
+  outdated : {loc : Loc} {a : PAddr} (own : all_of is_own loc ≡ true) (inside : a ∈ loc) (changed : a ∈ Bytes-loc p.written)
+      → Answers start p (Req.fetch loc) none p
+  load : {loc : Loc} (there : all_of (λ a. is_own a || is_shared a) loc ≡ true)
+      → Answers start p (Req.load loc) (shown p.memory loc) p
+  store : {kind : _} {bytes : Bytes} (own : all_of is_own (Bytes-loc bytes) ≡ true)
+      → Answers start p (Req.store kind bytes) tt (writes bytes p)
+  rmw : {who : _} {loc : Loc} {f : _} (own : all_of is_own loc ≡ true)
+      → Answers start p (Req.rmw who loc f) (shown p.memory loc)
+          (writes (Loc-place loc (f (shown p.memory loc))) p)
+  fence : {f : _} → Answers start p (Req.fence f) tt p
+  persist : {f : Regs → Regs} → Answers start p (Req.persist f) tt (record p { regs = f p.regs })
+  changeTlb : {v : _} → Answers start p (Req.changeTlb v) tt p
+  readApic : {a : _} (silent : IsSilent a) → Answers start p Req.readApic a p
+  platform : {q : PlatformReq} {a : _} (asks : is_question q ≡ true)
+      → Answers start p (Req.platform q) a p
+  virt : {q : _} {a : _} → Answers start p (Req.virt q) a p
+
+-- ## Its steps
+
+pub data Step (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 where
+  starts : (ready : p.status ≡ Status.ready)
+      → Step cpu start p (record p {
+        status = Status.running EntryPoint.instruction (x86Isa cpu p.regs EntryPoint.instruction);
+      })
+  asks :
+      {entry : EntryPoint} {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q} {p' : Process}
+      (asking : p.status ≡ Status.running entry (Prog.ask q k)) (answers : Answers start p q a p')
+      → Step cpu start p (record p' { status = Status.running entry (k a) })
+  commits : {entry : EntryPoint} {r : Regs} (done : p.status ≡ Status.running entry (Prog.ret r))
+      → Step cpu start p (record p { status = Status.ready; regs = r })
+  goes_on : {entry : EntryPoint} (done : p.status ≡ Status.running entry (Prog.exit Exit.resume))
+      → Step cpu start p (record p { status = Status.ready })
+  -- A wait may end at any time.
+  waits : {entry : EntryPoint} {masked : Bool}
+      (done : p.status ≡ Status.running entry (Prog.exit (Exit.stop (Stop.waiting masked))))
+      → Step cpu start p (record p { status = Status.stopped (Stop.waiting masked) })
+  wakes : {masked : Bool} (waiting : p.status ≡ Status.stopped (Stop.waiting masked))
+      → Step cpu start p (record p { status = Status.ready })
+
+pub data Steps (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 where
+  none : Steps cpu start p p
+  more : {q r : Process} (before : Steps cpu start p q) (step : Step cpu start q r) → Steps cpu start p r

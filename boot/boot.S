@@ -240,7 +240,7 @@ poke:
 .org PEEK
 peek:
     andl $0x3ffff, %edi
-    xorl %eax, %eax
+    movl $0, %eax
     lock xaddq %rax, WINDOW(, %rdi, 8)
     jmp *%rcx
 
