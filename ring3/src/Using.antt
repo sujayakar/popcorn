@@ -3,11 +3,11 @@ use Ring3.Acts
 use Ring3.Acts.{Safe, acts, cpu_ok, lift_ok, pure_ok, regs_ok, then_ok}
 use Ring3.Linear
 use Ring3.Locating
-use Ring3.Stays.{Each, Holds, Stays, World, kept}
+use Ring3.Stays.{Each, Holds, Readable, Stays, World, kept}
 use Ring3.Trees
 use X86.Base.Address.{Loc, PAddr}
 use X86.Base.Bits.{Bits}
-use X86.Init.{Nat, [], eqBits, refl, true, ◌++◌, ◌≡◌}
+use X86.Init.{Nat, [], eqBits, inl, refl, true, ◌++◌, ◌≡◌}
 use X86.Machine.Memory.{StoreKind}
 use X86.Sem.Access
 use X86.Sem.Physical.{Atomicity}
@@ -18,34 +18,20 @@ use X86.State.Mode.{Mode, Regs-inUserMode, Regs-mode, Regs-withTracker}
 use X86.State.Regs.{Regs, Seg}
 use X86.State.Translation.{Access, Access-stores, AccessKind, Privilege, eqAccessKind}
 use X86.State.Translation.AccessKind.{execute, read, shadowRead, shadowWrite, write}
+
 use std.Path.{ap, ◌∙◌}
 
--- What may be done to bytes that were located for this kind of access.
-abbrev pub MineOf : (own : PAddr → Type 0) → AccessKind → Loc → Type 0
-MineOf own write loc = Each own loc
-MineOf own shadowWrite loc = Each own loc
-MineOf own _ loc = Unit {0}
-
+-- Bytes that were located for user code are the program's, whatever they are for.
 abbrev pub Mine : World → AccessKind → Loc → Type 0
-Mine w = MineOf w.own
+Mine w _ loc = Each w.own loc
 
-pub mine_none : {own : PAddr → Type 0} {kind : AccessKind} → MineOf own kind []
+pub mine_none : {own : PAddr → Type 0} → Each own []
 unfolding Each
-mine_none {kind = write} = tt
-mine_none {kind = shadowWrite} = tt
-mine_none {kind = read} = tt
-mine_none {kind = execute} = tt
-mine_none {kind = shadowRead} = tt
+mine_none = tt
 
-pub mine_joined : {own : PAddr → Type 0} {kind : AccessKind} {a b : Loc}
-    → MineOf own kind a
-    → MineOf own kind b
-    → MineOf own kind (a ++ b)
-mine_joined {kind = write} {a} h g = Trees.joined a h g
-mine_joined {kind = shadowWrite} {a} h g = Trees.joined a h g
-mine_joined {kind = read} h g = tt
-mine_joined {kind = execute} h g = tt
-mine_joined {kind = shadowRead} h g = tt
+pub readable : {w : World} (loc : Loc) → Each w.own loc → Each (Readable w) loc
+unfolding Readable
+readable loc mine = Trees.each_by loc (λ _ own. inl own) mine
 
 module _ {w : World} where
   pub in_user : (r : Regs) → Holds w r → Regs-inUserMode r ≡ true
@@ -56,18 +42,6 @@ module _ {w : World} where
   unfolding Regs-withTracker Mode.Regs-cetControl
   tracker_kept r holds = rw (in_user r holds) refl
 
-  pub lent : {acc : Access} (kind : AccessKind) (loc : Loc)
-      → acc.kind ≡ kind
-      → acc.privilege ≡ Privilege.user
-      → Locating.Grants w acc loc
-      → Mine w kind loc
-  unfolding Access-stores
-  lent write loc is user grants = grants user (rw is refl)
-  lent shadowWrite loc is user grants = grants user (rw is refl)
-  lent read loc is user grants = tt
-  lent execute loc is user grants = tt
-  lent shadowRead loc is user grants = tt
-
   pub programAccess_ok : {kind : AccessKind} {p : Access → Type 0}
       → ((acc : Access) → acc.kind ≡ kind → acc.privilege ≡ Privilege.user → p acc)
       → Safe w (Access.programAccess kind) p
@@ -75,24 +49,25 @@ module _ {w : World} where
   programAccess_ok h = then_ok (regs_ok λ r holds. pure_ok (h _ refl (rw (in_user r holds) refl)))
 
   pub translateLinear_ok : {la : Bits 64} {kind : AccessKind} {p : PAddr → Type 0}
-      → ((a : PAddr) → p a)
+      → ((a : PAddr) → w.own a → p a)
       → Safe w (Access.translateLinear la kind) p
-  translateLinear_ok h =
-      then_ok (programAccess_ok λ acc _ _. lift_ok (Locating.translate_ok _ acc λ a _ _. h a))
+  translateLinear_ok h = then_ok (
+      programAccess_ok
+        λ acc _ user. lift_ok (Locating.translate_ok _ acc λ a mine _. h a (mine user)))
 
   pub locatePages_ok : {la : Bits 64} {size : Nat} {kind : AccessKind} {p : Loc → Type 0}
       → ((loc : Loc) → Mine w kind loc → p loc)
       → Safe w (Access.locatePages la size kind) p
   locatePages_ok {kind} h = then_ok (
-      programAccess_ok λ acc is user.
-        lift_ok (Locating.locate_ok _ _ acc λ loc grants. h loc (lent kind loc is user grants)))
+      programAccess_ok
+        λ acc is user. lift_ok (Locating.locate_ok _ _ acc λ loc grants. h loc (grants user)))
 
   pub loadLinear_ok : {atomicity : Atomicity} {la : Bits 64} {n : Nat} {p : Bits n → Type 0}
       → ((v : Bits n) → p v)
       → Safe w (Access.loadLinear atomicity la n) p
   loadLinear_ok h = then_ok (
-      cpu_ok
-        λ c. then_ok (programAccess_ok λ acc _ _. lift_ok (Linear.loadLinear_ok c _ acc _ _ h)))
+      cpu_ok λ c.
+        then_ok (programAccess_ok λ acc _ user. lift_ok (Linear.loadLinear_ok c _ acc _ _ user h)))
 
   pub storeLinear_ok :
       {n : Nat} {atomicity : Atomicity} {kind : StoreKind} {la : Bits 64} {v : Bits n}
@@ -101,9 +76,9 @@ module _ {w : World} where
       → Safe w (Access.storeLinear atomicity kind la v) p
   unfolding Access-stores
   storeLinear_ok h = then_ok (
-      cpu_ok λ c. then_ok (
-        programAccess_ok
-          λ acc is user. lift_ok (Linear.storeLinear_ok c _ _ acc _ _ user (rw is refl) h)))
+      cpu_ok λ c.
+        then_ok
+          (programAccess_ok λ acc is user. lift_ok (Linear.storeLinear_ok c _ _ acc _ _ user h)))
 
   -- ## Segments
 
@@ -175,6 +150,6 @@ module _ {w : World} where
       regs_ok λ r _. then_ok (lift_ok
           (linear_ok r _ _ _ _ λ la. search (acts, checkLass_ok, h) depth 30 fits 3000)))
 
-  pub ruleset using = (acts, tracker_kept, mine_none, mine_joined, Trees.joined, Trees.nil,
-      Trees.cons, Trees.every_mapped, Trees.each_if, programAccess_ok, translateLinear_ok,
-      locatePages_ok, loadLinear_ok, storeLinear_ok, checkLass_ok, linearAddress_ok)
+  pub ruleset using = (acts, tracker_kept, mine_none, readable, Trees.joined, Trees.nil, Trees.cons,
+      Trees.every_mapped, Trees.each_if, programAccess_ok, translateLinear_ok, locatePages_ok,
+      loadLinear_ok, storeLinear_ok, checkLass_ok, linearAddress_ok)

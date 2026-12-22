@@ -151,11 +151,10 @@ follow_sane e cpu r PageLevel.pd32 h = absurd h
 module _ {w : World} (tables : Tables w) where
   unfoldable pub Leads : Walk → WalkResult → Type 0
   Leads x (WalkResult.table next) =
-      tables.table x.level x.tag (x.permissions.user && x.permissions.writable) next.base
+      tables.table x.level x.tag x.permissions.user next.base
   Leads x (WalkResult.page page) =
       (page.base % 4096 ≡ 0)
       × (x.permissions.user ≡ true
-          → (x.permissions.writable || x.permissions.writableAbove) ≡ true
           → (k : Nat) → k < 2 ^ PageLevel-shift x.level
           → w.own (page.base + k))
       × ((la : Nat)
@@ -202,18 +201,12 @@ module _ {w : World} (tables : Tables w) where
   trim_is e PageLevel.pt32 h = absurd h
   trim_is e PageLevel.pd32 h = absurd h
 
-  both : (u v x y : Bool) → ((u && v) && (x && y)) ≡ ((u && x) && (v && y))
-  both u v x y = grind_qf
-
-  opens : (u v x y : Bool) → (u && x) ≡ true → ((v && y) || v) ≡ true → ((u && v) && x) ≡ true
-  opens u v x y = grind_qf
-
   -- A walk that has read one more entry.
   joined :
       (x : PageLevel × WalkResult) {from_ : PageLevel} {g : Walk.Permissions} {e : PageEntry}
       {pcid : Bits 12} {tag : Nat} {failures : List Walk.PagePart}
       → Sane from_ x
-      → Below w.own w.home tables.table tag (g.user && g.writable) e x
+      → Below w.own w.home tables.table tag g.user e x
       → Good (record {
         pcid = pcid;
         tag = tag;
@@ -227,9 +220,9 @@ module _ {w : World} (tables : Tables w) where
   unfolding Good Leads Sane Below met
   joined (l, WalkResult.failed _) sane below = (sane, tt)
   joined (l, WalkResult.table next) {g} {e} {tag = tag} sane below =
-      (sane, subst (λ b. tables.table l tag b next.base) (both g.user g.writable _ _) below)
+      (sane, below)
   joined (l, WalkResult.page page) {g} {e} sane below =
-      (sane.0, (sane.1, λ user stores. below.0 (opens g.user g.writable _ _ user stores), below.1))
+      (sane.0, (sane.1, below.0, below.1))
 
   entry_at : (level : PageLevel)
       → Long level
@@ -245,6 +238,10 @@ module _ {w : World} (tables : Tables w) where
   entry_at PageLevel.pt32 h = absurd h
   entry_at PageLevel.pd32 h = absurd h
 
+  pub eight : (x : Walk) → Good x → PageEntry.PageLevel-entryBytes x.level ≡ 8
+  unfolding Good
+  eight x h = (entry_at x.level h.0).0
+
   -- The bytes of the entry that it reads next.
   pub entry_is : (x : Walk) (next : PhysFrame) (la : Bits 64)
       → Good x
@@ -259,7 +256,7 @@ module _ {w : World} (tables : Tables w) where
   table_of : (x : Walk) {next : PhysFrame}
       → Good x
       → x.result ≡ WalkResult.table next
-      → tables.table x.level x.tag (x.permissions.user && x.permissions.writable) next.base
+      → tables.table x.level x.tag x.permissions.user next.base
   unfolding Good Leads
   table_of x good reached = subst (Leads x) reached good.1
 
@@ -440,34 +437,28 @@ rights : (g : Walk.Permissions) (dirty : Bool) (r : Paging) (acc : Access)
         else Walk.Permissions-deny g r acc)
       ≡ false
     → acc.privilege ≡ Privilege.user
-    → Access-stores acc ≡ true
-    → (g.user ≡ true) × ((g.writable || g.writableAbove) ≡ true)
+    → g.user ≡ true
 unfolding Walk.Permissions-deny Walk.Permissions-denyShadow Walk.checksWrite Walk.guardsUserPages
     Translations.Access-isUser Translations.Access-isShadow Translations.Access-isFetch
     Access-stores
-rights g dirty r (record { kind = AccessKind.read; .. }) h user stores = absurd grind_qf
-rights g dirty r (record { kind = AccessKind.execute; .. }) h user stores = absurd grind_qf
-rights g dirty r (record { kind = AccessKind.shadowRead; .. }) h user stores = absurd grind_qf
-rights g dirty r (record { kind = AccessKind.write; privilege = Privilege.user; .. }) h user
-      stores =
-    (grind_qf, grind_qf)
-rights g dirty r (record { kind = AccessKind.shadowWrite; privilege = Privilege.user; .. }) h user
-      stores =
-    (grind_qf, grind_qf)
-rights g dirty r (record { privilege = Privilege.supervisor _; .. }) h user stores = absurd grind_qf
-rights g dirty r (record { privilege = Privilege.implicit; .. }) h user stores = absurd grind_qf
+rights g dirty r (record { kind = AccessKind.read; privilege = Privilege.user; .. }) h user = grind_qf
+rights g dirty r (record { kind = AccessKind.execute; privilege = Privilege.user; .. }) h user = grind_qf
+rights g dirty r (record { kind = AccessKind.shadowRead; privilege = Privilege.user; .. }) h user = grind_qf
+rights g dirty r (record { kind = AccessKind.write; privilege = Privilege.user; .. }) h user = grind_qf
+rights g dirty r (record { kind = AccessKind.shadowWrite; privilege = Privilege.user; .. }) h user = grind_qf
+rights g dirty r (record { privilege = Privilege.supervisor _; .. }) h user = absurd grind_qf
+rights g dirty r (record { privilege = Privilege.implicit; .. }) h user = absurd grind_qf
 
--- A write of user code goes only through entries that let it, and so does one to a shadow stack.
+-- User code uses memory only through entries that let it.
 not_refused : (x : Walk) (r : Paging) {page : Walk.Page} (acc : Access)
     → x.result ≡ WalkResult.page page
     → Walk.permits x r acc ≡ true
     → acc.privilege ≡ Privilege.user
-    → Access-stores acc ≡ true
-    → (x.permissions.user ≡ true) × ((x.permissions.writable || x.permissions.writableAbove) ≡ true)
+    → x.permissions.user ≡ true
 unfolding Walk.permits Walk.faultCause
-not_refused x r {page} acc reached permits user stores =
+not_refused x r {page} acc reached permits user =
     let open_ = passes x.permissions.accessed (rw reached at permits) in
-    rights x.permissions page.dirty r acc open_ user stores
+    rights x.permissions page.dirty r acc open_ user
 
 unit_power : (x : Nat) → x / 2 ^ 0 ≡ x
 unit_power x = omega
@@ -540,7 +531,7 @@ same_place base la PageLevel.pd32 h aligned = absurd h
 
 -- The answer that a translation comes to is what `Answers` asks for.
 answered : {w : World} {la : Bits 64} {acc : Access} (usable : Bool) {a : PAddr}
-    → (acc.privilege ≡ Privilege.user → Access-stores acc ≡ true → w.own a)
+    → (acc.privilege ≡ Privilege.user → w.own a)
     → a % 4096 ≡ Bits.toNat la % 4096
     → (w.home (Bits.toNat la) → a ≡ Bits.toNat la)
     → Answers w (Req.translate la acc) (if usable then Translation.ok a else Translation.unmodelled)
@@ -560,9 +551,7 @@ module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
   lands x {page} isRam la acc good reached tag permits =
       let leads : Leads tables x (WalkResult.page page) = page_of tables x good reached in
       answered _
-        (λ user stores.
-          let (is_user, writable) = not_refused x (Regs-paging r) acc reached permits user stores in
-          leads.1 is_user writable _ (low_below la _))
+        (λ user. leads.1 (not_refused x (Regs-paging r) acc reached permits user) _ (low_below la _))
         (same_place page.base la x.level (level_of tables x good) leads.0)
         λ home.
           ap (λ k. page.base + k) (low_part la x.level)

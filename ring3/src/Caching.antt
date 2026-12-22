@@ -3,7 +3,7 @@
 use Ring3.Stays.{Answers, Holds, World}
 use Ring3.Tables.{Fits, Harmless, MemEvent-Fits, MemEvent-Harmless, Tables}
 use Ring3.Walking.{
-  AllGood, Good, Leads, entry_is, held_covers, held_good, lands, level_of, next_covers, next_good,
+  AllGood, Good, Leads, eight, entry_is, held_covers, held_good, lands, level_of, next_covers, next_good,
   page_of, page_tag, slot_of, with_one,
 }
 use X86.Base.Address.{Loc, Loc-change, Loc-place, PAddr}
@@ -11,18 +11,18 @@ use X86.Base.Bits.{Bits}
 use X86.Config.Config.{CpuModel}
 use X86.Config.Profile.{Profile}
 use X86.Init.{
-  Bool, List, Option, [], false, inl, inr, none, refl, true, if◌then◌else◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+  Bool, List, Option, [], false, inl, inr, none, refl, some, true, if◌then◌else◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌⊎◌,
 }
 use X86.Machine.Memory.{MemEvent}
 use X86.Machine.PageEntry
-use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.PageEntry.{PageEntry, PageLevel, PageLevel-entryBytes}
 use X86.Machine.Processor.{ProcessorEvent-ofTranslation}
 use X86.Machine.Request.{Req}
 use X86.Machine.Tlb
 use X86.Machine.Tlb.{Tlb}
 use X86.Machine.Walk
 use X86.Machine.Walk.{PhysFrame, Walk, WalkResult}
-use X86.Proofs.Bytes.{Loc-oldBytes_change}
+use X86.Proofs.Bytes.{Loc-oldBytes_change, Loc-place_loc}
 use X86.State.Mode.{Regs-paging}
 use X86.State.Regs.{Regs}
 use X86.State.Translation.{Access, PageFaultCause, Translation}
@@ -30,6 +30,28 @@ use X86.Std.List
 use X86.Std.List.{◌∈◌}
 use std.Bool.{false≢true}
 use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- What a filter keeps comes from something in the list.
+from_one : {A B : Type 0} (f : A → Option B) (xs : List A) {y : B}
+    → y ∈ List.filterMap f xs
+    → (x : A) × (x ∈ xs) × (f x ≡ some y)
+from_one f [] m = elim m [ ]
+from_one {A} f (x ∷ xs) {y} m =
+    go (λ m. let (z, member, same) = from_one f xs m in (z, ◌∈◌.tail member, same)) (f x) refl m
+  where
+    here : {z : _} → y ∈ z ∷ List.filterMap f xs → (y ≡ z) ⊎ (y ∈ List.filterMap f xs)
+    here ◌∈◌.head = inl refl
+    here (◌∈◌.tail m) = inr m
+
+    go : (y ∈ List.filterMap f xs → (z : A) × (z ∈ x ∷ xs) × (f z ≡ some y))
+        → (o : Option _) → f x ≡ o
+        → y ∈ (elim o [ none ↦ List.filterMap f xs | some z ↦ z ∷ List.filterMap f xs ])
+        → (z : A) × (z ∈ x ∷ xs) × (f z ≡ some y)
+    go later none is m = later m
+    go later (some z) is m = elim (here m) [
+      | inl same ↦ (x, ◌∈◌.head, is ∙ ap some (sym same))
+      | inr m ↦ later m
+    ]
 
 module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
   -- ## Entries that it reads
@@ -118,10 +140,50 @@ module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
   unfolding Harmless ProcessorEvent-ofTranslation
   quiet = tt
 
-  reads :
-      {faults : Bool} {loc : Loc} {e : PageEntry} → MemEvent-Harmless tables (Tlb.read faults loc e)
+  slot_read : {faults : Bool} {a : PAddr} {e : PageEntry}
+      → tables.slot a
+      → MemEvent-Harmless tables (Tlb.read faults (List.range' a 8) e)
   unfolding MemEvent-Harmless Tlb.read
-  reads = tt
+  slot_read {a} {e} slot = (a, slot, Loc-place_loc (List.range' a 8) e)
+
+  reads : {faults : Bool} (x : Walk) {next : PhysFrame} (la : Bits 64) (e : PageEntry)
+      → Good tables x
+      → x.result ≡ WalkResult.table next
+      → MemEvent-Harmless tables (Tlb.read faults (Walk.entry x next la) e)
+  reads {faults} x {next} la e good reached =
+      subst (λ l. MemEvent-Harmless tables (Tlb.read faults l e)) (sym (entry_is tables x next la good))
+        (slot_read (slot_of tables x la good reached))
+
+  -- What a walk may read next, with its level.
+  abbrev Path : WalkResult → Walk → Bits 64 → Option (PAddr × PageLevel)
+  Path result x la = elim result [
+    | WalkResult.table next ↦ some (Walk.entryAddress x next la, x.level)
+    | _ ↦ none
+  ]
+
+  one_path : {a : PAddr} {level : PageLevel} (la : Bits 64) (x : Walk) (result : WalkResult)
+      → Good tables x
+      → x.result ≡ result
+      → Path result x la ≡ some (a, level)
+      → tables.slot a × (PageLevel-entryBytes level ≡ 8)
+  one_path {a} {level} la x (WalkResult.table next) good reached same =
+      let at_ : Walk.entryAddress x next la ≡ a = cc in
+      let level_is : x.level ≡ level = cc in
+      (subst tables.slot at_ (slot_of tables x la good reached),
+        subst (λ l. PageLevel-entryBytes l ≡ 8) level_is (eight tables x good))
+  one_path la x (WalkResult.page _) good reached same = absurd cc
+  one_path la x (WalkResult.failed _) good reached same = absurd cc
+
+  -- An entry that a walk may read next is in the tables.
+  pub path_read : {t : Tlb} {la : Bits 64} {a : PAddr} {level : PageLevel} {e : PageEntry}
+      → AllGood tables t
+      → (a, level) ∈ Tlb.entries t (Regs-paging r) la
+      → MemEvent-Harmless tables (Tlb.read false (List.range' a (PageLevel-entryBytes level)) e)
+  unfolding Tlb.entries
+  path_read {t} {la} {a} all m =
+      let (x, member, same) = from_one _ _ m in
+      let (slot, wide) = one_path la x x.result (held_good tables la holds all member) refl same in
+      rw wide (slot_read slot)
 
   is_paged : r.cr0.pg ≡ true
   unfolding Holds
@@ -158,7 +220,7 @@ module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
       (lands tables holds last isRam la acc newer leaf last_tag permits, with_one tables newer all,
         only_marks x la e (inr refl) good reached known)
   translated {la} {acc} {t} all (Tlb.Translate.fault x next e cause found reached refused) fits =
-      (refuses, noted t la acc all, reads)
+      (refuses, noted t la acc all, reads x la e (held_good tables la holds all found) reached)
   translated {la} {acc} {t} all
         (Tlb.Translate.stalePermissions x cause allowed found valid kept refused) fits =
       (refuses, noted t la acc all, tt)
@@ -177,7 +239,7 @@ module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
           (next_good tables {r = r} x cpu la e holds (held_covers tables {r = r} la found) good
             reached (was_read x la e good reached fits))
           all,
-        reads)
+        reads x la e good reached)
   filled {cpu} all (Tlb.Fill.setAccessed x next la e found reached valid above clear) fits =
       let good = held_good tables la holds all found in
       let known = was_marked x la e good reached fits in
@@ -192,7 +254,7 @@ module _ {w : World} (tables : Tables w) {r : Regs} (holds : Holds w r) where
           (next_good tables {r = r} x cpu la e holds (held_covers tables {r = r} la found) good
             reached (was_read x la e good reached fits))
           all,
-        reads)
+        reads x la e good reached)
 
   redirtied : (b : Bool) (x : Walk) {page : Walk.Page} {t : Tlb}
       → Good tables x

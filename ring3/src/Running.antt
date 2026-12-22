@@ -1,7 +1,7 @@
 -- A processor that runs user code: whichever of its steps it takes, it does no harm.
 use Ring3.Acts.{Safe}
 use Ring3.Ahead.{Ahead, Held, after_ok, noted, oldest_ok, popped, pushed, seen_ok}
-use Ring3.Caching.{dirtied, filled, translated}
+use Ring3.Caching.{dirtied, filled, path_read, translated}
 use Ring3.Fixed.{each_range}
 use Ring3.Stays.{Allowed, Answers, As-Is, Each, Holds, Pauses, Stays, World, bind_ok, weaker}
 use Ring3.Steps
@@ -13,12 +13,14 @@ use X86.Config.Config.{CpuModel}
 use X86.Config.Profile.{Profile}
 use X86.Init.{
   Bool, List, Option, [], eqBits, false, none, refl, some, true, !◌, if◌then◌else◌, ◌&&◌, ◌==◌,
-  ◌||◌, ◌∷◌, ◌≡◌,
+  ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌,
 }
 use X86.Isa.{EntryPoint-run, isaWithin, x86Isa}
 use X86.Machine.Memory.{MemEvent, RmwKind}
+use X86.Machine.Guest.GuestTlb
 use X86.Machine.Mmu
 use X86.Machine.Mmu.{Mmu}
+use X86.Machine.PageEntry.{PageEntry, PageLevel, PageLevel-entryBytes}
 use X86.Machine.Processor
 use X86.Machine.Processor.{
   EntryPoint, Processor, ProcessorEvent, ProcessorEvent-ofTranslation, Status,
@@ -102,6 +104,21 @@ module _ {w : World} (tables : Tables w) where
     mmu_filled (Mmu.Fill.host fill _) fits = filled tables {r = r} holds all fill fits
     mmu_filled (Mmu.Fill.guest _ inside) fits = absurd (never inside)
 
+    -- The entries on the path of a waiting access.
+    pub mmu_path :
+        {cpu : CpuModel} {la : Bits 64} {acc : Access} {a : PAddr} {level : PageLevel}
+        {e : PageEntry}
+        → (a, level) ∈ Mmu.entries cpu (Regs-paging r) m la acc
+        → MemEvent-Harmless tables (Tlb.read false (List.range' a (PageLevel-entryBytes level)) e)
+    unfolding Mmu.entries
+    mmu_path {cpu} {la} {acc} {a} {level} next = path_read tables {r = r} holds {la = la} all (
+        subst
+          (λ b. (a, level) ∈ (
+            if b
+                then GuestTlb.entries m.guestTlb cpu (Regs-paging r) la acc
+                else Tlb.entries m.tlb (Regs-paging r) la))
+          outside next)
+
     pub mmu_dirtied :
         {p : Profile} {cpu : CpuModel} {x : Lookup} {nested : Bool} {m' : Mmu} {e : MemEvent}
         → Mmu.SetDirty p cpu (Regs-paging r) m x nested e m'
@@ -150,8 +167,9 @@ module _ {w : World} (tables : Tables w) where
         → Held {w = w} old
         → MemEvent-Fits tables e
         → AllGood tables m'.tlb × MemEvent-Harmless tables e × Held {w = w} (some x)
-    unfolding MemEvent-Harmless Tlb.read ReadAhead.Bytes-read Held MemEvent-Fits
-    read_ahead {old} (ReadAhead.Step.watch a level e next) held fits = (all, tt, seen_ok old held)
+    unfolding MemEvent-Harmless ReadAhead.Bytes-read Held MemEvent-Fits
+    read_ahead {old} (ReadAhead.Step.watch a level e next) held fits =
+        (all, mmu_path next, seen_ok old held)
     read_ahead (ReadAhead.Step.fill x e m' watching fill) held fits =
         let (walks, harmless) = mmu_filled fill fits in
         (walks, harmless, noted_too e harmless (subst (Held {w = w}) watching held))

@@ -1,6 +1,6 @@
 -- Loads, stores that translate as they go, and moves from memory to memory.
 use Ring3.Locating.{Grants, locate_ok}
-use Ring3.Stays.{Allowed, Each, Stays, World, bind_ok, weaker}
+use Ring3.Stays.{Allowed, Each, Readable, Stays, World, bind_ok, weaker}
 use Ring3.Storing.{
   Lands, arrange_ok, cut_ok, grain_ok, mayRepeat_ok, split_ok, storePiece_ok, tears_ok,
 }
@@ -13,7 +13,7 @@ use X86.Base.Bits.{Bits}
 use X86.Base.Prelude.{compareNat}
 use X86.Config.Choice.{Choice}
 use X86.Config.Config.{CpuModel}
-use X86.Init.{Bool, List, Nat, [], addBits, addNat, divNat, false, mulNat, suc, true, ◌∷◌, ◌≡◌}
+use X86.Init.{Bool, List, Nat, [], addBits, addNat, divNat, false, inl, mulNat, suc, true, ◌∷◌, ◌≡◌}
 use X86.Machine.Memory.{StoreKind}
 use X86.Machine.Prog
 use X86.Machine.Prog.{Prog, ◌>>=◌}
@@ -23,18 +23,19 @@ use X86.Sem.Physical.{Atomicity, DataMove, MoveOrder, MovePart, MoveSource, Piec
 use X86.State.Translation.{Access, Access-stores, Privilege}
 use X86.Std.List
 use std.Bool.{false≢true}
+use std.Path as Path
 
-module _ {A : Type 0} {P : A → Type 0} {U V : Type 0} where
+module _ {A : Type 0} {P : A → Type 0} {U : Type 0} where
   -- What a condition grants, byte by byte.
-  spread : (xs : List A) → (U → V → Each P xs) → Each (λ x. U → V → P x) xs
+  spread : (xs : List A) → (U → Each P xs) → Each (λ x. U → P x) xs
   unfolding Each
   spread [] h = tt
-  spread (x ∷ xs) h = (λ u v. (h u v).0, spread xs λ u v. (h u v).1)
+  spread (x ∷ xs) h = (λ u. (h u).0, spread xs λ u. (h u).1)
 
-  gathered : (xs : List A) → Each (λ x. U → V → P x) xs → U → V → Each P xs
+  gathered : (xs : List A) → Each (λ x. U → P x) xs → U → Each P xs
   unfolding Each
-  gathered [] h u v = tt
-  gathered (x ∷ xs) (a, rest) u v = (a u v, gathered xs rest u v)
+  gathered [] h u = tt
+  gathered (x ∷ xs) (a, rest) u = (a u, gathered xs rest u)
 
 module _ {w : World} where
   abbrev Fine : {α : Type 0} (t : Prog α) (then_ : α → Type 0) → Type 0
@@ -42,32 +43,38 @@ module _ {w : World} where
 
   -- ## Loads
 
+  reads : (loc : Loc) → Each w.own loc → Each (Readable w) loc
+  unfolding Readable
+  reads loc mine = each_by loc (λ _ own. inl own) mine
+
   pub loadPiece_ok : (n : Nat) (piece : Piece) {p : Bits n → Type 0}
+      → Lands (Readable w) piece
       → ((v : Bits n) → p v)
       → Fine (Physical.loadPiece n piece) p
   unfolding Physical.loadPiece Allowed
-  loadPiece_ok n piece h = bind_ok _ (request_ok {q = Req.load piece.loc} tt λ v _. ret_ok (h _))
+  loadPiece_ok n piece may h = bind_ok _ (request_ok {q = Req.load piece.loc} may λ v _. ret_ok (h _))
 
   pub loadPieces_ok : (n : Nat) (ps : List Piece) {p : Bits n → Type 0}
+      → Each (Lands (Readable w)) ps
       → ((v : Bits n) → p v)
       → Fine (Physical.loadPieces n ps) p
   unfolding Physical.loadPieces
-  loadPieces_ok n ps h = bind_ok _ (
-      mapM_ok {P = λ _. Unit {0}} {Q = λ _. Unit {0}} ps
-        (λ piece q _ then_. loadPiece_ok n piece λ v. then_ v tt) (every ps λ _. tt)
+  loadPieces_ok n ps may h = bind_ok _ (
+      mapM_ok {Q = λ _. Unit {0}} ps
+        (λ piece q lands then_. loadPiece_ok n piece lands λ v. then_ v tt) may
         λ vs _. ret_ok (h _))
 
   pub load_ok : (cpu : CpuModel) (atomicity : Atomicity) (n : Nat) (loc : Loc) {p : Bits n → Type 0}
+      → Each (Readable w) loc
       → ((v : Bits n) → p v)
       → Fine (Physical.load cpu atomicity n loc) p
   unfolding Physical.load
-  load_ok cpu atomicity n loc h = bind_ok _ (
-      split_ok {P = λ _. Unit {0}} cpu atomicity false _ (every loc λ _. tt)
-        λ ps _. loadPieces_ok n ps h)
+  load_ok cpu atomicity n loc may h = bind_ok _ (
+      split_ok cpu atomicity false _ may λ ps each. loadPieces_ok n ps each h)
 
   -- ## Translating as they go
 
-  -- An access that may be written to.
+  -- What may be used of memory
   abbrev Lent : Access → Piece → Type 0
   Lent acc piece = Grants w acc piece.loc
 
@@ -128,52 +135,58 @@ module _ {w : World} where
   pub loadLinear_ok :
       (cpu : CpuModel) (atomicity : Atomicity) (acc : Access) (la : Bits 64) (n : Nat)
       {p : Bits n → Type 0}
+      → acc.privilege ≡ Privilege.user
       → ((v : Bits n) → p v)
       → Fine (Physical.loadLinear cpu atomicity acc la n) p
   unfolding Physical.loadLinear
-  loadLinear_ok cpu atomicity acc la n h = bind_ok _ (
+  loadLinear_ok cpu atomicity acc la n user h = bind_ok _ (
       linearPieces_ok cpu atomicity false _ acc la _ λ ps each. bind_ok _ (
         mapM_ok {Q = λ _. Unit {0}} ps
           (λ t q lent then_.
-            bind_ok t (weaker t (λ piece _. loadPiece_ok n piece λ v. then_ v tt) lent))
+            bind_ok t (weaker t (λ piece mine. loadPiece_ok n piece (reads piece.loc (mine user)) λ v. then_ v tt) lent))
           each λ vs _. ret_ok (h _)))
 
   pub storeLinear_ok :
       {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (acc : Access)
       (la : Bits 64) (v : Bits n) {p : Unit → Type 0}
       → acc.privilege ≡ Privilege.user
-      → Access-stores acc ≡ true
       → p tt
       → Fine (Physical.storeLinear cpu atomicity kind acc la v) p
   unfolding Physical.storeLinear
-  storeLinear_ok {n} cpu atomicity kind acc la v user stores h = bind_ok _ (
+  storeLinear_ok {n} cpu atomicity kind acc la v user h = bind_ok _ (
       linearPieces_ok cpu atomicity true _ acc la _ λ ps each. bind_ok _ (
         mayRepeat_ok n ps each λ qs all.
           forM_ok qs
             (λ t q lent then_.
               bind_ok t
-                (weaker t (λ piece mine. storePiece_ok kind v piece (mine user stores) then_) lent))
+                (weaker t (λ piece mine. storePiece_ok kind v piece (mine user) then_) lent))
             all h))
 
   -- ## Moves
 
-  -- A part that stores does so in the program's pages.
+  -- A part that stores does so in the program's pages, and one that loads reads what it may.
   abbrev Moved : MovePart → Type 0
-  Moved part = part.isStore ≡ true → Lands w.own part.piece
+  Moved part =
+      (part.isStore ≡ true → Lands w.own part.piece)
+      × (part.isStore ≡ false → Lands (Readable w) part.piece)
+
+  abbrev pub From : {n : Nat} → MoveSource n → Type 0
+  From (MoveSource.value _) = Unit {0}
+  From (MoveSource.memory loc) = Each (Readable w) loc
 
   sourcePieces_ok :
       {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (src : MoveSource n)
       {p : List Piece → Type 0}
-      → ((ps : List Piece) → p ps)
+      → From src
+      → ((ps : List Piece) → Each (Lands (Readable w)) ps → p ps)
       → Fine (Physical.sourcePieces cpu atomicity src) p
   unfolding Physical.sourcePieces
-  sourcePieces_ok cpu atomicity (MoveSource.value v) h = ret_ok (h _)
-  sourcePieces_ok cpu atomicity (MoveSource.memory loc) h =
-      split_ok {P = λ _. Unit {0}} cpu atomicity false _ (every loc λ _. tt) λ ps _. h ps
+  sourcePieces_ok cpu atomicity (MoveSource.value v) may h = ret_ok (h _ nil)
+  sourcePieces_ok cpu atomicity (MoveSource.memory loc) may h = split_ok cpu atomicity false _ may h
 
-  -- The bytes that a move writes are the program's.
-  abbrev Into : {n : Nat} → DataMove n → Type 0
-  Into m = Each w.own m.dst
+  -- The bytes that a move writes are the program's, and it may read the others.
+  abbrev pub Into : {n : Nat} → DataMove n → Type 0
+  Into m = Each w.own m.dst × From m.src
 
   parts_ok :
       {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (m : DataMove n) (number : Nat)
@@ -183,11 +196,11 @@ module _ {w : World} where
       → Fine (Physical.parts cpu atomicity m number) p
   unfolding Physical.parts
   parts_ok cpu atomicity m number mine h = bind_ok _ (
-      sourcePieces_ok cpu atomicity m.src λ loads. bind_ok _ (
-        split_ok cpu atomicity true _ mine λ stores lands. ret_ok (
+      sourcePieces_ok cpu atomicity m.src mine.1 λ loads may. bind_ok _ (
+        split_ok cpu atomicity true _ mine.0 λ stores lands. ret_ok (
           h _ (
-            joined _ (mapped _ loads (every loads λ _ loaded. absurd (false≢true loaded)))
-              (mapped _ stores (each_by stores (λ _ good _. good) lands))))))
+            joined _ (mapped _ loads (each_by loads (λ _ good. (λ loaded. absurd (false≢true loaded), λ _. good)) may))
+              (mapped _ stores (each_by stores (λ _ good. (λ _. good, λ stored. absurd (false≢true (Path.sym stored)))) lands))))))
 
   numbered : {A : Type 0} {P : A → Type 0} (xs : List A) (i : Nat)
       → Each P xs
@@ -215,10 +228,10 @@ module _ {w : World} where
   unfolding Each Physical.perform
   perform_ok kind [] values mine h = ret_ok h
   perform_ok kind (part ∷ ps) values (good, rest) h =
-      either_ok part.isStore (λ _. bind_ok _ (loadPiece_ok _ _ λ v. perform_ok kind ps _ rest h))
+      either_ok part.isStore (λ loads. bind_ok _ (loadPiece_ok _ _ (good.1 loads) λ v. perform_ok kind ps _ rest h))
         λ stores.
           bind_ok _
-            (storePiece_ok kind _ part.piece (good stores) (perform_ok kind ps values rest h))
+            (storePiece_ok kind _ part.piece (good.0 stores) (perform_ok kind ps values rest h))
 
   pub transfer_ok :
       {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (order : MoveOrder)

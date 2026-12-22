@@ -1,6 +1,7 @@
 -- What user code may do with X86.Insn.General.StackInstr.
 use Ring3.Acts
 use Ring3.Acts.{Safe}
+use Ring3.Linear
 use Ring3.OfOrder
 use Ring3.OfProgress
 use Ring3.OfReadWrite
@@ -10,14 +11,18 @@ use Ring3.Stays.{Each, Holds, World, kept}
 use Ring3.Trees
 use Ring3.Using.{Mine}
 use X86.Base.Address.{Loc}
+use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Base.Prelude.{compareNat}
-use X86.Base.Size.{Size, Size16To32, bits as Size-bits}
+use X86.Base.Size.{Size, Size16To32, Size16Up-size, bits as Size-bits}
 use X86.Config.Choice.{Choice}
-use X86.Init.{List, Nat, addBits, eqBits, eqNat, id, mulNat, refl, subBits, subNat, ◌≡◌}
+use X86.Init.{Bool, List, Nat, Option, [], addBits, eqBits, eqNat, false, id, if◌then◌else◌, mulNat, refl, subBits, subNat, true, ◌++◌, ◌∷◌, ◌≡◌, ◌==◌}
 use X86.Insn.General.StackInstr
+use X86.Sem.Order
+use X86.Std.List
 use X86.Sem.Physical.{MoveSource}
 use X86.Sem.Sem.{Sem, pure}
+use X86.Sem.Sem
 use X86.State.Regs.{Gpr, Regs, eqGpr}
 use X86.State.Regs.Gpr.{
   r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20, r21, r22, r23, r24, r25, r26, r27, r28,
@@ -260,7 +265,7 @@ module _ {world : World} where
   frameDistance_ok h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
 
   pub outerFrame_ok : {size : Size} {i : Nat} {p : MoveSource (Size-bits size) → Type 0}
-      → ((x : MoveSource (Size-bits size)) → p x)
+      → ((x : MoveSource (Size-bits size)) → Linear.From {w = world} x → p x)
       → Safe world (StackInstr.outerFrame size i) p
   unfolding StackInstr.outerFrame
   outerFrame_ok h = search (OfProgress.rules, OfOrder.own, frameDistance_ok) depth 40 fits 6000
@@ -268,7 +273,7 @@ module _ {world : World} where
   pub pushFrame_ok :
       {size : Size} {sources : List (Sem (MoveSource (Size-bits size)))} {space : Bits 64}
       {p : Unit → Type 0}
-      → Each (λ m. Safe world m λ _. Unit {0}) sources
+      → Each (λ m. Safe world m (Linear.From {w = world})) sources
       → p tt
       → Safe world (StackInstr.pushFrame size sources space) p
   unfolding StackInstr.pushFrame
@@ -297,9 +302,37 @@ module _ {world : World} where
   run_ok {i = push2 a b} h = search (OfProgress.rules, OfOrder.own, stackPair_ok) depth 40 fits 6000
   run_ok {i = pop2 a b} h = search (OfProgress.rules, OfOrder.own, stackPair_ok) depth 40 fits 6000
   run_ok {i = pusha size} h = search (OfProgress.rules, OfOrder.own) depth 40 fits 6000
-  run_ok {i = enter size n l} h =
-      search (OfProgress.rules, OfOrder.own, movedStack_ok, outerFrame_ok, pushFrame_ok) depth 40
-        fits 6000
+  run_ok {i = enter size n l} h = Acts.then_ok (
+      OfReadWrite.readGpr_ok λ caller. Acts.then_ok (
+        movedStack_ok λ top. Acts.then_ok (
+          OfOrder.loadAhead_known {A = Linear.From {w = world}} (λ k. outerFrame_ok λ _ from_. from_)
+            λ early good. Acts.then_ok (
+              pushFrame_ok (saved early good (Bits.field l 0 5 == 0) _)
+                (OfReadWrite.writeGpr_ok h)))))
+    where
+      own : {frame : Bits (Size-bits (Size16Up-size size))} (outermost : Bool)
+          → Each
+              (λ m. Safe world m (Linear.From {w = world}))
+              (if outermost then [] else [ Sem.pure (MoveSource.value frame) ])
+      own true = Trees.nil
+      own false = Trees.cons (Acts.pure_ok tt) Trees.nil
+
+      -- What ENTER pushes: the caller's frame pointer, those of the outer frames, and its own.
+      saved : {caller : Bits (Size-bits (Size16Up-size size))}
+          (early : List (Nat × Option (MoveSource (Size-bits (Size16Up-size size)))))
+          → Each (OfOrder.Early {world = world} (Linear.From {w = world})) early
+          → (outermost : Bool) (frame : Bits (Size-bits (Size16Up-size size)))
+          → Each
+              (λ m. Safe world m (Linear.From {w = world}))
+              (Sem.pure (MoveSource.value caller)
+                ∷ List.map (Order.orLoad (StackInstr.outerFrame (Size16Up-size size))) early
+                  ++ (if outermost then [] else [ Sem.pure (MoveSource.value frame) ]))
+      saved early good outermost frame = Trees.cons (Acts.pure_ok tt) (
+          Trees.joined _
+            (Trees.mapped _ early
+              (Trees.each_by early
+                (λ e known. OfOrder.orLoad_known e (λ k. outerFrame_ok λ _ from_. from_) known) good))
+            (own outermost))
   run_ok {i = leave size} h =
       search (OfProgress.rules, OfOrder.own, frameDistance_ok) depth 40 fits 6000
 

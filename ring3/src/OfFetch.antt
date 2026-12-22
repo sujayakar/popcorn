@@ -1,9 +1,12 @@
 -- What user code may do with X86.Fetch.
 use Ring3.Acts
 use Ring3.Acts.{Safe}
+use Ring3.OfAccess
 use Ring3.OfProgress
-use Ring3.Stays.{World}
-use X86.Base.Address.{Bytes}
+use Ring3.Stays.{Each, World}
+use Ring3.Trees
+use Ring3.Writes
+use X86.Base.Address.{Bytes, Bytes-loc, PAddr}
 use X86.Base.Bits.{Byte}
 use X86.Base.Prelude.{compareNat}
 use X86.Decode.Head.{Dialect}
@@ -12,18 +15,42 @@ use X86.Decode.Parser.Parser.{invalid, mayReject, next, reserved, ret, unmodelle
 use X86.Fetch
 use X86.Fetch.{nextByte, rejectOpcode, rejectWithin}
 use X86.Init.{
-  Bool, List, Nat, Option, addBits, addNat, eqBits, eqList, eqNat, none, some, subNat, suc, zero,
+  Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqList, eqNat, false, none, refl, some, subNat, suc, true,
+  zero, if◌then◌else◌, ◌++◌, ◌∷◌,
 }
+use X86.Sem.Physical
+use X86.Sem.Sem
 use X86.Sem.Sem.{Sem}
 use X86.State.Regs.{Regs}
 use X86.Syntax.Instr.{Instr}
 
 module _ {world : World} where
+  -- What has been read of an instruction is in the program's pages.
+  abbrev pub Ours : Option (Byte × Bytes) → Type 0
+  Ours none = Unit {0}
+  Ours (some (_, held)) = Each world.own (Bytes-loc held)
+
   pub nextByte_ok : {held : Bytes} {p : Option (Byte × Bytes) → Type 0}
-      → ((x : Option (Byte × Bytes)) → p x)
+      → Each world.own (Bytes-loc held)
+      → ((x : Option (Byte × Bytes)) → Ours x → p x)
       → Safe world (Fetch.nextByte held) p
-  unfolding Fetch.nextByte
-  nextByte_ok h = search (OfProgress.rules) depth 40 fits 6000
+  unfolding Fetch.nextByte Each Bytes-loc Sem.◌>>=◌ Safe Sem.regs X86.Machine.Prog.bind
+  nextByte_ok {held} {p} ours h = Acts.then_ok (Acts.then_ok (Acts.regs_ok λ r _.
+      OfAccess.locateCode_ok λ a mine. Acts.then_ok (
+        Writes.fetchCode_ok (mine, block (Physical.aligned a 8)) λ code.
+          Acts.then_ok (Acts.modify_same (λ r _. refl) (last a mine (Physical.aligned a 8) _ _)))))
+    where
+      block : (b : Bool) → Each world.own (Bytes-loc (if b then [] else held))
+      block true = tt
+      block false = ours
+
+      last : (a : PAddr) → world.own a → (b : Bool) (c : Byte) (same : Bool)
+          → Safe world
+              (Sem.pure (
+                if same then some (c, (a, c) ∷ (if b then [] else held)) else none))
+              p
+      last a mine b c true = Acts.pure_ok (h _ (mine, block b))
+      last a mine b c false = Acts.pure_ok (h _ tt)
 
   pub rejectOpcode_ok : {α : Type 0} {p : α → Type 0} → Safe world (Fetch.rejectOpcode {α = α}) p
   unfolding Fetch.rejectOpcode
@@ -33,25 +60,30 @@ module _ {world : World} where
   unfolding Fetch.undefinedOpcode
   undefinedOpcode_ok h = search OfProgress.rules depth 40 fits 6000
 
+  -- Nothing has been read yet.
+  pub none_held : Each world.own (Bytes-loc [])
+  unfolding Bytes-loc Each
+  none_held = tt
+
   pub fetchAhead_ok : (left : Nat) {p : Unit → Type 0} → p tt → Safe world (Fetch.fetchAhead left) p
-  unfolding Fetch.fetchAhead
+  unfolding Fetch.fetchAhead Bytes-loc Each
   fetchAhead_ok zero h = Acts.pure_ok h
   fetchAhead_ok (suc left) h =
-      Acts.maybe_ok (Acts.then_ok (Acts.void_ok (nextByte_ok λ _. fetchAhead_ok left h))) h
+      Acts.maybe_ok (Acts.then_ok (Acts.void_ok (nextByte_ok tt λ _ _. fetchAhead_ok left h))) h
 
   pub tooLong_ok : {α : Type 0} {p : α → Type 0} → Safe world (Fetch.tooLong {α = α}) p
   unfolding Fetch.tooLong
-  tooLong_ok = search (OfProgress.rules, nextByte_ok, fetchAhead_ok) depth 40 fits 6000
+  tooLong_ok = search (OfProgress.rules, nextByte_ok, none_held, fetchAhead_ok) depth 40 fits 6000
 
   pub rejectWithin_ok : {α : Type 0} {mayOverrun : Bool} (left : Nat) {p : α → Type 0}
       → Safe world (Fetch.rejectWithin {α = α} mayOverrun left) p
-  unfolding Fetch.rejectWithin
+  unfolding Fetch.rejectWithin Bytes-loc Each
   rejectWithin_ok zero = search (OfProgress.rules, rejectOpcode_ok, tooLong_ok) depth 20
   rejectWithin_ok (suc left) =
       let rest = rejectWithin_ok left in
       Acts.then_ok (
         Acts.anyBool_ok
-          λ b. Acts.bool_ok rejectOpcode_ok (Acts.then_ok (Acts.void_ok (nextByte_ok λ _. rest))))
+          λ b. Acts.bool_ok rejectOpcode_ok (Acts.then_ok (Acts.void_ok (nextByte_ok tt λ _ _. rest))))
 
   pub rejectAny_ok :
       {α : Type 0} {seen : List Byte} {p : α → Type 0} → Safe world (Fetch.rejectAny {α = α} seen) p
@@ -60,11 +92,11 @@ module _ {world : World} where
 
   pub rejectAfter_ok : {α : Type 0} (seen : List Byte) (parser : Parser Unit) {p : α → Type 0}
       → Safe world (Fetch.rejectAfter {α = α} seen parser) p
-  unfolding Fetch.rejectAfter
+  unfolding Fetch.rejectAfter Bytes-loc Each
   rejectAfter_ok seen (ret _) = rejectOpcode_ok
   rejectAfter_ok seen Parser.tooLong = tooLong_ok
   rejectAfter_ok seen (next k) =
-      Acts.then_ok (nextByte_ok λ x. Acts.option_ok' rejectOpcode_ok λ x. rejectAfter_ok _ (k x.0))
+      Acts.then_ok (nextByte_ok tt λ x _. Acts.option_ok' rejectOpcode_ok λ x. rejectAfter_ok _ (k x.0))
   rejectAfter_ok seen invalid = rejectAny_ok
   rejectAfter_ok seen unmodelled = rejectAny_ok
   rejectAfter_ok seen (mayReject _ _) = rejectAny_ok
@@ -90,26 +122,38 @@ module _ {world : World} where
   pub fetch_ok :
       (allowed : List Byte → Option Instr → Bool) (parser : Parser Instr) (seen : List Byte)
       (held : Bytes) {p : Option Instr → Type 0}
+      → Each world.own (Bytes-loc held)
       → p none
       → ((i : Instr) → p (some i))
       → Safe world (Fetch.fetch allowed seen held parser) p
   unfolding Fetch.fetch Fetch.within
-  fetch_ok allowed (ret i) seen held stale found =
+  fetch_ok allowed (ret i) seen held ours stale found =
       Acts.if_ok (λ _. Acts.pure_ok (found i)) λ _. Acts.stuck_ok
-  fetch_ok allowed unmodelled seen held stale found = Acts.stuck_ok
-  fetch_ok allowed Parser.tooLong seen held stale found =
+  fetch_ok allowed unmodelled seen held ours stale found = Acts.stuck_ok
+  fetch_ok allowed Parser.tooLong seen held ours stale found =
       Acts.if_ok (λ _. tooLong_ok) λ _. Acts.stuck_ok
-  fetch_ok allowed invalid seen held stale found = Acts.if_ok (λ _. reject_ok) λ _. Acts.stuck_ok
-  fetch_ok allowed (mayReject d rest) seen held stale found =
-      let on = fetch_ok allowed rest seen held stale found in
+  fetch_ok allowed invalid seen held ours stale found = Acts.if_ok (λ _. reject_ok) λ _. Acts.stuck_ok
+  fetch_ok allowed (mayReject d rest) seen held ours stale found =
+      let on = fetch_ok allowed rest seen held ours stale found in
       Acts.then_ok (Acts.unlessShown_ok (Acts.if_ok (λ _. reject_ok) λ _. Acts.stuck_ok) on)
-  fetch_ok allowed (reserved d rest) seen held stale found =
-      let on = fetch_ok allowed rest seen held stale found in
+  fetch_ok allowed (reserved d rest) seen held ours stale found =
+      let on = fetch_ok allowed rest seen held ours stale found in
       Acts.then_ok
         (Acts.whenShown_ok (Acts.if_ok (λ _. undefinedOpcode_ok on) λ _. Acts.stuck_ok) on)
-  fetch_ok allowed (next k) seen held stale found = Acts.then_ok (
-      nextByte_ok
-        λ x. Acts.option_ok' (Acts.pure_ok stale) λ x. fetch_ok allowed (k x.0) _ _ stale found)
+  fetch_ok allowed (next k) seen held {p} ours stale found = Acts.then_ok (
+      nextByte_ok ours (on λ x held ours. fetch_ok allowed (k x) _ held ours stale found))
+    where
+      on : ((x : Byte) (held : Bytes) → Each world.own (Bytes-loc held)
+              → Safe world (Fetch.fetch allowed (seen ++ [ x ]) held (k x)) p)
+          → (x : Option (Byte × Bytes)) → Ours x
+          → Safe world
+              (elim x [
+                | none ↦ Sem.pure none
+                | some x ↦ Fetch.fetch allowed (seen ++ [ x.0 ]) x.1 (k x.0)
+              ])
+              p
+      on rest none _ = Acts.pure_ok stale
+      on rest (some (x, held)) ours = rest x held ours
 
   pub ruleset rules = (OfProgress.rules, nextByte_ok, rejectOpcode_ok, undefinedOpcode_ok,
       fetchAhead_ok, tooLong_ok, rejectWithin_ok, rejectAny_ok, rejectAfter_ok, reject_ok,
