@@ -1,0 +1,427 @@
+-- One step of a processor in ring 0 that `Good` covers: it goes on as the code asks, whatever memory and the
+-- caches do, and what it stores is what the code says.
+
+from Microkernel.Stub.Ahead use IsSettled, answered as ahead_answered, no_answer, step_settled
+from Microkernel.Stub.Caches use
+    IsTidy, change_tidy, evict_tidy, fill_tidy, no_marks, save_tidy, translate_tidy
+use Microkernel.Stub.Evaluate
+from Microkernel.Stub.Evaluate use Mem, is_low, is_ordinary, none_of, overlay, shown
+from Microkernel.Stub.Good use Ends, Good
+from Microkernel.Stub.Roams use Expected, Sees, read_never_marks, spares_marks
+from Microkernel.Stub.Shown use Tells
+from Microkernel.Stub.Sight use Pinned, sight, text_pinned
+from Microkernel.Stub.Silent use IsSilent, timer_arrives, written
+from Microkernel.Stub.States use calm, calm_apic, plain
+from Microkernel.Stub.Stages use is_plain as runs_plainly
+from Microkernel.Stub.Tables use HasTables
+from Microkernel.Stub.Translates use HasRam, IsLow, ShowsEntry
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Contents-write, Loc, Loc-change, Loc-place, PAddr, byteAfter, newBytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use DecidableEq, eqBits, eqNat, ◌==◌
+from X86.Machine.ApicRules use Apic-receive
+from X86.Machine.Memory use Agent, Fence, MemEvent
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+use X86.Machine.Processor
+from X86.Machine.Processor use
+    EntryPoint, Isa, Processor, ProcessorEvent, ProcessorEvent-ofTranslation, Req-lookup, Status
+from X86.Machine.Prog use Exit, Prog, Stop
+use X86.Machine.ReadAhead
+from X86.Machine.Request use Req, Req-Ans
+from X86.Machine.Step use Processor-Answer, Processor-Step
+from X86.Proofs.Bare use leases_plain, useLease_none
+from X86.Proofs.Basics use and_left, and_right
+from X86.Proofs.Bytes use Contents-get_write, Contents-holds_place, Loc-newBytes_change, Loc-oldBytes_change
+from X86.State.Apic use Apic
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-paging
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Lookup, Translation
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+use X86.Std.Option
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+some_inj : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_inj {x} e = ap (λ o. elim o [ some z ↦ z | none ↦ x ]) e
+
+-- ## Memory as the calculus sees it
+
+abbrev pub mem_of : Contents → Mem
+mem_of seen a = Table.get seen a
+
+pub after_bytes : (bytes : Bytes) (m : Mem) (a : PAddr) → byteAfter a (m a) bytes ≡ overlay bytes m a
+unfolding byteAfter
+after_bytes [] m a = refl
+after_bytes (y ∷ rest) m a = after_bytes rest (λ x. Microkernel.Stub.Evaluate.overlay [ y ] m x) a
+
+pub mem_write : (seen : Contents) (bytes : Bytes) → mem_of (Contents-write seen bytes) ≡ overlay bytes (mem_of seen)
+mem_write seen bytes = λ i a. (Contents-get_write seen bytes a ∙ after_bytes bytes (mem_of seen) a) i
+
+pub mem_none : (seen : Contents) → mem_of (Contents-write seen []) ≡ mem_of seen
+unfolding Contents-write
+mem_none seen = refl
+
+-- What an event of the processor writes
+abbrev pub stored : ProcessorEvent → Bytes
+stored (ProcessorEvent.memory e) = Microkernel.Stub.Shown.writes e
+stored (ProcessorEvent.speculative e) = Microkernel.Stub.Shown.writes e
+stored _ = []
+
+-- The event is no access to a port or to another part of the platform.
+abbrev pub keeps_quiet : ProcessorEvent → Bool
+keeps_quiet (ProcessorEvent.platform _ _) = false
+keeps_quiet _ = true
+
+pub read_stores_nothing : (e : MemEvent) → Microkernel.Stub.Translates.is_read e ≡ true → Microkernel.Stub.Shown.writes e ≡ []
+read_stores_nothing (MemEvent.load _) h = refl
+read_stores_nothing (MemEvent.walkRead _ _) h = refl
+read_stores_nothing (MemEvent.fetch _ _) h = refl
+read_stores_nothing (MemEvent.store _ _) h = absurd (false≢true h)
+read_stores_nothing (MemEvent.rmw _ _) h = absurd (false≢true h)
+read_stores_nothing (MemEvent.walkUpdate _) h = refl
+read_stores_nothing (MemEvent.fence _) h = refl
+read_stores_nothing (MemEvent.prefetch _) h = refl
+
+low_enough : (la : Bits 64) → is_low la ≡ true → IsLow la
+low_enough la h =
+    ((leb-eq-true_iff 0x10_0000 (toNat la)).0 (and_left _ (ltb (toNat la) 0x440_0000) h),
+      (ltb-eq-true_iff (toNat la) 0x440_0000).0 (and_right (leb 0x10_0000 (toNat la)) _ h))
+
+loaded : (seen : Contents) (loc : Loc) (v : Bits (8 * List.length loc))
+    → X86.Base.Address.Contents-holds seen (Loc-place loc v) ≡ true
+    → v ≡ shown (mem_of seen) loc
+unfolding X86.Base.Address.Contents-read
+loaded seen loc v h = (Contents-holds_place seen loc refl v).0 h
+
+-- All but what the processor has left to do
+pub record Rests (c : Processor) : Type 0 where
+  pub plainly : plain c.regs ≡ c.regs
+  pub tidy : IsTidy c.regs c.mmu
+  pub silent : IsSilent c.apic
+  pub settled : IsSettled c.readAhead
+
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) (has : HasTables seen)
+    (fixed : PAddr → Bool) {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (ram : HasRam isRam)
+    (isa : Isa) where
+  abbrev good : (E : Exception → Ends) (Q : Ends) → Regs → Mem → Prog Regs → Type 0
+  good = Good calm plain calm_apic fixed
+
+  mod _ (E : Exception → Ends) (Q : Ends) where
+    -- What a processor has become after an event, and what is in memory then.
+    pub data Becomes (entry : EntryPoint) (c' : Processor) (m' : Mem) : ProcessorEvent → Type 0 where
+      onwards : {e : ProcessorEvent} (rest : Prog Regs) (status : c'.status ≡ Status.running entry rest)
+          (goes : good E Q c'.regs m' rest)
+          → Becomes entry c' m' e
+      ends : {there : EntryPoint} {r : Regs} (status : c'.status ≡ Status.ready) (done : Q c'.regs m')
+          → Becomes entry c' m' (ProcessorEvent.commit there r)
+      raises : (e : Exception)
+          (status : c'.status ≡ Status.running (EntryPoint.exception e) (isa cpu c'.regs (EntryPoint.exception e)))
+          (caught : E e c'.regs m')
+          → Becomes entry c' m' (ProcessorEvent.raise e)
+
+    record Answered (rest : Prog Regs) (e : ProcessorEvent) (c : Processor) : Type 0 where
+      plainly : plain c.regs ≡ c.regs
+      tidy : IsTidy c.regs c.mmu
+      silent : IsSilent c.apic
+      quiet : keeps_quiet e ≡ true
+      marks : spares_marks e ≡ true
+      spared : none_of fixed (stored e) ≡ true
+      goes_on : good E Q c.regs (overlay (stored e) (mem_of seen)) rest
+
+    seen_there : (e : Option MemEvent)
+        → Sees me seen (ProcessorEvent-ofTranslation e)
+        → (contents : Contents) × HasTables contents × ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
+    unfolding ProcessorEvent-ofTranslation
+    seen_there none sees = (seen, has, λ x h. absurd cc)
+    seen_there (some e) sees =
+        let (contents, there, shows) = sight me seen has e sees in
+        (contents, there, λ x h. subst (ShowsEntry contents) (some_inj h) shows)
+
+    answered : (c : Processor) {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q}
+        {e : ProcessorEvent} {c' : Processor}
+        → Processor-Answer p cpu isRam c q a e c'
+        → Rests c
+        → Sees me seen e
+        → good E Q c.regs (mem_of seen) (Prog.ask q k)
+        → Answered (k a) e c'
+    unfolding ProcessorEvent-ofTranslation Processor.changeTlb
+    answered c (Processor-Answer.any {v} within) now sees h = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = h v λ _. within;
+    }
+    answered c (Processor-Answer.choice {b} ok) now sees h = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = h b;
+    }
+    answered c {k} (Processor-Answer.translate {la} {acc} {e} {a} {m} answer) now sees (fits, h) =
+        let (contents, there, shows) = seen_there e sees in
+        let (lands, same, nothing) =
+          translate_tidy now.plainly now.tidy contents there ram answer
+            (low_enough la (and_right (is_ordinary acc) _ fits)) (and_left _ (is_low la) fits) shows in
+        record {
+          plainly = now.plainly;
+          tidy = subst (IsTidy c.regs) (sym same) now.tidy;
+          silent = now.silent;
+          quiet = subst (λ e. keeps_quiet (ProcessorEvent-ofTranslation e) ≡ true) (sym nothing) refl;
+          marks = subst (λ e. spares_marks (ProcessorEvent-ofTranslation e) ≡ true) (sym nothing) refl;
+          spared = subst (λ e. none_of fixed (stored (ProcessorEvent-ofTranslation e)) ≡ true) (sym nothing) refl;
+          goes_on =
+              subst (λ e. good E Q c.regs (overlay (stored (ProcessorEvent-ofTranslation e)) (mem_of seen)) (k a)) (sym nothing)
+                (subst (λ a. good E Q c.regs (mem_of seen) (k a)) (sym lands) h);
+        }
+    answered c (Processor-Answer.translatePhysical answer) now sees h = absurd h
+    answered c {k} (Processor-Answer.fetch {loc}) now sees (text, h) = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on =
+          subst (λ b. good E Q c.regs (mem_of seen) (k b)) (sym (sees λ x inside. text_pinned loc text x inside)) h;
+    }
+    answered c {k} (Processor-Answer.load {loc} {v}) now sees h = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = subst (λ v. good E Q c.regs (mem_of seen) (k v)) (sym (loaded seen loc v sees)) h;
+    }
+    answered c (Processor-Answer.store {kind} {bytes}) now sees (free, h) = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = free;
+      goes_on = h;
+    }
+    answered c {k} (Processor-Answer.rmw {loc} {f} {old}) now sees (free, h) =
+        let was : old ≡ shown (mem_of seen) loc =
+          loaded seen loc old (subst (λ b. X86.Base.Address.Contents-holds seen b ≡ true) (Loc-oldBytes_change loc old (f old)) sees) in
+        let writes : newBytes (Loc-change loc old (f old)) ≡ Loc-place loc (f (shown (mem_of seen) loc)) =
+          Loc-newBytes_change loc old (f old) ∙ ap (λ v. Loc-place loc (f v)) was in
+        record {
+          plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+          quiet = refl; marks = refl;
+          spared = subst (λ b. none_of fixed b ≡ true) (sym writes) free;
+          goes_on =
+              subst (λ b. good E Q c.regs (overlay b (mem_of seen)) (k old)) (sym writes)
+                (subst (λ v. good E Q c.regs (overlay (Loc-place loc (f (shown (mem_of seen) loc))) (mem_of seen)) (k v)) (sym was) h);
+        }
+    answered c {k} (Processor-Answer.fence {f}) now sees h = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = passes f h;
+    }
+      where
+        passes : (f : Fence)
+            → good E Q c.regs (mem_of seen) (Prog.ask (Req.fence f) k)
+            → good E Q c.regs (mem_of seen) (k tt)
+        passes (Fence.buffered _) h = absurd h
+        passes Fence.lfence h = h
+        passes Fence.drain h = h
+        passes Fence.discardPrefetch h = h
+        passes Fence.discardRewritten h = h
+    answered c (Processor-Answer.persist {f}) now sees (next, h) = record {
+      plainly = next.0;
+      tidy = save_tidy c.regs (f c.regs) c.mmu next.1 now.tidy;
+      silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = h;
+    }
+    answered c (Processor-Answer.changeTlb {v}) now sees (harmless, h) = record {
+      plainly = now.plainly;
+      tidy = change_tidy now.plainly now.tidy v harmless;
+      silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = h;
+    }
+    answered c {k} Processor-Answer.readApic now sees h = record {
+      plainly = now.plainly; tidy = now.tidy; silent = now.silent;
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = subst (λ a. good E Q c.regs (mem_of seen) (k a)) now.silent (h c.apic);
+    }
+    answered c (Processor-Answer.writeApic {f}) now sees (same, h) = record {
+      plainly = now.plainly; tidy = now.tidy;
+      silent = written f c.apic now.silent (same c.apic);
+      quiet = refl; marks = refl; spared = refl;
+      goes_on = h;
+    }
+    answered c Processor-Answer.platform now sees h = absurd h
+    answered c Processor-Answer.virt now sees h = absurd h
+
+    pub record Stepped (entry : EntryPoint) (c' : Processor) (e : ProcessorEvent) : Type 0 where
+      pub quiet : keeps_quiet e ≡ true
+      pub marks : spares_marks e ≡ true
+      pub spared : none_of fixed (stored e) ≡ true
+      pub becomes : Becomes entry c' (overlay (stored e) (mem_of seen)) e
+      pub rests : Rests c'
+
+    marks_none : (c : Processor) (e : MemEvent) (q : Req) {k : Req-Ans q → Prog Regs} {x : Lookup} {b : Bool} {m : Mmu}
+        → Rests c
+        → good E Q c.regs (mem_of seen) (Prog.ask q k)
+        → Req-lookup q ≡ some x
+        → Mmu.SetDirty p cpu (Regs-paging c.regs) c.mmu x b e m
+        → ⊥
+    unfolding Req-lookup
+    marks_none c e (Req.translate la acc) {b} {m} now h same marked =
+        no_marks now.plainly now.tidy seen has
+          (subst (λ x. Mmu.SetDirty p cpu (Regs-paging c.regs) c.mmu x b e m) (sym (some_inj same)) marked)
+    marks_none c e (Req.translatePhysical _ _) now h same marked = absurd h
+    marks_none c e (Req.any _) now h same marked = absurd cc
+    marks_none c e (Req.choice _) now h same marked = absurd cc
+    marks_none c e (Req.fetch _) now h same marked = absurd cc
+    marks_none c e (Req.load _) now h same marked = absurd cc
+    marks_none c e (Req.store _ _) now h same marked = absurd cc
+    marks_none c e (Req.rmw _ _ _) now h same marked = absurd cc
+    marks_none c e (Req.fence _) now h same marked = absurd cc
+    marks_none c e (Req.persist _) now h same marked = absurd cc
+    marks_none c e (Req.changeTlb _) now h same marked = absurd cc
+    marks_none c e Req.readApic now h same marked = absurd cc
+    marks_none c e (Req.writeApic _) now h same marked = absurd cc
+    marks_none c e (Req.platform _) now h same marked = absurd cc
+    marks_none c e (Req.virt _) now h same marked = absurd cc
+
+    -- **A step while the processor runs what `Good` covers**
+    mod _ {c : Processor} (now : Rests c)
+        {entry : EntryPoint} {rest : Prog Regs} (running : c.status ≡ Status.running entry rest)
+        (h : good E Q c.regs (mem_of seen) rest) where
+      -- What the status says is left to do
+      Left : Status → Type 0
+      Left (Status.running _ rest) = good E Q c.regs (mem_of seen) rest
+      Left _ = ⊥
+
+      left : {s : Status} → c.status ≡ s → Left s
+      unfolding Left
+      left e = subst Left (sym running ∙ e) h
+
+      reads_only : (c' : Processor) (e : MemEvent)
+          → c'.status ≡ c.status
+          → c'.regs ≡ c.regs
+          → Microkernel.Stub.Translates.is_read e ≡ true
+          → Rests c'
+          → Stepped entry c' (ProcessorEvent.speculative e)
+      reads_only c' e status regs reads rests =
+          let none_ : stored (ProcessorEvent.speculative e) ≡ [] = read_stores_nothing e reads in
+          record {
+            quiet = refl;
+            marks = read_never_marks e reads;
+            spared = subst (λ b. none_of fixed b ≡ true) (sym none_) refl;
+            becomes = Becomes.onwards rest (status ∙ running)
+                (subst (λ b. good E Q c'.regs (overlay b (mem_of seen)) rest) (sym none_)
+                  (subst (λ r. good E Q r (mem_of seen) rest) (sym regs) h));
+            rests = rests;
+          }
+
+      no_leases : Processor.leases c ≡ []
+      unfolding Processor.leases
+      no_leases = subst (λ s. Processor.leases (record c { status = s }) ≡ []) (sym running) refl
+
+      pub works : {e : ProcessorEvent} {c' : Processor}
+          → Processor-Step isa p cpu isRam c e c'
+          → Sees me seen e
+          → Expected e
+          → Stepped entry c' e
+      unfolding Processor.enter Left Processor.Status-accepts
+      works (Processor-Step.start ready) sees expected = absurd (left ready)
+      works (Processor-Step.answer {entry = there} {q} {k} {a} {e} {c'} asking answer) sees expected =
+          let next = answered c answer now sees (left asking) in
+          record {
+            quiet = next.quiet;
+            marks = next.marks;
+            spared = next.spared;
+            becomes = Becomes.onwards (k a)
+                (ap (λ en. Status.running en (k a)) (same_entry_ asking)) next.goes_on;
+            rests = record {
+              plainly = next.plainly;
+              tidy = next.tidy;
+              silent = next.silent;
+              settled = ahead_answered (Regs-paging c.regs) _ q now.settled;
+            };
+          }
+        where
+          entry_of : Status → EntryPoint
+          entry_of (Status.running en _) = en
+          entry_of _ = entry
+
+          same_entry_ : {en : EntryPoint} {rest' : Prog Regs} → c.status ≡ Status.running en rest' → en ≡ entry
+          same_entry_ e = ap entry_of (sym e ∙ running)
+      works (Processor-Step.answerEarly {q} {x} asking held answer) sees expected =
+          let settled = subst IsSettled held now.settled in
+          let none = no_answer x q settled.0 in absurd cc
+      works (Processor-Step.commit {r} finished) sees expected =
+          let (next, done) = left finished in
+          record {
+            quiet = refl; marks = refl; spared = refl;
+            becomes = Becomes.ends refl done;
+            rests = record {
+              plainly = next.0;
+              tidy = save_tidy c.regs r c.mmu next.1 now.tidy;
+              silent = now.silent;
+              settled = now.settled;
+            };
+          }
+      works (Processor-Step.stop stopping) sees expected = absurd (left stopping)
+      works (Processor-Step.resume resuming) sees expected = absurd (left resuming)
+      works (Processor-Step.wake waiting) sees expected = absurd (left waiting)
+      works (Processor-Step.raise {e} raised) sees expected = record {
+        quiet = refl; marks = refl; spared = refl;
+        becomes = Becomes.raises e refl (left raised);
+        rests = record { plainly = now.plainly; tidy = now.tidy; silent = now.silent; settled = tt };
+      }
+      works (Processor-Step.interrupt {e} admitted accepted) sees expected =
+          absurd (false≢true (subst (λ s. Processor.Status-accepts s e ≡ true) running admitted))
+      works (Processor-Step.receive {m}) sees expected = record {
+        quiet = refl; marks = refl; spared = refl;
+        becomes = Becomes.onwards rest running h;
+        rests = record {
+          plainly = now.plainly;
+          tidy = now.tidy;
+          silent =
+              subst (λ m. IsSilent (Apic-receive c.apic m)) (sym expected)
+                (timer_arrives c.apic now.silent);
+          settled = now.settled;
+        };
+      }
+      works (Processor-Step.lose _ _) sees expected = absurd cc
+      works (Processor-Step.walk {e} {m} fill) sees expected =
+          let (contents, there, shows) = sight me seen has e sees in
+          let (reads, tidy) = fill_tidy now.plainly now.tidy contents there fill shows in
+          reads_only (record c { mmu = m }) e refl refl reads (record {
+            plainly = now.plainly;
+            tidy = tidy;
+            silent = now.silent;
+            settled = now.settled;
+          })
+      works (Processor-Step.setDirty {q} {e} asking marked lookup) sees expected =
+          absurd (marks_none c e q now (left asking) lookup marked)
+      works (Processor-Step.readAhead {e} {m} {x} allowed asking step) sees expected =
+          let (contents, there, shows) = sight me seen has e sees in
+          let (reads, tidy, settled) =
+            step_settled now.plainly now.tidy there step shows now.settled in
+          reads_only (record c { mmu = m; readAhead = some x }) e refl refl reads (record {
+            plainly = now.plainly;
+            tidy = tidy;
+            silent = now.silent;
+            settled = settled;
+          })
+      works (Processor-Step.evict evicted) sees expected = record {
+        quiet = refl; marks = refl; spared = refl;
+        becomes = Becomes.onwards rest running h;
+        rests = record {
+          plainly = now.plainly;
+          tidy = evict_tidy now.plainly now.tidy evicted;
+          silent = now.silent;
+          settled = now.settled;
+        };
+      }
+      works (Processor-Step.prefetch _ _) sees expected = record {
+        quiet = refl; marks = refl; spared = refl;
+        becomes = Becomes.onwards rest running h;
+        rests = now;
+      }
+      works (Processor-Step.lease {e} used) sees expected =
+          let none = useLease_none c no_leases e in absurd cc

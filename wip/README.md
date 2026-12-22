@@ -4,7 +4,7 @@ These are the next versions of `spec/` and `ring3/`, part way through the proof 
 kernel enters and leaves ring 3 correctly. They aren't built: `spec/` and `ring3/` remain the
 checked versions until these are finished and replace them.
 
-Proved here so far, on the model of one processor:
+Proved here so far, for one processor:
 
 - `spec/src/Stub/Entered.antt`: `enter`, from its first instruction to the process's first, in
   ring 3 with the registers and flags its frame gives.
@@ -20,6 +20,13 @@ Proved here so far, on the model of one processor:
   in three levels that give a program one page of 2 MiB, as popcorn's do, meet what that proof
   asks of tables.
 
-Still to do: carry the ring 3 proof's memory over to this one's, join the result with the kernel's
-theorem, and adapt the modules of
-`spec/src` that the old top-level theorem uses (`Around`, `Cases`, `Theorem` and others).
+- `spec/src/Stub/Round.antt`: the trip over the whole machine, with its store buffer, prefetched
+  code, caches of translations, interrupt controller and timer. In any run whose devices send
+  nothing but the timer's interrupt, from the kernel's call of `enter` on, the machine uses no
+  port, traps only from ring 3, and the only way out is back to where the kernel called. The
+  steps are in `Roams.antt` (ring 3), `Works.antt` and `Duties.antt` (the kernel's own code),
+  `Lifts.antt` (from the processor to the machine) and `Laps.antt` (one trip).
+
+Still to do: prove the new boot code, join the result with the kernel's theorem, and adapt the
+modules of `spec/src` that the old top-level theorem uses (`Around`, `Cases`, `Theorem` and
+others). Those don't check at the moment.
