@@ -41,7 +41,7 @@ from Microkernel.Stub.Translates use HasRam
 from Microkernel.Stub.Trip use Comes
 from Microkernel.Stub.Works use Rests, is_trap, mem_of
 from Microkernel.Timer use is_armed
-from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use toNat
@@ -524,58 +524,66 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
               })
         ]
 
-  -- **The processor always comes back to the kernel.**
-  pub comes_home : {errand : Errand} (run : Run (quiet cfg)) {before : List (Label 1)}
-      → IsAway (run.state 0) errand
-      → Arms errand run.label before 0
-      → IsFair before run
-      → (later : ℕ) × (IsHome errand (run.state later) ⊎ IsBeyond (run.state later))
-  comes_home {errand} run {before} on_trip armed fair =
-      let (later, _, there) =
-        gets_there run fair.fair {Done = IsHome errand} far onward stands 0 (on_trip, armed) in
-      (later, there)
-    where
-      Goes_on : ℕ → Type 0
-      Goes_on now = IsAway (run.state now) errand × Arms errand run.label before now
+  still_arms : (errand : Errand) (label : ℕ → Label 1) (before : List (Label 1)) (now : ℕ)
+      → Unseen (label now)
+      → Arms errand label before now
+      → Arms errand label before (suc now)
+  still_arms (Errand.window _) _ _ _ _ _ = tt
+  still_arms Errand.process label before now unseen armed =
+      still_armed label before now unseen armed
 
-      far : (now : ℕ) → Goes_on now → ℕ
-      far now (on_trip, _) = away_rank on_trip
+  mod _ {errand : Errand} (run : Run (quiet cfg)) {before : List (Label 1)}
+      (fair : IsFair before run)
+      -- When it is under way, and what is known once it is back
+      {OnTrip Back : ℕ → Type 0} (away : (now : ℕ) → OnTrip now → IsAway (run.state now) errand)
+      (onward : (now : ℕ) (way : OnTrip now)
+        → ((next : OnTrip (suc now)) × Falls
+              (away_rank (away now way))
+              (event_of (run.label now))
+              (away_rank (away (suc now) next)))
+          ⊎ Back (suc now)) where
+    abbrev Goes_on : ℕ → Type 0
+    Goes_on now = OnTrip now × Arms errand run.label before now
 
-      still_arms : (errand : Errand) (now : ℕ)
-          → Unseen (run.label now)
-          → Arms errand run.label before now
-          → Arms errand run.label before (suc now)
-      still_arms (Errand.window _) now unseen _ = tt
-      still_arms Errand.process now unseen armed = still_armed run.label before now unseen armed
+    abbrev far : (now : ℕ) → Goes_on now → ℕ
+    far now (way, _) = away_rank (away now way)
 
-      onward : (now : ℕ) (way : Goes_on now)
-          → ((next : Goes_on (suc now)) × Falls
-                (far now way)
-                (event_of (run.label now))
-                (far (suc now) next))
-            ⊎ IsHome errand (run.state (suc now))
-      onward now (on_trip, armed) =
-          let went = next (step_at run now) on_trip in
-          elim went.next [
-            | Next.away still falls ↦ inl ((still, still_arms errand now went.unseen armed), falls)
-            | Next.home_again back ↦ inr back
-          ]
+    goes_onward : (now : ℕ) (way : Goes_on now)
+        → ((next : Goes_on (suc now)) × Falls
+              (far now way)
+              (event_of (run.label now))
+              (far (suc now) next))
+          ⊎ Back (suc now)
+    goes_onward now (way, armed) = elim (onward now way) [
+      | inl (still, falls) ↦
+          let unseen = (next (step_at run now) (away now way)).unseen in
+          inl ((still, still_arms errand run.label before now unseen armed), falls)
+      | inr back ↦ inr back
+    ]
 
-      stands : (now : ℕ) (way : Goes_on now)
-          → Stands (run.state now) (far now way)
-            ⊎ Arrives run fair.fair {Done = IsHome errand} far onward now
-            ⊎ Nears run fair.fair {Done = IsHome errand} far onward now (far now way)
-      stands now (on_trip, armed) = elim (away_stands on_trip) [
-        | inl it ↦ inl it
-        | inr (same, here, _, _, entered, on) ↦
-            let (later, after, _, how) =
-              ends_from cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
-                no_ldt entered run fair now on
-                (subst (λ errand. Arms errand run.label before now) same armed) in
-            inr (elim how [
-              | inl ended ↦
-                  trap_nears run fair.fair {Done = IsHome errand} far onward now (on_trip, armed)
-                    later after (is_a_trap (run.label later) ended)
-              | inr beyond ↦ inl (later, after, inr beyond)
-            ])
-      ]
+    stands : (now : ℕ) (way : Goes_on now)
+        → Stands (run.state now) (far now way)
+          ⊎ Arrives run fair.fair {Done = Back} far goes_onward now
+          ⊎ Nears run fair.fair {Done = Back} far goes_onward now (far now way)
+    stands now (way, armed) = elim (away_stands (away now way)) [
+      | inl it ↦ inl it
+      | inr (same, here, _, _, entered, on) ↦
+          let (later, after, _, how) =
+            ends_from cfg runs ram Held pinned held w m code marked here low_ tiles msrs sysenter
+              no_ldt entered run fair now on
+              (subst (λ errand. Arms errand run.label before now) same armed) in
+          inr (elim how [
+            | inl ended ↦
+                trap_nears run fair.fair {Done = Back} far goes_onward now (way, armed) later after
+                  (is_a_trap (run.label later) ended)
+            | inr beyond ↦ inl (later, after, inr beyond)
+          ])
+    ]
+
+    -- **The processor always comes back to the kernel.**
+    pub comes_home : (now : ℕ)
+        → OnTrip now
+        → Arms errand run.label before now
+        → (later : ℕ) × now ≤ later × (Back later ⊎ IsBeyond (run.state later))
+    comes_home now way armed =
+        gets_there run fair.fair {Done = Back} far goes_onward stands now (way, armed)

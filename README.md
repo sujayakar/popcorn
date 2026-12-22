@@ -9,14 +9,14 @@ The first process wrote:
 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62 64
 ```
 
-It isn't a whole microkernel yet. There is one core, programs are built into the kernel or typed, and it isn't proved that the kernel ever finishes. All three processes are x86 machine code and run the same way.
+It isn't a whole microkernel yet. There is one core, and programs are built into the kernel or typed. All three processes are x86 machine code and run the same way.
 
 ## Running it
 
 This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, QEMU, and [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`.
 
 ```sh
-./setup.sh         # get Rattle and its prebuilt compiler
+./setup.sh         # get our fork of Rattle and the prebuilt compiler that builds it
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
 ./run.sh --unverified  # the same without the wait for the proofs
 bazel build //...  # check our proofs
@@ -24,7 +24,7 @@ bazel test //...   # check that they are about the boot stub that is built
 bazel test //klink/image:linker_proofs  # check the proofs of the compiler's linker
 ```
 
-The first build also builds Rattle's proof checker and linker, and checks the logic that the proofs are in. That takes far longer than any later build. If it runs out of memory, add `--jobs=2` to `bazel`.
+The first build also builds the fork's own compiler, proof checker and linker, and checks the logic that the proofs are in. That takes far longer than any later build. If it runs out of memory, add `--jobs=2` to `bazel`.
 
 ## Breaking it
 
@@ -70,26 +70,26 @@ Anything else that traps ends the process, and the kernel says where. `rax` is 0
 
 ## What is proved
 
-[`Boots.antt`](spec/src/Boots.antt) states the goal, `Boots image`: from the loader's handoff on, the kernel never traps, only processes in ring 3 do, the machine never leaves what the model describes, and uses its ports only as a specification allows. If its devices answer, it does all of what the specification asks for.
+[`Boots.antt`](spec/src/Boots.antt) states the goal, `Boots image`: from the loader's handoff on, the kernel never traps, only processes in ring 3 do, the machine never leaves what the model describes, and uses its ports only as a specification allows. If its devices answer, it also gets to the end of what the specification asks for.
 
-- **Proved: the boot stub.** By `linked_boots` in [`Theorem.antt`](spec/src/Stub/Theorem.antt), the image boots if its kernel is correct from the state in which the stub leaves the machine. That is for every order in which the processor may run ahead, cache translations or evict them.
+- **Proved: the boot stub.** By `linked_boots` in [`Arrived.antt`](spec/src/Stub/Arrived.antt), the image boots if its kernel is correct from the state in which the stub leaves the machine. That is for every order in which the processor may run ahead, cache translations or evict them.
 - **Proved: ring 3 and back.** [`Round.antt`](spec/src/Stub/Round.antt) follows the machine from where the kernel enters ring 3. Whatever code is there, and whenever the timer interrupts it, the machine uses no port, and the only way out is back to where the kernel called, with the kernel's memory and registers as they were. That rests on [`ring3/`](ring3/src/Together.antt), which goes through every instruction of the x86 model.
 - **Proved: what a process does there is what it does by itself.** [`Alone.antt`](spec/src/Alone.antt) says what x86 code makes of its registers and its two pages, with nothing about the kernel or any other process in it. By `HasBeenHonest` in [`Windows.antt`](klink/running/lemmas/Windows.antt), every turn in ring 3 is one of those. So the bytes that were typed are what runs, and nothing of the kernel or of another process can show in what they do.
 - **Proved: the linking.** If `boot_image::link` returns an image, then by `image_boots` in [`Boots.antt`](klink/image/lemmas/Boots.antt) that image boots, if the program is correct from the state where every item of its objects is in memory at its address, with its code relocated, and the processor is at its first instruction.
-- **Proved: the kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are the ports and the gates: it is safe, never panics, and does to its ports only what `Session.antt` allows. That doesn't say that it finishes, which Rattle's contracts can't express here.
-- **Proved: from the source to the ports.** By `is_correct` in [`Correct.antt`](klink/running/lemmas/Correct.antt), a machine that runs a compiled kernel does to its ports what the source does. [`Claimed.antt`](klink/running/lemmas/Claimed.antt) gets what that needs of the source from the check above. It assumes that the code is a correct compilation in place.
-- **Proved: all of it put together.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), the image that `boot_image::link` returns has `NeverStrays image`: from the loader's handoff on, the machine uses its ports only as `Session.antt` allows. That is `Boots` without the part about finishing. The proof covers our start code, our other stubs, and how the compiled code uses them, on a machine without Linux.
-- **Proved: from the verified code to the image.** The contract of `building::build` in [`klink/building`](klink/building/src/lib.rt) is that the image it returns `Boots` the kernel, as [`Building.antt`](klink/building/specs/Building.antt) has it: if the boot stub is ours, and the code it was given is verified as `bazel build //verdict` does, then `NeverStrays image`. So nothing that the compiler or the linker does on the way has to be trusted.
-- **Not proved:** the few lines of klink's `main` that read the two files and write what `build` returns. Bazel gives it the file that `//verdict` writes, and a test compares the boot stub's bytes with the proved ones.
-- **Proved: every turn of a process ends.** [`Timer.antt`](spec/src/Timer.antt) says what the kernel's port writes make of the timer and its interrupt controller. By `in_turn` in [`Boots.antt`](spec/src/Boots.antt), whenever the processor is about to run an instruction of a process, those writes have armed the timer. By `turns_end`, also there, an exception or an interrupt then takes the processor from the process, whatever its code does, unless it first tries something that the x86 model leaves out. [`Ticking.antt`](spec/src/Stub/Ticking.antt) has the proof. It assumes of the hardware what `IsFair` lists: an armed timer keeps ticking, the processor and its devices go on, and a processor that could take the timer's interrupt from some time on does take it. That last one is stronger than what the x86 model promises. A process that loads `ss` again and again delays interrupts by an instruction each time, and the model lets that go on for ever. By `comes_home` in [`Trips.antt`](spec/src/Stub/Trips.antt), the handler then gets back to the kernel. That is a lemma, not a part of `Boots` yet.
+- **Proved: the kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are the ports and the gates: it is safe, never panics, and does to its ports only what `Session.antt` allows. It also ends, if it reads its ports only so many times and every call returns. `#![total]` in [`main.rt`](kernel/src/main.rt) asks for that.
+- **Proved: from the source to the ports.** By `is_correct_there` in [`Whole.antt`](klink/running/lemmas/Whole.antt), a machine that runs a compiled kernel does to its ports what the source does. [`Claimed.antt`](klink/running/lemmas/Claimed.antt) gets what that needs of the source from the check above. It assumes that the code is a correct compilation in place.
+- **Proved: all of it put together.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), the image that `boot_image::link` returns has `IsCorrect image`, which is `Boots` with what `Session.antt` allows. The proof covers our start code, our other stubs, and how the compiled code uses them, on a machine without Linux.
+- **Proved: from the verified code to the image.** The contract of `building::build` in [`klink/building`](klink/building/src/lib.rt) is that the image it returns `Boots` the kernel, as [`Building.antt`](klink/building/specs/Building.antt) has it: if the boot stub is ours, and the code it was given is verified as `bazel build //verdict` does, then `IsCorrect image`. So nothing that the compiler or the linker does on the way has to be trusted.
+- **Proved: every turn of a process ends.** [`Timer.antt`](spec/src/Timer.antt) says what the kernel's port writes make of the timer and its interrupt controller. By `in_turn` in [`Boots.antt`](spec/src/Boots.antt), whenever the processor is about to run an instruction of a process, those writes have armed the timer. By `turns_end`, also there, an exception or an interrupt then takes the processor from the process, whatever its code does, unless it first tries something that the x86 model leaves out. [`Ticking.antt`](spec/src/Stub/Ticking.antt) has the proof. It assumes of the hardware what `IsFair` lists: an armed timer keeps ticking, the processor and its devices go on, and a processor that could take the timer's interrupt from some time on does take it. That last one is stronger than what the x86 model promises. A process that loads `ss` again and again delays interrupts by an instruction each time, and the model lets that go on for ever. By `comes_home` in [`Trips.antt`](spec/src/Stub/Trips.antt), the handler then gets back to the kernel.
 - **Proved: the stub gets through.** By `gets_to_kernel` in [`Arrived.antt`](spec/src/Stub/Arrived.antt), a fair processor that the loader starts gets to the kernel's first instruction. By `comes_home`, every call of a gate gets back to the kernel too. Both also allow for a step beyond the model. [`Ending.antt`](spec/src/Stub/Ending.antt) has what they share: each step of the way leaves it no longer, and each instruction shorter.
-- **Not proved:** that the kernel ever finishes, which is the rest of `Boots`. What is missing is that its own code goes on to its end between those calls. As stated there, that assumes `IsFair` too, and that the serial port gets ready. It also allows for two other ends: a process may try an instruction that the x86 model leaves out, and the kernel may report that it is out of stack.
+- **Proved: the kernel gets to its end.** By `finishes` in [`Boots.antt`](spec/src/Boots.antt), the machine can't run for ever without having printed all that `Session.antt` asks for and ended itself. That assumes `IsFair`, and `Answers`: the serial port never lets the kernel ask more than so many times in a row whether it can send or has a key. It allows for two other ends: a process may try an instruction that the x86 model leaves out, and the kernel may report that it is out of stack. The proof is by contradiction, so it doesn't say after how many steps. A run without an end would be one of the kernel's source too, by `it_ends` in [`Epochs.antt`](klink/running/lemmas/Epochs.antt). That source would have to read its ports for ever, and by `session_reads` in [`Reads.antt`](spec/src/Reads.antt) a session reads them only so often.
+- **Not proved:** the few lines of klink's `main` that read the two files and write what `build` returns. Bazel gives it the file that `//verdict` writes, and a test compares the boot stub's bytes with the proved ones.
 
-The kernel's ports and gates are system calls to Rattle. The prebuilt compiler knows only Linux's, so they go by those names: writing a port is `fchmod`, reading one `getsid`, writing shared memory `ftruncate`, reading it `dup2`, and entering ring 3 `sync`.
+The kernel's ports and gates are system calls to Rattle. The prebuilt compiler knows only Linux's, so they go by those names: writing a port is `fchmod`, reading one `getsid`, writing shared memory `ftruncate`, reading it `dup2`, and entering ring 3 `sync`. [Our fork of Rattle](third_party/rattle) changes one thing in its logic: total code may make these five calls. Its claims that a program ends then assume that each of them returns, and that `getsid` is called only finitely often. That goes for programs for Linux too.
 
 `verdict/` checks the program with a copy of Rattle's own prover. The original can only check a program for Linux, so the copy has the names of Linux's calls and loader replaced by those in `calls/`. It takes about 6 minutes and 9 GB of memory, since AnTT has to check the logic and the crates again with this executable.
 
-The linker's part rests on two promises that [our fork of Rattle](third_party/rattle) adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. Neither changes the linker's code, so the prebuilt compiler still works with it.
+The linker's part rests on two promises that the fork adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. The prebuilt compiler accepts only the logic that it was built with. So here it builds nothing but the fork's compiler, and that one checks and compiles all the rest.
 
 [`Handoff.antt`](spec/src/Handoff.antt) says what is assumed of the loader, and `IsHost` and `quiet` in `Boots.antt` what is assumed of the processor, its memory and its devices. In the end it all rests on the x86 model, on AnTT, and on the machine doing what the model says.
 
@@ -114,7 +114,7 @@ That those few lines are what a processor does with these bytes is proved too, b
 
 That carries through to the image. [`Session.antt`](spec/src/Session.antt) says that what the kernel prints is what the model has in the first program's page, for some order in which the processes had turns, each of which did what its own bytes do on the machine.
 
-By `never_shows_odd` in [`Screen.antt`](spec/src/Screen.antt), an image that `NeverStrays` has this property: once the machine has written to its exit port, all that it has shown is the greeting, the digits and spaces of what was typed, then nothing but 32 even numbers, and a line about the last process in ring 3 that ended, if any did. If the first process had ended, it would show a line that says so in place of the numbers.
+By `never_shows_odd` in [`Screen.antt`](spec/src/Screen.antt), an image that is correct by `IsCorrect` has this property: once the machine has written to its exit port, all that it has shown is the greeting, the digits and spaces of what was typed, then nothing but 32 even numbers, and a line about the last process in ring 3 that ended, if any did. If the first process had ended, it would show a line that says so in place of the numbers.
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits. The same goes for `Alone.antt`, which leaves some more open:
 
@@ -147,4 +147,4 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 
 ## What is next
 
-Several cores: a system call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile. Then a proof that the kernel finishes, and programs in a file system image.
+Several cores: a system call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile. Then programs in a file system image.

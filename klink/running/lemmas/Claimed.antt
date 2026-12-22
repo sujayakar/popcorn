@@ -14,30 +14,35 @@ from Microkernel.Boots use IsTimed
 from Microkernel.Ports use PortEvent, exit_port, overflow_port, read_byte, wrote_byte
 from Microkernel.Protocol use Protocol, after, after_all, awaits, ends as is_over, hears, sends
 from Microkernel.Session use
-    Allows, Course, IsOnCourse, goes_on as goes_on_course, last_write, ran_out, session
+    Allows, Answers, Course, Finishes, IsOnCourse, did_all, gave_up, goes_on as goes_on_course,
+    last_write, ran_out, session
+from Microkernel.Reads use most_often, reads, reads_append, session_reads
 from Microkernel.Timer use at_boot, is_armed
 from PopcornModel.Promises use AreReal
 from PopcornModel.X86 use IsRun
-from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌%◌
+from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌%◌, ◌*◌, ◌≤◌
 from Prim.Native.String use String, compare
 from Rattle.bare.specs.Lemmas.PortCalls use answers_with, calls as transfers_to, shown_as
+from Rattle.linux.specs.Lemmas.Claim use Grants, must_halt
 from Rattle.linux.specs.Lemmas.Traces use HeldBeforeExit, before_exit, no_exit_at_start
-from Rattle.running.specs.Lemmas.Correct use DoesItsJob
-from Rattle.running.specs.Lemmas.Ports use are_bytes, calls_in as port_calls_in, is_of_gate, only_ports
+from Rattle.running.specs.Lemmas.Correct use DoesItsJob, may_wait
+from Rattle.running.specs.Lemmas.Ports use are_bytes, calls_in as port_calls_in, only_ports
 from Rattle.running.specs.Lemmas.Services use Reports, ending_by
+from Rattle.running.specs.Lemmas.Settles use
+    asks_for_a_byte, counts_only_ports, counts_reads, only_grows, settles
 from Rattle.running.specs.Lemmas.Windows use HasBeenHonest, both_calls
 from RattleBehavior.Behavior use
-    Explains, Shows, Snapshot, Source, StartsIn, Status, all_statics, as_loaded, has_aborted,
-    has_exited, has_returned, is_deadlocked, is_running
+    Allows as Allowed, Behavior, HangingCalls, Explains, Shows, Snapshot, Source, StartsIn, Status,
+    all_statics, as_loaded, has_aborted, has_exited, has_returned, is_deadlocked, is_running
 from RattleBehavior.Budget use RuntimeConfig
-from RattleBehavior.Proofs.Behavior use steps_to
+from RattleBehavior.Proofs.Behavior use IsUnfinished, keeps_termination, steps_to
 from RattleBehavior.Proofs.Statics use same_steps
 from RattleDenotation.Platform use
     Event, Exchange, calls_in, map_refused, replied, requested, spawn_refused
 from RattleDenotation.Program use Program
-from RattleGuarantees.Calls use calls_of, is_named
+from RattleGuarantees.Calls use calls_of, count, is_named
 from RattleGuarantees.Crates use CrateCode, link
-from RattleGuarantees.Guarantee use IsCorrect, MayEndAs, main_call
+from RattleGuarantees.Guarantee use IsCorrect, MayEndAs, main_call, usual_assumptions
 from RattleGuarantees.Verified use IsVerified
 use RattleInstances.Behavior as Compiled
 from RattleIntegers.Integer use ℤ
@@ -51,7 +56,8 @@ use RattleThreads.Runs
 from X86.Base.Size use Size32Down
 from X86.Config.Config use CpuModel
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from native.Bridge use le_prop
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.HLevel use ⊥_prop
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
@@ -299,6 +305,9 @@ mod _ (cpu : CpuModel) (source : Compiled.Source) (config : RuntimeConfig) (prog
     (shows_no_more : (seen : Snapshot)
       → Runs.IsShown source seen
       → ∥ IsShown config program main seen ∥₁)
+    (allows_no_more : (may_hang : HangingCalls) (behavior : Behavior)
+      → Compiled.Allows source may_hang behavior
+      → Allowed (mir config program main) may_hang behavior)
     (correct : IsCorrect (as_loaded config program) main session_claim) where
   abbrev pub calls : List PortEvent → List Event
   calls = port_calls_in out_name in_name 0
@@ -327,6 +336,11 @@ mod _ (cpu : CpuModel) (source : Compiled.Source) (config : RuntimeConfig) (prog
               ∙ ap (after_all (session turns)) (sym (same_use seen.trace))
               ∙ has_left))
 
+  abbrev IsDone : List PortEvent → ℕ → Type 0
+  IsDone used code =
+      (course : Course) × AreReal (IsRun (Real cpu)) course.order
+      × (after_all (session course) (used ++ [ wrote_byte exit_port code ]) ≡ some is_over)
+
   -- The source has returned 0, so what is left is the write that says so.
   after_exit : (seen : Snapshot) (used : List PortEvent) (code : ℕ)
       → Runs.IsShown source seen
@@ -334,16 +348,16 @@ mod _ (cpu : CpuModel) (source : Compiled.Source) (config : RuntimeConfig) (prog
       → are_bytes used ≡ true
       → HasBeenHonest cpu seen.trace
       → seen.status ≡ Status.exited code
-      → Allows (Real cpu) (used ++ [ wrote_byte exit_port code ])
-  after_exit seen used code shown same bytes honest is_it = goes_on_course (
-      ∥∥₁_map done λ (is_zero, (turns, turned, left)). (turns, is_over,
+      → ∥ IsDone used code ∥₁
+  after_exit seen used code shown same bytes honest is_it =
+      ∥∥₁_map done λ (is_zero, (turns, turned, left)). (turns,
         has_real_turns seen honest turns turned,
         after_more (session turns) used [ wrote_byte exit_port code ] (
             are_used used bytes (session turns) _ (
               ap (λ events. after_all (session turns) (ports_used_by (calls_of events))) same
               ∙ ap (after_all (session turns)) (sym (same_use seen.trace))
               ∙ left))
-          ∙ ap (λ code. after_all last_write [ wrote_byte exit_port code ]) is_zero))
+          ∙ ap (λ code. after_all last_write [ wrote_byte exit_port code ]) is_zero)
     where
       done : ∥ (code ≡ 0) × HasDone last_write (calls_of seen.trace) ∥₁
       done =
@@ -359,15 +373,24 @@ mod _ (cpu : CpuModel) (source : Compiled.Source) (config : RuntimeConfig) (prog
       → HasBeenHonest cpu seen.trace
       → Reports seen.status port code
       → Allows (Real cpu) (used ++ [ wrote_byte port code ])
+        × Finishes (Real cpu) (used ++ [ wrote_byte port code ])
   ends_well seen used port code true _ is_exit _ shown same bytes honest reports =
       let is_it : port ≡ exit_port = grind_qf only is_exit in
-      subst (λ port. Allows (Real cpu) (used ++ [ wrote_byte port code ])) (sym is_it)
-        (after_exit seen used code shown same bytes honest
-          (reports.is_so ∙ ap (λ port. ending_by port code) is_it))
+      let done =
+        after_exit seen used code shown same bytes honest
+          (reports.is_so ∙ ap (λ port. ending_by port code) is_it) in
+      subst
+        (λ port.
+          Allows (Real cpu) (used ++ [ wrote_byte port code ])
+          × Finishes (Real cpu) (used ++ [ wrote_byte port code ]))
+        (sym is_it)
+        (goes_on_course (∥∥₁_map done λ (turns, real, all). (turns, is_over, real, all)),
+          did_all done)
   ends_well seen used port code false true _ is_overflow shown same bytes honest reports =
       let is_it : port ≡ overflow_port = grind_qf only is_overflow in
-      ran_out used code (was_on_course seen used shown same bytes honest)
-        (ap (λ port. used ++ [ wrote_byte port code ]) (sym is_it))
+      let adds = ap (λ port. used ++ [ wrote_byte port code ]) (sym is_it) in
+      (ran_out used code (was_on_course seen used shown same bytes honest) adds,
+        gave_up used code adds)
   ends_well _ _ port _ false false no_exit no_overflow _ _ _ _ reports =
       absurd (grind_qf only (reports.ends, no_exit, no_overflow))
 
@@ -421,14 +444,89 @@ mod _ (cpu : CpuModel) (source : Compiled.Source) (config : RuntimeConfig) (prog
             ∥∥₁_elim (course_of later shown_later) ⊥_prop
               λ after. false≢true (sym is ∙ was_armed before after))
 
-  pub does_its_job : DoesItsJob source calls Reports (HasBeenHonest cpu) (Allows (Real cpu)) IsTimed
-  does_its_job = record {
-    starts_well = λ seen used shown same bytes honest _.
-        goes_on_course (was_on_course seen used shown same bytes honest);
-    ends_well = λ seen used port code shown same bytes honest reports.
-        ends_well seen used port code _ _ refl refl shown same bytes honest reports;
-    runs_well = runs_well;
-  }
+  -- ## It ends
+
+  mod _ (limit : ℕ) where
+    abbrev most : ℕ
+    most = most_often * suc limit
+
+    reads_few : (seen : Snapshot) (used : List PortEvent)
+        → Runs.IsShown source seen
+        → calls used ≡ only_ports seen.trace
+        → are_bytes used ≡ true
+        → HasBeenHonest cpu seen.trace
+        → Answers limit used
+        → count asks_for_a_byte (calls_of seen.trace) ≤ most
+    reads_few seen used shown same bytes honest answers =
+        let counted : count asks_for_a_byte (calls_of seen.trace) ≡ reads used =
+          counts_only_ports (λ name gate. (no_port name gate).1) seen.trace
+          ∙ ap (λ events. count asks_for_a_byte (calls_of events)) (sym same)
+          ∙ counts_reads used bytes in
+        ∥∥₁_elim (was_on_course seen used shown same bytes honest) le_prop
+          λ (turns, _, _, has_left).
+            omega only (counted, session_reads limit turns used has_left answers)
+
+    -- It would ask for a byte again and again.
+    is_not_endless : (behavior : Behavior) (used : ℕ → List PortEvent)
+        → Compiled.Allows source may_wait behavior
+        → ((time : ℕ) → (behavior time).status ≡ Status.running)
+        → ((time : ℕ) → Runs.IsShown source (behavior time))
+        → ((time : ℕ) → calls (used time) ≡ only_ports (behavior time).trace)
+        → ((time : ℕ) → are_bytes (used time) ≡ true)
+        → ((time : ℕ) → HasBeenHonest cpu (behavior time).trace)
+        → ((time : ℕ) → Answers limit (used time))
+        → ((time : ℕ) → (more : List PortEvent) × (used (suc time) ≡ used time ++ more))
+        → ⊥
+    is_not_endless behavior used allowed running shown same bytes honest answers grows =
+        ∥∥₁_elim (allows_no_more may_wait behavior allowed) ⊥_prop λ why.
+          settles so_far most
+            (λ time.
+              reads_few (behavior time) (used time) (shown time) (same time) (bytes time)
+                (honest time) (answers time))
+            only_more
+            λ since settled.
+              must_halt config program main (λ _ _. correct) usual_assumptions refl may_wait grants
+                why since settled
+                (keeps_termination why λ time. subst IsUnfinished (sym (running time)) tt)
+      where
+        so_far : ℕ → ℕ
+        so_far time = count asks_for_a_byte (calls_of (behavior time).trace)
+
+        grants : Grants may_wait usual_assumptions
+        grants _ _ returns = ap not returns
+
+        counted : (time : ℕ) → so_far time ≡ reads (used time)
+        counted time =
+            counts_only_ports (λ name gate. (no_port name gate).1) (behavior time).trace
+            ∙ ap (λ events. count asks_for_a_byte (calls_of events)) (sym (same time))
+            ∙ counts_reads (used time) (bytes time)
+
+        one_more : (time : ℕ) → so_far time ≤ so_far (suc time)
+        one_more time =
+            let (more, adds) = grows time in
+            omega only
+              (counted time, counted (suc time), ap reads adds, reads_append (used time) more)
+
+        only_more : (early late : ℕ) → early ≤ late → so_far early ≤ so_far late
+        only_more = only_grows so_far one_more
+
+    pub does_its_job :
+        DoesItsJob source calls Reports
+          (HasBeenHonest cpu)
+          (Answers limit)
+          (Allows (Real cpu))
+          (Finishes (Real cpu))
+          IsTimed
+    does_its_job = record {
+      starts_well = λ seen used shown same bytes honest _.
+          goes_on_course (was_on_course seen used shown same bytes honest);
+      ends_well = λ seen used port code shown same bytes honest reports.
+          (ends_well seen used port code _ _ refl refl shown same bytes honest reports).0;
+      finishes = λ seen used port code shown same bytes honest reports.
+          (ends_well seen used port code _ _ refl refl shown same bytes honest reports).1;
+      is_not_endless = is_not_endless;
+      runs_well = runs_well;
+    }
 
 -- ## From what the whole program's check states
 
