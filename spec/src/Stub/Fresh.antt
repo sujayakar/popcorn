@@ -1,0 +1,159 @@
+-- On the way into a process, the processor drops what it fetched early. From then on, all that it can
+-- find of the process's two pages is what they hold.
+
+from Microkernel.Alone use is_own
+from Microkernel.Stub.Careful use Need, So, lacks
+from Microkernel.Stub.Emptied use fills_none, waits_for
+from Microkernel.Stub.Evaluate use Mem, none_of, overlay
+from Microkernel.Stub.Keeps use written
+from Microkernel.Stub.Known use entry_fixed, is_kept
+use Microkernel.Stub.Pasts
+from Microkernel.Stub.Pasts use Follows, Past, forgets
+from Microkernel.Stub.Shadow use Grows
+from Microkernel.Stub.Works use stored
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from X86.Base.Address use Bytes, PAddr
+from X86.Machine.Processor use ProcessorEvent
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from X86.Proofs.Basics use and_left, and_right
+
+pub record IsFresh (past : Past) (m : Mem) : Type 0 where
+  pub start : Mem
+  pub is : past ≡ Past.since start []
+  pub same : (x : PAddr) → is_own x ≡ true → m x ≡ start x
+
+pub fresh_now : (m : Mem) → IsFresh (Past.since m []) m
+fresh_now m = record { start = m; is = refl; same = λ _ _. refl }
+
+-- The kernel stores nothing to those pages on its way.
+pub own_entry : (x : PAddr) → is_own x ≡ true → entry_fixed x ≡ true
+own_entry x own =
+    let low = (leb-eq-true_iff 0x420_0000 x).0 (and_left _ _ own) in
+    let high = (ltb-eq-true_iff x 0x420_2000).0 (and_right (leb 0x420_0000 x) _ own) in
+    rw (no_leb 0x420_2000 x high, no_ltb x 0x420_0000 low, no_and (leb 0x41f_ffc0 x)) refl
+  where
+    is_false : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+    is_false false h = refl
+    is_false true h = absurd (h refl)
+
+    no_leb : (n x : ℕ) → x < n → leb n x ≡ false
+    no_leb n x l = is_false (leb n x) λ e. omega ((leb-eq-true_iff n x).0 e, l)
+
+    no_ltb : (x n : ℕ) → n ≤ x → ltb x n ≡ false
+    no_ltb x n l = is_false (ltb x n) λ e. omega ((ltb-eq-true_iff x n).0 e, l)
+
+    no_and : (b : Bool) → (b && false) ≡ false
+    no_and true = refl
+    no_and false = refl
+
+never_own :
+    (bytes : Bytes) → none_of entry_fixed bytes ≡ true → (y : _) → y ∈ bytes → is_own y.0 ≡ true → ⊥
+never_own [] h y m own = elim m [ ]
+never_own (z ∷ rest) h _ ◌∈◌.head own =
+    not_both (entry_fixed z.0) (and_left _ _ h) (own_entry z.0 own)
+  where
+    not_both : (b : Bool) → not b ≡ true → b ≡ true → ⊥
+    not_both true h _ = false≢true h
+    not_both false _ h = false≢true h
+never_own (z ∷ rest) h y (◌∈◌.tail m) own =
+    never_own rest (and_right (not (entry_fixed z.0)) _ h) y m own
+
+-- It stays so.
+pub still_fresh : {past : Past} {m : Mem} {empty : Bool} (e : ProcessorEvent)
+    → none_of entry_fixed (stored e) ≡ true
+    → IsFresh past m
+    → Follows past past empty m e × IsFresh past (overlay (stored e) m)
+still_fresh {past} {m} e spared fresh =
+    (Follows.loosens (record {
+      may = λ _ _ h. h;
+      put = λ _ _ h. h;
+      new = λ y inside.
+          subst (λ past. Pasts.Put past y.0 y.1) (sym fresh.is)
+            λ own. absurd (never_own (stored e) spared y inside own);
+    }),
+      record {
+        start = fresh.start;
+        is = fresh.is;
+        same =
+            λ x own. written entry_fixed (stored e) m spared x (own_entry x own) ∙ fresh.same x own;
+      })
+
+-- What the instruction that drops it leaves, after one more of its steps
+pub record Renewed (past : Past) (so' : So) (empty : Bool) (m : Mem) (e : ProcessorEvent)
+    : Type 0 where
+  pub past' : Past
+  pub follows : Follows past past' empty m e
+  pub dropped : so'.fresh ≡ true → IsFresh past' (overlay (stored e) m)
+
+pub dropping : {past : Past} {m : Mem} {so so' : So} (e : ProcessorEvent)
+    → none_of entry_fixed (stored e) ≡ true
+    → Grows so so' e
+    → (so.fresh ≡ true → IsFresh past m)
+    → Renewed past so' so.settled m e
+dropping {past} {m} {so} {so'} e spared grows was = go so'.fresh refl
+  where
+    go : (b : Bool) → so'.fresh ≡ b → Renewed past so' so.settled m e
+    go false h = record {
+      past' = Past.unknown;
+      follows = forgets;
+      dropped = λ is. absurd (false≢true (sym h ∙ is));
+    }
+    go true h = elim (grows.fresh h) [
+      | inl already ↦
+          let (follows, still) = still_fresh e spared (was already) in
+          record { past' = past; follows = follows; dropped = λ _. still }
+      | inr (settled, is) ↦
+          let fresh =
+            (still_fresh {past = Past.since m []} {empty = so.settled} e spared (fresh_now m)).1 in
+          record {
+            past' = Past.since m [];
+            follows =
+                Follows.renews (record { drops = is; is_empty = settled; now = λ x own. inl refl });
+            dropped = λ _. fresh;
+          }
+    ]
+
+-- What there is now may be taken as the beginning.
+pub rebase : {past : Past} {m : Mem} {empty : Bool} (e : ProcessorEvent)
+    → none_of entry_fixed (stored e) ≡ true
+    → IsFresh past m
+    → Follows past (Past.since (overlay (stored e) m) []) empty m e
+rebase {m} e spared fresh = Follows.loosens (record {
+  may = λ x b may own. elim (subst (λ past. Pasts.May past x b) fresh.is may own) [
+    | inl was ↦
+        inl (
+          was
+          ∙ sym (written entry_fixed (stored e) m spared x (own_entry x own) ∙ fresh.same x own))
+    | inr never ↦ elim never [ ]
+  ];
+  put = λ x b put own. elim (subst (λ past. Pasts.Put past x b) fresh.is put own) [ ];
+  new = λ y inside own. absurd (never_own (stored e) spared y inside own);
+})
+
+-- What a process stores itself adds to its past.
+pub grows_by : {start : Mem} {was : Bytes} {m : Mem} {empty : Bool} (e : ProcessorEvent)
+    → Follows (Past.since start was) (Past.since start (stored e ++ was)) empty m e
+grows_by {was} e = Follows.loosens (record {
+  may = λ x b may own. elim (may own) [
+    | inl first ↦ inl first
+    | inr put ↦ inr (on_right (stored e) put)
+  ];
+  put = λ x b put own. on_right (stored e) (put own);
+  new = λ y inside own. on_left (stored e) inside;
+})
+  where
+    on_right : (front : Bytes) {y : _} → y ∈ was → y ∈ front ++ was
+    on_right [] m = m
+    on_right (z ∷ front) m = ◌∈◌.tail (on_right front m)
+
+    on_left : (front : Bytes) {y : _} → y ∈ front → y ∈ front ++ was
+    on_left [] m = elim m [ ]
+    on_left (z ∷ front) ◌∈◌.head = ◌∈◌.head
+    on_left (z ∷ front) (◌∈◌.tail m) = ◌∈◌.tail (on_left front m)

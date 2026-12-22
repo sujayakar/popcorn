@@ -28,6 +28,7 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
+
 from std.Path use ◌≡◌
 
 -- ## Its memory
@@ -45,25 +46,27 @@ is_own a = leb place a && ltb a (place + 0x2000)
 abbrev pub is_shared : PAddr → Bool
 is_shared a = eqb (a / 4096) 0x100
 
--- Where an address leads, if anywhere. An access by the processor itself may also reach other memory.
-abbrev pub leads_to : Access → ℕ → Option PAddr
-leads_to acc la =
-    let page = la / 4096 % 2 ^ 36 in
-    cond (is_odd acc) none
-      (cond (leb 0x8000 page && ltb page 0x8002) (some (place + (page - 0x8000) * 4096 + la % 4096))
-        (cond (not (is_user acc) && (ltb page 0x4_0000 && not (eqb (page / 512) 64)))
-          (some (page * 4096 + la % 4096)) none))
-  where
-    -- To a shadow stack, which no one has here
-    is_odd : Access → Bool
-    is_odd acc = elim acc.kind [
-      | AccessKind.shadowRead ↦ true
-      | AccessKind.shadowWrite ↦ true
-      | _ ↦ false
-    ]
+-- To a shadow stack, which no one has here
+abbrev pub is_odd : Access → Bool
+is_odd acc = elim acc.kind [
+  | AccessKind.shadowRead ↦ true
+  | AccessKind.shadowWrite ↦ true
+  | _ ↦ false
+]
 
-    is_user : Access → Bool
-    is_user acc = elim acc.privilege [ Privilege.user ↦ true | _ ↦ false ]
+abbrev pub is_user : Access → Bool
+is_user acc = elim acc.privilege [ Privilege.user ↦ true | _ ↦ false ]
+
+-- Where an address leads, if anywhere, given the number of its page. An access by the processor itself
+-- may also reach other memory.
+abbrev pub reaches : (odd user : Bool) (page offset : ℕ) → Option PAddr
+reaches odd user page offset = cond odd none (
+    cond (leb 0x8000 page && ltb page 0x8002) (some (place + (page - 0x8000) * 4096 + offset)) (
+      cond (not user && (ltb page 0x4_0000 && not (eqb (page / 512) 64)))
+        (some (page * 4096 + offset)) none))
+
+abbrev pub leads_to : Access → ℕ → Option PAddr
+leads_to acc la = reaches (is_odd acc) (is_user acc) (la / 4096 % 2 ^ 36) (la % 4096)
 
 pub record Process : Type 0 where
   -- The instruction that it is in, if any
@@ -105,26 +108,37 @@ pub data Answers (start : Mem) (p : Process) : (q : Req) → Req-Ans q → Proce
       → Answers start p (Req.translate la acc) (Translation.ok a) p
   faults : {la : Bits 64} {acc : Access} {cause : _} (nowhere : leads_to acc (toNat la) ≡ none)
       → Answers start p (Req.translate la acc) (Translation.pageFault cause) p
-  fetch : {loc : Loc} {bytes : List (Bits 8)} (own : all_of is_own loc ≡ true)
+  -- The processor itself may ask for an address where there is no memory. The model doesn't say what
+  -- happens.
+  nowhere_near :
+      {la : Bits 64} {acc : Access} {a : PAddr} (leads : leads_to acc (toNat la) ≡ some a)
+      (outside : (leb 0x10_0000 a && ltb a 0x440_0000) ≡ false)
+      → Answers start p (Req.translate la acc) Translation.unmodelled p
+  fetch :
+      {loc : Loc} {bytes : List (Bits 8)} (own : all_of is_own loc ≡ true)
       (were : Were (Was start p) loc bytes)
       → Answers start p (Req.fetch loc) (some bytes) p
   -- It has changed its own code, and the model doesn't say what happens.
-  outdated : {loc : Loc} {a : PAddr} (own : all_of is_own loc ≡ true) (inside : a ∈ loc) (changed : a ∈ Bytes-loc p.written)
+  outdated :
+      {loc : Loc} {a : PAddr} (own : all_of is_own loc ≡ true) (inside : a ∈ loc)
+      (changed : a ∈ Bytes-loc p.written)
       → Answers start p (Req.fetch loc) none p
   load : {loc : Loc} (there : all_of (λ a. is_own a || is_shared a) loc ≡ true)
       → Answers start p (Req.load loc) (shown p.memory loc) p
   store : {kind : _} {bytes : Bytes} (own : all_of is_own (Bytes-loc bytes) ≡ true)
       → Answers start p (Req.store kind bytes) tt (writes bytes p)
   rmw : {who : _} {loc : Loc} {f : _} (own : all_of is_own loc ≡ true)
-      → Answers start p (Req.rmw who loc f) (shown p.memory loc)
+      → Answers start p
+          (Req.rmw who loc f)
+          (shown p.memory loc)
           (writes (Loc-place loc (f (shown p.memory loc))) p)
   fence : {f : _} → Answers start p (Req.fence f) tt p
   persist : {f : Regs → Regs} → Answers start p (Req.persist f) tt (record p { regs = f p.regs })
   changeTlb : {v : _} → Answers start p (Req.changeTlb v) tt p
   readApic : {a : _} (silent : IsSilent a) → Answers start p Req.readApic a p
-  platform : {q : PlatformReq} {a : _} (asks : is_question q ≡ true)
-      → Answers start p (Req.platform q) a p
-  virt : {q : _} {a : _} → Answers start p (Req.virt q) a p
+  platform :
+      {q : PlatformReq} {a : _} (asks : is_question q ≡ true) → Answers start p (Req.platform q) a p
+  virt : {q a : _} → Answers start p (Req.virt q) a p
 
 -- ## Its steps
 
@@ -142,7 +156,8 @@ pub data Step (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 
   goes_on : {entry : EntryPoint} (done : p.status ≡ Status.running entry (Prog.exit Exit.resume))
       → Step cpu start p (record p { status = Status.ready })
   -- A wait may end at any time.
-  waits : {entry : EntryPoint} {masked : Bool}
+  waits :
+      {entry : EntryPoint} {masked : Bool}
       (done : p.status ≡ Status.running entry (Prog.exit (Exit.stop (Stop.waiting masked))))
       → Step cpu start p (record p { status = Status.stopped (Stop.waiting masked) })
   wakes : {masked : Bool} (waiting : p.status ≡ Status.stopped (Stop.waiting masked))
@@ -150,4 +165,5 @@ pub data Step (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 
 
 pub data Steps (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 where
   none : Steps cpu start p p
-  more : {q r : Process} (before : Steps cpu start p q) (step : Step cpu start q r) → Steps cpu start p r
+  more : {q r : Process} (before : Steps cpu start p q) (step : Step cpu start q r)
+      → Steps cpu start p r

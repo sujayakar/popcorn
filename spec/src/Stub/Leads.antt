@@ -1,0 +1,424 @@
+-- Where each address leads in ring 3, exactly. However the processor walks and caches the tables, it
+-- answers as `../Alone.antt` says.
+
+from Microkernel.Alone use is_odd, is_user, leads_to, reaches
+from Microkernel.Stub.Tables use
+    Cached, Free, HasTables, field_is, frame, large_page, never_clean, on, small_page, tag_is, walk,
+    word
+use Microkernel.Stub.Translates
+from Microkernel.Stub.Translates use
+    AllCached, HasRam, ShowsEntry, covers_tag, entry_seen, found, in_ram, is_paged, next_walk, unnoted
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Contents, Loc-place, PAddr, oldBytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use eqNat, ◌#◌
+from X86.Machine.Memory use MemEvent
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageLevel
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult, eqPagePart
+from X86.Proofs.Basics use and_left, and_right
+from X86.Proofs.Bytes use Loc-oldBytes_change
+use X86.Proofs.Unfold
+from X86.State.Translation use Access, AccessKind, PageFaultCause, Privilege, Translation
+use X86.Std.List
+use X86.Std.Option
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some, some_inj
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Tests on numbers
+
+is_false : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+is_false false h = refl
+is_false true h = absurd (h refl)
+
+pub leb_no : (n x : ℕ) → x < n → leb n x ≡ false
+leb_no n x l = is_false (leb n x) λ e. omega ((leb-eq-true_iff n x).0 e, l)
+
+pub ltb_no : (x n : ℕ) → n ≤ x → ltb x n ≡ false
+ltb_no x n l = is_false (ltb x n) λ e. omega ((ltb-eq-true_iff x n).0 e, l)
+
+pub leb_yes : (n x : ℕ) → n ≤ x → leb n x ≡ true
+leb_yes n x l = (leb-eq-true_iff n x).1 l
+
+pub ltb_yes : (x n : ℕ) → x < n → ltb x n ≡ true
+ltb_yes x n l = (ltb-eq-true_iff x n).1 l
+
+eqb_no : (x n : ℕ) → (x ≡ n → ⊥) → eqb x n ≡ false
+eqb_no x n h = is_false (eqb x n) λ e. h ((eqb-eq-true_iff x n).0 e)
+
+eqb_yes : (x n : ℕ) → x ≡ n → eqb x n ≡ true
+eqb_yes x n h = (eqb-eq-true_iff x n).1 h
+
+-- ## What `reaches` comes to
+
+odd_none : (user : Bool) (page offset : ℕ) → reaches true user page offset ≡ none
+odd_none user page offset = refl
+
+own_there : (user : Bool) (k offset : ℕ)
+    → k < 2
+    → reaches false user (0x8000 + k) offset ≡ some (0x420_0000 + 0x1000 * k + offset)
+own_there user k offset small =
+    rw (leb_yes 0x8000 (0x8000 + k) omega, ltb_yes (0x8000 + k) 0x8002 omega)
+      (ap some (omega small))
+
+far_from_own : (odd user : Bool) (page offset : ℕ)
+    → (leb 0x8000 page && ltb page 0x8002) ≡ false
+    → (user ≡ false → (ltb page 0x4_0000 && not (eqb (page / 512) 64)) ≡ false)
+    → reaches odd user page offset ≡ none
+far_from_own true user page offset own kernel = refl
+far_from_own false true page offset own kernel = rw own refl
+far_from_own false false page offset own kernel = rw (own, kernel refl) refl
+
+kernel_there : (page offset : ℕ)
+    → page < 0x4_0000
+    → (page / 512 ≡ 64 → ⊥)
+    → reaches false false page offset ≡ some (page * 4096 + offset)
+kernel_there page offset small elsewhere =
+    rw (not_own, ltb_yes page 0x4_0000 small, eqb_no (page / 512) 64 elsewhere) refl
+  where
+    either : (b c : Bool) → (b ≡ true → c ≡ true → ⊥) → (b && c) ≡ false
+    either true c h = is_false c (h refl)
+    either false c h = refl
+
+    not_own : (leb 0x8000 page && ltb page 0x8002) ≡ false
+    not_own = either _ _ λ a b.
+        elsewhere (omega ((leb-eq-true_iff 0x8000 page).0 a, (ltb-eq-true_iff page 0x8002).0 b))
+
+no_kernel : (page offset : ℕ) (odd user : Bool)
+    → 0x8002 ≤ page
+    → (page < 0x4_0000 → page / 512 ≡ 64)
+    → reaches odd user page offset ≡ none
+no_kernel page offset odd user far split =
+    far_from_own odd user page offset (rw (ltb_no page 0x8002 far) (no_and _))
+      λ _. below (ltb page 0x4_0000) refl
+  where
+    no_and : (b : Bool) → (b && false) ≡ false
+    no_and true = refl
+    no_and false = refl
+
+    below : (b : Bool) → ltb page 0x4_0000 ≡ b → (b && not (eqb (page / 512) 64)) ≡ false
+    below false e = refl
+    below true e = rw (eqb_yes (page / 512) 64 (split ((ltb-eq-true_iff page 0x4_0000).0 e))) refl
+
+-- ## What the pages allow
+
+small_refuses : (u : Free) (acc : Access) (k : ℕ) {cause : PageFaultCause}
+    → Walk.faultCause
+        (walk PageLevel.pt (0x8000 + k) true true (WalkResult.page (small_page k)))
+        (on u)
+        acc
+      ≡ some cause
+    → is_odd acc ≡ true
+unfolding X86.Proofs.Unfold.all
+small_refuses u (record { kind = AccessKind.read; privilege = Privilege.user; .. }) k h = absurd cc
+small_refuses u (record { kind = AccessKind.read; privilege = Privilege.supervisor _; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.read; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.write; privilege = Privilege.user; .. }) k h = absurd cc
+small_refuses u (record { kind = AccessKind.write; privilege = Privilege.supervisor _; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.write; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.execute; privilege = Privilege.user; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.execute; privilege = Privilege.supervisor _; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.execute; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+small_refuses u (record { kind = AccessKind.shadowRead; .. }) k h = refl
+small_refuses u (record { kind = AccessKind.shadowWrite; .. }) k h = refl
+
+small_allows : (u : Free) (acc : Access) (k : ℕ)
+    → Walk.faultCause
+        (walk PageLevel.pt (0x8000 + k) true true (WalkResult.page (small_page k)))
+        (on u)
+        acc
+      ≡ none
+    → is_odd acc ≡ false
+unfolding X86.Proofs.Unfold.all
+small_allows u (record { kind = AccessKind.read; .. }) k h = refl
+small_allows u (record { kind = AccessKind.write; .. }) k h = refl
+small_allows u (record { kind = AccessKind.execute; .. }) k h = refl
+small_allows u (record { kind = AccessKind.shadowRead; privilege = Privilege.user; .. }) k h =
+    absurd cc
+small_allows u (record { kind = AccessKind.shadowRead; privilege = Privilege.supervisor _; .. }) k
+      h =
+    absurd cc
+small_allows u (record { kind = AccessKind.shadowRead; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+small_allows u (record { kind = AccessKind.shadowWrite; privilege = Privilege.user; .. }) k h =
+    absurd cc
+small_allows u (record { kind = AccessKind.shadowWrite; privilege = Privilege.supervisor _; .. }) k
+      h =
+    absurd cc
+small_allows u (record { kind = AccessKind.shadowWrite; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+
+large_refuses : (u : Free) (acc : Access) (k : ℕ) {cause : PageFaultCause}
+    → Walk.faultCause (walk PageLevel.pd k true false (WalkResult.page (large_page k))) (on u) acc
+      ≡ some cause
+    → (is_odd acc || is_user acc) ≡ true
+unfolding X86.Proofs.Unfold.all
+large_refuses u (record { kind = AccessKind.read; privilege = Privilege.user; .. }) k h = refl
+large_refuses u (record { kind = AccessKind.read; privilege = Privilege.supervisor _; .. }) k h =
+    absurd cc
+large_refuses u (record { kind = AccessKind.read; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+large_refuses u (record { kind = AccessKind.write; privilege = Privilege.user; .. }) k h = refl
+large_refuses u (record { kind = AccessKind.write; privilege = Privilege.supervisor _; .. }) k h =
+    absurd cc
+large_refuses u (record { kind = AccessKind.write; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+large_refuses u (record { kind = AccessKind.execute; privilege = Privilege.user; .. }) k h = refl
+large_refuses u (record { kind = AccessKind.execute; privilege = Privilege.supervisor _; .. }) k h =
+    absurd cc
+large_refuses u (record { kind = AccessKind.execute; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+large_refuses u (record { kind = AccessKind.shadowRead; .. }) k h = refl
+large_refuses u (record { kind = AccessKind.shadowWrite; .. }) k h = refl
+
+large_allows : (u : Free) (acc : Access) (k : ℕ)
+    → Walk.faultCause (walk PageLevel.pd k true false (WalkResult.page (large_page k))) (on u) acc
+      ≡ none
+    → (is_odd acc ≡ false) × (is_user acc ≡ false)
+unfolding X86.Proofs.Unfold.all
+large_allows u (record { kind = AccessKind.read; privilege = Privilege.user; .. }) k h = absurd cc
+large_allows u (record { kind = AccessKind.read; privilege = Privilege.supervisor _; .. }) k h =
+    (refl, refl)
+large_allows u (record { kind = AccessKind.read; privilege = Privilege.implicit; .. }) k h =
+    (refl, refl)
+large_allows u (record { kind = AccessKind.write; privilege = Privilege.user; .. }) k h = absurd cc
+large_allows u (record { kind = AccessKind.write; privilege = Privilege.supervisor _; .. }) k h =
+    (refl, refl)
+large_allows u (record { kind = AccessKind.write; privilege = Privilege.implicit; .. }) k h =
+    (refl, refl)
+large_allows u (record { kind = AccessKind.execute; privilege = Privilege.user; .. }) k h =
+    absurd cc
+large_allows u (record { kind = AccessKind.execute; privilege = Privilege.supervisor _; .. }) k h =
+    (refl, refl)
+large_allows u (record { kind = AccessKind.execute; privilege = Privilege.implicit; .. }) k h =
+    (refl, refl)
+large_allows u (record { kind = AccessKind.shadowRead; privilege = Privilege.user; .. }) k h =
+    absurd cc
+large_allows u (record { kind = AccessKind.shadowRead; privilege = Privilege.supervisor _; .. }) k
+      h =
+    absurd cc
+large_allows u (record { kind = AccessKind.shadowRead; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+large_allows u (record { kind = AccessKind.shadowWrite; privilege = Privilege.user; .. }) k h =
+    absurd cc
+large_allows u (record { kind = AccessKind.shadowWrite; privilege = Privilege.supervisor _; .. }) k
+      h =
+    absurd cc
+large_allows u (record { kind = AccessKind.shadowWrite; privilege = Privilege.implicit; .. }) k h =
+    absurd cc
+
+-- ## Translations
+
+-- The answer is the one that `leads_to` gives.
+abbrev pub Leads : Access → Bits 64 → Translation → Type 0
+Leads acc la (Translation.ok a) = leads_to acc (toNat la) ≡ some a
+Leads acc la (Translation.pageFault _) = leads_to acc (toNat la) ≡ none
+Leads acc la Translation.unmodelled =
+    (a : PAddr) × (leads_to acc (toNat la) ≡ some a)
+    × ((leb 0x10_0000 a && ltb a 0x440_0000) ≡ false)
+
+mod _ (u : Free) (la : Bits 64) (acc : Access) where
+  abbrev n : ℕ
+  n = toNat la
+
+  page_of : (k : ℕ) → k ≡ Walk.tagOf (on u) la 12 → k ≡ n / 4096 % 2 ^ 36
+  page_of k h = h ∙ tag_is u la 12 ∙ field_is la 12 36 omega
+
+  refused_table : {w : Walk} {table : PhysFrame} {cause : PageFaultCause}
+      → w.result ≡ WalkResult.table table
+      → Walk.faultCause w (on u) acc ≡ some cause
+      → ⊥
+  unfolding Walk.faultCause
+  refused_table {w} {table} {cause} is refused = go w.result is refused
+    where
+      go : (r : WalkResult)
+          → r ≡ WalkResult.table table
+          → Walk.faultCause (record w { result = r }) (on u) acc ≡ some cause
+          → ⊥
+      go (WalkResult.table _) e h = absurd cc
+      go (WalkResult.page _) e h = absurd cc
+      go (WalkResult.failed _) e h = absurd cc
+
+  -- A walk that covers the address and refuses it
+  refuses : {w : Walk} {cause : PageFaultCause}
+      → Cached w
+      → Walk.covers w (on u) la ≡ true
+      → Walk.faultCause w (on u) acc ≡ some cause
+      → leads_to acc n ≡ none
+  unfolding Walk.shift PageEntry.PageLevel-shift
+  refuses Cached.first covers refused = absurd (refused_table refl refused)
+  refuses Cached.second covers refused = absurd (refused_table refl refused)
+  refuses Cached.third covers refused = absurd (refused_table refl refused)
+  refuses Cached.fourth covers refused = absurd (refused_table refl refused)
+  refuses (Cached.page k small whole) covers refused =
+      let e : k ≡ n / 2 ^ 21 % 2 ^ 27 =
+        covers_tag u la _ covers ∙ tag_is u la 21 ∙ field_is la 21 27 omega in
+      by_flags (is_odd acc) (is_user acc) (large_refuses u acc k refused) (k_not k whole) omega
+    where
+      k_not : (k : ℕ) → eqb k 64 ≡ false → k ≡ 64 → ⊥
+      k_not k h e = false≢true (sym h ∙ eqb_yes k 64 e)
+
+      by_flags : (odd user : Bool)
+          → (odd || user) ≡ true
+          → (k ≡ 64 → ⊥)
+          → n / 4096 % 2 ^ 36 / 512 ≡ k
+          → reaches odd user (n / 4096 % 2 ^ 36) (n % 4096) ≡ none
+      by_flags true user h other e = refl
+      by_flags false true h other e =
+          far_from_own false true (n / 4096 % 2 ^ 36) (n % 4096)
+            (is_false _ λ own. other (
+              omega (e, (leb-eq-true_iff 0x8000 (n / 4096 % 2 ^ 36)).0 (and_left _ _ own),
+                (ltb-eq-true_iff (n / 4096 % 2 ^ 36) 0x8002).0
+                  (and_right (leb 0x8000 (n / 4096 % 2 ^ 36)) _ own))))
+            λ never. absurd (true≢false never)
+      by_flags false false h other e = absurd (false≢true h)
+  refuses (Cached.ours k small) covers refused =
+      subst (λ odd. reaches odd (is_user acc) (n / 4096 % 2 ^ 36) (n % 4096) ≡ none)
+        (sym (small_refuses u acc k refused)) refl
+  refuses (Cached.absent k beyond within) covers refused =
+      let e = page_of (0x8000 + k) (covers_tag u la _ covers) in
+      no_kernel (n / 4096 % 2 ^ 36) (n % 4096) (is_odd acc) (is_user acc) omega λ _. omega
+  refuses (Cached.beyond k) covers refused =
+      let e : suc k ≡ n / 2 ^ 39 % 2 ^ 9 =
+        covers_tag u la _ covers ∙ tag_is u la 39 ∙ field_is la 39 9 omega in
+      no_kernel (n / 4096 % 2 ^ 36) (n % 4096) (is_odd acc) (is_user acc) omega λ low. absurd omega
+  refuses (Cached.between k) covers refused =
+      let e : suc k ≡ n / 2 ^ 30 % 2 ^ 18 =
+        covers_tag u la _ covers ∙ tag_is u la 30 ∙ field_is la 30 18 omega in
+      no_kernel (n / 4096 % 2 ^ 36) (n % 4096) (is_odd acc) (is_user acc) omega λ low. absurd omega
+
+  -- What a walk that covers the address and allows it answers
+  answers : {isRam : PAddr → Bool} (ram : HasRam isRam) {w : Walk}
+      → Cached w
+      → Walk.covers w (on u) la ≡ true
+      → {page : Page} → w.result ≡ WalkResult.page page
+      → Walk.faultCause w (on u) acc ≡ none
+      → Leads acc la (Walk.address w page isRam la)
+  unfolding Walk.address Walk.target Walk.shift PageEntry.PageLevel-shift
+  answers {isRam = isRam} ram Cached.first covers is allowed = absurd cc
+  answers {isRam = isRam} ram Cached.second covers is allowed = absurd cc
+  answers {isRam = isRam} ram Cached.third covers is allowed = absurd cc
+  answers {isRam = isRam} ram Cached.fourth covers is allowed = absurd cc
+  answers {isRam = isRam} ram (Cached.absent _ _ _) covers is allowed = absurd cc
+  answers {isRam = isRam} ram (Cached.beyond _) covers is allowed = absurd cc
+  answers {isRam = isRam} ram (Cached.between _) covers is allowed = absurd cc
+  answers {isRam = isRam} ram (Cached.ours k small) covers {page} is allowed =
+      let same : small_page k ≡ page = cc in
+      let e = page_of (0x8000 + k) (covers_tag u la _ covers) in
+      let offset : Bits.field la 0 12 ≡ n % 4096 = field_is la 0 12 omega ∙ omega in
+      let there : leads_to acc n ≡ some (0x420_0000 + 0x1000 * k + Bits.field la 0 12) =
+        subst
+          (λ odd.
+            reaches odd (is_user acc) (n / 4096 % 2 ^ 36) (n % 4096)
+            ≡ some (0x420_0000 + 0x1000 * k + Bits.field la 0 12))
+          (sym (small_allows u acc k allowed))
+          (subst
+            (λ p.
+              reaches false (is_user acc) p (n % 4096)
+              ≡ some (0x420_0000 + 0x1000 * k + Bits.field la 0 12))
+            e
+            (own_there (is_user acc) k (n % 4096) small
+              ∙ ap (λ o. some (0x420_0000 + 0x1000 * k + o)) (sym offset))) in
+      rw (← same, ram (0x420_0000 + 0x1000 * k + Bits.field la 0 12) omega (omega (small, offset)))
+        there
+  answers {isRam = isRam} ram (Cached.page k small whole) covers {page} is allowed =
+      let same : large_page k ≡ page = cc in
+      let e : k ≡ n / 2 ^ 21 % 2 ^ 27 =
+        covers_tag u la _ covers ∙ tag_is u la 21 ∙ field_is la 21 27 omega in
+      let offset : Bits.field la 0 21 ≡ n % 2 ^ 21 = field_is la 0 21 omega ∙ omega in
+      let (odd, user) = large_allows u acc k allowed in
+      let there : leads_to acc n ≡ some (0x20_0000 * k + Bits.field la 0 21) =
+        subst
+          (λ o.
+            reaches o (is_user acc) (n / 4096 % 2 ^ 36) (n % 4096)
+            ≡ some (0x20_0000 * k + Bits.field la 0 21))
+          (sym odd)
+          (subst
+            (λ o.
+              reaches false o (n / 4096 % 2 ^ 36) (n % 4096)
+              ≡ some (0x20_0000 * k + Bits.field la 0 21))
+            (sym user)
+            (kernel_there (n / 4096 % 2 ^ 36) (n % 4096) omega
+                (λ h. false≢true (sym whole ∙ eqb_yes k 64 (omega (h, e))))
+              ∙ ap some (omega (e, offset)))) in
+      rw (← same) (
+        of_ram (0x20_0000 * k + Bits.field la 0 21) there
+          (isRam (0x20_0000 * k + Bits.field la 0 21)) refl)
+    where
+      of_ram : (a : PAddr)
+          → leads_to acc n ≡ some a
+          → (b : Bool) → isRam a ≡ b
+          → Leads acc la (cond b (Translation.ok a) Translation.unmodelled)
+      of_ram a there true h = there
+      of_ram a there false h = (a, there,
+          is_false _ λ low. false≢true (
+            sym h
+            ∙ ram a ((leb-eq-true_iff 0x10_0000 a).0 (and_left _ _ low))
+                ((ltb-eq-true_iff a 0x440_0000).0 (and_right (leb 0x10_0000 a) _ low))))
+
+-- **What the processor answers in ring 3, `Alone.antt` answers.**
+mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (ram : HasRam isRam) (u : Free)
+    (contents : Contents) (tables : HasTables contents) (t : Tlb) (all : AllCached t) where
+  permitted : (w : Walk) (acc : Access)
+      → Walk.permits w (on u) acc ≡ true
+      → Walk.faultCause w (on u) acc ≡ none
+  unfolding Walk.permits
+  permitted w acc h = go (Walk.faultCause w (on u) acc) (and_right w.permissions.accessed _ h)
+    where
+      go : (o : Option PageFaultCause) → Option.isNone o ≡ true → o ≡ none
+      go none h = refl
+      go (some _) h = absurd (false≢true h)
+
+  pub answered : (la : Bits 64) (acc : Access) {e : Option MemEvent} {a : Translation} {t' : Tlb}
+      → Tlb.Translate p cpu isRam (on u) la acc t e a t'
+      → ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
+      → Leads acc la a
+  unfolding Tlb.read Tlb.markEvent Walk.next Walk.entry Walk.entryAddress Walk.address
+      Walk.faultCause Walk.target
+  answered la acc (Tlb.Translate.unpaged off) shows = absurd (true≢false (sym is_paged ∙ off))
+  answered la acc (Tlb.Translate.tableOutsideRam w table other m reached outside) shows =
+      absurd (true≢false (sym (in_ram isRam ram (found u other t w all m).0 reached) ∙ outside))
+  answered la acc (Tlb.Translate.hit w page m reached kept permits marked) shows =
+      let (cached, covers) = found u la t w all m in
+      answers u la acc {isRam = isRam} ram cached covers reached (permitted w acc permits)
+  answered la acc
+        (Tlb.Translate.setDirty w last table page e m reached write clear step leaf permits) shows =
+      let marks = shows _ refl in
+      let there =
+        rw (Loc-oldBytes_change (Walk.entry w table la) e (PageEntry.setDirty e)) at marks in
+      let (cached, _) = found u la t w all m in
+      let same : e ≡ word contents (Walk.entryAddress w table la) =
+        entry_seen contents table la e cached reached there in
+      absurd (
+        never_clean cpu u contents tables cached table reached la page
+          (subst (λ e. PageEntry.dirty e ≡ false) same clear)
+          (subst
+            (λ e. (Walk.next w cpu (on u) la (PageEntry.setDirty e)).result ≡ WalkResult.page page)
+            same (ap (λ (w : Walk). w.result) (sym step) ∙ leaf)))
+  answered la acc (Tlb.Translate.fault w table e cause m reached refused) shows =
+      let (next, covers) =
+        next_walk {p = p} {cpu = cpu} {isRam = isRam} u contents tables t all w table la e m reached
+          (shows _ refl) in
+      refuses u la acc next covers refused
+  answered la acc (Tlb.Translate.stalePermissions w cause _ m _ _ refused) shows =
+      let (cached, covers) = found u la t w all m in refuses u la acc cached covers refused
+  answered la acc (Tlb.Translate.staleFailure w cause m _ _ refused) shows =
+      let (cached, covers) = found u la t w all m in refuses u la acc cached covers refused

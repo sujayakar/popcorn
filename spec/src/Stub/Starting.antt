@@ -21,6 +21,7 @@ from X86.State.Regs use Gpr, Regs, eqGpr
 from native.Bool use leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
+
 from std.Path use refl, ◌≡◌
 
 abbrev pub word_at : ℕ → Loc
@@ -34,13 +35,11 @@ entering cr0 rip r = record (settled rip r) { cr0 = Cr0-ofBits (cr0 # 64) }
 abbrev virtuals : List Bool → Regs → Regs
 virtuals bits r = record r { systemFlags.vif = at bits 0; systemFlags.vip = at bits 1 }
 
+abbrev pub switching : Regs → Regs
+switching r = record r { rip = 0x100bc5 # 64; gpr = Table.set r.gpr Gpr.rax (0x8001003b # 64) }
+
 abbrev pub switched : Regs → Regs → Regs
-switched r x = record r {
-  rip = 0x100bc8 # 64;
-  flags = x.flags;
-  gpr = Table.set r.gpr Gpr.rax (0x8001003b # 64);
-  cr0 = Cr0-ofBits (0x8001003b # 64);
-}
+switched r x = record r { rip = 0x100bc8 # 64; flags = x.flags; cr0 = Cr0-ofBits (0x8001003b # 64) }
 
 -- An instruction leaves the resume flag off. The first may find it on.
 abbrev pub cleared : Regs → Regs
@@ -48,10 +47,24 @@ cleared r = record r { systemFlags.rf = false }
 
 abbrev pub first : PAddr → Piece
 first place = record {
-  n = 2;
-  start = λ bits r. record (virtuals bits (entering 0x80010033 0x100bc0 r)) { systemFlags.rf = at bits 2 };
+  n = 1;
+  start = λ bits r. record (virtuals bits (entering 0x80010033 0x100bc0 r)) {
+    systemFlags.rf = at bits 2;
+  };
   on = λ _ c. c;
-  last = λ r m a x m'. claim (switched (cleared r) x, a) (x, a) (same_at place (image m) m' x a holds);
+  last =
+      λ r m a x m'. claim (switching (cleared r), a) (x, a) (same_at place (image m) m' x a holds);
+}
+
+-- The write to cr0. It waits for what the processor stored, and drops what it fetched early.
+abbrev pub renews : PAddr → Piece
+renews place = record {
+  n = 1;
+  start = λ bits r. record (virtuals bits (entering 0x80010033 0x100bc5 r)) {
+    gpr = Table.set r.gpr Gpr.rax (0x8001003b # 64);
+  };
+  on = λ _ c. c;
+  last = λ r m a x m'. claim (switched r x, a) (x, a) (same_at place (image m) m' x a holds);
 }
 
 -- The kernel's registers, where the handler of traps finds them
@@ -59,12 +72,16 @@ abbrev pub own_bytes : Regs → Bytes
 own_bytes r =
     Loc-place (word_at 0x41fffc0) (Bits.zext 64 (Table.get r.gpr Gpr.rcx) >>> (8 * 0))
     ++ (Loc-place (word_at 0x41fffc8) (Bits.zext 64 (Table.get r.gpr Gpr.rsp) >>> (8 * 0))
-      ++ (Loc-place (word_at 0x41fffd0) (Bits.zext 64 (Table.get r.gpr Gpr.rbx) >>> (8 * 0))
-        ++ (Loc-place (word_at 0x41fffd8) (Bits.zext 64 (Table.get r.gpr Gpr.rbp) >>> (8 * 0))
-          ++ (Loc-place (word_at 0x41fffe0) (Bits.zext 64 (Table.get r.gpr Gpr.r12) >>> (8 * 0))
-            ++ (Loc-place (word_at 0x41fffe8) (Bits.zext 64 (Table.get r.gpr Gpr.r13) >>> (8 * 0))
-              ++ (Loc-place (word_at 0x41ffff0) (Bits.zext 64 (Table.get r.gpr Gpr.r14) >>> (8 * 0))
-                ++ Loc-place (word_at 0x41ffff8) (Bits.zext 64 (Table.get r.gpr Gpr.r15) >>> (8 * 0))))))))
+        ++ (Loc-place (word_at 0x41fffd0) (Bits.zext 64 (Table.get r.gpr Gpr.rbx) >>> (8 * 0))
+            ++ (Loc-place (word_at 0x41fffd8) (Bits.zext 64 (Table.get r.gpr Gpr.rbp) >>> (8 * 0))
+                ++ (Loc-place (word_at 0x41fffe0)
+                      (Bits.zext 64 (Table.get r.gpr Gpr.r12) >>> (8 * 0))
+                    ++ (Loc-place (word_at 0x41fffe8)
+                          (Bits.zext 64 (Table.get r.gpr Gpr.r13) >>> (8 * 0))
+                        ++ (Loc-place (word_at 0x41ffff0)
+                              (Bits.zext 64 (Table.get r.gpr Gpr.r14) >>> (8 * 0))
+                            ++ Loc-place (word_at 0x41ffff8)
+                                (Bits.zext 64 (Table.get r.gpr Gpr.r15) >>> (8 * 0))))))))
 
 abbrev pub second : PAddr → Piece
 second place = record {
@@ -72,7 +89,8 @@ second place = record {
   start = λ bits r. virtuals bits (entering 0x8001003b 0x100bc8 r);
   on = λ _ c. c;
   last = λ r m a x m'.
-      claim (record r { rip = 0x100c08 # 64 }, a) (x, a) (same_at place (overlay (own_bytes r) (image m)) m' x a holds);
+      claim (record r { rip = 0x100c08 # 64 }, a) (x, a)
+        (same_at place (overlay (own_bytes r) (image m)) m' x a holds);
 }
 
 -- The process's address, code segment, flags and stack segment
@@ -81,15 +99,16 @@ half m a = 0 # 32 ||| (Bits.zext 32 (shown m [ a, a + 1, a + 2, a + 3 ]) <<< (8 
 
 abbrev pub allowed : Bits 32 → Bits 64
 allowed w =
-    let x = Bits.zext 32 (Bits.zext 64 (Bits.zext 32 (Bits.zext 64 w) &&& 0xcd5 # 32)) ||| 0x202 # 32 in
+    let x =
+      Bits.zext 32 (Bits.zext 64 (Bits.zext 32 (Bits.zext 64 w) &&& 0xcd5 # 32)) ||| 0x202 # 32 in
     Bits.zext 64 (Bits.zext 64 x)
 
 abbrev pub frame_bytes : Mem → Bytes
 frame_bytes m =
     Loc-place (word_at 0x43fffd8) (Bits.zext 64 (Bits.zext 64 (half m 0x43fffd8)) >>> (8 * 0))
     ++ (Loc-place (word_at 0x43fffe0) (0x23 # 64 >>> (8 * 0))
-      ++ (Loc-place (word_at 0x43fffe8) (allowed (half m 0x43fffe8) >>> (8 * 0))
-        ++ Loc-place (word_at 0x43ffff8) (0x1b # 64 >>> (8 * 0))))
+        ++ (Loc-place (word_at 0x43fffe8) (allowed (half m 0x43fffe8) >>> (8 * 0))
+            ++ Loc-place (word_at 0x43ffff8) (0x1b # 64 >>> (8 * 0))))
 
 abbrev pub checked : Regs → Regs → Regs
 checked r x = record r { rip = 0x100c48 # 64; gpr = x.gpr; flags = x.flags }
@@ -100,7 +119,8 @@ third place = record {
   start = λ bits r. virtuals bits (entering 0x8001003b 0x100c08 r);
   on = λ _ c. c;
   last = λ r m a x m'.
-      claim (checked r x, a) (x, a) (same_at place (overlay (frame_bytes (image m)) (image m)) m' x a holds);
+      claim (checked r x, a) (x, a)
+        (same_at place (overlay (frame_bytes (image m)) (image m)) m' x a holds);
 }
 
 -- The process's registers
@@ -108,23 +128,22 @@ abbrev pub ready_with : Regs → Regs → Regs
 ready_with r x = record r { rip = 0x100cc5 # 64; gpr = x.gpr }
 
 abbrev pub taken : Mem → Regs → Apic → Claims → Claims
-taken m x a rest =
-    has Gpr.r15 (at_word m 0x43fff50) x a
-      (has Gpr.r14 (at_word m 0x43fff58) x a
-      (has Gpr.r13 (at_word m 0x43fff60) x a
-      (has Gpr.r12 (at_word m 0x43fff68) x a
-      (has Gpr.r11 (at_word m 0x43fff70) x a
-      (has Gpr.r10 (at_word m 0x43fff78) x a
-      (has Gpr.r9 (at_word m 0x43fff80) x a
-      (has Gpr.r8 (at_word m 0x43fff88) x a
-      (has Gpr.rbp (at_word m 0x43fff90) x a
-      (has Gpr.rdi (at_word m 0x43fff98) x a
-      (has Gpr.rsi (at_word m 0x43fffa0) x a
-      (has Gpr.rdx (at_word m 0x43fffa8) x a
-      (has Gpr.rcx (at_word m 0x43fffb0) x a
-      (has Gpr.rbx (at_word m 0x43fffb8) x a
-      (has Gpr.rax (at_word m 0x43fffc0) x a
-      (has Gpr.rsp (0x43fffd8 # 64) x a rest)))))))))))))))
+taken m x a rest = has Gpr.r15 (at_word m 0x43fff50) x a (
+    has Gpr.r14 (at_word m 0x43fff58) x a (
+      has Gpr.r13 (at_word m 0x43fff60) x a (
+        has Gpr.r12 (at_word m 0x43fff68) x a (
+          has Gpr.r11 (at_word m 0x43fff70) x a (
+            has Gpr.r10 (at_word m 0x43fff78) x a (
+              has Gpr.r9 (at_word m 0x43fff80) x a (
+                has Gpr.r8 (at_word m 0x43fff88) x a (
+                  has Gpr.rbp (at_word m 0x43fff90) x a (
+                    has Gpr.rdi (at_word m 0x43fff98) x a (
+                      has Gpr.rsi (at_word m 0x43fffa0) x a (
+                        has Gpr.rdx (at_word m 0x43fffa8) x a (
+                          has Gpr.rcx (at_word m 0x43fffb0) x a (
+                            has Gpr.rbx (at_word m 0x43fffb8) x a (
+                              has Gpr.rax (at_word m 0x43fffc0) x a
+                                (has Gpr.rsp (0x43fffd8 # 64) x a rest)))))))))))))))
 
 abbrev pub fourth : PAddr → Piece
 fourth place = record {
@@ -142,6 +161,11 @@ unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Co
     Microkernel.Stub.Code.block12 lefts rights
 first_works place cpu r m a o = refl
 
+pub renews_works : (place : PAddr) → Evaluates Care.renewing entry_fixed 2 (renews place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block11
+    Microkernel.Stub.Code.block12 lefts rights
+renews_works place cpu r m a o = refl
+
 pub second_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 2 (second place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block11
     Microkernel.Stub.Code.block12 lefts rights
@@ -156,4 +180,3 @@ pub fourth_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 2 (fou
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block11
     Microkernel.Stub.Code.block12 lefts rights
 fourth_works place cpu r m a o = refl
-

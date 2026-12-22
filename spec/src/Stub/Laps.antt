@@ -6,17 +6,18 @@ from Microkernel.Stub.Arrive use trapping
 from Microkernel.Stub.Arrives use retrying
 from Microkernel.Stub.Duties use Did, Does, Doing, does
 from Microkernel.Stub.Buffers use Misses, unwritten
-from Microkernel.Stub.Entered use Entered, calling, enters, leb_false, traps_back
+from Microkernel.Stub.Entered use Entered, Launching, Renewing, calling, enters, leb_false, traps_back
 from Microkernel.Stub.Evaluate use Mem, none_of, overlay
 from Microkernel.Stub.Good use Ends, Good, goes_map, plus
 from Microkernel.Stub.Jumps use landing
 from Microkernel.Stub.Keeps use Unchanged
-from Microkernel.Stub.Known use busy, entry_fixed, image, is_window
+from Microkernel.Stub.Known use busy, entry_fixed, image, is_window, trip_entry, trip_fixed
 from Microkernel.Stub.Handled use Quietly
 from Microkernel.Stub.Leaves use how_many
-from Microkernel.Stub.Lifts use Carries, Heedless, IsKept, is_aside, me
+from Microkernel.Stub.Lifts use Carries, IsKept, is_aside, me
 from Microkernel.Stub.Paging use ours_are, user_fixed, window, window_moves
-from Microkernel.Stub.Pasts use Past, forgets
+from Microkernel.Stub.Fresh use IsFresh, dropping, grows_by, rebase, still_fresh
+from Microkernel.Stub.Pasts use Follows, Past, forgets
 from Microkernel.Stub.Roams use Expected, Leaves, Onwards, Roams, Sees, roams, spares_marks
 from Microkernel.Stub.Shelves use shown
 from Microkernel.Stub.Shadow use Goes, Watched, followed, watched_from
@@ -69,9 +70,10 @@ from X86.Proofs.Basics use and_left, and_right, eq_of_beq
 from X86.Std.List use ◌∈◌
 from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
-from std.List use [], ◌∷◌
+from std.List use [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
+
 
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -123,13 +125,13 @@ outside_window a low =
     window_false true c h = absurd (h refl)
     window_false false c h = refl
 
-pub pinned_entry : (a : PAddr) → Pinned a → entry_fixed a ≡ true
-pinned_entry a pinned = rw (outside_window a omega, leb_false 0x41f_ffc0 a omega) refl
+pub pinned_trip : (a : PAddr) → Pinned a → trip_fixed a ≡ true
+pinned_trip a pinned = rw (outside_window a omega, leb_false 0x41f_ffc0 a omega) refl
 
-pub entry_window : (a : PAddr) → entry_fixed a ≡ true → Arrives.fixed a ≡ true
-entry_window a h = and_left (not (is_window a)) _ h
+pub trip_window : (a : PAddr) → trip_fixed a ≡ true → Arrives.fixed a ≡ true
+trip_window a h = and_left (not (is_window a)) _ h
 
-never_mine : (contents : Contents) (a : PAddr) → entry_fixed a ≡ true → ¬ Mine (window contents) a
+never_mine : (contents : Contents) (a : PAddr) → trip_fixed a ≡ true → ¬ Mine (window contents) a
 unfolding Mine window
 never_mine contents a h (i, mine) =
     let (low, high) = ours_are i mine in
@@ -139,7 +141,7 @@ never_mine contents a h (i, mine) =
           inside (leb 0x420_0000 a) (ltb a 0x440_0000)
             ((leb-eq-true_iff 0x420_0000 a).1 (omega low))
             ((ltb-eq-true_iff a 0x440_0000).1 (omega high))))
-      ∙ entry_window a h)
+      ∙ trip_window a h)
   where
     inside : (b c : Bool) → b ≡ true → c ≡ true → (b && c) ≡ true
     inside true c _ h = h
@@ -218,7 +220,7 @@ quiet_aside ProcessorEvent.evict h = refl
 -- `Held` is memory that no one may write on the way: the stub and its tables, and what else the kernel says.
 mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
     (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a)
-    (held : (a : PAddr) → Held a → entry_fixed a ≡ true)
+    (held : (a : PAddr) → Held a → trip_fixed a ≡ true)
     -- The registers and memory as the kernel calls `enter`
     (r : Regs) (m : Mem) (code : image m ≡ m) (marked : busy m ≡ m) (here : calling r ≡ r)
     (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000)
@@ -248,16 +250,35 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
     unfolding Holds world
     from_there x holds = traps_still x0 x (traps_back c runs r m code here x0 m0 entered) holds
 
-  -- `empty` says that the processor's store buffer is known to be.
-  pub data Lap (empty : Bool) (d : Processor) (now : Mem) : Type 0 where
+  -- `empty` says that the processor's store buffer is known to be. `past` is what it may still find of the
+  -- process's pages.
+  pub data Lap (empty : Bool) (past : Past) (d : Processor) (now : Mem) : Type 0 where
     entering :
-        (doing : Doing entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d.status d.regs now)
+        (doing : Doing entry_fixed c x86Isa
+          (λ _ _ _. ⊥)
+          (Renewing c runs r m code here)
+          d.status d.regs now)
         (rests : Rests d)
-        → Lap empty d now
+        → Lap empty past d now
+    -- The instruction that waits for the stores, and drops what was fetched early
+    renewing :
+        {fresh : Bool}
+        (watched : Watched Need.fresh entry_fixed c
+          (Launching c runs r m code here)
+          (record { settled = empty; fresh = fresh })
+          d now)
+        (dropped : fresh ≡ true → IsFresh past now) (rests : Rests d)
+        → Lap empty past d now
+    -- The rest of the way to the process
+    launching :
+        (doing : Doing entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d.status d.regs now)
+        (fresh : IsFresh past now) (rests : Rests d)
+        → Lap empty past d now
     inside :
         {x0 : Regs} {m0 : Mem} (entered : Entered r m x0 m0) (same : Unchanged user_fixed m0 now)
         (roams : Roams (shown m0) (its_starts x0 m0 entered) d)
-        → Lap empty d now
+        (fresh : (written : Bytes) × (past ≡ Past.since m0 written))
+        → Lap empty past d now
     leaving :
         {x0 : Regs} {m0 : Mem} (entered : Entered r m x0 m0) (x : Regs) (m' : Mem) (e : Bool)
         (holds : Holds (world (its_starts x0 m0 entered)) x) (same : Unchanged user_fixed m0 m')
@@ -266,31 +287,35 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
           (Quietly c runs (Back c runs r m low x0 m0 entered))
           d.status d.regs now)
         (rests : Rests d)
-        → Lap empty d now
+        → Lap empty past d now
     -- The instruction that waits for the stores
     waiting :
-        {x0 : Regs} {m0 : Mem} (entered : Entered r m x0 m0)
-        {fresh : Bool} (watched : Watched Need.settled Arrives.fixed c (Calmly x0 m0 entered) (record { settled = empty; fresh = fresh }) d now)
+        {x0 : Regs} {m0 : Mem} (entered : Entered r m x0 m0) {fresh : Bool}
+        (watched : Watched Need.settled Arrives.fixed c
+          (Calmly x0 m0 entered)
+          (record { settled = empty; fresh = fresh })
+          d now)
         (rests : Rests d)
-        → Lap empty d now
+        → Lap empty past d now
     -- The rest of the handler, which stores nothing
     calming :
-        {x0 : Regs} {m0 : Mem} (entered : Entered r m x0 m0)
-        (drained : empty ≡ true)
-        {so : So} (watched : Watched Need.nothing Arrives.fixed c (Back c runs r m low x0 m0 entered) so d now)
+        {x0 : Regs} {m0 : Mem} (entered : Entered r m x0 m0) (drained : empty ≡ true) {so : So}
+        (watched : Watched Need.nothing Arrives.fixed c
+          (Back c runs r m low x0 m0 entered)
+          so d now)
         (rests : Rests d)
-        → Lap empty d now
+        → Lap empty past d now
 
   -- What a step leaves: the trip goes on, or it is over.
-  pub data Later (empty : Bool) (d : Processor) (now : Mem) : Type 0 where
-    going : (lap : Lap empty d now) → Later empty d now
+  pub data Later (empty : Bool) (past : Past) (d : Processor) (now : Mem) : Type 0 where
+    going : (lap : Lap empty past d now) → Later empty past d now
     over :
         (drained : empty ≡ true) (ready : d.status ≡ Status.ready) (back : Home d.regs now)
         (rests : Rests d)
-        → Later empty d now
+        → Later empty past d now
 
   held_fixed : (a : PAddr) → Held a → Arrives.fixed a ≡ true
-  held_fixed a h = entry_window a (held a h)
+  held_fixed a h = trip_window a (held a h)
 
   -- What the kernel's registers and tables are does not change in ring 3.
   trapping_plain : (x : Regs) → Traps-from x → plain x ≡ x
@@ -306,8 +331,8 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
     abbrev now : Mem
     now = mem_of seen
 
-    abbrev Result : Bool → Type 0
-    Result empty = (past : Past) → Carries Held pinned (Heedless Held pinned Later) empty past d d' now e
+    abbrev Result : Bool → Past → Type 0
+    Result empty past = Carries Held pinned Later empty past d d' now e
 
     unknown : {empty : Bool}
         → false ≡ true
@@ -345,21 +370,24 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             of_rest (Prog.ret _) h = tt
             of_rest (Prog.ask _ _) h = tt
 
-    from_enter :
-        Doing entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d.status d.regs now
+    from_enter : {empty : Bool} {past : Past}
+        → Doing entry_fixed c x86Isa
+            (λ _ _ _. ⊥)
+            (Renewing c runs r m code here)
+            d.status d.regs now
         → Rests d
         → Sees me seen e
         → Expected e
-        → {empty : Bool} → Result empty
-    unfolding Running.Goes
+        → Result empty past
     from_enter doing rests sees expected =
         let did =
-          does entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) me seen has ram doing rests step sees
-            expected in
-        λ _. record {
+          does entry_fixed c x86Isa (λ _ _ _. ⊥) (Renewing c runs r m code here) me seen has ram
+            doing rests step sees expected in
+        record {
           aside = quiet_aside e did.quiet;
           marks = did.marks;
-          spares = spared_of Held entry_fixed held (stored e) did.spared;
+          spares =
+              spared_of Held entry_fixed (λ a h. trip_entry a (held a h)) (stored e) did.spared;
           traps = λ x same. absurd (trapped doing x same);
           empty' = false;
           still_empty = unknown;
@@ -370,22 +398,149 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       where
         onwards : {e : ProcessorEvent} {m1 : Mem}
             → Rests d'
-            → Does entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d' m1 e
-            → Later false d' m1
+            → Does entry_fixed c x86Isa (λ _ _ _. ⊥) (Renewing c runs r m code here) d' m1 e
+            → Later false Past.unknown d' m1
         onwards rests (Does.goes_on doing) = Later.going (Lap.entering doing rests)
-        onwards {m1} rests (Does.is_done ready entered) = Later.going (
-            Lap.inside entered (λ _ _. refl)
-              (record {
-                regs = its_registers r m tiles msrs sysenter no_ldt here marked d'.regs m1 entered;
-                goes =
-                    subst
-                      (Running.Goes (tables (window (shown m1)) (its_starts d'.regs m1 entered)))
-                      (sym ready) tt;
-                tidy = rests.tidy;
-                silent = rests.silent;
-                settled = rests.settled;
-              }))
+        onwards rests (Does.is_done ready renews) = Later.going (
+            Lap.renewing
+              (watched_from Need.fresh entry_fixed c (Launching c runs r m code here) so_far 0 ready
+                renews)
+              (λ h. absurd (false≢true h)) rests)
         onwards rests (Does.raises _ _ never) = absurd never
+
+    -- The instruction that waits for the stores raises no exception, and nor does the handler's end.
+    never_raises : {need : Need} {fixed : PAddr → Bool} {so : So} {Q : Ends}
+        → Watched need fixed c Q so d now
+        → (x : Exception) → e ≡ ProcessorEvent.raise x
+        → ⊥
+    never_raises {need} {fixed} {Q = Q} watched x same =
+        Microkernel.Stub.Shadow.no_raise need fixed c Q watched
+          (subst (Raised d) same (raised step)).1
+
+    was_so : (b : Bool) → not b ≡ false → b ≡ true
+    was_so true h = refl
+    was_so false h = absurd (false≢true (sym h))
+
+    from_renewing : {empty fresh : Bool} {past : Past}
+        → Watched Need.fresh entry_fixed c
+            (Launching c runs r m code here)
+            (record { settled = empty; fresh = fresh })
+            d now
+        → (fresh ≡ true → IsFresh past now)
+        → Rests d
+        → Sees me seen e
+        → Expected e
+        → Result empty past
+    from_renewing {empty} {fresh} {past} watched dropped rests sees expected =
+        let did =
+          followed Need.fresh entry_fixed c (Launching c runs r m code here) me seen has ram watched
+            rests step sees expected in
+        go did.goes did
+      where
+        so : So
+        so = record { settled = empty; fresh = fresh }
+
+        go :
+            Goes Need.fresh entry_fixed c
+              (Launching c runs r m code here)
+              so d'
+              (overlay (stored e) now)
+              e
+            → Microkernel.Stub.Shadow.Followed Need.fresh entry_fixed c
+                (Launching c runs r m code here)
+                {p = cfg.profile}
+                {isRam = Config.isRam cfg}
+                so d' now e
+            → Result empty past
+        go (Goes.goes_on so' grows watched') did =
+            let renewed = dropping e did.spared grows dropped in
+            record {
+              aside = quiet_aside e did.quiet;
+              marks = did.marks;
+              spares =
+                  spared_of Held entry_fixed (λ a h. trip_entry a (held a h)) (stored e) did.spared;
+              traps = λ x same. absurd (never_raises watched x same);
+              empty' = so'.settled;
+              still_empty = λ h. elim (grows.settled h) [
+                | inl was ↦ inl (was, did.fills)
+                | inr waits ↦ inr waits
+              ];
+              past' = renewed.past';
+              follows = renewed.follows;
+              next = Later.going (Lap.renewing watched' renewed.dropped did.rests);
+            }
+        go (Goes.is_done ready launches waited) did =
+            let (follows, still) = still_fresh e did.spared (dropped (was_so fresh waited)) in
+            record {
+              aside = quiet_aside e did.quiet;
+              marks = did.marks;
+              spares =
+                  spared_of Held entry_fixed (λ a h. trip_entry a (held a h)) (stored e) did.spared;
+              traps = λ x same. absurd (never_raises watched x same);
+              empty' = false;
+              still_empty = unknown;
+              past' = past;
+              follows = follows;
+              next = Later.going (
+                  Lap.launching (Doing.between (plus 7 (plus 8 (plus 16 1))) ready launches) still
+                    did.rests);
+            }
+
+    from_launch : {empty : Bool} {past : Past}
+        → Doing entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d.status d.regs now
+        → IsFresh past now
+        → Rests d
+        → Sees me seen e
+        → Expected e
+        → Result empty past
+    unfolding Running.Goes
+    from_launch {empty} {past} doing fresh rests sees expected = go did.does
+      where
+        did : Did entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d.status d' now e
+        did =
+            does entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) me seen has ram doing rests step
+              sees expected
+
+        leaves : {past' : Past}
+            → Follows past past' empty now e
+            → Later false past' d' (overlay (stored e) now)
+            → Result empty past
+        leaves {past'} follows next = record {
+          aside = quiet_aside e did.quiet;
+          marks = did.marks;
+          spares =
+              spared_of Held entry_fixed (λ a h. trip_entry a (held a h)) (stored e) did.spared;
+          traps = λ x same. absurd (trapped doing x same);
+          empty' = false;
+          still_empty = unknown;
+          past' = past';
+          follows = follows;
+          next = next;
+        }
+
+        go : {x : ProcessorEvent}
+            → Does entry_fixed c x86Isa (λ _ _ _. ⊥) (Entered r m) d' (overlay (stored e) now) x
+            → Result empty past
+        go (Does.goes_on doing) =
+            let (follows, still) = still_fresh e did.spared fresh in
+            leaves follows (Later.going (Lap.launching doing still did.rests))
+        go (Does.is_done ready entered) = leaves (rebase e did.spared fresh) (
+            Later.going (
+              Lap.inside entered (λ _ _. refl)
+                (record {
+                  regs = its_registers r m tiles msrs sysenter no_ldt here marked d'.regs _ entered;
+                  goes =
+                      subst
+                        (Running.Goes (
+                          tables (window (shown (overlay (stored e) now)))
+                            (its_starts d'.regs _ entered)))
+                        (sym ready) tt;
+                  tidy = did.rests.tidy;
+                  silent = did.rests.silent;
+                  settled = did.rests.settled;
+                })
+                ([], refl)))
+        go (Does.raises _ _ never) = absurd never
 
     unchanged : (m0 : Mem) (bytes : Bytes)
         → Each (Mine (window (shown m0))) (Bytes-loc bytes)
@@ -465,7 +620,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
               (x86Isa c x (EntryPoint.exception e))
           → d'.regs ≡ x
           → Rests d'
-          → Lap false d' m'
+          → {past : Past} → Lap false past d' m'
       delivers x m' holds same e status regs rests =
           Lap.leaving entered x m' (may_fault e) holds same
             (Doing.during (plus (how_many (has_code e)) 16) status (
@@ -484,17 +639,18 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       from_inside :
           Unchanged user_fixed m0 now
           → Roams (shown m0) (its_starts x0 m0 entered) d
+          → {past : Past} → (written : Bytes) × (past ≡ Past.since m0 written)
           → Sees me seen e
           → Expected e
-          → {empty : Bool} → Result empty
+          → {empty : Bool} → Result empty past
       unfolding Table.get Table.ofFn
-      from_inside same there sees expected =
+      from_inside same there {past} (written, is_past) sees expected =
           let (marks, harmless, onwards) =
             roams me seen has (shown m0) (its_starts x0 m0 entered) user_plain
               (λ a fixed. same a fixed ∙ sym (ap (λ m. m a) is_there)) step there sees expected in
           let (aside, own) = writes_own e harmless marks in
           let same' = unchanged m0 (stored e) own same in
-          λ _. record {
+          record {
             aside = aside;
             marks = marks;
             spares = λ a h.
@@ -503,27 +659,30 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             empty' = false;
             still_empty = unknown;
             traps = λ x _. trapping_user d.regs (from_there x0 m0 entered d.regs there.regs);
-            past' = Past.unknown;
-            follows = forgets;
-            next = Later.going (go onwards same');
+            past' = Past.since m0 (stored e ++ written);
+            follows =
+                subst (λ past. Follows past (Past.since m0 (stored e ++ written)) _ now e)
+                  (sym is_past) (grows_by e);
+            next = Later.going (go (stored e ++ written, refl) onwards same');
           }
         where
           is_there : image m0 ≡ m0
           is_there = let (_, _, _, _, _, code) = entered in code
 
-          go : {e : ProcessorEvent}
+          go : {e : ProcessorEvent} {past : Past}
+              → (written : Bytes) × (past ≡ Past.since m0 written)
               → Onwards (shown m0) (its_starts x0 m0 entered) c d' e
               → Unchanged user_fixed m0 (overlay (stored e) now)
-              → Lap false d' (overlay (stored e) now)
-          go (Onwards.stays still) same = Lap.inside entered same still
-          go (Onwards.faults x left) same =
+              → Lap false past d' (overlay (stored e) now)
+          go past (Onwards.stays still) same = Lap.inside entered same still past
+          go _ (Onwards.faults x left) same =
               delivers d'.regs now left.regs same x left.begins refl (record {
                 plainly = user_plain d'.regs left.regs;
                 tidy = left.tidy;
                 silent = left.silent;
                 settled = left.settled;
               })
-          go (Onwards.timed stopped left) same =
+          go _ (Onwards.timed stopped left) same =
               Lap.leaving entered d'.regs now false left.regs same
                 (Doing.during 19 left.begins (
                   comes_back_in_time c runs r m low x0 m0 entered d'.regs now
@@ -554,13 +713,13 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
           → Rests d
           → Sees me seen e
           → Expected e
-          → {empty : Bool} → Result empty
+          → {empty : Bool} {past : Past} → Result empty past
       from_leaving x m' b holds same doing rests sees expected =
           let did =
             does Arrives.fixed c x86Isa (Caught b x m')
               (Quietly c runs (Back c runs r m low x0 m0 entered)) me seen has ram doing rests step
               sees expected in
-          λ _. record {
+          record {
             aside = quiet_aside e did.quiet;
             marks = did.marks;
             spares = spared_of Held Arrives.fixed held_fixed (stored e) did.spared;
@@ -583,54 +742,51 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
                   d'
                   (overlay (stored e) now)
                   e
-              → Later false d' (overlay (stored e) now)
+              → Later false Past.unknown d' (overlay (stored e) now)
           onwards rests (Does.goes_on doing) =
               Later.going (Lap.leaving entered x m' b holds same doing rests)
           onwards rests (Does.is_done ready quietly) = Later.going (
               Lap.waiting entered
-                (watched_from Need.settled Arrives.fixed c (Calmly x0 m0 entered) so_far 0 ready quietly)
+                (watched_from Need.settled Arrives.fixed c (Calmly x0 m0 entered) so_far 0 ready
+                  quietly)
                 rests)
           onwards rests (Does.raises y begins (_, _, is, unchanged')) = Later.going (
               delivers d'.regs now (retried x d'.regs holds is)
                 (Stages.changes user_fixed m0 m' now same (narrower m' now unchanged')) y begins
                 refl rests)
 
-      -- Neither of the last two parts raises an exception.
-      was : (b : Bool) → not b ≡ false → b ≡ true
-      was true h = refl
-      was false h = absurd (false≢true (sym h))
-
-      never_raises : {need : Need} {so : So} {Q : Ends}
-          → Watched need Arrives.fixed c Q so d now
-          → (x : Exception) → e ≡ ProcessorEvent.raise x
-          → ⊥
-      never_raises {need} {Q = Q} watched x same =
-          Microkernel.Stub.Shadow.no_raise need Arrives.fixed c Q watched
-            (subst (Raised d) same (raised step)).1
-
-      from_waiting : {empty fresh : Bool}
-          → Watched Need.settled Arrives.fixed c (Calmly x0 m0 entered) (record { settled = empty; fresh = fresh }) d now
+      from_waiting : {empty fresh : Bool} {past : Past}
+          → Watched Need.settled Arrives.fixed c
+              (Calmly x0 m0 entered)
+              (record { settled = empty; fresh = fresh })
+              d now
           → Rests d
           → Sees me seen e
           → Expected e
-          → Result empty
-      from_waiting {empty} {fresh} watched rests sees expected =
+          → Result empty past
+      from_waiting {empty} {fresh} {past} watched rests sees expected =
           let did =
-            followed Need.settled Arrives.fixed c (Calmly x0 m0 entered) me seen has ram watched rests step
-              sees expected in
+            followed Need.settled Arrives.fixed c (Calmly x0 m0 entered) me seen has ram watched
+              rests step sees expected in
           go did.goes did
         where
           go :
-              Goes Need.settled Arrives.fixed c (Calmly x0 m0 entered) (record { settled = empty; fresh = fresh }) d' (overlay (stored e) now) e
+              Goes Need.settled Arrives.fixed c
+                (Calmly x0 m0 entered)
+                (record { settled = empty; fresh = fresh })
+                d'
+                (overlay (stored e) now)
+                e
               → Microkernel.Stub.Shadow.Followed Need.settled Arrives.fixed c
                   (Calmly x0 m0 entered)
                   {p = cfg.profile}
                   {isRam = Config.isRam cfg}
-                  (record { settled = empty; fresh = fresh }) d' now e
-              → Result empty
+                  (record { settled = empty; fresh = fresh })
+                  d' now e
+              → Result empty past
           go goes did =
               let (empty', still, next) = ends goes in
-              λ _. record {
+              record {
                 aside = quiet_aside e did.quiet;
                 marks = did.marks;
                 spares = spared_of Held Arrives.fixed held_fixed (stored e) did.spared;
@@ -645,34 +801,39 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
               ends :
                   Goes Need.settled Arrives.fixed c
                     (Calmly x0 m0 entered)
-                    (record { settled = empty; fresh = fresh }) d'
+                    (record { settled = empty; fresh = fresh })
+                    d'
                     (overlay (stored e) now)
                     e
                   → (empty' : Bool) × (empty' ≡ true
                       → ((empty ≡ true) × (fills_none e ≡ true)) ⊎ (waits_for e ≡ true))
-                    × Later empty' d' (overlay (stored e) now)
+                    × Later empty' Past.unknown d' (overlay (stored e) now)
               ends (Goes.goes_on so' later watched) = (so'.settled,
-                  λ h. elim (later.settled h) [ inl was ↦ inl (was, did.fills) | inr waits ↦ inr waits ],
+                  λ h. elim (later.settled h) [
+                    | inl was ↦ inl (was, did.fills)
+                    | inr waits ↦ inr waits
+                  ],
                   Later.going (Lap.waiting entered watched did.rests))
-              ends (Goes.is_done ready calmly waited) = (true, λ _. inl (was empty waited, did.fills),
+              ends (Goes.is_done ready calmly waited) = (true,
+                  λ _. inl (was_so empty waited, did.fills),
                   Later.going (
                     Lap.calming entered refl
-                      (watched_from Need.nothing Arrives.fixed c (Back c runs r m low x0 m0 entered) so_far
-                        21 ready calmly)
+                      (watched_from Need.nothing Arrives.fixed c (Back c runs r m low x0 m0 entered)
+                        so_far 21 ready calmly)
                       did.rests))
 
-      from_calming : {empty : Bool} {so : So}
+      from_calming : {empty : Bool} {so : So} {past : Past}
           → empty ≡ true
           → Watched Need.nothing Arrives.fixed c (Back c runs r m low x0 m0 entered) so d now
           → Rests d
           → Sees me seen e
           → Expected e
-          → Result empty
+          → Result empty past
       from_calming {empty} {so} drained watched rests sees expected =
           let did =
-            followed Need.nothing Arrives.fixed c (Back c runs r m low x0 m0 entered) me seen has ram
-              watched rests step sees expected in
-          λ _. record {
+            followed Need.nothing Arrives.fixed c (Back c runs r m low x0 m0 entered) me seen has
+              ram watched rests step sees expected in
+          record {
             aside = quiet_aside e did.quiet;
             marks = did.marks;
             spares = spared_of Held Arrives.fixed held_fixed (stored e) did.spared;
@@ -691,17 +852,25 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
                   so d'
                   (overlay (stored e) now)
                   e
-              → Later true d' (overlay (stored e) now)
+              → Later true Past.unknown d' (overlay (stored e) now)
           ends rests (Goes.goes_on _ _ watched) =
               Later.going (Lap.calming entered refl watched rests)
           ends rests (Goes.is_done ready back _) =
               Later.over refl ready (record { x0 = x0; m0 = m0; entered = entered; back = back })
                 rests
 
-    laps : {empty : Bool} → Lap empty d now → Sees me seen e → Expected e → Result empty
+    laps : {empty : Bool} {past : Past}
+        → Lap empty past d now
+        → Sees me seen e
+        → Expected e
+        → Result empty past
     laps (Lap.entering doing rests) sees expected = from_enter doing rests sees expected
-    laps (Lap.inside entered same there) sees expected =
-        from_inside entered same there sees expected
+    laps (Lap.renewing watched dropped rests) sees expected =
+        from_renewing watched dropped rests sees expected
+    laps (Lap.launching doing fresh rests) sees expected =
+        from_launch doing fresh rests sees expected
+    laps (Lap.inside entered same there past) sees expected =
+        from_inside entered same there past sees expected
     laps (Lap.leaving entered x m' b from_ same doing rests) sees expected =
         from_leaving entered x m' b from_ same doing rests sees expected
     laps (Lap.waiting entered watched rests) sees expected =
@@ -718,35 +887,47 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
   }
 
   -- **From anywhere on the way, any step of the machine leads on, or back to the kernel.**
-  pub trip : IsKept Held pinned cfg (Heedless Held pinned Lap) (Heedless Held pinned Later)
+  pub trip : IsKept Held pinned cfg Lap Later
   trip = record {
-    steps = λ {past} seen has lap step sees expected _. laps seen has step lap sees expected past;
+    steps = λ seen has lap step sees expected _. laps seen has step lap sees expected;
     silent = quiet;
     retimed = again;
   }
     where
-      quiet : {empty : Bool} {d : Processor} {now : Mem} → Lap empty d now → IsSilent d.apic
+      quiet : {empty : Bool} {past : Past} {d : Processor} {now : Mem}
+          → Lap empty past d now
+          → IsSilent d.apic
       quiet (Lap.entering _ rests) = rests.silent
-      quiet (Lap.inside _ _ there) = there.silent
+      quiet (Lap.renewing _ _ rests) = rests.silent
+      quiet (Lap.launching _ _ rests) = rests.silent
+      quiet (Lap.inside _ _ there _) = there.silent
       quiet (Lap.leaving _ _ _ _ _ _ _ rests) = rests.silent
       quiet (Lap.waiting _ _ rests) = rests.silent
       quiet (Lap.calming _ _ _ rests) = rests.silent
 
       -- What is watched says nothing of the timers.
-      again : {empty : Bool} {d : Processor} {now : Mem} (a : _)
-          → Lap empty d now
+      again : {empty : Bool} {past : Past} {d : Processor} {now : Mem} (a : _)
+          → Lap empty past d now
           → IsSilent a
-          → Later empty (record d { apic = a }) now
+          → Later empty past (record d { apic = a }) now
       again {d} a (Lap.entering doing rests) silent =
           Later.going (Lap.entering doing (retimed_rests d a rests silent))
-      again a (Lap.inside entered same there) silent = Later.going (
-          Lap.inside entered same (record {
-            regs = there.regs;
-            goes = there.goes;
-            tidy = there.tidy;
-            silent = silent;
-            settled = there.settled;
-          }))
+      again {d} a (Lap.renewing watched dropped rests) silent = Later.going (
+          Lap.renewing
+            (record { shadow = watched.shadow; follows = watched.follows; doing = watched.doing })
+            dropped (retimed_rests d a rests silent))
+      again {d} a (Lap.launching doing fresh rests) silent =
+          Later.going (Lap.launching doing fresh (retimed_rests d a rests silent))
+      again a (Lap.inside entered same there past) silent = Later.going (
+          Lap.inside entered same
+            (record {
+              regs = there.regs;
+              goes = there.goes;
+              tidy = there.tidy;
+              silent = silent;
+              settled = there.settled;
+            })
+            past)
       again {d} a (Lap.leaving entered x m' b from_ same doing rests) silent =
           Later.going (Lap.leaving entered x m' b from_ same doing (retimed_rests d a rests silent))
       again {d} a (Lap.waiting entered watched rests) silent = Later.going (
