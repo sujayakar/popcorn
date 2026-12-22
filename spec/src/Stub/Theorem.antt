@@ -2,7 +2,7 @@
 -- in which the stub leaves the machine.
 
 from Microkernel.Alone use Real
-from Microkernel.Boots use Boots, HasHeader, IsCorrectOn, IsGood, IsHost, base_of, quiet
+from Microkernel.Boots use Boots, HasHeader, IsCorrectOn, IsGood, IsHost, TurnEnds, base_of, quiet
 from Microkernel.Handoff use Handoff, the_processor
 from Microkernel.Ports use PortEvent, ports_used
 from Microkernel.Session use bytes_of, code_from
@@ -23,12 +23,13 @@ from Microkernel.Stub.Lifts use Carries, IsKept, IsUnderWay, Unseen, Went, me, o
 use Microkernel.Stub.Shadow
 from Microkernel.Stub.Roams use Expected, Sees
 use Microkernel.Stub.Pasts
+from Microkernel.Stub.Calm use in_kernel
 from Microkernel.Stub.Careful use Need, So, so_far
 from Microkernel.Stub.Obeys use obeys
 from PopcornModel.Facts use RunsIt
 from PopcornModel.X86 use listed, words_in
 from Microkernel.Stub.Pasts use Past, forgets
-from Microkernel.Stub.Shadow use Goes, Shadows, Watched, followed, good_of, no_raise, watched_from
+from Microkernel.Stub.Shadow use Goes, Left, Shadows, Watched, followed, good_of, no_raise, watched_from
 from Microkernel.Stub.Shown use IsShown
 from Microkernel.Stub.Sight use Pinned
 from Microkernel.Stub.Silent use IsSilent, is_timer
@@ -41,6 +42,7 @@ from Microkernel.Stub.Works use Rests, mem_of, stored
 from Prim.Native.Nat use ℕ, ◌/◌, ◌<◌, ◌≤◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
+use X86.Std.BitVec
 from X86.Base.Bits use Bits
 from X86.Base.Lts use Steps
 use X86.Base.Table
@@ -48,7 +50,7 @@ use X86.Config.Config
 from X86.Config.Config use Config, CpuModel, CpuModel-has
 use X86.Config.Feature
 from X86.Config.Feature use Feature
-from X86.Init use Fin, eqFin
+from X86.Init use Fin, eqBits, eqFin, ◌==◌
 from X86.Isa use x86Isa
 from X86.Machine.Step use Processor-Step
 from X86.Machine.Fresh use Processor-Fresh
@@ -62,7 +64,7 @@ from X86.Machine.Prog use Exit, Prog, Unmodelled
 from X86.State.Apic use ApicSignal
 from X86.State.Interrupt use Exception
 from X86.State.Regs use Regs
-from X86.State.Segment use ring3
+from X86.State.Segment use ring0, ring3
 from X86.Std.Fin use first
 from X86.Std.List use ◌∈◌
 from native.List use length
@@ -94,19 +96,23 @@ abbrev is_down : Outcome → Bool
 is_down Outcome.shutdown = true
 is_down _ = false
 
-pub is_good : {Allows : List PortEvent → Type 0} (cfg : Config 1) (s : X86Machine 1)
+pub is_good : {Allows Runs : List PortEvent → Type 0} (cfg : Config 1) (s : X86Machine 1)
     → Allows []
+    → ((the_processor s).status ≡ Status.ready
+        → (the_processor s).regs.system.cpl ≡ ring3
+        → Runs [])
     → IsFine (the_processor s)
     → ((i : Fin 1) (x : Exception) (t : X86Machine 1)
         → quiet cfg s (Label.processor i (ProcessorEvent.raise x)) t
         → (the_processor s).regs.system.cpl ≡ ring3)
-    → IsGood Allows cfg [] s
+    → IsGood Allows Runs cfg [] s
 unfolding Machine-outcome join
-is_good cfg s nothing fine traps = record {
+is_good cfg s nothing in_turn fine traps = record {
   is_modeled = λ reason stuck. modeled reason stuck fine;
   is_up = up fine;
   kernel_never_traps = traps;
   ports = nothing;
+  in_turn = in_turn;
 }
   where
     modeled : (reason : Unmodelled)
@@ -136,17 +142,41 @@ is_good cfg s nothing fine traps = record {
         true≢false (ap is_down (sym down) ∙ not_down)
 
 pub extend :
-    {Allows : List PortEvent → Type 0} {cfg : Config 1} (l : Label 1) (labels : List (Label 1))
+    {Allows Runs : List PortEvent → Type 0} {cfg : Config 1} (l : Label 1) (labels : List (Label 1))
     (s : X86Machine 1)
     → Unseen l
-    → IsGood Allows cfg labels s
-    → IsGood Allows cfg (l ∷ labels) s
-extend {Allows} l labels s silent good = record {
+    → IsGood Allows Runs cfg labels s
+    → IsGood Allows Runs cfg (l ∷ labels) s
+extend {Allows} {Runs} l labels s silent good = record {
   is_modeled = good.is_modeled;
   is_up = good.is_up;
   kernel_never_traps = good.kernel_never_traps;
   ports = subst Allows (sym (silent (ports_used labels))) good.ports;
+  in_turn = λ ready user. subst Runs (sym (silent (ports_used labels))) (good.in_turn ready user);
 }
+
+-- Between the kernel's instructions, the processor is in ring 0.
+pub calm_in_kernel : (r : Regs) → calm r ≡ r → r.cpl ≢ ring3
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+calm_in_kernel r is_calm user =
+    let same : ring0 ≡ ring3 = sym (in_kernel r is_calm) ∙ user in
+    false≢true (subst (λ level. (level == ring3) ≡ true) (sym same) refl)
+
+pub watched_in_kernel :
+    (need : Need) (fixed : PAddr → Bool) (c : X86.Config.Config.CpuModel)
+    (Q : Microkernel.Stub.Good.Ends) {so : So} {d : Processor} {m : Mem}
+    → Watched need fixed c Q so d m
+    → d.status ≡ Status.ready
+    → d.regs.cpl ≢ ring3
+watched_in_kernel need fixed c Q {so} {d} {m} watched is_ready = go watched.follows watched.doing
+  where
+    go : {shadow : Status}
+        → Shadows need fixed c Q so d.status shadow
+        → Left need fixed c Q shadow d.regs m
+        → d.regs.cpl ≢ ring3
+    go _ (Doing.between _ _ rest) = calm_in_kernel d.regs rest.0
+    go (Shadows.resting _ rests) (Doing.during _ running _) = absurd (cc (rests, running))
+    go (Shadows.busy _ _ busy _) (Doing.during _ _ _) = absurd (cc (is_ready, busy))
 
 -- What is watched of a careful instruction is never stuck.
 pub watched_fine :
@@ -380,9 +410,12 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
     is_safe : {t u : X86Machine 1} {labels : List (Label 1)}
         → Steps (quiet cfg) t labels u
         → OnTheWay t
-        → IsGood Allows cfg labels u
+        → IsGood Allows TurnEnds cfg labels u
     is_safe (Steps.nil {s}) way =
         is_good cfg s nothing
+          (λ ready user. absurd (
+            watched_in_kernel Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
+              way.processor.watched ready user))
           (watched_fine Need.nothing boot_fixed (cfg.cpu (first 0)) (Booted m)
             way.processor.watched)
           λ i x t step.
@@ -405,8 +438,8 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
         go : {d : Processor}
             → Later cfg runs (has_ram cfg host) m went.still.empty d (mem_of went.still.seen)
             → d ≡ the_processor t
-            → (OnTheWay t → IsGood Allows cfg ls u)
-            → IsGood Allows cfg ls u
+            → (OnTheWay t → IsGood Allows TurnEnds cfg ls u)
+            → IsGood Allows TurnEnds cfg ls u
         go (Later.going still) same onwards = onwards (record {
           seen = went.still.seen;
           shown = went.still.shown;

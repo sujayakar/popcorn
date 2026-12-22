@@ -1,5 +1,6 @@
 -- What is asked of the kernel's source, and how the machine comes to rest once that has ended.
 
+from KernelCalls.Rows use enter_name
 from Microkernel.Boots use IsHost, quiet
 from Microkernel.Ports use PortEvent, ports_used, wrote_byte
 from Microkernel.Stub.Lifts use only_one
@@ -7,7 +8,7 @@ from Prim.Native.Nat use zero, ℕ, ◌+◌
 from Prim.Native.String use String
 from Rattle.bare.specs.Lemmas.Jump use JumpsToItself
 from Rattle.bare.specs.Lemmas.Machine use Cores, HasEnded, IsUp, raises
-from Rattle.bare.specs.Lemmas.PortCalls use UsesPorts
+from Rattle.bare.specs.Lemmas.PortCalls use UsesPorts, calls as transfers_to, shown_as
 from Rattle.bare.specs.Lemmas.Ports use HasLeft, shows_as_port, tells_port
 from Rattle.bare.specs.Lemmas.Relation use processor_of
 from Rattle.bare.specs.Lemmas.Rest use is_at_rest, resting_runs, uses_none
@@ -15,11 +16,13 @@ from Rattle.bare.specs.Lemmas.Setting use Setup, pages_in
 from Rattle.running.specs.Lemmas.Ports use
     IsPorts, all_are_bytes, all_go_on, are_bytes, calls_in, only_ports
 from Rattle.running.specs.Lemmas.Setups use chip, config, setup_of
+from Rattle.x86_processor.specs.Instruction use control_state
 from Rattle.x86_processor.specs.Kernel use KernelMode
 from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleBehavior.Behavior use Snapshot, Status as Ending
 from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use ℤ
 from RattleInstances.Behavior use Source
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Kernel use Service
@@ -41,7 +44,8 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use Option, some
 
-from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The source
 
@@ -49,9 +53,10 @@ from std.Path use refl, sym, ◌∙◌, ◌≡◌
 -- source, which also passes through gates, and those use no port. A stack overflow is an end that the
 -- compiler may add at any call, and so one that `Allows` has to admit. The source may count on the machine's
 -- answers being honest.
+-- `Runs` is to hold of the ports used by each call that runs a process.
 pub record DoesItsJob (source : Source) (calls : List PortEvent → List Event)
     (Reports : Ending → (port code : ℕ) → Type 0) (IsHonest : List Event → Type 0)
-    (Allows : List PortEvent → Type 0) : Type 0 where
+    (Allows Runs : List PortEvent → Type 0) : Type 0 where
   pub starts_well : (seen : Snapshot) (used : List PortEvent)
       → IsShown source seen
       → calls used ≡ only_ports seen.trace
@@ -66,6 +71,15 @@ pub record DoesItsJob (source : Source) (calls : List PortEvent → List Event)
       → IsHonest seen.trace
       → Reports seen.status port code
       → Allows (used ++ [ wrote_byte port code ])
+  pub runs_well :
+      (seen later : Snapshot) (used : List PortEvent) (id : ThreadId) (arguments : List ℕ)
+      (result : ℤ)
+      → IsShown source seen
+      → IsShown source later
+      → later.trace ≡ seen.trace ++ shown_as id (transfers_to enter_name arguments) result
+      → calls used ≡ only_ports seen.trace
+      → are_bytes used ≡ true
+      → Runs used
 
 -- ## The end
 
@@ -80,12 +94,17 @@ no_calls _ _ _ (PortEvent.read _ Size32Down.b8 _ ∷ _) never _ = absurd (cc onl
 no_calls _ _ _ (_ ∷ _) _ never = absurd (cc only never)
 
 -- Once the kernel has ended, the machine does nothing more that anyone sees.
-pub record IsDone (late : List (Label 1)) (after : X86Machine 1) : Type 0 where
+pub record IsDone (boot : Regs) (late : List (Label 1)) (after : X86Machine 1) : Type 0 where
   pub up : (core : Fin 1) → IsUp (Table.get after.processors core)
   pub never_traps : (core : Fin 1) (event : ProcessorEvent)
       → Label.processor core event ∈ late
       → raises event ≡ false
   pub uses_nothing : ports_used late ≡ []
+  pub same_ring : (core : Fin 1) → (Table.get after.processors core).regs.cpl ≡ boot.cpl
+
+same_privilege : (r boot : Regs) → control_state r ≡ control_state boot → r.cpl ≡ boot.cpl
+unfolding control_state
+same_privilege _ _ same = ap (λ (r : Regs). r.cpl) same
 
 mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
     (executable : Executable (x86 (chip cfg host) abi)) (boot : Regs)
@@ -110,7 +129,7 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
           {now : Process (processor_of the_setup)}
         → HasEnded cores seat there now how
         → Steps (quiet cfg) there late after
-        → IsDone late after
+        → IsDone boot late after
     comes_to_rest is_only_seat leaves jumps {there} {after} {late} {how} ended steps =
         let core = ended.core in
         let is_only_core : (other : Fin 1) → core ≡ other =
@@ -134,4 +153,8 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
               no_calls uses.out_name uses.in_name 0 (ports_used late)
                 (all_go_on (uses_none uses) runs 0 ports late rest.goes_on ∙ rest.shows_nothing)
                 (all_are_bytes (uses_none uses) runs 0 ports late rest.goes_on);
+          same_ring = λ other.
+              subst (λ other. (Table.get after.processors other).regs.cpl ≡ boot.cpl)
+                (is_only_core other)
+                (same_privilege (Table.get after.processors core).regs boot rest.has_control);
         }

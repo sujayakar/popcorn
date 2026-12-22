@@ -72,7 +72,7 @@ from X86.Machine.Processor use Status
 from X86.Proofs.Basics use by_cases, eq_of_beq
 from X86.State.Apic use eqApicSignal
 from X86.State.Regs use Gpr, Regs
-from X86.State.Segment use Selector-isNull
+from X86.State.Segment use Selector-isNull, ring3
 from X86.Std.BitVec use toNat_lt
 use X86.Std.BitVec
 from X86.Std.Fin use Fin, first
@@ -81,6 +81,7 @@ from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌
 from std.Option use none, some
+
 
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -288,6 +289,24 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi) (layout : Layout)
           (same_mark paused.stub marked) low paused.is_base.xcr0 paused.is_base.msrs
           paused.is_base.sysenter paused.is_base.no_ldt away
 
+    pub window_in_kernel : {s : X86Machine 1} (way : Way)
+        → errand_of paused.gate ≡ Errand.window way
+        → IsAway s
+        → (the_processor s).status ≡ Status.ready
+        → (the_processor s).regs.cpl ≢ ring3
+    window_in_kernel {s} way same away is_ready =
+        Trips.window_in_kernel cfg (supported cfg host) (has_ram cfg host) (IsHeld layout)
+          (λ _ pinned. inl pinned) held_stays r m paused.is_base.is_set (same_code paused.stub code)
+          (same_mark paused.stub marked) low paused.is_base.xcr0 paused.is_base.msrs
+          paused.is_base.sysenter paused.is_base.no_ldt
+          (subst
+            (Trips.IsAway cfg (supported cfg host) (has_ram cfg host) (IsHeld layout)
+              (λ _ pinned. inl pinned) held_stays r m paused.is_base.is_set
+              (same_code paused.stub code) (same_mark paused.stub marked) low paused.is_base.xcr0
+              paused.is_base.msrs paused.is_base.sysenter paused.is_base.no_ldt s)
+            same away)
+          is_ready
+
     at_place : (gate : Gate) → paused.gate ≡ gate → r.rip ≡ Gate-place gate # 64
     at_place gate same = X86.Std.BitVec.ext _ _ (
         gate_is_there (is_code layout.image (toNat r.rip)) (toNat r.rip)
@@ -422,6 +441,39 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi) (layout : Layout)
   rows poke _ _ = (poke_row, refl, λ _. refl, refl)
   rows peek _ after = (peek_row, refl, λ _. refl, fits-from_bits i64 _ (toNat_lt _))
   rows enter _ _ = (enter_row, refl, λ _. refl, refl)
+
+  -- What the process shows once it has made the call, whatever the gate then does
+  pub record Asked (now : Process processor) (gate : Gate) (before : Registers) : Type 0 where
+    pub labels : List Middle.Label
+    pub later : Process processor
+    pub steps : ProcessSteps executable now labels later
+    pub result : ℤ
+    pub shows : later.trace ≡ now.trace ++ shown_as 0 (gate_call before gate) result
+    pub goes_on : later.ended ≡ none
+
+  pub has_asked : {now : Process processor} (paused : Paused now)
+      → Asked now paused.gate (registers_with paused.resumes paused.r.user)
+  has_asked {now} paused =
+      let gate = paused.gate in
+      let before = registers_with paused.resumes paused.r.user in
+      let drained = drains executable 0 now paused.goes_on in
+      let (row, has_row, allows, small) = rows gate before before in
+      let result = gate_answer gate before in
+      let asks : executable.kernel.service_at before
+          ≡ some (finds_transfer λ _. some (gate_call before gate)) =
+        rw (paused.there, paused.leads_back) refl in
+      let called =
+        makes_call (setup_at paused.r paused.is_base) drained.later 0 drained.goes_on
+          (ap (λ tasks. tasks 0) drained.tasks ∙ paused.is_task) (Gate-name gate)
+          (gate_words before gate) row result (_, asks, λ _. refl) has_row allows small in
+      record {
+        labels = _;
+        later = called.later;
+        steps = steps_append drained.steps called.steps;
+        result = result;
+        shows = called.shows ∙ ap (◌++ shown_as 0 (gate_call before gate) result) drained.trace;
+        goes_on = called.has_ended;
+      }
 
   mod _ {now : Process processor} (paused : Paused now) {t : X86Machine 1}
       (home : IsHome paused t) where
