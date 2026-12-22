@@ -4,12 +4,12 @@ A microkernel in [Rattle](https://github.com/sujayakar/rattle), proved correct d
 
 ```
 Two proved processes are ready. Type the machine code of a third, in hex:
-ffc3 b810000000 31ff 31d2 89d9 0f0b ebef
+bf00000000 ffc3 4989da ba00000000 b810000000 0f0b ebe8
 The first process wrote:
 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62 64
 ```
 
-It isn't a whole microkernel yet. There is one core. The two proved programs are written for a tiny machine, which the kernel plays in software; only your code is real x86 code. Programs are built into the kernel or typed, and nothing is proved about whether it ever finishes.
+It isn't a whole microkernel yet. There is one core, programs are built into the kernel or typed, and nothing is proved about whether it ever finishes. All three processes are x86 machine code and run the same way.
 
 ## Running it
 
@@ -28,9 +28,9 @@ The first build also builds Rattle's proof checker and linker, and checks the lo
 
 ## Breaking it
 
-Your process is the attacker. The first process starts it, and a worker. Whatever number you send, the worker doubles and sends on to the first process, which writes it to its page. When all have had 1000 turns, the kernel prints that page. You win if there is an odd number in it, or if you get the kernel to do anything but print it. It is proved that you can't.
+Your process is the attacker. The first process starts it, and a worker. Whatever number you send, the worker doubles and sends on to the first process, which writes it to its page. When all have had 300 turns, the kernel prints that page. You win if there is an odd number in it, or if you get the kernel to do anything but print it. It is proved that you can't.
 
-Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x4200000`, with `rsp` at `0x4202000` and 0 in the other registers. The page with number n is at `0x4201000 + 256 * n`, for n below 16. You have none at first, so what you write there is lost until you ask for one. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
+Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x8000000`, with `rsp` at `0x8002000` and 0 in the other registers. The page with number n is at `0x8001000 + 256 * n`, for n below 16. You have none at first, so what you write there is lost until you ask for one. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
 
 `ud2` calls the kernel, with the call's number in `rax`:
 
@@ -65,7 +65,6 @@ Anything else that traps ends the process, and the kernel says where. `rax` is 0
 | `spec/` | What it means for the image to be correct, and the proofs, in AnTT |
 | `model/` | The microkernel as its processes see it, what it keeps apart, and proofs of programs |
 | `system/` | The microkernel's own code: its processes, channels and pages, all system calls, and the loop around them |
-| `tiny/` | The tiny machine, which runs the two proved programs |
 | `ring3/` | A proof of what x86 code in ring 3 can do to the machine |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
@@ -75,6 +74,7 @@ Anything else that traps ends the process, and the kernel says where. `rax` is 0
 
 - **Proved: the boot stub.** By `linked_boots` in [`Theorem.antt`](spec/src/Stub/Theorem.antt), the image boots if its kernel is correct from the state in which the stub leaves the machine. That is for every order in which the processor may run ahead, cache translations or evict them.
 - **Proved: ring 3 and back.** [`Round.antt`](spec/src/Stub/Round.antt) follows the machine from where the kernel enters ring 3. Whatever code is there, and whenever the timer interrupts it, the machine uses no port, and the only way out is back to where the kernel called, with the kernel's memory and registers as they were. That rests on [`ring3/`](ring3/src/Together.antt), which goes through every instruction of the x86 model.
+- **Proved: what a process does there is what it does by itself.** [`Alone.antt`](spec/src/Alone.antt) says what x86 code makes of its registers and its two pages, with nothing about the kernel or any other process in it. By `HasBeenHonest` in [`Windows.antt`](klink/running/lemmas/Windows.antt), every turn in ring 3 is one of those. So the bytes that were typed are what runs, and nothing of the kernel or of another process can show in what they do.
 - **Proved: the linking.** If `boot_image::link` returns an image, then by `image_boots` in [`Boots.antt`](klink/image/lemmas/Boots.antt) that image boots, if the program is correct from the state where every item of its objects is in memory at its address, with its code relocated, and the processor is at its first instruction.
 - **Proved: the kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are the ports and the gates: it is safe, never panics, and does to its ports only what `Session.antt` allows. That doesn't say that it finishes, which Rattle's contracts can't express here.
 - **Proved: from the source to the ports.** By `is_correct` in [`Correct.antt`](klink/running/lemmas/Correct.antt), a machine that runs a compiled kernel does to its ports what the source does. [`Claimed.antt`](klink/running/lemmas/Claimed.antt) gets what that needs of the source from the check above. It assumes that the code is a correct compilation in place.
@@ -106,13 +106,20 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 - **`promises_hold`**: programs that are each proved on their own add up. One says what may be sent on each channel and proves of each program that it only sends that, supposing that it only receives that. Then it is so of the whole system, always.
 - **`beside_any_code`**: that still holds next to programs that nothing is known about, as long as they never get an end of a channel about which something was promised.
 
-[`Programs.antt`](model/src/Programs.antt) uses the last one for programs of a [tiny machine](model/src/Tiny.antt), which has 16 registers and 17 instructions. The first program starts an attacker and a worker. The worker doubles whatever the attacker sends it, and sends that on to the first program, which writes it down. The two proofs have a line for each instruction. The attacker isn't even a program for the tiny machine: by [`Beside.antt`](model/src/Beside.antt), on each of its turns it may write anything to its own pages, or make any call. By `only_even`, there are never any but even numbers in the first program's pages all the same.
+[`Programs.antt`](model/src/Programs.antt) uses the last one for the two programs that are built in, whose machine code is in [`Facts.antt`](model/src/Facts.antt). The first program starts your code and a worker. The worker doubles whatever your code sends it, and sends that on to the first program, which writes it down. The two proofs have a line for each instruction, whose meaning [`Code.antt`](model/src/Code.antt) gives in a few lines. Nothing is supposed of your code: on each of its turns it may write anything to its own pages, or make any call. By `only_even`, there are never any but even numbers in the first program's pages all the same.
 
-That carries through to the image. [`Session.antt`](spec/src/Session.antt) says that what the kernel prints is what the model has in the first program's page, for some order in which the processes had turns and for some choice of what the attacker did on each of its own. So by `all_are_even`, also there, the numbers are even, whatever was typed. It doesn't say that what runs is the code that was typed.
+That those few lines are what a processor does with these bytes is proved too, by `code_obeys` in [`Theorem.antt`](spec/src/Stub/Theorem.antt), from the x86 model's own instructions. [`Walked.antt`](spec/src/Stub/Walked.antt) runs each instruction of the two programs on every choice that the model leaves open, and [`Obeys.antt`](spec/src/Stub/Obeys.antt) puts these together to all that a process does in a turn, wherever the timer stops it.
+
+That carries through to the image. [`Session.antt`](spec/src/Session.antt) says that what the kernel prints is what the model has in the first program's page, for some order in which the processes had turns, each of which did what its own bytes do on the machine.
 
 By `never_shows_odd` in [`Screen.antt`](spec/src/Screen.antt), an image that `NeverStrays` has this property: once the machine has written to its exit port, all that it has shown is the greeting, the digits and spaces of what was typed, then nothing but 32 even numbers, and a line about the last process in ring 3 that ended, if any did. If the first process had ended, it would show a line that says so in place of the numbers.
 
-`cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits.
+`cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits. The same goes for `Alone.antt`, which leaves some more open:
+
+- when the timer stops a process, and what a clock, a random number generator or a question about the processor itself answers;
+- the selectors in `ds`, `es`, `fs` and `gs`, which the gate does reset, but the theorem doesn't say so;
+- registers that only AVX-512, AMX and APX have, which the kernel never turns on, and what `monitor` and `xrstor` note;
+- of what a process leaves behind, the address where it stopped if that was a double fault, and the upper halves of its registers if it wasn't in 64-bit mode.
 
 [`system/`](system/src/lib.rt) has the microkernel's data: a store of 64 processes, 64 channels and 256 pages, in fixed memory, and all of the system calls. Each call is verified against its specification in [`Store.antt`](system/specs/Store.antt), which says for the store what the model says for processes in general.
 
@@ -122,7 +129,7 @@ By `shares_no_page`, also there, no two processes ever have the same page of the
 
 [`kernel.rt`](system/src/kernel.rt) puts the store together with what runs the processes, which is a trait, `Machine`. `carry_out` does what a process has asked for and gives it the answer. [`turns.rt`](kernel/src/turns.rt) is the loop around that. A turn lets a process run until it asks for something or its time is up, and is proved to be a `turned`. By `IsReached`, whatever the kernel does after `start` is one of the runs that the theorems are about.
 
-The kernel's `Machine` is `Mixed`, in [`machine.rt`](kernel/src/machine.rt). It has the [tiny machine](tiny/src/lib.rt) for the proved programs, which runs one instruction per turn as [`Tiny.antt`](model/src/Tiny.antt) says, and ring 3 for all other code. All pages are in the kernel's own memory. For a turn in ring 3, the kernel copies the process's pages into a window of 2 MiB, enters ring 3, and copies them back once that traps. The contract of `run` says that a process in ring 3 changes only its own pages and its own registers. That holds because the rest is Rattle values that never leave the kernel's memory, which the gate into ring 3 is proved to leave alone.
+The kernel's `Machine` is in [`machine.rt`](kernel/src/machine.rt). All pages are in the kernel's own memory. For a turn, the kernel copies the process's code, pages and registers into a window, which ring 3 sees as two pages of 4 KiB, enters ring 3, and copies them back once that traps. Before that it clears what registers of its own a process could read. The contract of `run` says that a process changes only its own pages and its own registers, and that the change is one that `Alone.antt` allows. That holds because the rest is Rattle values that never leave the kernel's memory, which the gate into ring 3 is proved to leave alone.
 
 ### What ring 3 can do
 
@@ -133,10 +140,9 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 - It covers every instruction of the x86 model, with the processor set up as [`Stays.antt`](ring3/src/Stays.antt) asks. What the kernel doesn't save is switched off in ring 3, such as x87, SSE and AVX, and so is `syscall`. A program calls the kernel with `ud2`, which always traps.
 - Of what the processor notes when a program faults, the kernel can't rely on `CR2`, `DR6`, `DR7.GD` and `DEBUGCTL` being as it left them, and doesn't use them.
 - Where the model says that it doesn't cover some behaviour, it is stuck, and the theorems say nothing about what comes next.
-- What the kernel reads from the window is arbitrary to the proof. So nothing is proved of what a process in ring 3 finds there, such as its own registers from its last turn.
-- It says nothing about what a program can read. All processes in ring 3 use the same window, and the parts of it that a process has no page for aren't cleared. So one can leave notes for the next.
+- [`Alone.antt`](spec/src/Alone.antt) then says what a process reads: its own two pages, the processor's tables, and nothing else.
 - Devices write only to pages that are theirs, and the interrupt controller has only the timer to offer, which has to be assumed of them.
 
 ## What is next
 
-Several cores: a system call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile, once each has its own lock. Then programs in a file system image, that are x86 code and proved all the same.
+Several cores: a system call only needs its own process and one channel or one child, so the kernel can let the others go on meanwhile. Then a proof that the kernel finishes, and programs in a file system image.
