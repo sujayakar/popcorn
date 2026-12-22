@@ -1,15 +1,14 @@
--- What the machine does, from the boot on. It asks at the serial port for the code of a process, which
--- may be any code. It runs that next to two processes that are proved in
+-- What the machine does, from the boot on. It asks at the serial port for the machine code of a process,
+-- which may be any code. It runs that in ring 3, next to two processes that are proved in
 -- `../../model/src/Programs.antt`, and prints what the first one has written.
 
 from Microkernel.Boots use Boots
 from Microkernel.Ports use PortEvent, exit_port, overflow_port, read, wrote_byte
 from Microkernel.Protocol use Protocol, after_all, awaits, ends, hears, sends
 from PopcornModel.Machine use budget_with
-from PopcornModel.Names use Name
-from PopcornModel.Programs use IsEven, outcome, shows_only_even
-from PopcornModel.System use Resource
-from PopcornModel.Tiny use Page, decode, or_zero
+from PopcornModel.Programs use IsEven, machine, outcome, shows_only_even
+from PopcornModel.System use Resource, Turn
+from PopcornModel.Tiny use Page
 use Prim.Native.Char as Char
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
@@ -35,8 +34,8 @@ abbrev pub can_send : ℕ
 can_send = 0x20
 
 -- Each of these is a part of a protocol. It takes what comes `then`.
-abbrev pub set_up : Protocol → Protocol
-set_up then = sends 0x3f9 0 (
+abbrev pub sets_line : Protocol → Protocol
+sets_line then = sends 0x3f9 0 (
     sends 0x3fb 0x80 (
       sends data_port 1
         (sends 0x3f9 0 (sends 0x3fb 0x03 (sends 0x3fa 0x07 (sends 0x3fc 0x03 then))))))
@@ -67,33 +66,46 @@ digit_of key =
 abbrev pub ends_line : (key : ℕ) → Bool
 ends_line key = eqb key 10 || eqb key 13
 
--- Instructions of eight digits each. Room for more than these isn't there, and what isn't typed is 0,
--- which is an `exit`.
-pub record Typed : Type 0 where
-  pub code : List ℕ
-  pub digits : ℕ
-
-abbrev pub nothing_typed : Typed
-nothing_typed = record { code = replicate 18 0; digits = 0 }
-
-abbrev pub with_digit : (digit : ℕ) → Typed → Typed
-with_digit digit it =
-    let place = it.digits / 8 in
-    record {
-      code = set it.code place ((or_zero (get_elem? it.code place) * 16 + digit) % 2 ^ 32);
-      digits = it.digits + 1;
-    }
-
 -- It takes so many keys at most, until Enter. It shows what is typed, with a space for what is no digit.
-unfoldable pub listen : (keys : ℕ) → Typed → (then : (code : List ℕ) → Protocol) → Protocol
-listen zero it then = then it.code
-listen (suc keys) it then = awaits line_status has_key (
-    hears data_port λ key. cond (ends_line key) (then it.code) (elim (digit_of key) [
-      | some digit ↦ print_byte key (listen keys (with_digit digit it) then)
-      | none ↦ print_byte 32 (listen keys it then)
+unfoldable pub listen : (keys : ℕ) → (then : Protocol) → Protocol
+listen zero then = then
+listen (suc keys) then = awaits line_status has_key (
+    hears data_port λ key. cond (ends_line key) then (elim (digit_of key) [
+      | some _ ↦ print_byte key (listen keys then)
+      | none ↦ print_byte 32 (listen keys then)
     ]))
 
--- ## What it says of the first process
+-- ## The timer
+
+-- An interrupt controller gets the vectors from this one on. `other` says how it is wired to the other
+-- controller.
+abbrev pub sets_controller : (command mask vector other : ℕ) → Protocol → Protocol
+sets_controller command mask vector other then = sends command 0x11 (
+    sends mask vector (sends mask other (sends mask 0x01 then)))
+
+-- Then the two hold back all of their interrupts but the timer's, which is the first.
+abbrev pub sets_controllers : Protocol → Protocol
+sets_controllers then = sets_controller 0x20 0x21 32 0x04 (
+    sets_controller 0xa0 0xa1 40 0x02 (sends 0x21 0xfe (sends 0xa1 0xff then)))
+
+-- The timer interrupts once, after about a millisecond.
+abbrev pub sets_timer : Protocol → Protocol
+sets_timer then = sends 0x43 0x30 (sends 0x40 0xa9 (sends 0x40 0x04 then))
+
+-- Until this, the controller holds back the next interrupt.
+abbrev pub acknowledges : Protocol → Protocol
+acknowledges then = sends 0x20 0x20 then
+
+pub data Tick : Type 0 where
+  is_set : Tick
+  is_acknowledged : Tick
+
+abbrev pub ticks : List Tick → Protocol → Protocol
+ticks [] then = then
+ticks (Tick.is_set ∷ later) then = sets_timer (ticks later then)
+ticks (Tick.is_acknowledged ∷ later) then = acknowledges (ticks later then)
+
+-- ## What it says at the end
 
 -- In decimal, with this many digits at most.
 unfoldable pub decimal : (places number : ℕ) → List ℕ
@@ -105,8 +117,17 @@ unfoldable pub numbers : (count from : ℕ) → Page → List ℕ
 numbers zero _ _ = []
 numbers (suc count) from page = decimal 20 (page from) ++ 32 ∷ numbers count (from + 1) page
 
+abbrev pub hex_digit : (digit : ℕ) → ℕ
+hex_digit digit = cond (ltb digit 10) (48 + digit) (87 + digit)
+
+-- With exactly this many digits.
+unfoldable pub hexadecimal : (places number : ℕ) → List ℕ
+hexadecimal zero _ = []
+hexadecimal (suc places) number =
+    hexadecimal places (number / 16) ++ [ hex_digit (number % 16) ]
+
 abbrev pub greeting : String
-greeting = "Two proved processes are ready. Type the code of a third, in hex:\n"
+greeting = "Two proved processes are ready. Type the machine code of a third, in hex:\n"
 
 abbrev pub wrote_this : String
 wrote_this = "\nThe first process wrote:\n"
@@ -114,16 +135,39 @@ wrote_this = "\nThe first process wrote:\n"
 abbrev pub has_ended : String
 has_ended = "\nThe first process has ended.\n"
 
-abbrev pub report : Option Page → Protocol → Protocol
-report none then = print (letters has_ended) then
-report (some page) then =
+abbrev pub reports_page : Option Page → Protocol → Protocol
+reports_page none then = print (letters has_ended) then
+reports_page (some page) then =
     print (letters wrote_this) (print (numbers 32 0 page) (print (letters "\n") then))
+
+-- What a process in ring 3 has ended on, and where.
+pub record Fault : Type 0 where
+  pub trap : ℕ
+  pub address : ℕ
+
+abbrev pub it_ended : String
+it_ended = "A process in ring 3 has ended, at "
+
+abbrev pub on_trap : String
+on_trap = " on trap "
+
+-- Nothing is claimed of these two numbers.
+abbrev pub reports_fault : Option Fault → Protocol → Protocol
+reports_fault none then = then
+reports_fault (some fault) then =
+    print (letters it_ended) (
+      print (hexadecimal 16 fault.address)
+        (print (letters on_trap) (print (decimal 20 fault.trap) (print (letters ".\n") then))))
 
 -- ## All of it
 
--- Which processes have turns, one after another. The kernel may choose that, and may look at the code.
-abbrev pub Turns : Type 0
-Turns = (code : List ℕ) → List Name
+-- What the protocol leaves open.
+pub record Course : Type 0 where
+  -- How often it sets the timer, and how often that interrupts.
+  pub timer : List Tick
+  -- Which processes have turns, one after another, and what the one in ring 3 does on each of them.
+  pub order : List (Turn machine)
+  pub fault : Option Fault
 
 -- The first process may give away 256 pages, and slots for 63 processes and channels.
 abbrev pub budget : Resource → ℕ
@@ -133,22 +177,29 @@ budget = budget_with 256 63
 abbrev pub last_write : Protocol
 last_write = sends exit_port 0 ends
 
-abbrev pub session : Turns → Protocol
-session turns = set_up (
-    print (letters greeting) (
-      listen 200 nothing_typed
-        λ code. report (outcome (map decode code) budget (turns code)) last_write))
+abbrev pub set_up : Protocol → Protocol
+set_up then = sets_line (sets_controllers then)
 
--- Whatever is typed, and whichever processes have turns, the numbers are even.
-pub all_are_even : (code : List ℕ) (order : List Name) (page : Page) (word : ℕ)
-    → outcome (map decode code) budget order ≡ some page
+-- After the last key.
+abbrev pub runs : Course → Protocol
+runs course =
+    ticks course.timer
+      (reports_page (outcome budget course.order) (reports_fault course.fault last_write))
+
+abbrev pub session : Course → Protocol
+session course = set_up (print (letters greeting) (listen 1000 (runs course)))
+
+-- Whatever is typed, whichever processes have turns, and whatever the one in ring 3 does, the numbers are
+-- even.
+pub all_are_even : (order : List (Turn machine)) (page : Page) (word : ℕ)
+    → outcome budget order ≡ some page
     → IsEven (page word)
-all_are_even code = shows_only_even (map decode code) budget
+all_are_even = shows_only_even budget
 
--- So far the ports have been used as `session` says, for some choice of turns.
+-- So far the ports have been used as `session` says, for some course.
 abbrev pub IsOnCourse : List PortEvent → Type 0
 IsOnCourse events =
-    (turns : Turns) × (left : Protocol) × (after_all (session turns) events ≡ some left)
+    (course : Course) × (left : Protocol) × (after_all (session course) events ≡ some left)
 
 -- The compiler doesn't say how much stack its code needs. So a kernel may run out of it at any point,
 -- and then all that it does is to say so.
@@ -161,7 +212,7 @@ pub data Allows (events : List PortEvent) : Type 0 where
 
 -- It has done all of it.
 abbrev pub Finishes : List PortEvent → Type 0
-Finishes events = ∥ ((turns : Turns) × (after_all (session turns) events ≡ some ends)) ∥₁
+Finishes events = ∥ ((course : Course) × (after_all (session course) events ≡ some ends)) ∥₁
 
 -- ## What it needs of the serial port
 

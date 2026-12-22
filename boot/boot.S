@@ -1,5 +1,4 @@
 # From a multiboot loader's 32-bit entry to the kernel's 64-bit one, and from there to ring 3 and back.
-# This is `boot.S` for a kernel that runs processes in ring 3. Nothing here is proved yet.
 #
 # This code runs straight through, with no loop. The tables that it loads are in the image already, and
 # klink lays out the kernel after them, with its .bss as zeros.

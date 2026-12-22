@@ -1,0 +1,140 @@
+//! A process in ring 3, while it isn't running, and what it asks for.
+//!
+//! It asks with `ud2`, an instruction that always traps. As in the tiny machine, `rax` has the call's
+//! number, from 0x10 on, and then rdi, rsi, rdx, rcx, r8, r9 and r10 have the words 1 to 7. The answer is
+//! in the same registers.
+//!
+//! Nothing here is claimed to be right. The proofs hold for whatever a process in ring 3 does.
+
+use crate::machine::Registers;
+use crate::timer;
+use crate::window;
+use crate::window::{R8, R9, R10, RAX, RCX, RDI, RDX, REGISTERS, RIP, RSI, RSP, VECTOR};
+use system::kernel::{Answer, Ask};
+use system::process::{Budget, Estate};
+
+/// The trap of an undefined instruction.
+const CALL: u64 = 6;
+
+/// The words of a call.
+const WORDS: [usize; 8] = [RAX, RDI, RSI, RDX, RCX, R8, R9, R10];
+
+#[derive(Clone, Copy)]
+pub struct Process {
+    registers: [u64; REGISTERS],
+    /// It has trapped, for a call or a fault, and can't go on until the kernel has dealt with that.
+    has_stopped: bool,
+}
+
+impl Process {
+    pub fn starting_at(address: u64) -> Process {
+        let mut registers = [0; REGISTERS];
+        registers[RIP] = address;
+        registers[RSP] = window::START + 0x2000;
+        Process { registers, has_stopped: false }
+    }
+
+    pub fn has_stopped(&self) -> bool {
+        self.has_stopped
+    }
+
+    pub fn load(&self)
+        requires io { specs.IsRunning io.old }
+        always io { specs.Own specs.IsCourse io.log }
+        ensures io { specs.IsRunning io.new }
+    {
+        for i in 0..REGISTERS {
+            window::set_register(i, self.registers[i]);
+        }
+    }
+
+    /// The one that has just run.
+    pub fn save() -> Process
+        requires io { specs.IsRunning io.old }
+        always io { specs.Own specs.IsCourse io.log }
+        ensures io { specs.IsRunning io.new }
+    {
+        let mut registers = [0; REGISTERS];
+        for i in 0..REGISTERS {
+            registers[i] = window::register(i);
+        }
+        Process { registers, has_stopped: registers[VECTOR] != timer::VECTOR }
+    }
+
+    /// The word of a call with this number.
+    fn word(&self, number: usize) -> u64
+        requires { number < 8 }
+    {
+        self.registers[place_of(number)]
+    }
+
+    /// It goes on after its `ud2`, with this answer.
+    pub fn with(mut self, answer: Answer) -> Process {
+        let mut words = [0; 16];
+        for i in 0..8 {
+            words[i] = self.word(i);
+        }
+        let words = tiny::answered(words, answer);
+        for i in 0..8 {
+            self.registers[place_of(i)] = words[i];
+        }
+        self.registers[RIP] = self.registers[RIP].wrapping_add(2);
+        self.has_stopped = false;
+        self
+    }
+
+    /// What it has stopped for.
+    pub fn ask(&self) -> Ask<Registers> {
+        if self.registers[VECTOR] != CALL {
+            return Ask::Exit;
+        }
+        match self.word(0) {
+            0x10 => {
+                let passed = if self.word(3) == 0 { None } else { Some(self.word(2) as usize) };
+                let words = [self.word(4), self.word(5), self.word(6), self.word(7)];
+                Ask::Send { handle: self.word(1) as usize, words, passed }
+            }
+            0x11 => Ask::Receive { handle: self.word(1) as usize },
+            0x12 => Ask::Close { handle: self.word(1) as usize },
+            0x13 => Ask::Connect,
+            0x14 => {
+                let budget = Budget { pages: self.word(4) as usize, slots: self.word(5) as usize };
+                let pages = (self.word(2) % (1 << 16)) as u16;
+                let handles = (self.word(3) % (1 << 16)) as u16;
+                Ask::Spawn {
+                    registers: Registers::Native(Process::starting_at(self.word(1))),
+                    estate: Estate { pages, handles, budget },
+                }
+            }
+            0x15 => Ask::Wait { child: self.word(1) as usize },
+            0x16 => Ask::Allocate { place: self.word(1) as usize },
+            0x17 => Ask::Free { place: self.word(1) as usize },
+            _ => Ask::Exit,
+        }
+    }
+
+    pub fn trap(&self) -> u64 {
+        self.registers[VECTOR]
+    }
+
+    pub fn at(&self) -> u64 {
+        self.registers[RIP]
+    }
+}
+
+/// Where the registers have a word of a call.
+fn place_of(number: usize) -> usize
+    requires { number < 8 }
+    ensures { result < 22 }
+{
+    match number {
+        0 => RAX,
+        1 => RDI,
+        2 => RSI,
+        3 => RDX,
+        4 => RCX,
+        5 => R8,
+        6 => R9,
+        _ => R10,
+    }
+}

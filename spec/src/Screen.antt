@@ -4,11 +4,12 @@ from Microkernel.Boots use Boots
 from Microkernel.Ports use PortEvent, exit_port, overflow_port, read, wrote, wrote_byte
 from Microkernel.Protocol use Protocol, after_all, awaits, ends, has_bit, hears, sends
 from Microkernel.Session use
-    Allows, NeverStrays, Turns, Typed, all_are_even, budget, can_send, data_port, digit_of,
-    ends_line, greeting, has_ended, has_key, last_write, letters, line_status, listen,
-    nothing_typed, numbers, print, print_byte, report, session, set_up, with_digit, wrote_this
+    Allows, Course, Fault, NeverStrays, Tick, acknowledges, all_are_even, budget, can_send,
+    data_port, decimal, digit_of, ends_line, greeting, has_ended, has_key, hexadecimal, it_ended,
+    last_write, letters, line_status, listen, numbers, on_trap, print, print_byte, reports_fault,
+    reports_page, runs, session, set_up, sets_controllers, sets_line, sets_timer, ticks, wrote_this
 from PopcornModel.Programs use IsEven, outcome
-from PopcornModel.Tiny use Page, decode
+from PopcornModel.Tiny use Page
 from Prim.Native.Nat use suc, zero, ℕ
 from X86.Base.Size use Size32Down
 from native.Bool use eqb
@@ -143,13 +144,38 @@ mod _ (port : ℕ) where
 
 -- ## The parts of a session
 
-sets_up : (then : Protocol) → Sends [ 1 ] (set_up then) then
-sets_up then = and_then (sends_it 0x3f9 0 _ refl) (
+sets_the_line : (then : Protocol) → Sends [ 1 ] (sets_line then) then
+sets_the_line then = and_then (sends_it 0x3f9 0 _ refl) (
     and_then (sends_it 0x3fb 0x80 _ refl) (
       and_then (sends_it data_port 1 _ refl) (
         and_then (sends_it 0x3f9 0 _ refl) (
           and_then (sends_it 0x3fb 0x03 _ refl)
             (and_then (sends_it 0x3fa 0x07 _ refl) (sends_it 0x3fc 0x03 then refl))))))
+
+-- None of this goes to the serial port.
+sets_the_controllers : (then : Protocol) → Sends [] (sets_controllers then) then
+sets_the_controllers then = and_then (sends_it 0x20 0x11 _ refl) (
+    and_then (sends_it 0x21 32 _ refl) (
+      and_then (sends_it 0x21 0x04 _ refl) (
+        and_then (sends_it 0x21 0x01 _ refl) (
+          and_then (sends_it 0xa0 0x11 _ refl) (
+            and_then (sends_it 0xa1 40 _ refl) (
+              and_then (sends_it 0xa1 0x02 _ refl) (
+                and_then (sends_it 0xa1 0x01 _ refl)
+                  (and_then (sends_it 0x21 0xfe _ refl) (sends_it 0xa1 0xff then refl)))))))))
+
+sets_up : (then : Protocol) → Sends [ 1 ] (set_up then) then
+sets_up then = and_then (sets_the_line _) (sets_the_controllers then)
+
+ticks_on : (all : List Tick) (then : Protocol) → Sends [] (ticks all then) then
+ticks_on [] then = record { does = λ events done. (events, done, refl) }
+ticks_on (Tick.is_set ∷ later) then =
+    and_then
+      (and_then (sends_it 0x43 0x30 _ refl)
+        (and_then (sends_it 0x40 0xa9 _ refl) (sends_it 0x40 0x04 _ refl)))
+      (ticks_on later then)
+ticks_on (Tick.is_acknowledged ∷ later) then =
+    and_then (sends_it 0x20 0x20 _ refl) (ticks_on later then)
 
 prints_byte : (byte : ℕ) (then : Protocol) → Sends [ byte ] (print_byte byte then) then
 prints_byte byte then =
@@ -167,9 +193,9 @@ abbrev pub are_echo : List ℕ → Bool
 are_echo [] = true
 are_echo (byte ∷ bytes) = is_echo byte && are_echo bytes
 
-abbrev Hears : (then : List ℕ → Protocol) (events : List PortEvent) → Type 0
+abbrev Hears : (then : Protocol) (events : List PortEvent) → Type 0
 Hears then events =
-    (code : List ℕ) × (echo : List ℕ) × (later : List PortEvent) × Finished (then code) later
+    (echo : List ℕ) × (later : List PortEvent) × Finished then later
     × (sent events ≡ echo ++ sent later)
     × (are_echo echo ≡ true)
 
@@ -177,51 +203,69 @@ either : (test : Bool) → test || true ≡ true
 either true = refl
 either false = refl
 
-by_key : (it : Typed) (then : List ℕ → Protocol) (rest : Typed → Protocol)
-    → ((it : Typed) (events : List PortEvent) → Finished (rest it) events → Hears then events)
+by_key : (then rest : Protocol)
+    → ((events : List PortEvent) → Finished rest events → Hears then events)
     → (key : ℕ) (is_end : Bool) (digit : Option ℕ) (events : List PortEvent) → digit_of key ≡ digit
     → Finished
-        (cond is_end (then it.code) (elim digit [
-          | some digit ↦ print_byte key (rest (with_digit digit it))
-          | none ↦ print_byte 32 (rest it)
-        ]))
+        (cond is_end then
+          (elim digit [ some _ ↦ print_byte key rest | none ↦ print_byte 32 rest ]))
         events
     → Hears then events
-by_key it _ _ _ _ true _ events _ done = (it.code, [], events, done, refl, refl)
-by_key it _ _ later_keys key false (some digit) events is done =
+by_key _ _ _ _ true _ events _ done = ([], events, done, refl, refl)
+by_key _ _ later_keys key false (some _) events is done =
     let (left, more, same) = (prints_byte key _).does events done in
-    let (code, echo, later, last, shows, are_digits) = later_keys (with_digit digit it) left more in
-    (code, key ∷ echo, later, last, same ∙ ap (key ∷◌) shows,
+    let (echo, later, last, shows, are_digits) = later_keys left more in
+    (key ∷ echo, later, last, same ∙ ap (key ∷◌) shows,
       let is_shown : is_echo key ≡ true = rw is (either (eqb key 32)) in
         rw (is_shown, are_digits) refl)
-by_key it _ _ later_keys _ false none events _ done =
+by_key _ _ later_keys _ false none events _ done =
     let (left, more, same) = (prints_byte 32 _).does events done in
-    let (code, echo, later, last, shows, are_digits) = later_keys it left more in
-    (code, 32 ∷ echo, later, last, same ∙ ap (32 ∷◌) shows, are_digits)
+    let (echo, later, last, shows, are_digits) = later_keys left more in
+    (32 ∷ echo, later, last, same ∙ ap (32 ∷◌) shows, are_digits)
 
-listens : (keys : ℕ) (then : List ℕ → Protocol) (it : Typed) (events : List PortEvent)
-    → Finished (listen keys it then) events
+listens : (keys : ℕ) (then : Protocol) (events : List PortEvent)
+    → Finished (listen keys then) events
     → Hears then events
 unfolding listen
-listens zero _ it events done = (it.code, [], events, done, refl, refl)
-listens (suc keys) then it events done =
+listens zero _ events done = ([], events, done, refl, refl)
+listens (suc keys) then events done =
     let (waited, ready, same) = after_waiting line_status has_key _ events done in
     let (key, left, more, as_well) = hears_it data_port _ waited ready in
-    let (code, echo, later, last, shows, are_digits) =
-      by_key it then (λ it. listen keys it then) (listens keys then) key (ends_line key)
-        (digit_of key) left refl more in
-    (code, echo, later, last, same ∙ (as_well ∙ shows), are_digits)
+    let (echo, later, last, shows, are_digits) =
+      by_key then (listen keys then) (listens keys then) key (ends_line key) (digit_of key) left
+        refl more in
+    (echo, later, last, same ∙ (as_well ∙ shows), are_digits)
 
--- What it says of the first process at the end.
-abbrev pub last_words : Option Page → List ℕ
-last_words none = letters has_ended
-last_words (some page) = letters wrote_this ++ numbers 32 0 page ++ letters "\n"
+-- What it says of the first process at the end, and of one in ring 3 that has ended.
+abbrev pub words_on_page : Option Page → List ℕ
+words_on_page none = letters has_ended
+words_on_page (some page) = letters wrote_this ++ numbers 32 0 page ++ letters "\n"
 
-reports : (page : Option Page) (then : Protocol) → Sends (last_words page) (report page then) then
-reports none then = prints (letters has_ended) then
-reports (some page) then =
+abbrev pub words_on_fault : Option Fault → List ℕ
+words_on_fault none = []
+words_on_fault (some fault) =
+    letters it_ended
+    ++ (hexadecimal 16 fault.address
+      ++ (letters on_trap ++ (decimal 20 fault.trap ++ letters ".\n")))
+
+abbrev pub last_words : Option Page → Option Fault → List ℕ
+last_words page fault = words_on_page page ++ words_on_fault fault
+
+shows_page : (page : Option Page) (then : Protocol)
+    → Sends (words_on_page page) (reports_page page then) then
+shows_page none then = prints (letters has_ended) then
+shows_page (some page) then =
     and_then (and_then (prints (letters wrote_this) _) (prints (numbers 32 0 page) _))
       (prints (letters "\n") then)
+
+shows_fault : (fault : Option Fault) (then : Protocol)
+    → Sends (words_on_fault fault) (reports_fault fault then) then
+shows_fault none then = record { does = λ events done. (events, done, refl) }
+shows_fault (some fault) then =
+    and_then (prints (letters it_ended) _) (
+      and_then (prints (hexadecimal 16 fault.address) _) (
+        and_then (prints (letters on_trap) _)
+          (and_then (prints (decimal 20 fault.trap) _) (prints (letters ".\n") then))))
 
 nothing_more : (events : List PortEvent) {left : Protocol}
     → after_all ends events ≡ some left
@@ -248,33 +292,41 @@ pub record HasShown (shown : List ℕ) : Type 0 where
   pub is_typed : are_echo echo ≡ true
   -- What the first process wrote, unless it has ended.
   pub page : Option Page
-  pub is_shown : shown ≡ 1 ∷ (letters greeting ++ echo ++ last_words page)
+  -- What a process in ring 3 ended on, if one did other than by a call.
+  pub fault : Option Fault
+  pub is_shown : shown ≡ 1 ∷ (letters greeting ++ echo ++ last_words page fault)
   pub is_even : (it : Page) → page ≡ some it → (word : ℕ) → IsEven (it word)
 
-after_a_session : (turns : Turns) (events : List PortEvent)
-    → Finished (session turns) events
+after_a_session : (course : Course) (events : List PortEvent)
+    → Finished (session course) events
     → HasShown (sent events)
-after_a_session turns events done =
+after_a_session course events done =
+    let page = outcome budget course.order in
     let (at_greeting, greets, one) = (sets_up _).does events done in
     let (at_keys, hears_keys, two) = (prints (letters greeting) _).does at_greeting greets in
-    let (code, echo, at_report, tells, three, are_digits) =
-      listens 200 _ nothing_typed at_keys hears_keys in
-    let page = outcome (map decode code) budget (turns code) in
-    let (at_end, last, four) = (reports page _).does at_report tells in
+    let (echo, at_ticks, tells, three, are_digits) = listens 1000 _ at_keys hears_keys in
+    let (at_end, last, four) =
+      (and_then (ticks_on course.timer _)
+        (and_then (shows_page page _) (shows_fault course.fault _))).does
+        at_ticks tells in
     record {
       echo = echo;
       is_typed = are_digits;
       page = page;
+      fault = course.fault;
       is_shown =
           one
           ∙ ap (1 ∷◌) (
               two
               ∙ (ap (letters greeting ++◌) (
                     three
-                    ∙ ap (echo ++◌)
-                        (four ∙ (ap (last_words page ++◌) (ends_it at_end last) ∙ append-nil _)))
-                  ∙ sym (append_twice (letters greeting) echo (last_words page))));
-      is_even = λ it same word. all_are_even code (turns code) it word same;
+                    ∙ ap (echo ++◌) (
+                        four
+                        ∙ (ap (last_words page course.fault ++◌) (ends_it at_end last)
+                          ∙ append-nil _)))
+                  ∙ sym (
+                      append_twice (letters greeting) echo (last_words page course.fault))));
+      is_even = λ it same word. all_are_even course.order it word same;
     }
 
 -- Running out of stack is another end, which shows nothing.
@@ -287,20 +339,21 @@ stays_shown (wrote port _ value ∷ early) code =
 stays_shown (read _ _ _ ∷ early) code = stays_shown early code
 
 -- Once the machine has ended itself, it has shown the greeting, some echo, and then nothing but even
--- numbers.
+-- numbers, and a line about the typed process if that ended.
 abbrev pub ShowsEven : List PortEvent → Type 0
 ShowsEven events = has_exited events ≡ true → ∥ HasShown (sent events) ∥₁
 
 pub shows_even : (events : List PortEvent) → Allows events → ShowsEven events
 shows_even events (Allows.goes_on course) = λ exits.
-    ∥∥₁_map course λ (turns, left, same). after_a_session turns events ((left, same), exits)
+    ∥∥₁_map course λ (course, left, same). after_a_session course events ((left, same), exits)
 shows_even _ (Allows.ran_out early code course is_it) = subst ShowsEven is_it λ exits.
     let (same_exit, same_text) = stays_shown early code in
-    ∥∥₁_map course λ (turns, left, same).
+    ∥∥₁_map course λ (course, left, same).
       subst HasShown (sym same_text)
-        (after_a_session turns early ((left, same), sym same_exit ∙ exits))
+        (after_a_session course early ((left, same), sym same_exit ∙ exits))
 
--- So a correct boot image never shows an odd number to whoever has typed the attacker's code.
+-- So a correct boot image never shows an odd number in the first process's page, whatever machine code was
+-- typed.
 pub never_shows_odd : (image : List ℕ) → NeverStrays image → Boots (λ _. ⊥) ShowsEven (λ _. ⊥) image
 never_shows_odd _ boots = record {
   has_header = boots.has_header;
