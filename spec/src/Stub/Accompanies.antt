@@ -1,0 +1,407 @@
+-- A processor in ring 3 does what a process by itself does: each of its steps is one of `../Alone.antt`,
+-- or changes nothing that the process has.
+
+from Microkernel.Alone use
+    Answers, Process, Says, Step, Was, is_own, is_question, is_shared as may_share, leads_to, writes
+from Microkernel.Stub.Ahead use step_settled
+use Microkernel.Stub.Caches
+from Microkernel.Stub.Caches use IsTidy, fill_tidy, roam_tidy
+from Microkernel.Stub.Calm use is_bare
+from Microkernel.Stub.Evaluate use Mem, all_of, overlay, shown
+from Microkernel.Stub.Leads use Leads, answered as leads_answered
+from Microkernel.Stub.Paging use ours_are, user_fixed, window
+use Microkernel.Stub.Pasts
+from Microkernel.Stub.Pasts use Finds, Past
+use Microkernel.Stub.Remembers
+from Microkernel.Stub.Remembers use Fetched
+from Microkernel.Stub.Roams use
+    Expected, Roams, Sees, its_tables, marks_none, never_early, seen_there, spares_marks, stays_in
+use Microkernel.Stub.Shown
+from Microkernel.Stub.Sight use sight
+from Microkernel.Stub.Silent use IsSilent
+from Microkernel.Stub.States use plain
+from Microkernel.Stub.Tables use HasTables, free, is_on
+from Microkernel.Stub.Translates use HasRam, ShowsEntry, is_read
+from Microkernel.Stub.Works use loaded, mem_of, read_stores_nothing, stored
+from Prim.Native.Nat use ℕ, ◌/◌, ◌<◌, ◌≤◌
+use Ring3.Running
+from Ring3.Running use no_lease
+from Ring3.Stays use Allowed, Each, Holds, Kept
+from Ring3.Space use Mine, Starts, world
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Loc, Loc-change, Loc-place, PAddr, newBytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use DecidableEq, eqBits, ◌==◌
+from X86.Isa use x86Isa
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Guest.NestedWalk
+from X86.Machine.Memory use Agent, MemEvent
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+use X86.Machine.Processor
+from X86.Machine.Processor use
+    EntryPoint, Processor, ProcessorEvent, ProcessorEvent-ofTranslation, Status
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, Req, Req-Ans, VirtReq
+from X86.Machine.Step use Processor-Answer, Processor-Step
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+from X86.Proofs.Basics use and_left, and_right
+from X86.Proofs.Bytes use Loc-newBytes_change, Loc-oldBytes_change
+from X86.State.Mode use Regs-paging
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Lookup, Translation
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The process that the processor `c` runs, with memory as `now`
+abbrev pub its_process : Processor → Mem → Bytes → Process
+its_process c now written = record {
+  status = c.status;
+  regs = c.regs;
+  memory = now;
+  written = written;
+}
+
+-- What an event of the processor is to the process
+pub data Moves (cpu : CpuModel) (start : Mem) (p p' : Process) : ProcessorEvent → Type 0 where
+  acts : {e : ProcessorEvent} (step : Step cpu start p p') → Moves cpu start p p' e
+  idles : {e : ProcessorEvent} (same : p' ≡ p) → Moves cpu start p p' e
+  leaves : {e : ProcessorEvent} (out : stays_in e ≡ false) → Moves cpu start p p' e
+
+-- ## Its memory
+
+own_page : (a : PAddr) → 0x4200 ≤ a / 4096 → a / 4096 ≤ 0x4201 → is_own a ≡ true
+own_page a low high =
+    rw ((leb-eq-true_iff 0x420_0000 a).1 omega, (ltb-eq-true_iff a 0x420_2000).1 omega) refl
+
+pub mine_own : (image : Contents) (a : PAddr) → Mine (window image) a → is_own a ≡ true
+unfolding Mine window
+mine_own image a (i, mine) = let (low, high) = ours_are i mine in own_page a low high
+
+mod _ (image : Contents) {given : Kept} (starts : Starts (window image) given) where
+  all_own : (loc : Loc) → Each (Mine (window image)) loc → all_of is_own loc ≡ true
+  unfolding Each
+  all_own [] own = refl
+  all_own (a ∷ rest) own = rw (mine_own image a own.0, all_own rest own.1) refl
+
+  all_there : (loc : Loc)
+      → Each (Ring3.Stays.Readable (world starts)) loc
+      → all_of (λ a. is_own a || may_share a) loc ≡ true
+  unfolding Each Ring3.Stays.Readable world window
+  all_there [] may = refl
+  all_there (a ∷ rest) may = rw (one may.0, all_there rest may.1) refl
+    where
+      either : (b c : Bool) → b ≡ true → (b || c) ≡ true
+      either true c h = refl
+      either false c h = absurd (false≢true h)
+
+      other : (b c : Bool) → c ≡ true → (b || c) ≡ true
+      other true c h = refl
+      other false c h = h
+
+      one : Mine (window image) a ⊎ (a / 4096 ≡ 0x100) → (is_own a || may_share a) ≡ true
+      one (inl mine) = either (is_own a) (may_share a) (mine_own image a mine)
+      one (inr shared) =
+          other (is_own a) (may_share a) ((eqb-eq-true_iff (a / 4096) 0x100).1 shared)
+
+-- What it may have been is what `Alone.antt` allows.
+were_so : (start now : Mem) (p : Process) (loc : Loc) (bytes : List (Bits 8))
+    → all_of is_own loc ≡ true
+    → Microkernel.Alone.Were (Pasts.May (Past.since start p.written)) loc bytes
+    → Microkernel.Alone.Were (Was start p) loc bytes
+were_so start now p [] [] own h = tt
+were_so start now p (a ∷ loc) (b ∷ bytes) own h = (h.0 (and_left (is_own a) _ own),
+    were_so start now p loc bytes (and_right (is_own a) _ own) h.1)
+were_so start now p [] (b ∷ bytes) own h = h
+were_so start now p (a ∷ loc) [] own h = h
+
+in_there : (loc : Loc) (a : PAddr) → a ∈ loc → all_of is_own loc ≡ true → is_own a ≡ true
+in_there (x ∷ loc) _ ◌∈◌.head own = and_left (is_own x) _ own
+in_there (x ∷ loc) a (◌∈◌.tail m) own = in_there loc a m (and_right (is_own x) _ own)
+in_there [] a m own = elim m [ ]
+
+at_loc : (bytes : Bytes) (a : PAddr) (b : Bits 8) → (a, b) ∈ bytes → a ∈ Bytes-loc bytes
+unfolding Bytes-loc
+at_loc (y ∷ rest) a b ◌∈◌.head = ◌∈◌.head
+at_loc (y ∷ rest) a b (◌∈◌.tail m) = ◌∈◌.tail (at_loc rest a b m)
+at_loc [] a b m = elim m [ ]
+
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (start : Mem) where
+  -- Code that was changed since was changed by the process.
+  changed : (written : Bytes) (a : PAddr)
+      → is_own a ≡ true
+      → Remembers.Differs me
+          (Pasts.May (Past.since start written))
+          (Pasts.Put (Past.since start written))
+          a
+      → a ∈ Bytes-loc written
+  changed written a own (inl (b, put)) = at_loc written a b (put own)
+  changed written a own (inr (b, d, may_b, may_d, differ)) = elim (may_b own) [
+    | inr put ↦ at_loc written a b put
+    | inl first ↦ elim (may_d own) [
+      | inr put ↦ at_loc written a d put
+      | inl also ↦ absurd (differ (first ∙ sym also))
+    ]
+  ]
+
+  fetched : (p : Process) {loc : Loc} {bytes : Option (List (Bits 8))}
+      → all_of is_own loc ≡ true
+      → Fetched me
+          (Pasts.May (Past.since start p.written))
+          (Pasts.Put (Past.since start p.written))
+          loc bytes
+      → Answers start p (Req.fetch loc) bytes p
+  fetched p {loc} own (Fetched.given {bytes} were) =
+      Answers.fetch own (were_so start p.memory p loc bytes own were)
+  fetched p {loc} own (Fetched.outdated x inside differs) =
+      Answers.outdated own inside (changed p.written x (in_there loc x inside own) differs)
+
+led : (start : Mem) (p : Process) (la : Bits 64) (acc : Access) (a : Translation)
+    → Leads acc la a
+    → Answers start p (Req.translate la acc) a p
+led start p la acc (Translation.ok a) leads = Answers.translate leads
+led start p la acc (Translation.pageFault _) leads = Answers.faults leads
+led start p la acc Translation.unmodelled (a, leads, outside) = Answers.nowhere_near leads outside
+
+-- ## Translations, with paging on
+
+mod _ {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy r m) {p : Profile}
+    {cpu : CpuModel} (contents : Contents) (tables : HasTables contents) {isRam : PAddr → Bool}
+    (ram : HasRam isRam) where
+  leads_there : {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {m' : Mmu}
+      → r.cr0.pg ≡ true
+      → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
+      → ((x : MemEvent) → e ≡ some x → ShowsEntry contents x)
+      → Leads acc la a
+  unfolding Virt.inGuest Virt.initial X86.State.Translation.Lookup-linear?
+  leads_there pg (Mmu.Translate.guest _ inside) shows = absurd (false≢true
+        (sym (ap (λ b. b || false) (ap Virt.inGuest (is_bare r is_plain))) ∙ inside))
+  leads_there {la} {acc} {e} {a} pg (Mmu.Translate.host {t} answer _) shows =
+      leads_answered {p = p} {cpu = cpu} {isRam = isRam} ram (free r) contents tables m.tlb
+        tidy.cached la acc
+        (subst (λ q. Tlb.Translate p cpu isRam q la acc m.tlb e a t) (is_on r is_plain pg) answer)
+        shows
+
+-- ## The step
+
+no_clash : {A : Type 0} (o : Option A) → Option.any (λ _. false) o ≡ false
+no_clash none = refl
+no_clash (some _) = refl
+
+mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) (has : HasTables seen)
+    (image : Contents) {given : Kept} (starts : Starts (window image) given)
+    (is_plain : (r : Regs) → Holds (world starts) r → plain r ≡ r)
+    (kept : (a : PAddr) → user_fixed a ≡ true → Table.get seen a ≡ Table.get image a) (start : Mem)
+    (written : Bytes) where
+  abbrev now : Mem
+  now = mem_of seen
+
+  is_paged : (r : Regs) → Holds (world starts) r → r.cr0.pg ≡ true
+  unfolding Holds world
+  is_paged r holds = ap (λ k. k.system.cr0.pg) holds ∙ starts.paged
+
+  silent_walk : (e : Option MemEvent)
+      → ((x : MemEvent) → e ≡ some x → is_read x ≡ true)
+      → stored (ProcessorEvent-ofTranslation e) ≡ []
+  unfolding ProcessorEvent-ofTranslation
+  silent_walk none reads = refl
+  silent_walk (some e) reads = read_stores_nothing e (reads e refl)
+
+  questions : (q : PlatformReq) → Allowed (world starts) (Req.platform q) → is_question q ≡ true
+  unfolding Allowed
+  questions PlatformReq.tlbsync may = refl
+  questions (PlatformReq.readMsr _) may = refl
+  questions PlatformReq.random may = refl
+  questions PlatformReq.clock may = refl
+  questions (PlatformReq.invlpgb _) may = absurd may
+  questions (PlatformReq.writeMsr _ _) may = absurd may
+  questions (PlatformReq.ipi _) may = absurd may
+  questions (PlatformReq.eoi _) may = absurd may
+  questions (PlatformReq.portIn _) may = absurd may
+  questions (PlatformReq.portOut _ _) may = absurd may
+
+  mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (ram : HasRam isRam) where
+    says : (c : Processor)
+        → Holds (world starts) c.regs
+        → IsTidy c.regs c.mmu
+        → (q : VirtReq) → Says q (Processor.answerVirt c isRam q)
+    unfolding Processor.answerVirt GuestTlb.empty GuestTlb.clashes
+    says c holds tidy (VirtReq.notify _) = tt
+    says c holds tidy (VirtReq.isRam a) = λ inside.
+        ram a ((leb-eq-true_iff 0x10_0000 a).0 (and_left _ _ inside))
+          ((ltb-eq-true_iff a 0x440_0000).0 (and_right (leb 0x10_0000 a) _ inside))
+    says c holds tidy VirtReq.unflushed =
+        ap (λ g. GuestTlb.clashes g (Regs-paging c.regs)) tidy.no_guest
+        ∙ no_clash (NestedWalk.root (Regs-paging c.regs))
+    says c holds tidy (VirtReq.caches asid) =
+        ap (λ g. List.any g.linear λ x. x.0.asid == asid) tidy.no_guest
+    says c holds tidy VirtReq.logged = ap (λ g. g.log) tidy.no_guest
+
+    answers : (c : Processor) {c' : Processor} {q : Req} {a : Req-Ans q} {e : ProcessorEvent}
+        → Processor-Answer p cpu isRam c q a e c'
+        → Holds (world starts) c.regs
+        → Allowed (world starts) q
+        → IsTidy c.regs c.mmu
+        → IsSilent c.apic
+        → Sees me seen e
+        → spares_marks e ≡ true
+        → Finds me (Past.since start written) e
+        → Answers start
+            (its_process c now written)
+            q a
+            (its_process c' (overlay (stored e) now) (stored e ++ written))
+    unfolding Allowed Processor.changeTlb ProcessorEvent-ofTranslation Each Mine world
+    answers c (Processor-Answer.any within) holds may tidy silent sees marks finds =
+        Answers.any within
+    answers c (Processor-Answer.choice _) holds may tidy silent sees marks finds = Answers.choice
+    answers c (Processor-Answer.translate {la} {acc} {e} {a} answer) holds may tidy silent sees
+          marks finds =
+        let (contents, there, shows) = seen_there me seen has image starts is_plain kept e sees in
+        let (reads, _) =
+          roam_tidy (is_plain c.regs holds) tidy contents there (is_paged c.regs holds) answer
+            shows in
+        subst
+          (λ bytes.
+            Answers start (its_process c now written) (Req.translate la acc) a
+              (its_process c (overlay bytes now) (bytes ++ written)))
+          (sym (silent_walk e reads))
+          (led start (its_process c now written) la acc a (
+            leads_there (is_plain c.regs holds) tidy contents there ram (is_paged c.regs holds)
+              answer shows))
+    answers c (Processor-Answer.translatePhysical _) holds may tidy silent sees marks finds =
+        absurd may
+    answers c Processor-Answer.fetch holds may tidy silent sees marks finds =
+        fetched me start (its_process c now written) (all_own image starts _ may) finds
+    answers c (Processor-Answer.load {loc} {v}) holds may tidy silent sees marks finds =
+        subst
+          (λ v.
+            Answers start (its_process c now written) (Req.load loc) v (its_process c now written))
+          (sym (loaded seen loc v sees)) (Answers.load (all_there image starts loc may))
+    answers c Processor-Answer.store holds may tidy silent sees marks finds =
+        Answers.store (all_own image starts _ may)
+    answers c (Processor-Answer.rmw {who} {loc} {f} {old}) holds may tidy silent sees marks finds =
+        let was : old ≡ shown now loc = loaded seen loc old (
+          subst (λ b. X86.Base.Address.Contents-holds seen b ≡ true)
+            (Loc-oldBytes_change loc old (f old)) sees) in
+        let wrote : newBytes (Loc-change loc old (f old)) ≡ Loc-place loc (f (shown now loc)) =
+          Loc-newBytes_change loc old (f old) ∙ ap (λ v. Loc-place loc (f v)) was in
+        subst
+          (λ b.
+            Answers start (its_process c now written) (Req.rmw who loc f) old
+              (its_process c (overlay b now) (b ++ written)))
+          (sym wrote)
+          (subst
+            (λ v.
+              Answers start (its_process c now written) (Req.rmw who loc f) v
+                (writes (Loc-place loc (f (shown now loc))) (its_process c now written)))
+            (sym was) (Answers.rmw (all_own image starts loc may)))
+    answers c Processor-Answer.fence holds may tidy silent sees marks finds = Answers.fence
+    answers c Processor-Answer.persist holds may tidy silent sees marks finds = Answers.persist
+    answers c Processor-Answer.changeTlb holds may tidy silent sees marks finds = Answers.changeTlb
+    answers c Processor-Answer.readApic holds may tidy silent sees marks finds =
+        Answers.readApic silent
+    answers c Processor-Answer.writeApic holds may tidy silent sees marks finds = absurd may
+    answers c (Processor-Answer.platform {q}) holds may tidy silent sees marks finds =
+        Answers.platform (questions q may)
+    answers c (Processor-Answer.virt {q}) holds may tidy silent sees marks finds =
+        Answers.virt (says c holds tidy q)
+
+    -- Nothing that the processor does unasked changes the process.
+    quiet_step : {c c' : Processor} {e : ProcessorEvent}
+        → c'.status ≡ c.status
+        → c'.regs ≡ c.regs
+        → stored e ≡ []
+        → Moves cpu start
+            (its_process c now written)
+            (its_process c' (overlay (stored e) now) (stored e ++ written))
+            e
+    quiet_step status regs silent = Moves.idles λ i. record {
+      status = status i;
+      regs = regs i;
+      memory = overlay (silent i) now;
+      written = silent i ++ written;
+    }
+
+    -- **Each step of the processor in ring 3 is a step of the process alone, or nothing to it.**
+    pub accompanies : {c c' : Processor} {e : ProcessorEvent}
+        → Processor-Step x86Isa p cpu isRam c e c'
+        → Roams image starts c
+        → Sees me seen e
+        → spares_marks e ≡ true
+        → Expected e
+        → Finds me (Past.since start written) e
+        → Moves cpu start
+            (its_process c now written)
+            (its_process c' (overlay (stored e) now) (stored e ++ written))
+            e
+    unfolding Ring3.Running.Goes Ring3.Stays.Stays Processor.enter
+    accompanies {c} step here sees marks expected finds = go step sees marks finds
+      where
+        rest : {k : Status} → c.status ≡ k → Ring3.Running.Goes (its_tables image starts) k
+        rest h = subst (Ring3.Running.Goes (its_tables image starts)) h here.goes
+
+        waits : {entry : EntryPoint} {s : Stop}
+            → c.status ≡ Status.running entry (Prog.exit (Exit.stop s))
+            → Step cpu start
+                (its_process c now written)
+                (record (its_process c now written) { status = Status.stopped s })
+        waits {s = Stop.waiting masked} stopping = Step.waits stopping
+        waits {s = Stop.halted} stopping = absurd (rest stopping)
+        waits {s = Stop.shutdown} stopping = absurd (rest stopping)
+        waits {s = Stop.waitForSipi} stopping = absurd (rest stopping)
+
+        go : {e : ProcessorEvent} {c' : Processor}
+            → Processor-Step x86Isa p cpu isRam c e c'
+            → Sees me seen e
+            → spares_marks e ≡ true
+            → Finds me (Past.since start written) e
+            → Moves cpu start
+                (its_process c now written)
+                (its_process c' (overlay (stored e) now) (stored e ++ written))
+                e
+        go (Processor-Step.start ready) sees marks finds = Moves.acts (Step.starts ready)
+        go (Processor-Step.answer asking answer) sees marks finds = Moves.acts (
+            Step.asks asking
+              (answers c answer here.regs (rest asking).0 here.tidy here.silent sees marks finds))
+        go (Processor-Step.answerEarly {q} {x} _ held answer) sees marks finds =
+            absurd
+              (never_early me seen has image starts is_plain kept c here.settled x q _ held answer)
+        go (Processor-Step.commit finished) sees marks finds = Moves.acts (Step.commits finished)
+        go (Processor-Step.stop stopping) sees marks finds = Moves.acts (waits stopping)
+        go (Processor-Step.resume resuming) sees marks finds = Moves.acts (Step.goes_on resuming)
+        go (Processor-Step.wake waiting) sees marks finds = Moves.acts (Step.wakes waiting)
+        go (Processor-Step.raise _) sees marks finds = Moves.leaves refl
+        go (Processor-Step.interrupt _ _) sees marks finds = Moves.leaves refl
+        go Processor-Step.receive sees marks finds = Moves.idles refl
+        go (Processor-Step.lose _ _) sees marks finds = Moves.idles refl
+        go (Processor-Step.walk {e} {m} fill) sees marks finds =
+            let (contents, there, shows) = sight me seen has e sees in
+            let (reads, _) =
+              fill_tidy (is_plain c.regs here.regs) here.tidy contents there fill shows in
+            quiet_step {c = c} {c' = record c { mmu = m }} refl refl (read_stores_nothing e reads)
+        go (Processor-Step.setDirty {q} {e} asking marked lookup) sees marks finds = absurd (
+            marks_none me seen has image starts is_plain kept {p = p} {cpu = cpu} {isRam = isRam} c
+              e q here.regs here.tidy (rest asking).0 lookup marked)
+        go (Processor-Step.readAhead {e} {m} {x} allowed asking step) sees marks finds =
+            let (contents, there, shows) = sight me seen has e sees in
+            let (reads, _, _) =
+              step_settled (is_plain c.regs here.regs) here.tidy there step shows here.settled in
+            quiet_step {c = c} {c' = record c { mmu = m; readAhead = some x }} refl refl
+              (read_stores_nothing e reads)
+        go (Processor-Step.evict _) sees marks finds = Moves.idles refl
+        go (Processor-Step.prefetch _ _) sees marks finds = Moves.idles refl
+        go (Processor-Step.lease {e} used) sees marks finds =
+            absurd (no_lease (its_tables image starts) c here.regs e used)
