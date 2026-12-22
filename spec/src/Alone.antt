@@ -4,26 +4,39 @@
 -- what it does, but for when the timer stops it, and what a clock or a random number generator answers.
 
 from Microkernel.Stub.Evaluate use Mem, all_of, overlay, shown
-from Microkernel.Stub.Arrive use trapping
-from Microkernel.Stub.Known use busy, image
+from Microkernel.Stub.Arrives use flags_saved
+from Microkernel.Stub.Blanks use vectors
+from Microkernel.Stub.Entering use user_data, user_system
+from Microkernel.Stub.Framing use user_code
+from Microkernel.Stub.Starting use allowed
+from Microkernel.Stub.Known use image as image_of
 from Microkernel.Stub.Silent use IsSilent
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from PopcornModel.X86 use word_at
-from X86.Base.Address use Bytes, Bytes-loc, Loc, Loc-place, PAddr, newBytes
+from X86.Base.Address use Bytes, Bytes-loc, Loc, Loc-place, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
+from X86.Base.Table use Table
 from X86.Config.Config use CpuModel
-from X86.Init use ◌#◌, ◌&&&◌, ◌|||◌
+from X86.Init use ◌#◌, ◌+++◌
 from X86.Isa use x86Isa
 from X86.Machine.Processor use EntryPoint, Status, Status-accepts
 from X86.Machine.Accept use Accepted
 from X86.Machine.Prog use Exit, Prog, Stop
 from X86.Machine.Request use PlatformReq, Req, Req-Ans, VirtReq, VirtReq-Ans
 from X86.State.Interrupt use Exception, Exception-vector, Interrupt
-from X86.State.Regs use Gpr, Regs, eqGpr, rflags
+from X86.State.Control use Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known, Flags-ofBits
+from X86.State.Mode use Regs-in64BitMode
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, HiddenRegs-initial, Regs, eqGpr
+use X86.State.Segment
+from X86.State.Segment use Selector-ofBits, ring3
+use X86.State.Virt
+use X86.State.X87
+from X86.Base.Size use Size16To32
 from X86.State.Translation use Access, AccessKind, Privilege, Translation
-from X86.Std.List use ◌∈◌
+from X86.Std.List use range', ◌∈◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -202,3 +215,133 @@ pub data Stops (s : Status) : (vector : ℕ) (lost : Bool) → Type 0 where
       → Stops s (recorded e) (is_lost e)
   timer : (may : Status-accepts s (Accepted.deliver (Interrupt.external (32 # 8))) ≡ true)
       → Stops s 32 false
+
+-- ## Its image
+
+-- An image has the 1024 words of the two pages, and then 22 registers in the order of the kernel's frame.
+abbrev pub page_word : ℕ → PAddr
+page_word i = place + 8 * i
+
+abbrev pub word_in : Mem → PAddr → Bits 64
+word_in m a = shown m (range' a 8)
+
+abbrev pub Pages : (image : List ℕ) (m : Mem) → Type 0
+Pages image m = (i : ℕ) → i < 1024 → toNat (word_in m (page_word i)) ≡ word_at image i
+
+-- What is the same whenever a process begins. The rest of `r` is left open here, for the reader of `Real` to
+-- see: the selectors of ds, es, fs and gs, the registers that only AVX-512 and AMX have, which are turned
+-- off, and settings of the processor that ring 3 cannot change.
+abbrev pub standard : Regs → Regs
+standard r = record r {
+  cs = user_code;
+  ss = user_data;
+  systemFlags = user_system;
+  cpl = ring3;
+  mxcsr = Mxcsr.ofBits (0x1f80 # 32);
+  x87 = record X87.initial { reg = r.x87.reg };
+  cr0 = Cr0-ofBits (0x8001003b # 64);
+  cr2 = 0 # 64;
+  cr3 = Cr3-ofBits (0x101000 # 64);
+  cr4 = Cr4-ofBits (0x40620 # 64);
+  efer = Efer-known (0x500 # 64);
+  xcr0 = vectors;
+  pat = 0x7040600070406 # 64;
+  debug.dr7.enables = 0 # 8;
+  debug.debugCtl.btf = false;
+  debug.debugCtl.bld = false;
+  virt = Virt.initial;
+  gdtr = record { base = 0x100108 # 64; limit = 0x37 # 16 };
+  idtr = record { base = 0x100600 # 64; limit = 0x20f # 16 };
+  tr.selector = Selector-ofBits (0x28 # 16);
+  tr.table.base = 0x10015c # 64;
+  tr.table.limit = 0x65 # 32;
+  tr.size = Size16To32.b32;
+  hidden = record HiddenRegs-initial { xrstorInfo = r.xrstorInfo; monitored = r.monitored };
+}
+
+pub record Begins (image : List ℕ) (r : Regs) (m : Mem) : Type 0 where
+  pub pages : Pages image m
+  -- The kernel's first page is there, with the processor's tables.
+  pub stub : image_of m ≡ m
+  pub is_standard : standard r ≡ r
+  pub rip : r.rip ≡ (word_at image (1024 + 17) % 2 ^ 32) # 64
+  pub flags : r.flags ≡ Flags-ofBits (allowed (word_at image (1024 + 19) # 32))
+  pub rsp : Table.get r.gpr Gpr.rsp ≡ word_at image (1024 + 20) # 64
+  pub r15 : Table.get r.gpr Gpr.r15 ≡ word_at image (1024 + 0) # 64
+  pub r14 : Table.get r.gpr Gpr.r14 ≡ word_at image (1024 + 1) # 64
+  pub r13 : Table.get r.gpr Gpr.r13 ≡ word_at image (1024 + 2) # 64
+  pub r12 : Table.get r.gpr Gpr.r12 ≡ word_at image (1024 + 3) # 64
+  pub r11 : Table.get r.gpr Gpr.r11 ≡ word_at image (1024 + 4) # 64
+  pub r10 : Table.get r.gpr Gpr.r10 ≡ word_at image (1024 + 5) # 64
+  pub r9 : Table.get r.gpr Gpr.r9 ≡ word_at image (1024 + 6) # 64
+  pub r8 : Table.get r.gpr Gpr.r8 ≡ word_at image (1024 + 7) # 64
+  pub rbp : Table.get r.gpr Gpr.rbp ≡ word_at image (1024 + 8) # 64
+  pub rdi : Table.get r.gpr Gpr.rdi ≡ word_at image (1024 + 9) # 64
+  pub rsi : Table.get r.gpr Gpr.rsi ≡ word_at image (1024 + 10) # 64
+  pub rdx : Table.get r.gpr Gpr.rdx ≡ word_at image (1024 + 11) # 64
+  pub rcx : Table.get r.gpr Gpr.rcx ≡ word_at image (1024 + 12) # 64
+  pub rbx : Table.get r.gpr Gpr.rbx ≡ word_at image (1024 + 13) # 64
+  pub rax : Table.get r.gpr Gpr.rax ≡ word_at image (1024 + 14) # 64
+  -- What an earlier process had here is gone.
+  pub vectors_clear : (n : ℕ) → n < 16 → Bits.slice (Table.get r.vec (n # 5)) 0 256 ≡ 0 # 256
+  pub mmx_clear : (i : Bits 3) → Table.get r.x87.reg i ≡ Bits.allOnes 16 +++ (0 # 64)
+
+-- The registers whose upper halves only 64-bit code has
+abbrev pub is_old : Gpr → Bool
+is_old Gpr.r8 = false
+is_old Gpr.r9 = false
+is_old Gpr.r10 = false
+is_old Gpr.r11 = false
+is_old Gpr.r12 = false
+is_old Gpr.r13 = false
+is_old Gpr.r14 = false
+is_old Gpr.r15 = false
+is_old _ = true
+
+-- `new` is what is left of the registers `old` after a trap. 64-bit code loses nothing. After other code the
+-- upper half of an old register may be anything.
+pub record Left (wide : Bool) (old new : Table Gpr (Bits 64)) : Type 0 where
+  pub whole : wide ≡ true → new ≡ old
+  pub low : (g : Gpr) → Bits.zext 32 (Table.get new g) ≡ Bits.zext 32 (Table.get old g)
+  pub others : (g : Gpr) → is_old g ≡ false → Table.get new g ≡ Table.get old g
+
+-- What the kernel finds of a process that stopped. Nothing is said of the error code and of the two segments
+-- that the frame has too.
+pub record Finds (image : List ℕ) (vector : ℕ) (lost : Bool) (p : Process) : Type 0 where
+  pub pages : Pages image p.memory
+  pub left : Table Gpr (Bits 64)
+  -- The processor may or may not set this flag for the kernel to see.
+  pub resume : Bool
+  pub is_left : Left (Regs-in64BitMode p.regs) p.regs.gpr left
+  pub stopped_for : word_at image (1024 + 15) ≡ toNat (vector # 64)
+  pub rip : lost ≡ false → word_at image (1024 + 17) ≡ toNat p.regs.rip
+  pub flags : word_at image (1024 + 19) ≡ toNat (flags_saved resume p.regs)
+  pub rsp : word_at image (1024 + 20) ≡ toNat (Table.get left Gpr.rsp)
+  pub r15 : word_at image (1024 + 0) ≡ toNat (Table.get left Gpr.r15)
+  pub r14 : word_at image (1024 + 1) ≡ toNat (Table.get left Gpr.r14)
+  pub r13 : word_at image (1024 + 2) ≡ toNat (Table.get left Gpr.r13)
+  pub r12 : word_at image (1024 + 3) ≡ toNat (Table.get left Gpr.r12)
+  pub r11 : word_at image (1024 + 4) ≡ toNat (Table.get left Gpr.r11)
+  pub r10 : word_at image (1024 + 5) ≡ toNat (Table.get left Gpr.r10)
+  pub r9 : word_at image (1024 + 6) ≡ toNat (Table.get left Gpr.r9)
+  pub r8 : word_at image (1024 + 7) ≡ toNat (Table.get left Gpr.r8)
+  pub rbp : word_at image (1024 + 8) ≡ toNat (Table.get left Gpr.rbp)
+  pub rdi : word_at image (1024 + 9) ≡ toNat (Table.get left Gpr.rdi)
+  pub rsi : word_at image (1024 + 10) ≡ toNat (Table.get left Gpr.rsi)
+  pub rdx : word_at image (1024 + 11) ≡ toNat (Table.get left Gpr.rdx)
+  pub rcx : word_at image (1024 + 12) ≡ toNat (Table.get left Gpr.rcx)
+  pub rbx : word_at image (1024 + 13) ≡ toNat (Table.get left Gpr.rbx)
+  pub rax : word_at image (1024 + 14) ≡ toNat (Table.get left Gpr.rax)
+
+-- **What a processor can make of a process's image**: it begins as one image says, runs by itself, and
+-- stops with what the other says.
+pub record Real (cpu : CpuModel) (before after : List ℕ) : Type 0 where
+  pub regs : Regs
+  pub memory : Mem
+  pub begins : Begins before regs memory
+  pub last : Process
+  pub steps : Steps cpu memory (at_first regs memory) last
+  pub vector : ℕ
+  pub lost : Bool
+  pub stops : Stops last.status vector lost
+  pub finds : Finds after vector lost last
