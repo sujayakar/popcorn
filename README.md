@@ -85,7 +85,7 @@ Anything else that traps ends the process, and the kernel says where. `rax` is 0
 - **Proved: the stub gets through.** By `gets_to_kernel` in [`Arrived.antt`](spec/src/Stub/Arrived.antt), a fair processor that the loader starts gets to the kernel's first instruction. By `comes_home`, every call of a gate gets back to the kernel too. Both also allow for a step beyond the model. [`Ending.antt`](spec/src/Stub/Ending.antt) has what they share: each step of the way leaves it no longer, and each instruction shorter.
 - **Not proved:** that the kernel ever finishes, which is the rest of `Boots`. What is missing is that its own code goes on to its end between those calls. As stated there, that assumes `IsFair` too, and that the serial port gets ready. It also allows for two other ends: a process may try an instruction that the x86 model leaves out, and the kernel may report that it is out of stack.
 
-The kernel's ports and gates are system calls to Rattle. The prebuilt compiler knows only Linux's, so they go by those names: writing a port is `fchmod`, reading one `dup`, writing shared memory `ftruncate`, reading it `dup2`, and entering ring 3 `sync`.
+The kernel's ports and gates are system calls to Rattle. The prebuilt compiler knows only Linux's, so they go by those names: writing a port is `fchmod`, reading one `getsid`, writing shared memory `ftruncate`, reading it `dup2`, and entering ring 3 `sync`.
 
 `verdict/` checks the program with a copy of Rattle's own prover. The original can only check a program for Linux, so the copy has the names of Linux's calls and loader replaced by those in `calls/`. It takes about 6 minutes and 9 GB of memory, since AnTT has to check the logic and the crates again with this executable.
 
