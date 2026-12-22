@@ -1,0 +1,147 @@
+-- What a trap saves of the process that it interrupts, in the frame at the top of the kernel's stack.
+
+use Microkernel.Stub.Arrives
+from Microkernel.Stub.Arrives use flags_saved, halved, is_word, lands
+use Microkernel.Stub.Turns
+from Microkernel.Stub.Evaluate use Claims, Hold, Mem, claim, holds, shown
+from Microkernel.Stub.Good use hold_claim
+from Microkernel.Stub.Words use shift_none, word_back
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌%◌, ◌^◌, bit_xor
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from native.Bits use bit_xor-zero, bit_xor-mod-two-pow, bit_xor-lt-two-pow
+from X86.Base.Address use Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use ◌>>>◌, ◌==◌, ◌#◌
+from X86.State.Apic use Apic
+from X86.State.Mode use Regs-in64BitMode
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.List
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from Microkernel.Stub.Arrive use arrived
+from std.List use List, [], map, ◌∷◌
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub word_in : Mem → PAddr → Bits 64
+word_in m a = shown m (X86.Std.List.range' a 8)
+
+-- The registers whose upper halves only 64-bit code has
+abbrev pub is_old : Gpr → Bool
+is_old Gpr.r8 = false
+is_old Gpr.r9 = false
+is_old Gpr.r10 = false
+is_old Gpr.r11 = false
+is_old Gpr.r12 = false
+is_old Gpr.r13 = false
+is_old Gpr.r14 = false
+is_old Gpr.r15 = false
+is_old _ = true
+
+-- `new` is what is left of the registers `old` after a trap. 64-bit code loses nothing. After other code the
+-- upper half of an old register may be anything.
+pub record Left (wide : Bool) (old new : Table Gpr (Bits 64)) : Type 0 where
+  pub whole : wide ≡ true → new ≡ old
+  pub low : (g : Gpr) → Bits.zext 32 (Table.get new g) ≡ Bits.zext 32 (Table.get old g)
+  pub others : (g : Gpr) → is_old g ≡ false → Table.get new g ≡ Table.get old g
+
+-- `u` is the process's registers, and `m` is memory at the handler's first instruction.
+pub record Saved (no_rip : Bool) (stack : ℕ) (u x : Regs) (m : Mem) : Type 0 where
+  pub rest : Table Gpr (Bits 64)
+  pub resume : Bool
+  pub is_left : Left (Regs-in64BitMode u) u.gpr rest
+  pub gpr : x.gpr ≡ Table.set rest Gpr.rsp (stack # 64)
+  pub flags : word_in m 0x43fffe8 ≡ flags_saved resume u
+  pub rsp : word_in m 0x43ffff0 ≡ Table.get rest Gpr.rsp
+  pub rip : no_rip ≡ false → word_in m 0x43fffd8 ≡ u.rip
+
+-- ## From what `Evaluate` claims
+
+pub hold_word : (place : PAddr) (w : Bits 64) (u : Regs) (a : Apic) (m : Mem) (rest : Claims)
+    → Hold (is_word place w u a m rest)
+    → (word_in m place ≡ w) × Hold rest
+unfolding Bits.ofBytes Loc-place
+hold_word place w u a m rest h =
+    let (e, more) = hold_claim _ _ rest h in
+    (ap (λ p. p.0.rip) e ∙ word_back (w >>> (8 * 0)) ∙ shift_none w, more)
+
+halved_low : (x : Bits 64) (v : Bits 32) → Bits.zext 32 (Bits.splice x 32 v) ≡ Bits.zext 32 x
+unfolding Bits.splice Bits.slice Bits.zext BitVec.setWidth BitVec.◌^^^◌ BitVec.◌<<<◌ BitVec.◌>>>◌
+    BitVec.toNat BitVec.ofNat
+halved_low x v =
+    let a = BitVec.toNat x in
+    let z =
+      bit_xor (a / 4294967296 % 18446744073709551616 % 4294967296) (BitVec.toNat v)
+      % 4294967296
+      % 18446744073709551616 in
+    let b = z * 4294967296 % 18446744073709551616 in
+    let none_low : b % 2 ^ 32 ≡ 0 = omega in
+    let same : bit_xor a b % 2 ^ 32 ≡ bit_xor (a % 2 ^ 32) 0 =
+      bit_xor-mod-two-pow 32 a b ∙ ap (bit_xor (a % 2 ^ 32)) none_low in
+    BitVec.ext _ _ (omega (same, bit_xor-zero (a % 2 ^ 32)))
+
+halved_left : (g : Gpr) (n : ℕ) (old new : Table Gpr (Bits 64))
+    → is_old g ≡ true
+    → Left false old new
+    → Left false old (halved g n new)
+unfolding Table.get Table.set
+halved_left g n old new here h = record {
+  whole = λ e. absurd (false≢true e);
+  low = λ j.
+      by_cases (j == g)
+        (λ e.
+          rw (e, halved_low (Table.get new g) (Bits.ofNat 32 n))
+            (h.low g ∙ ap (λ j. Bits.zext 32 (Table.get old j)) (sym (eq_of_beq j g e))))
+        λ e. rw e (h.low j);
+  others = λ j away.
+      by_cases (j == g) (λ e. absurd (false≢true (sym away ∙ ap is_old (eq_of_beq j g e) ∙ here)))
+        λ e. rw e (h.others j away);
+}
+
+all_left : (t : Table Gpr (Bits 64)) → Left false t t
+all_left t = record { whole = λ _. refl; low = λ _. refl; others = λ _ _. refl }
+
+pub is_left :
+    (wide : Bool) (o : ℕ → ℕ) (t : Table Gpr (Bits 64)) → Left wide t (Arrives.left wide o t)
+is_left true o t = record { whole = λ _. refl; low = λ _. refl; others = λ _ _. refl }
+is_left false o t = halved_left Gpr.rdi _ _ _ refl (
+    halved_left Gpr.rsi _ _ _ refl (
+      halved_left Gpr.rbp _ _ _ refl (
+        halved_left Gpr.rsp _ _ _ refl (
+          halved_left Gpr.rbx _ _ _ refl (
+            halved_left Gpr.rdx _ _ _ refl (
+              halved_left Gpr.rcx _ _ _ refl
+                (halved_left Gpr.rax _ _ _ refl (halved_left Gpr.rsp _ _ _ refl (all_left t)))))))))
+
+pub saved :
+    (entry stack : ℕ) (no_rip : Bool) (u : Regs) (o o' : ℕ → ℕ) (a : Apic) (x : Regs) (m : Mem)
+    → Hold (lands entry stack no_rip u o a o' x m)
+    → (x ≡ arrived entry u x) × Saved no_rip stack u x m
+saved entry stack no_rip u o o' a x m h =
+    let wide = Regs-in64BitMode u in
+    let t = Arrives.left wide o u.gpr in
+    let (e, h) = hold_claim _ _ _ h in
+    let (e', h) = hold_claim _ _ _ h in
+    let (f, h) = hold_word 0x43fffe8 _ u a m _ h in
+    let (s, h) = hold_word 0x43ffff0 (Table.get t Gpr.rsp) u a m _ h in
+    (sym (ap (λ p. p.0) e),
+      record {
+        rest = t;
+        resume = eqb (o (cond wide 0 9)) 0;
+        is_left = is_left wide o u.gpr;
+        gpr = sym (ap (λ p. p.0.gpr) e');
+        flags = f;
+        rsp = s;
+        rip = go no_rip h;
+      })
+  where
+    go : (b : Bool)
+        → Hold (cond b Microkernel.Stub.Evaluate.holds (is_word 0x43fffd8 u.rip u a m holds))
+        → b ≡ false
+        → word_in m 0x43fffd8 ≡ u.rip
+    go true h e = absurd (false≢true (sym e))
+    go false h e = (hold_word 0x43fffd8 u.rip u a m holds h).0

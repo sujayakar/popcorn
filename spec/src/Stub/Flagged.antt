@@ -1,0 +1,172 @@
+-- What the processor saves of the resume flag, which the model leaves open in many ways. Here it
+-- is any answer at all, given as a number, so that `Evaluate` has one case instead of many.
+
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Good use Ends, Goes
+from Microkernel.Stub.Refines use Follows, follows_bind, follows_same, follows_then
+from native.Bool use eqb
+from Prim.Native.Nat use ℕ
+from Microkernel.Stub.Turns use any_choice, either
+from X86.State.Mode use Regs-in64BitMode
+from X86.Delivery.Gate use Delivery-mayBeInNewTask, Delivery-mayKeepResumeFlag
+from std.Bool use Bool, false, true
+
+
+from std.Path use refl, subst, sym, ◌≡◌
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Choice use Choice
+from X86.Config.Choice.Choice use
+    doubleFaultFrameFree, faultClearsRf, gdFaultClearsRf, trapResumeFlagFree
+from X86.Delivery.Gate use
+    Delivery-faultResumeFlag, Delivery-savedFrame, Delivery-savedResumeFlag, Delivery-usualResumeFlag,
+    ReturnFrame
+from X86.Init use ◌||◌, ◌==◌, ◌!=◌, eqNat, if◌then◌else◌, mulNat, addNat, subNat, ◌|||◌, ◌<◌
+use X86.Machine.Prog
+use X86.Sem.Sem
+from X86.Sem.Sem use
+    Env, Sem, anyBits, anyBool, anyOf, pure, regs, shows, showsIf, startRegs, ◌>>=◌, ◌>>◌
+from X86.State.Apic use Apic
+from X86.State.Control use Flags-toBits, SystemFlags-toBits
+from X86.State.Interrupt use DebugCause, Exception, Interrupt
+from X86.State.Interrupt.Exception use doubleFault
+from X86.State.Regs use Gpr, Regs
+from X86.State.Segment use Selector, Selector-ofBits
+
+abbrev pub loose_flag : Sem Bool
+loose_flag = do n ← X86.Sem.Sem.anyUpTo 64; pure (eqb n 0)
+
+-- As the model's `Delivery-savedFrame`, but for the flag
+abbrev pub saved_with : Sem Bool → (e : Interrupt) (cs : Selector) → Sem ReturnFrame
+saved_with flag e cs = do
+  r ← regs
+  let flags = record r.systemFlags { rf = (← flag) }
+  let frame : ReturnFrame = record {
+    rip = r.rip;
+    cs = cs;
+    rflags = Flags-toBits r.flags ||| SystemFlags-toBits flags;
+    rsp = Table.get r.gpr Gpr.rsp;
+    ss = r.ss.selector;
+  }
+  elim e [
+    | Interrupt.exception doubleFault ↦ do
+      if (← shows doubleFaultFrameFree) then
+          do pure (record frame { rip = (← anyBits 64); cs = Selector-ofBits (← anyBits 16) })
+          else pure frame
+    | _ ↦ pure frame
+  ]
+
+abbrev pub loose_saved : (e : Interrupt) (cs : Selector) → Sem ReturnFrame
+loose_saved = saved_with loose_flag
+
+same_saved : (e : Interrupt) (cs : Selector)
+    → Delivery-savedFrame e cs ≡ saved_with (Delivery-savedResumeFlag e) e cs
+unfolding Delivery-savedFrame
+same_saved e cs = refl
+
+mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr → Bool} {env : Env} where
+  abbrev follows : {A : Type 0} (s t : Sem A) → Type 1
+  follows = Follows calm plain calm_apic fixed env
+
+  -- What holds however the flag is given holds for each value of it.
+  each_flag : (r saved : Regs) (E : Exception → Ends) (K : Bool × Regs → Ends) (m : Mem)
+      → Goes calm plain calm_apic fixed E K saved m (loose_flag env r)
+      → (b : Bool) → Goes calm plain calm_apic fixed E K saved m (Prog.Prog.ret (b, r))
+  unfolding X86.Sem.Sem.lift ◌>>=◌ X86.Machine.Prog.bind Prog.anyUpTo Prog.request pure
+  each_flag r saved E K m h true = h 0 λ _. omega
+  each_flag r saved E K m h false = h 1 λ _. omega
+
+  fixed_flag : (b : Bool) → follows (pure b) loose_flag
+  unfolding pure
+  fixed_flag b = record { anywhere = λ r E K saved m h. each_flag r saved E K m h b }
+
+  any_regs : {A : Type 0} {k : Regs → Sem A} {t : Sem A}
+      → ((r : Regs) → follows (k r) t)
+      → follows (◌>>=◌ regs k) t
+  unfolding regs ◌>>=◌ X86.Machine.Prog.bind
+  any_regs h = record { anywhere = λ r E K saved m goes. (h r).anywhere r E K saved m goes }
+
+  any_start : {A : Type 0} {k : Regs → Sem A} {t : Sem A}
+      → ((r : Regs) → follows (k r) t)
+      → follows (◌>>=◌ startRegs k) t
+  unfolding startRegs ◌>>=◌ X86.Machine.Prog.bind
+  any_start h = record {
+    anywhere = λ r E K saved m goes. (h env.start).anywhere r E K saved m goes;
+  }
+
+  any_two : {A : Type 0} {k : ℕ → Sem A} {t : Sem A}
+      → ((n : ℕ) → follows (k n) t)
+      → follows (◌>>=◌ (Sem.anyUpTo 1) k) t
+  unfolding X86.Sem.Sem.lift ◌>>=◌ X86.Machine.Prog.bind Prog.anyUpTo Prog.request
+  any_two h = record { anywhere = λ r E K saved m goes n l. (h n).anywhere r E K saved m goes }
+
+  a_bool : follows anyBool loose_flag
+  unfolding anyBool X86.Sem.Sem.lift X86.Machine.Prog.bind Prog.anyBool Prog.anyUpTo Prog.request
+  a_bool = record { anywhere = λ r E K saved m h n l. each_flag r saved E K m h (n != 0) }
+
+  a_choice : (d : Choice) → follows (shows d) loose_flag
+  unfolding shows X86.Sem.Sem.lift X86.Machine.Prog.bind X86.Machine.Prog.shows Prog.request
+  a_choice d = record { anywhere = λ r E K saved m h b. each_flag r saved E K m h b }
+
+  fault_flag :
+      (may_clear notified : Bool) → follows (Delivery-faultResumeFlag may_clear notified) loose_flag
+  unfolding Delivery-faultResumeFlag showsIf anyOf ◌>>=◌ X86.Machine.Prog.bind pure
+  fault_flag may_clear notified = any_regs λ r. any_start λ start. any_if may_clear λ b.
+      either b (fixed_flag false) (
+        either
+          (Delivery-mayBeInNewTask start || Delivery-mayKeepResumeFlag r notified
+            (Regs-in64BitMode start))
+          (any_two λ n. fixed_flag _) (fixed_flag true))
+    where
+      any_if : {A : Type 0} (c : Bool) {k : Bool → Sem A} {t : Sem A}
+          → ((b : Bool) → follows (k b) t)
+          → follows (◌>>=◌ (if c then shows faultClearsRf else pure false) k) t
+      any_if true h = any_choice faultClearsRf h
+      any_if false h = record {
+        anywhere = λ r E K saved m goes. (h false).anywhere r E K saved m goes;
+      }
+
+  usual_flag : (kept : Bool) → follows (Delivery-usualResumeFlag kept) loose_flag
+  unfolding Delivery-usualResumeFlag
+  usual_flag kept = any_choice trapResumeFlagFree λ b. either b a_bool (any_regs λ r. fixed_flag _)
+
+  any_flag : (e : Interrupt) → follows (Delivery-savedResumeFlag e) loose_flag
+  unfolding Delivery-savedResumeFlag
+  any_flag (Interrupt.exception Exception.doubleFault) = fault_flag _ _
+  any_flag (Interrupt.exception (Exception.invalidTss _)) = fault_flag _ _
+  any_flag (Interrupt.exception (Exception.segmentNotPresent _)) = any_regs λ _. fault_flag _ _
+  any_flag (Interrupt.exception (Exception.stackFault _)) = any_regs λ _. fault_flag _ _
+  any_flag (Interrupt.exception (Exception.alignmentCheck _)) = any_regs λ _. fault_flag _ _
+  any_flag (Interrupt.exception (Exception.pageFault address acc cause)) =
+      any_start λ _. any_regs λ _. fault_flag _ _
+  any_flag (Interrupt.exception (Exception.generalProtection code)) = fault_flag _ _
+  any_flag (Interrupt.exception (Exception.debug DebugCause.memory)) =
+      any_regs λ r. either r.systemFlags.rf (fixed_flag true) (a_choice _)
+  any_flag (Interrupt.exception (Exception.debug DebugCause.taskSwitch)) =
+      any_regs λ r. either r.systemFlags.rf a_bool (a_choice _)
+  any_flag (Interrupt.exception (Exception.debug DebugCause.registerAccess)) =
+      any_choice gdFaultClearsRf λ _. usual_flag _
+  any_flag (Interrupt.exception (Exception.debug DebugCause.singleStep)) = usual_flag _
+  any_flag (Interrupt.exception (Exception.debug DebugCause.int1)) = usual_flag _
+  any_flag (Interrupt.exception (Exception.debug (DebugCause.code _))) = usual_flag _
+  any_flag (Interrupt.exception Exception.divideError) = fault_flag _ _
+  any_flag (Interrupt.exception Exception.boundRange) = fault_flag _ _
+  any_flag (Interrupt.exception Exception.invalidOpcode) = fault_flag _ _
+  any_flag (Interrupt.exception Exception.deviceNotAvailable) = fault_flag _ _
+  any_flag (Interrupt.exception (Exception.xfd _)) = fault_flag _ _
+  any_flag (Interrupt.exception Exception.x87Error) = fault_flag _ _
+  any_flag (Interrupt.exception Exception.simdError) = fault_flag _ _
+  any_flag (Interrupt.exception Exception.virtualization) = fault_flag _ _
+  any_flag (Interrupt.exception (Exception.controlProtection _)) = fault_flag _ _
+  any_flag (Interrupt.software _ _) = any_regs λ r. fixed_flag _
+  any_flag (Interrupt.external _) = any_regs λ r. fixed_flag _
+  any_flag (Interrupt.nmi _) = any_regs λ r. fixed_flag _
+  any_flag (Interrupt.injected _) = any_regs λ r. fixed_flag _
+
+  pub saved_follows :
+      (e : Interrupt) (cs : Selector) → follows (Delivery-savedFrame e cs) (loose_saved e cs)
+  saved_follows e cs =
+      subst (λ s. follows s (loose_saved e cs)) (sym (same_saved e cs))
+        (follows_then λ r. follows_bind (any_flag e) λ _. follows_same)

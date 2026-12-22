@@ -1,29 +1,48 @@
 -- A change to 64-bit code, without a look at the registers that the narrower code used.
 
 from Microkernel.Stub.Deliver use Turn
-from Microkernel.Stub.Good use Goes
-from Microkernel.Stub.Refines use Follows, branch, follows_bind, follows_branch, follows_same, follows_then
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Good use Ends, Goes
+from Microkernel.Stub.Refines use
+    Follows, branch, follows_bind, follows_branch, follows_same, follows_then
 from Prim.Native.Nat use suc, zero, ℕ
 from X86.Base.Address use PAddr
-from X86.Base.Bits use Bits
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.State.Interrupt use Exception
+from X86.Sem.Registers use forgetUpperHalf
+use X86.Sem.Sem
+from std.List use List, [], ◌∷◌
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from native.Bits use bit_xor-zero, bit_xor_self
+use X86.Std.BitVec
+from std.Path use ap, refl, subst, sym, ◌≡◌
 use X86.Base.Table
+from X86.Base.Table use Table
 from X86.Config.Choice use Choice
-from X86.Config.Choice.Choice use upperRspDropped, upperRspFree
+from X86.Config.Choice.Choice use upperHalvesLost, upperRspDropped, upperRspFree
 from X86.Config.Quirk.Quirk use narrowEntryClearsRsp
 from X86.Init use ◌#◌, ◌>>>◌, ◌!=◌, eqBits
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌/◌, ◌%◌, ◌^◌, bit_xor
 use X86.Machine.Prog
 from X86.Sem.SegmentLoad use noteFarTransfer, setCode, widenFrom
-from X86.Sem.Sem use Env, Sem, maybe, modifyRegs, pure, quirk, regs, shows, unlessShown, when, whenShown, ◌>>=◌, ◌>>◌
+from X86.Sem.Sem use
+    Env, Sem, maybe, modifyRegs, pure, quirk, regs, shows, unlessShown, when, whenShown, ◌>>=◌, ◌>>◌
 from X86.Sem.Stack use clearUpperRsp, stackBits
 from X86.State.Apic use Apic
 from X86.State.Mode use Regs-in64BitMode
-from X86.State.Regs use Gpr, Regs
+from X86.State.Regs use Gpr, Regs, eqGpr
 use X86.State.Segment
 from X86.State.Segment use CodeSize, Segment, eqCodeSize
 use X86.State.Virt
+
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 
 from X86.Init use if◌then◌else◌, ◌==◌, eqNat
+
+-- The registers whose upper halves 32-bit code has no access to
+abbrev pub narrow : List Gpr
+narrow = [ Gpr.rax, Gpr.rcx, Gpr.rdx, Gpr.rbx, Gpr.rsp, Gpr.rbp, Gpr.rsi, Gpr.rdi ]
 
 abbrev select : Turn
 select cs cpl = do
@@ -31,10 +50,33 @@ select cs cpl = do
   noteFarTransfer
   modifyRegs λ r. record r { cs = record cs { selector.rpl = cpl }; cpl = cpl }
   now ← regs
-  branch (not (Regs-in64BitMode old) && Regs-in64BitMode now) (maybe clearUpperRsp) (pure tt)
+  branch (not (Regs-in64BitMode old) && Regs-in64BitMode now) (forgetUpperHalf Gpr.rsp) (pure tt)
+
+-- The upper halves may always be anything, which covers what they were.
+abbrev loose_widen : (old : Regs) → Sem Unit
+loose_widen old = do
+  now ← regs
+  when (not (Regs-in64BitMode old) && Regs-in64BitMode now) (Sem.forM forgetUpperHalf narrow)
 
 abbrev pub loose_turn : Turn
-loose_turn cs cpl = do old ← regs; select cs cpl; widenFrom old
+loose_turn cs cpl = do old ← regs; select cs cpl; loose_widen old
+
+number_back : (v : Bits 32) → Bits.ofNat 32 (toNat v) ≡ v
+unfolding Bits.ofNat Bits.toNat BitVec.ofNat BitVec.toNat
+number_back v = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+same_splice : (x : Bits 64) → Bits.splice x 32 (Bits.slice x 32 32) ≡ x
+unfolding Bits.splice Bits.slice Bits.zext BitVec.setWidth BitVec.◌^^^◌ BitVec.◌<<<◌ BitVec.◌>>>◌
+    BitVec.toNat BitVec.ofNat
+same_splice x = BitVec.ext _ _ (rw bit_xor_self (rw bit_xor-zero (omega (BitVec.toNat_lt x))))
+
+kept : (t : Table Gpr (Bits 64)) (g : Gpr)
+    → Table.set t g (Bits.splice (Table.get t g) 32 (Bits.slice (Table.get t g) 32 32)) ≡ t
+unfolding Table.set Table.get
+kept t g = Table.ext _ _ λ k.
+    by_cases (k == g)
+      (λ e. rw (e, same_splice (Table.get t g)) (ap (λ k. Table.get t k) (sym (eq_of_beq k g e))))
+      λ e. rw e refl
 
 mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr → Bool} {env : Env} where
   abbrev follows : {A : Type 0} (s t : Sem A) → Type 1
@@ -43,19 +85,17 @@ mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr �
   pub not_done : (m : Sem Unit) → follows (pure tt) (maybe m)
   unfolding maybe pure when X86.Sem.Sem.anyBool X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌
       X86.Machine.Prog.bind X86.Machine.Prog.anyBool Prog.anyUpTo Prog.request
-  not_done m = record { anywhere = λ r E K saved mem h. h 0 (λ _. omega) }
-
-  pub done : (m : Sem Unit) → follows m (maybe m)
-  unfolding maybe pure when X86.Sem.Sem.anyBool X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌
-      X86.Machine.Prog.bind X86.Machine.Prog.anyBool Prog.anyUpTo Prog.request
-  done m = record { anywhere = λ r E K saved mem h. h 1 (λ _. omega) }
+  not_done m = record { anywhere = λ r E K saved mem h. h 0 λ _. omega }
 
   -- Its answer isn't in question here.
-  any_choice : {A : Type 0} (d : Choice) {k : Bool → Sem A} {t : Sem A}
+  pub any_choice : {A : Type 0} (d : Choice) {k : Bool → Sem A} {t : Sem A}
       → ((b : Bool) → follows (k b) t)
       → follows (◌>>=◌ (shows d) k) t
-  unfolding X86.Sem.Sem.shows X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌ X86.Machine.Prog.bind X86.Machine.Prog.shows X86.Machine.Prog.request
-  any_choice d h = record { anywhere = λ r E K saved mem goes b. (h b).anywhere r E K saved mem goes }
+  unfolding X86.Sem.Sem.shows X86.Sem.Sem.lift X86.Sem.Sem.◌>>=◌ X86.Machine.Prog.bind
+      X86.Machine.Prog.shows X86.Machine.Prog.request
+  any_choice d h = record {
+    anywhere = λ r E K saved mem goes b. (h b).anywhere r E K saved mem goes;
+  }
 
   any_chip : {A : Type 0} {k : Bool → Sem A} {t : Sem A}
       → ((b : Bool) → follows (k b) t)
@@ -63,36 +103,106 @@ mod _ {calm plain : Regs → Regs} {calm_apic : Apic → Apic} {fixed : PAddr �
   unfolding quirk X86.Sem.Sem.cpu X86.Sem.Sem.pure X86.Sem.Sem.◌>>=◌ X86.Machine.Prog.bind
   any_chip h = record { anywhere = λ r E K saved mem goes. (h _).anywhere r E K saved mem goes }
 
-  pub if_wanted : (b : Bool) {m t : Sem Unit} → follows m t → follows (pure tt) t → follows (when b m) t
+  pub if_wanted :
+      (b : Bool) {m t : Sem Unit} → follows m t → follows (pure tt) t → follows (when b m) t
   unfolding when
   if_wanted true yes_ no_ = yes_
   if_wanted false yes_ no_ = no_
 
-  either : {A : Type 0} (b : Bool) {s s' t : Sem A} → follows s t → follows s' t → follows (if b then s else s') t
+  pub either : {A : Type 0} (b : Bool) {s s' t : Sem A}
+      → follows s t
+      → follows s' t
+      → follows (if b then s else s') t
   either true yes_ no_ = yes_
   either false yes_ no_ = no_
 
   after : (a b c : Bool) {m t : Sem Unit}
-      → follows m t → follows (pure tt) t → follows (when (not a && b && c) m) (branch (not a && b) t (pure tt))
+      → follows m t
+      → follows (pure tt) t
+      → follows (when (not a && b && c) m) (branch (not a && b) t (pure tt))
   unfolding branch when
   after true b c first last = follows_same
   after false false c first last = follows_same
   after false true true first last = first
   after false true false first last = last
 
+  -- What holds however the upper half is given holds for each value of it.
+  each_half :
+      (g : Gpr) (r saved : Regs) (E : Exception → Ends) (K : Unit {0} × Regs → Ends) (m : Mem)
+      → Goes calm plain calm_apic fixed E K saved m (forgetUpperHalf g env r)
+      → (v : Bits 32)
+      → K (tt, record r { gpr = Table.set r.gpr g (Bits.splice (Table.get r.gpr g) 32 v) }) saved m
+  unfolding forgetUpperHalf X86.Sem.Registers.gpr X86.Sem.Registers.setGpr modifyRegs regs pure
+      X86.Sem.Sem.anyBits X86.Sem.Sem.lift ◌>>=◌ X86.Machine.Prog.bind Prog.anyUpTo Prog.request
+  each_half g r saved E K m h v =
+      subst
+        (λ v.
+          K (tt, record r { gpr = Table.set r.gpr g (Bits.splice (Table.get r.gpr g) 32 v) }) saved
+            m)
+        (number_back v) (h (toNat v) λ _. omega (BitVec.toNat_lt v))
+
+  same_half : (g : Gpr) → follows (pure tt) (forgetUpperHalf g)
+  unfolding pure
+  same_half g = record {
+    anywhere = λ r E K saved m h.
+        subst (λ t. K (tt, record r { gpr = t }) saved m) (kept r.gpr g)
+          (each_half g r saved E K m h (Bits.slice (Table.get r.gpr g) 32 32));
+  }
+
+  no_half : follows clearUpperRsp (forgetUpperHalf Gpr.rsp)
+  unfolding clearUpperRsp X86.Sem.Registers.gpr X86.Sem.Registers.setGpr modifyRegs regs pure ◌>>=◌
+      X86.Machine.Prog.bind
+  no_half = record { anywhere = λ r E K saved m h. each_half Gpr.rsp r saved E K m h (0 # 32) }
+
+  maybe_half : follows (maybe clearUpperRsp) (forgetUpperHalf Gpr.rsp)
+  unfolding maybe X86.Sem.Sem.anyBool X86.Sem.Sem.lift ◌>>=◌ X86.Machine.Prog.bind Prog.anyBool
+      Prog.anyUpTo Prog.request
+  maybe_half = record {
+    anywhere = λ r E K saved m h n l.
+        (if_wanted (n != 0) no_half (same_half Gpr.rsp)).anywhere r E K saved m h;
+  }
+
+  same_halves : (gs : List Gpr) → follows (pure tt) (Sem.forM forgetUpperHalf gs)
+  unfolding Sem.forM pure ◌>>=◌ X86.Machine.Prog.bind
+  same_halves [] = follows_same
+  same_halves (g ∷ gs) = skip g (Sem.forM forgetUpperHalf gs) (same_halves gs)
+    where
+      skip : (g : Gpr) (rest : Sem Unit)
+          → follows (pure tt) rest
+          → follows (pure tt) do forgetUpperHalf g; rest
+      skip g rest h = record {
+        anywhere = λ r E K saved m goes. h.anywhere r E K saved m (
+            (follows_bind {s = pure tt} {t = forgetUpperHalf g} {k = λ _. rest} {l = λ _. rest}
+                (same_half g) λ _. follows_same).anywhere
+              r E K saved m goes);
+      }
+
+  widened : (old : Regs) → follows (widenFrom old) (loose_widen old)
+  unfolding widenFrom X86.Sem.Registers.usuallyKeepUpperHalves whenShown when
+  widened old = follows_then λ now.
+      when_follows (not (Regs-in64BitMode old) && Regs-in64BitMode now)
+        (any_choice upperHalvesLost λ b. if_wanted b follows_same (same_halves narrow))
+    where
+      when_follows : (b : Bool) {s t : Sem Unit} → follows s t → follows (when b s) (when b t)
+      when_follows true h = h
+      when_follows false h = follows_same
+
   pub turns : (cs : Segment) (cpl : Bits 2) → follows (setCode cs cpl) (loose_turn cs cpl)
   unfolding setCode X86.Sem.SegmentLoad.selectCode whenShown unlessShown
-  turns cs cpl = follows_then λ old. follows_bind (chosen old) λ _. follows_same
+  turns cs cpl = follows_then λ old. follows_bind (chosen old) λ _. widened old
     where
-      cleared : (old : Regs) → follows (if Virt.inGuest old.virt then maybe clearUpperRsp else clearUpperRsp) (maybe clearUpperRsp)
-      cleared old = either (Virt.inGuest old.virt) follows_same (done clearUpperRsp)
+      cleared : (old : Regs)
+          → follows
+              (if Virt.inGuest old.virt then maybe clearUpperRsp else clearUpperRsp)
+              (forgetUpperHalf Gpr.rsp)
+      cleared old = either (Virt.inGuest old.virt) maybe_half no_half
 
       chosen : (old : Regs) → follows (X86.Sem.SegmentLoad.selectCode cs cpl) (select cs cpl)
-      chosen old =
-          follows_then λ old. follows_then λ _. follows_then λ _. follows_then λ now.
-            after (Regs-in64BitMode old) (Regs-in64BitMode now) (Table.get old.gpr Gpr.rsp >>> 32 != 0 # 64)
-              (any_chip λ narrow.
-                either ((Segment.codeSize old.cs == CodeSize.code32 && stackBits old == 32) || narrow)
-                  (any_choice upperRspFree λ b. if_wanted (not b) (cleared old) (not_done clearUpperRsp))
-                  (any_choice upperRspDropped λ b. if_wanted b (done clearUpperRsp) (not_done clearUpperRsp)))
-              (not_done clearUpperRsp)
+      chosen old = follows_then λ old. follows_then λ _. follows_then λ _. follows_then λ now.
+          after (Regs-in64BitMode old) (Regs-in64BitMode now)
+            (Table.get old.gpr Gpr.rsp >>> 32 != 0 # 64)
+            (any_chip λ narrow.
+              either ((Segment.codeSize old.cs == CodeSize.code32 && stackBits old == 32) || narrow)
+                (any_choice upperRspFree λ b. if_wanted (not b) (cleared old) (same_half Gpr.rsp))
+                (any_choice upperRspDropped λ b. if_wanted b no_half (same_half Gpr.rsp)))
+            (same_half Gpr.rsp)
