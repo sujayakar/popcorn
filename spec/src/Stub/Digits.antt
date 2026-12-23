@@ -1,26 +1,30 @@
 -- Which bits a word with optional flags has.
 
-from Prim.Native.Nat use bit_and, ℕ, ◌<◌, ◌^◌
+from Prim.Native.Nat use bit_and, ℕ, ◌<◌, ◌^◌, ◌≤◌
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
-from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Config use CpuModel, CpuModel-has, CpuModel-physBits
 use X86.Config.Feature
 from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
-from X86.Init use eqBits, !◌, ◌#◌, ◌&&◌, ◌|||◌
+from X86.Init use eqBits, !◌, ~~~◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌|||◌
+use X86.Msr.ApicMsr
+from X86.Msr.ApicMsr use ApicMsr
+use X86.Std.Option
 use X86.Insn.System.ControlReg
-from X86.Msr.Masks use CpuModel-bitsFor
+from X86.Msr.Masks use CpuModel-bitsFor, bitsBelow
 use X86.Msr.PagingMsr
 use X86.Proofs.Unfold
 use X86.Std.BitVec
 use X86.Std.List
 from native.Bits use
-    bit_and-le_left, bit_not, bit_not-lt-two-pow, bit_not_of_lt, digit_laws,
-    eq_of_test_bit-eq_of_lt, test_bit
-from native.Bool use eq_of_all_below, eqb, ltb
+    bit_and-le_left, bit_not, bit_not-lt-two-pow, bit_not_of_lt, digit_laws, eq_of_test_bit-eq_of_lt,
+    test_bit
+from native.Bool use eq_of_all_below, eqb, ltb, ltb-eq-true_iff
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
+
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub digit : Bits 64 → ℕ → Bool
@@ -183,3 +187,65 @@ efer_allowed c =
         (sym (set_in_efer i l d))
         (digit_set ((0x501 # 64) ||| flags) 13 8 odd refl omega
           ∙ digit_or (0x501 # 64) flags 8 omega refl)
+
+-- ## What the stub writes to the register with the address of the interrupt controller
+
+-- The usual address, on, in x2APIC mode, and whether this processor is the first
+abbrev pub base_value : Bool → Bits 64
+base_value first = cond first (0xFEE00D00 # 64) (0xFEE00C00 # 64)
+
+digit_below : (n i : ℕ) → i < 64 → i < n → digit (bitsBelow n) i ≡ true
+unfolding digit X86.Proofs.Unfold.all
+digit_below n i small less = simp digit_laws grind
+
+digit_without : (x y : Bits 64) (i : ℕ)
+    → i < 64
+    → digit x i ≡ true
+    → digit y i ≡ false
+    → digit (x &&& ~~~ y) i ≡ true
+unfolding digit X86.Proofs.Unfold.all
+digit_without x y i small h k =
+    let small_y : toNat y < 2 ^ 64 = BitVec.toNat_lt y in
+    rw (← bit_not_of_lt 64 (toNat y) small_y) (simp (digit_laws, h, k) grind)
+
+-- What nothing may set there
+not_used : Bits 64
+not_used = bitsBelow 8 ||| Bits.ofFlags 64 [ (9, true), (10, false) ]
+
+fits_below : (v : Bits 64) → ℕ → ℕ
+fits_below v i = cond (digit v i) (cond (ltb i 32) (cond (digit not_used i) 0 1) 0) 1
+
+in_base : (first : Bool) (i : ℕ)
+    → i < 64
+    → digit (base_value first) i ≡ true
+    → (ltb i 32 ≡ true) × (digit not_used i ≡ false)
+unfolding digit test_bit not_used fits_below X86.Proofs.Unfold.all
+in_base first i l d = go first d
+  where
+    go : (first : Bool)
+        → digit (base_value first) i ≡ true
+        → (ltb i 32 ≡ true) × (digit not_used i ≡ false)
+    go false d =
+        let e : fits_below (0xFEE00C00 # 64) i ≡ 1 =
+          eq_of_all_below 64 (fits_below (0xFEE00C00 # 64)) (λ _. 1) refl i l in
+        grind
+    go true d =
+        let e : fits_below (0xFEE00D00 # 64) i ≡ 1 =
+          eq_of_all_below 64 (fits_below (0xFEE00D00 # 64)) (λ _. 1) refl i l in
+        grind
+
+pub base_allowed : (c : CpuModel) (first : Bool)
+    → CpuModel-has c Feature.x2apic ≡ true
+    → 32 ≤ CpuModel-physBits c
+    → Option.any (Bits.subsetOf (base_value first)) (ApicMsr.writable c ApicMsr.base) ≡ true
+unfolding not_used X86.Msr.ApicMsr.writable
+base_allowed c first has big =
+    let others : Bits 64 = cond (CpuModel-hasQuirk c Quirk.amdApic) (bitsBelow 52) (0 # 64) in
+    rw has (
+      subset_by (base_value first) ((bitsBelow (CpuModel-physBits c) ||| others) &&& ~~~ not_used)
+        λ i l d.
+          let (low, unused) = in_base first i l d in
+          digit_without _ not_used i l
+            (digit_or (bitsBelow (CpuModel-physBits c)) others i l
+              (digit_below (CpuModel-physBits c) i l (omega ((ltb-eq-true_iff i 32).0 low))))
+            unused)

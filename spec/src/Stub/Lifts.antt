@@ -1,14 +1,14 @@
 -- The machine follows its processor: whatever memory, timers and devices do, a claim about the processor
 -- that each of its own steps keeps is still so. The timer may interrupt at any time.
 
-from Microkernel.Boots use is_tick, quiet
+from Microkernel.Boots use quiet
 from Microkernel.Confined use KeepsToItself
 from Microkernel.Handoff use the_processor
 from Microkernel.Ports use PortEvent, before
 from Microkernel.Stub.Emptied use
     IsEmpty, becomes_empty, empty_by_itself, fills_none, fills_nothing, stays_empty, waits_for,
     waits_for_all
-from Microkernel.Stub.Evaluate use Mem, none_of, overlay
+from Microkernel.Stub.Evaluate use Mem, overlay
 use Microkernel.Stub.Pasts
 from Microkernel.Stub.Pasts use Finds, Follows, May, Past, Put, put_may
 use Microkernel.Stub.Remembers
@@ -17,19 +17,18 @@ from Microkernel.Stub.Roams use Expected, Sees, spares_marks
 use Microkernel.Stub.Shown
 from Microkernel.Stub.Shown use IsShown, Spares, Tells
 from Microkernel.Stub.Sight use Pinned, table_pinned
-from Microkernel.Stub.Silent use IsSilent, is_timer, pulses
-from Microkernel.Stub.Tables use HasTables, is_table, keeps_tables
+from Microkernel.Stub.Setting use IsTuned, Setting
+from Microkernel.Stub.Steady use Silent, is_timer, pulses
+from Microkernel.Stub.Tables use HasTables, keeps_tables
 from Microkernel.Stub.Works use is_trap, mem_of, mem_write, stored
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from X86.Base.Address use Contents, Contents-write, PAddr
-from X86.Base.Bits use Bits
 use X86.Base.Table
-from X86.Base.Lts use Lts
 use X86.Config.Config
 from X86.Config.Config use Config
 from X86.Init use Fin, eqBits, eqFin, ◌#◌, ◌==◌
 from X86.Isa use x86Isa
-from X86.Machine.Label use Label, Lts-closed
+from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
 from X86.Machine.Memory use Agent, BufferEntry, Fence, MemEvent, Memory, x86Memory
@@ -39,15 +38,13 @@ from X86.Machine.Processor use
 from X86.Machine.Request use PlatformReq, PlatformReq-Ans
 from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Step
 from X86.Machine.Timers use Apic-pulse, Machine-timerStep
-from X86.Model use x86
-from X86.Proofs.Basics use and_left, and_right, eq_of_beq, get_set_same, split_ne_nil
-from X86.State.Apic use Apic, ApicMessage, ApicSignal, TimerKind, eqApicSignal
+from X86.Proofs.Basics use get_set_same, split_ne_nil
+from X86.State.Apic use Apic, ApicSignal, TimerKind, eqApicSignal
 from X86.State.Interrupt use Exception
 from X86.State.Segment use ring3
 from X86.Std.Fin use first
 use X86.Std.List
 from X86.Std.List use ◌∈◌
-from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from std.Bool use Bool, false, false≢true, true
 from std.List use List, [], ◌++◌, ◌∷◌
 use X86.Std.Option
@@ -282,12 +279,13 @@ mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) w
     pub confined : {empty : Bool} {past : Past} {c : Processor} {m : Mem}
         → P empty past c m
         → KeepsToItself cfg (first 0) c
-    pub silent :
-        {empty : Bool} {past : Past} {c : Processor} {m : Mem} → P empty past c m → IsSilent c.apic
-    pub retimed : {empty : Bool} {past : Past} {c : Processor} {m : Mem} (a : Apic)
+    -- How its interrupt controller is set. That is all that is said of it.
+    pub tuned : {empty : Bool} {past : Past} {c : Processor} {m : Mem}
         → P empty past c m
-        → IsSilent a
-        → R ProcessorEvent.tau empty past (record c { apic = a }) m
+        → (tune : Setting) × IsTuned tune c.apic
+          × ((a : Apic)
+              → IsTuned tune a
+              → R ProcessorEvent.tau empty past (record c { apic = a }) m)
 
   pub record IsUnderWay (P : Bool → Past → Processor → Mem → Type 0) (s : X86Machine 1)
       : Type 0 where
@@ -310,6 +308,11 @@ mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) w
           → l ≡ Label.processor i (ProcessorEvent.raise x)
           → (the_processor s).regs.system.cpl ≡ ring3
       pub still : IsUnderWay (R (event_of l)) t
+
+    as_it_is : {empty : Bool} {past : Past} {c : Processor} {m : Mem}
+        → P empty past c m
+        → R ProcessorEvent.tau empty past c m
+    as_it_is {c} h = let (_, fits, again) = kept.tuned h in again c.apic fits
 
     settle :
         (s t : X86Machine 1) (e : ProcessorEvent) (c : Processor) (seen : Contents) (empty : Bool)
@@ -537,7 +540,8 @@ mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) w
     timed s which way =
         let c = the_processor s in
         let time = Table.get s.platform.time (first 0) in
-        let (silent, nothing) = pulses c.apic c.regs time which (kept.silent way.processor) in
+        let (tune, fits, again) = kept.tuned way.processor in
+        let (silent, signals) = pulses tune c.apic c.regs time which fits in
         let there = sym (
           get_set_same s.processors (first 0)
             (record c { apic = (Apic-pulse c.apic c.regs time which).0 })) in
@@ -554,19 +558,23 @@ mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) w
             remembers = way.remembers;
             processor =
                 subst (λ c. R ProcessorEvent.tau way.empty way.past c (mem_of way.seen)) there
-                  (kept.retimed _ way.processor silent);
+                  (again _ silent);
             messages =
                 from_append (λ x. x.1 ≡ is_timer) s.platform.inFlight _ way.messages
                   (from_map (λ signal. (first 0, signal)) (λ x. x.1 ≡ is_timer) _
-                    λ signal inside. absurd (none_in (
-                        subst (λ o. signal ∈ (elim o [ some x ↦ [ x ] | none ↦ [] ])) nothing
-                          inside)));
+                    λ signal inside. sent _ signals signal inside);
             no_shootdowns = way.no_shootdowns;
           };
         }
       where
-        none_in : {x : ApicSignal} → x ∈ [] → ⊥
-        none_in m = elim m [ ]
+        sent : (o : Option ApicSignal)
+            → Silent o
+            → (signal : ApicSignal) → signal ∈ (elim o [ some x ↦ [ x ] | none ↦ [] ])
+            → signal ≡ is_timer
+        sent none _ signal m = elim m [ ]
+        sent (some x) (inl never) signal m = absurd cc
+        sent (some x) (inr is) signal (◌∈◌.tail m) = elim m [ ]
+        sent (some x) (inr is) signal ◌∈◌.head = ap (λ o. elim o [ some y ↦ y | none ↦ x ]) is
 
     -- **A step of the machine**
     pub turns : {s t : X86Machine 1} {l : Label 1} → quiet cfg s l t → IsUnderWay P s → Went s t l
@@ -592,31 +600,13 @@ mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) w
         remembers =
             Remembers.leaves me (May way.past) (Put way.past) (put_may way.past) way.remembers
               {p = cfg.profile} a way.shown.quiet step;
-        processor = kept.retimed _ way.processor (kept.silent way.processor);
+        processor = as_it_is way.processor;
         messages = way.messages;
         no_shootdowns = way.no_shootdowns;
       };
     }
     turns (Machine-Step.device served, closed) way = absurd (false≢true closed)
-    turns {s} (Machine-Step.deviceInterrupt {m}, closed) way = record {
-      unseen = λ later. refl;
-      traps = λ i x h. absurd cc;
-      still = record {
-        seen = way.seen;
-        shown = way.shown;
-        tables = way.tables;
-        empty = way.empty;
-        emptied = way.emptied;
-        past = way.past;
-        remembers = way.remembers;
-        processor = kept.retimed _ way.processor (kept.silent way.processor);
-        messages =
-            from_append (λ x. x.1 ≡ is_timer) s.platform.inFlight _ way.messages
-              (from_map (λ i. (i, m.signal)) (λ x. x.1 ≡ is_timer) _
-                λ _ _. eq_of_beq m.signal is_timer closed);
-        no_shootdowns = way.no_shootdowns;
-      };
-    }
+    turns (Machine-Step.deviceInterrupt, closed) way = absurd (false≢true closed)
     turns (Machine-Step.tick {i}, closed) way = record {
       unseen = λ later. refl;
       traps = λ i x h. absurd cc;
@@ -628,7 +618,7 @@ mod _ (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a) w
         emptied = way.emptied;
         past = way.past;
         remembers = way.remembers;
-        processor = kept.retimed _ way.processor (kept.silent way.processor);
+        processor = as_it_is way.processor;
         messages = way.messages;
         no_shootdowns = way.no_shootdowns;
       };

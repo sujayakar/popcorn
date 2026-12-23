@@ -1,0 +1,333 @@
+-- What the kernel knows of its interrupt controller, whatever the timer and the other signals do to that
+-- meanwhile.
+
+from Microkernel.Stub.Stages use set_same
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86.Proofs.Basics use eq_of_beq
+from X86.State.Apic use
+    Apic, Countdown, LvtEntry, LvtEntry-initial, LvtSource, VectorSet, eqLvtSource, idle
+use X86.Std.BitVec
+use X86.Std.Option
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- How the timer counts
+pub data Counts : Type 0 where
+  deadline : Counts
+  counting : (periodic : Bool) → Counts
+  -- Again and again, from the number that the stub sets
+  running : Counts
+
+pub record Setting : Type 0 where
+  pub bsp : Bool
+  pub x2 : Bool
+  pub on : Bool
+  -- Its register for spurious interrupts is as the stub sets it: they would have vector 255. It also says that
+  -- the other controllers hear of the end of each of their interrupts, of which there are none.
+  pub broadcasts : Bool
+  -- Errors don't interrupt.
+  pub errors_off : Bool
+  -- The timer doesn't.
+  pub masked : Bool
+  -- Its vector is 32.
+  pub aimed : Bool
+  pub counts : Counts
+  -- An interrupt of the timer has been taken, and the controller hasn't been told that it was dealt with.
+  pub serving : Bool
+
+-- As the kernel wants it, but for whether an interrupt of the timer is being served
+abbrev pub ready : (bsp serving : Bool) → Setting
+ready bsp serving = record {
+  bsp = bsp;
+  x2 = true;
+  on = true;
+  broadcasts = true;
+  errors_off = true;
+  masked = false;
+  aimed = true;
+  counts = Counts.running;
+  serving = serving;
+}
+
+-- `PERIOD` in `boot.S`
+abbrev pub period : Bits 32
+period = 10000000 # 32
+
+-- Vector 32 alone
+abbrev pub ticks : VectorSet
+ticks = 0x1_0000_0000 # 256
+
+abbrev pub vector : Bits 8
+vector = 32 # 8
+
+abbrev pub first_of : Countdown → Bits 32
+first_of (Countdown.counting _ first _) = first
+first_of (Countdown.deadline _) = 0 # 32
+
+abbrev pub now_of : Countdown → Bits 32
+now_of (Countdown.counting _ _ now) = now
+now_of (Countdown.deadline _) = 0 # 32
+
+abbrev pub time_of : Countdown → Bits 64
+time_of (Countdown.counting _ _ _) = 0 # 64
+time_of (Countdown.deadline time) = time
+
+abbrev pub at_least_1 : Bits 32 → Bits 32
+at_least_1 x = cond (x == 0 # 32) (1 # 32) x
+
+abbrev pub shaped : Counts → Countdown → Countdown
+shaped Counts.deadline c = Countdown.deadline (time_of c)
+shaped (Counts.counting p) c = Countdown.counting p (first_of c) (now_of c)
+shaped Counts.running c = Countdown.counting true period (at_least_1 (now_of c))
+
+abbrev pub only_ticks : VectorSet → VectorSet
+only_ticks x = cond (x == 0 # 256) (0 # 256) ticks
+
+abbrev pub only_tick : Option (Bits 8) → Option (Bits 8)
+only_tick o = cond (Option.isSome o) (some vector) none
+
+abbrev pub without_errors : Table LvtSource LvtEntry → Table LvtSource LvtEntry
+without_errors t =
+    Table.set t LvtSource.error (record (Table.get t LvtSource.error) { masked = true })
+
+-- `a`, but for what doesn't fit `s`
+abbrev pub form : Setting → Apic → Apic
+form s a = record a {
+  irr = cond s.masked (0 # 256) (only_ticks a.irr);
+  isr = cond s.serving ticks (0 # 256);
+  tmr = 0 # 256;
+  extIntPending = none;
+  nmiPending = false;
+  initPending = false;
+  bsp = s.bsp;
+  x2Mode = s.x2;
+  enabled = s.on;
+  suppressEoiBroadcast = cond s.broadcasts false a.suppressEoiBroadcast;
+  spuriousVector = cond s.broadcasts (0xff # 8) a.spuriousVector;
+  priorityRaced = false;
+  timer = record {
+    countdown = shaped s.counts a.timer.countdown;
+    vector = cond (s.aimed || not s.masked) vector a.timer.vector;
+    masked = s.masked;
+  };
+  timerPending = cond s.masked none (only_tick a.timerPending);
+  lvt = cond s.errors_off (without_errors a.lvt) a.lvt;
+}
+
+abbrev pub IsTuned : Setting → Apic → Type 0
+IsTuned s a = form s a ≡ a
+
+-- A controller to try things on, of which nothing holds but what `form` sees to
+abbrev pub blank : Apic
+blank = record idle {
+  lvt = Table.const (record LvtEntry-initial { masked = false });
+  suppressEoiBroadcast = true;
+  spuriousVector = 0 # 8;
+}
+
+abbrev pub counts_of : Countdown → Counts
+counts_of (Countdown.deadline _) = Counts.deadline
+counts_of (Countdown.counting p first now) =
+    cond (first == period) (cond (p && not (now == 0 # 32)) Counts.running (Counts.counting p))
+      (Counts.counting p)
+
+abbrev pub read : Apic → Setting
+read a = record {
+  bsp = a.bsp;
+  x2 = a.x2Mode;
+  on = a.enabled;
+  broadcasts = not a.suppressEoiBroadcast && a.spuriousVector == 0xff # 8;
+  errors_off = (Table.get a.lvt LvtSource.error).masked;
+  masked = a.timer.masked;
+  aimed = a.timer.vector == vector;
+  counts = counts_of a.timer.countdown;
+  serving = cond (a.isr == 0 # 256) false true;
+}
+
+-- Of the table of local interrupts, only the entry for errors matters.
+abbrev pub in_view : Apic → Apic
+in_view a = record a { lvt = Table.const (Table.get a.lvt LvtSource.error) }
+
+abbrev pub both_run : Counts → Counts → Bool
+both_run Counts.running Counts.running = true
+both_run _ _ = false
+
+-- `form s' b`, where `b` comes from `a`, which fits `s`. What the timer may have changed is as in `a`, if either
+-- setting allows it. So it is easy to compare with `b`.
+abbrev pub carried : (s s' : Setting) (a b : Apic) → Apic
+carried s s' a b = record (form s' b) {
+  irr = cond (s.masked || s'.masked) (form s' b).irr a.irr;
+  timerPending = cond (s.masked || s'.masked) (form s' b).timerPending a.timerPending;
+  timer.countdown =
+      cond (both_run s.counts s'.counts) a.timer.countdown (form s' b).timer.countdown;
+}
+
+pub all_fits : (s s' : Setting) (a b : Apic)
+    → IsTuned s a
+    → in_view (carried s s' a b) ≡ in_view b
+    → IsTuned s' b
+unfolding Table.const Table.get Table.set
+all_fits s s' a b fits h = λ i. record (h i) {
+  irr = irr_ s.masked s'.masked (ap (λ a. a.irr) fits) (ap (λ a. a.irr) h) i;
+  timerPending =
+      pending s.masked s'.masked (ap (λ a. a.timerPending) fits) (ap (λ a. a.timerPending) h) i;
+  timer.countdown =
+      count s.counts s'.counts (ap (λ a. a.timer.countdown) fits) (ap (λ a. a.timer.countdown) h) i;
+  lvt = table s'.errors_off (ap (λ a. Table.get a.lvt LvtSource.error) h) i;
+}
+  where
+    table : (off : Bool)
+        → Table.get (cond off (without_errors b.lvt) b.lvt) LvtSource.error
+          ≡ Table.get b.lvt LvtSource.error
+        → cond off (without_errors b.lvt) b.lvt ≡ b.lvt
+    table false h = refl
+    table true h =
+        set_same b.lvt LvtSource.error (record (Table.get b.lvt LvtSource.error) { masked = true })
+          (λ x y. eq_of_beq x y) (sym h)
+
+    irr_ : (m m' : Bool)
+        → cond m (0 # 256) (only_ticks a.irr) ≡ a.irr
+        → cond (m || m') (cond m' (0 # 256) (only_ticks b.irr)) a.irr ≡ b.irr
+        → cond m' (0 # 256) (only_ticks b.irr) ≡ b.irr
+    irr_ true m' fits h = h
+    irr_ false true fits h = h
+    irr_ false false fits h = subst (λ x. only_ticks x ≡ x) h fits
+
+    pending : (m m' : Bool)
+        → cond m none (only_tick a.timerPending) ≡ a.timerPending
+        → cond (m || m') (cond m' none (only_tick b.timerPending)) a.timerPending ≡ b.timerPending
+        → cond m' none (only_tick b.timerPending) ≡ b.timerPending
+    pending true m' fits h = h
+    pending false true fits h = h
+    pending false false fits h = subst (λ x. only_tick x ≡ x) h fits
+
+    count : (c c' : Counts)
+        → shaped c a.timer.countdown ≡ a.timer.countdown
+        → cond (both_run c c') a.timer.countdown (shaped c' b.timer.countdown) ≡ b.timer.countdown
+        → shaped c' b.timer.countdown ≡ b.timer.countdown
+    count Counts.running Counts.running fits h = subst (λ x. shaped Counts.running x ≡ x) h fits
+    count Counts.running Counts.deadline fits h = h
+    count Counts.running (Counts.counting _) fits h = h
+    count Counts.deadline c' fits h = h
+    count (Counts.counting _) c' fits h = h
+
+-- What has been made to fit does.
+pub form_fits : (s : Setting) (a : Apic) → IsTuned s (form s a)
+unfolding Table.set Table.get X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+form_fits s a = λ i. record (form s a) {
+  suppressEoiBroadcast = clear s.broadcasts i;
+  spuriousVector = spurious s.broadcasts i;
+  irr = irr_ s.masked i;
+  timerPending = pending s.masked i;
+  timer.vector = aim (s.aimed || not s.masked) i;
+  timer.countdown = count s.counts i;
+  lvt = table s.errors_off i;
+}
+  where
+    irr_ : (m : Bool)
+        → cond m (0 # 256) (only_ticks (cond m (0 # 256) (only_ticks a.irr)))
+          ≡ cond m (0 # 256) (only_ticks a.irr)
+    irr_ true = refl
+    irr_ false = go (a.irr == 0 # 256)
+      where
+        go : (b : Bool) → only_ticks (cond b (0 # 256) ticks) ≡ cond b (0 # 256) ticks
+        go false = refl
+        go true = refl
+
+    pending : (m : Bool)
+        → cond m none (only_tick (cond m none (only_tick a.timerPending)))
+          ≡ cond m none (only_tick a.timerPending)
+    pending true = refl
+    pending false = go (Option.isSome a.timerPending)
+      where
+        go : (b : Bool) → only_tick (cond b (some vector) none) ≡ cond b (some vector) none
+        go false = refl
+        go true = refl
+
+    clear : (b : Bool)
+        → cond b false (cond b false a.suppressEoiBroadcast) ≡ cond b false a.suppressEoiBroadcast
+    clear true = refl
+    clear false = refl
+
+    spurious : (b : Bool)
+        → cond b (0xff # 8) (cond b (0xff # 8) a.spuriousVector)
+          ≡ cond b (0xff # 8) a.spuriousVector
+    spurious true = refl
+    spurious false = refl
+
+    aim : (b : Bool) → cond b vector (cond b vector a.timer.vector) ≡ cond b vector a.timer.vector
+    aim true = refl
+    aim false = refl
+
+    count : (c : Counts) → shaped c (shaped c a.timer.countdown) ≡ shaped c a.timer.countdown
+    count Counts.deadline = refl
+    count (Counts.counting _) = refl
+    count Counts.running =
+        ap (λ x. Countdown.counting true period x) (go (now_of a.timer.countdown == 0 # 32) refl)
+      where
+        go : (b : Bool)
+            → (now_of a.timer.countdown == 0 # 32) ≡ b
+            → at_least_1 (cond b (1 # 32) (now_of a.timer.countdown))
+              ≡ cond b (1 # 32) (now_of a.timer.countdown)
+        go true e = refl
+        go false e = rw e refl
+
+    table : (off : Bool)
+        → cond off
+            (without_errors (cond off (without_errors a.lvt) a.lvt))
+            (cond off (without_errors a.lvt) a.lvt)
+          ≡ cond off (without_errors a.lvt) a.lvt
+    table false = refl
+    table true = set_same (without_errors a.lvt) LvtSource.error _ (λ x y. eq_of_beq x y) refl
+
+-- A setting written as a controller, so that claims can compare it
+abbrev pub code : Setting → Apic
+code s = record blank {
+  bsp = s.bsp;
+  x2Mode = s.x2;
+  enabled = s.on;
+  suppressEoiBroadcast = s.broadcasts;
+  nmiPending = s.errors_off;
+  initPending = s.masked;
+  priorityRaced = s.aimed;
+  doorbell = s.serving;
+  timer.countdown = elim s.counts [
+    | Counts.deadline ↦ Countdown.deadline (0 # 64)
+    | Counts.counting p ↦ Countdown.counting p (0 # 32) (0 # 32)
+    | Counts.running ↦ Countdown.counting true (1 # 32) (0 # 32)
+  ];
+}
+
+decoded : Apic → Setting
+decoded a = record {
+  bsp = a.bsp;
+  x2 = a.x2Mode;
+  on = a.enabled;
+  broadcasts = a.suppressEoiBroadcast;
+  errors_off = a.nmiPending;
+  masked = a.initPending;
+  aimed = a.priorityRaced;
+  serving = a.doorbell;
+  counts = elim a.timer.countdown [
+    | Countdown.deadline _ ↦ Counts.deadline
+    | Countdown.counting p first _ ↦ cond (first == 0 # 32) (Counts.counting p) Counts.running
+  ];
+}
+
+decodes : (s : Setting) → decoded (code s) ≡ s
+unfolding decoded X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+decodes s = λ i. record s { counts = go s.counts i }
+  where
+    go : (c : Counts) → (decoded (code (record s { counts = c }))).counts ≡ c
+    go Counts.deadline = refl
+    go (Counts.counting p) = refl
+    go Counts.running = refl
+
+pub same_setting : (s s' : Setting) → code s ≡ code s' → s ≡ s'
+same_setting s s' h = sym (decodes s) ∙ ap decoded h ∙ decodes s'

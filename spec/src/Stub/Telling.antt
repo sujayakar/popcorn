@@ -1,0 +1,148 @@
+-- `enter` first tells the interrupt controller that the timer's last interrupt has been dealt with. `boot.S` has
+-- the source.
+
+from Microkernel.Stub.Blanks use blanking, vectors
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use Mem, at, claim, holds, lefts, rights
+from Microkernel.Stub.Good use hold_claim, plus
+from Microkernel.Stub.Fits use resting
+from Microkernel.Stub.Known use entry_fixed, image
+from Microkernel.Stub.Setting use code, ready, same_setting
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Runs, given_own
+from Microkernel.Stub.Staged use After, Evaluates, Piece, stage
+from Microkernel.Stub.Starting use cleared
+from Microkernel.Stub.States use calm, given, plain
+from Microkernel.Stub.Words use same_width
+from Microkernel.Stub.Tuned use EndsWith, later_with_join, later_with_map
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel, Vendor
+use X86.Config.Feature
+from X86.Config.Feature use Feature
+from X86.Init use ◌#◌
+use X86.Proofs.Unfold
+from X86.State.Control use Xcr0
+from X86.State.Regs use Gpr, Regs, eqGpr
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a register has once `movq` has copied `v` there
+abbrev pub copied : Bits 64 → Bits 64
+copied v = Bits.zext 64 (Bits.zext 64 v)
+
+-- The numbers that `wrmsr` takes are in `rcx`, `rdx` and `rax`. What the kernel has in `rcx` waits in `rsi`.
+abbrev pub passed : (waits : Bits 64) → Table Gpr (Bits 64) → Table Gpr (Bits 64)
+passed waits t =
+    Table.set
+      (Table.set (Table.set (Table.set t Gpr.rsi waits) Gpr.rcx (0x80b # 64)) Gpr.rax (0 # 64))
+      Gpr.rdx (0 # 64)
+
+abbrev pub after_telling : (waits back : Bits 64) → Regs → Regs
+after_telling waits back r = record r {
+  rip = 0x100e00 # 64;
+  gpr = Table.set (passed waits r.gpr) Gpr.rcx back;
+}
+
+-- The registers then
+abbrev pub told : Regs → Regs
+told r = after_telling (Table.get r.gpr Gpr.rcx) (Table.get r.gpr Gpr.rcx) r
+
+copied_twice : (r : Regs)
+    → (let v = Table.get r.gpr Gpr.rcx in after_telling (copied v) (copied (copied v)) r) ≡ told r
+copied_twice r =
+    let v = Table.get r.gpr Gpr.rcx in
+    let once : copied v ≡ v = same_width (Bits.zext 64 v) ∙ same_width v in
+    let twice : copied (copied v) ≡ v = ap copied once ∙ once in
+    λ i. after_telling (once i) (twice i) r
+
+abbrev pub telling : (bsp serving : Bool) → Piece
+telling bsp serving = record {
+  n = 7;
+  setting = λ _. ready bsp serving;
+  start =
+      λ bits r. record (blanking 0x100e80 bits r) { systemFlags.rf = at bits 2; flags.df = false };
+  on = λ bits. given Feature.hypervisor (at bits 3);
+  last = λ _ r s' x _.
+      let v = Table.get r.gpr Gpr.rcx in
+      claim (after_telling (copied v) (copied (copied v)) (cleared r), code (ready bsp false))
+        (x, code s') holds;
+}
+
+tells_false_intel : (bsp : Bool) → Evaluates Care.any_way 4 (telling bsp false) Vendor.intel
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts
+    rights
+tells_false_intel bsp cpu r m o = refl
+
+tells_false_amd : (bsp : Bool) → Evaluates Care.any_way 4 (telling bsp false) Vendor.amd
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts
+    rights
+tells_false_amd bsp cpu r m o = refl
+
+tells_true_intel : (bsp : Bool) → Evaluates Care.any_way 4 (telling bsp true) Vendor.intel
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts
+    rights
+tells_true_intel bsp cpu r m o = refl
+
+tells_true_amd : (bsp : Bool) → Evaluates Care.any_way 4 (telling bsp true) Vendor.amd
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts
+    rights
+tells_true_amd bsp cpu r m o = refl
+
+tells : (bsp serving : Bool) (v : Vendor) → Evaluates Care.any_way 4 (telling bsp serving) v
+tells bsp false Vendor.intel = tells_false_intel bsp
+tells bsp false Vendor.amd = tells_false_amd bsp
+tells bsp true Vendor.intel = tells_true_intel bsp
+tells bsp true Vendor.amd = tells_true_amd bsp
+
+mod _ (c : CpuModel) (runs : Runs c) where
+  -- **`enter` tells the interrupt controller, and then goes on.**
+  pub tells_first : (Q : EndsWith) (k : ℕ) (bsp serving : Bool) (r0 r : Regs) (m : Mem)
+      → cleared r0 ≡ r
+      → resting r ≡ r
+      → r.rip ≡ 0x100e80 # 64
+      → r.system.xcr0 ≡ vectors
+      → image m ≡ m
+      → After Care.any_way entry_fixed c runs Q k (ready bsp false) (told r) m
+      → After Care.any_way entry_fixed c runs Q (plus 7 k) (ready bsp serving) r0 m
+  tells_first Q k bsp serving r0 r m same set there vec has next =
+      later_with_join calm plain entry_fixed (Stages.isa Care.any_way entry_fixed c runs) Q 7 k
+        (ready bsp serving) r0 m
+        (later_with_map calm plain entry_fixed (Stages.isa Care.any_way entry_fixed c runs) _ _
+          (λ s x m' (kept, h).
+            let (is, _) = hold_claim _ _ holds h in
+            subst (λ s. After Care.any_way entry_fixed c runs Q k s x m')
+              (same_setting (ready bsp false) s (ap (λ p. p.1) is))
+              (subst (λ m'. After Care.any_way entry_fixed c runs Q k (ready bsp false) x m')
+                (sym kept)
+                (subst (λ x. After Care.any_way entry_fixed c runs Q k (ready bsp false) x m)
+                  (ap told (sym same) ∙ sym (copied_twice (cleared r0)) ∙ ap (λ p. p.0) is) next)))
+          7 (ready bsp serving) r0 m
+          (stage Care.any_way entry_fixed c runs (telling bsp serving) bits
+            (tells bsp serving c.vendor) r0 m starts (given_own Feature.hypervisor c) has))
+    where
+      bits : List Bool
+      bits = [ r0.systemFlags.vif, r0.systemFlags.vip, r0.systemFlags.rf,
+          c.features Feature.hypervisor ]
+
+      form : (rip : Bits 64) (xcr0 : Xcr0) → Regs
+      form rip xcr0 = record (resting r) { rip = rip; xcr0 = xcr0 }
+
+      formed : form (0x100e80 # 64) vectors ≡ r
+      formed = λ i. record (set i) { rip = sym there i; xcr0 = sym vec i }
+
+      starts : (telling bsp serving).start bits r0 ≡ r0
+      starts =
+          subst
+            (λ z.
+              record (blanking 0x100e80 [ z.systemFlags.vif, z.systemFlags.vip ] z) {
+                systemFlags.rf = r0.systemFlags.rf;
+                flags.df = false;
+              }
+              ≡ record z { systemFlags.rf = r0.systemFlags.rf })
+            (formed ∙ sym same) refl

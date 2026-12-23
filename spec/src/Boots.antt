@@ -5,12 +5,11 @@
 from Microkernel.Confined use KeepsToItself
 from Microkernel.Handoff use Handoff, the_processor
 from Microkernel.Ports use PortEvent, ports_used
-from Microkernel.Timer use Ticks, is_armed
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 use X86.Base.Bits
 from X86.Base.Lts use Lts, Run, Steps
 from X86.Chip.Claim use Config-Valid, Evidence
-from X86.Config.Config use Config, CpuModel, CpuModel-apicId, CpuModel-has, CpuModel-reports
+from X86.Config.Config use Config, CpuModel, CpuModel-has, CpuModel-reports
 use X86.Config.Feature
 from X86.Config.Feature use Feature
 from X86.Init use Fin, ◌#◌, ◌==◌
@@ -22,7 +21,7 @@ from X86.Machine.Outcome use Machine-outcome, Outcome, Processor-outcome
 from X86.Machine.Prog use Unmodelled
 from X86.Machine.Processor use Processor, ProcessorEvent, Status
 from X86.Model use x86
-from X86.State.Apic use ApicMessage, ApicSignal, Destination-includes, eqApicSignal
+from X86.State.Apic use eqApicSignal
 from X86.State.Interrupt use Exception, Interrupt
 from X86.State.Regs use InterruptShadow
 use X86.State.Regs
@@ -46,7 +45,7 @@ abbrev pub needed : List Feature
 needed = [ Feature.msr, Feature.pae, Feature.pat, Feature.longMode, Feature.sse, Feature.sse2,
     Feature.xsave, Feature.avx, Feature.cmov, Feature.syscall, Feature.sse3, Feature.ssse3,
     Feature.sse41, Feature.sse42, Feature.popcnt, Feature.lzcnt, Feature.bmi1, Feature.bmi2,
-    Feature.avx2, Feature.fma, Feature.mmx ]
+    Feature.avx2, Feature.fma, Feature.mmx, Feature.x2apic ]
 
 -- One processor that the model's claim about real chips covers, and 67 MiB of memory above 1 MiB.
 pub record IsHost (cfg : Config 1) : Type 0 where
@@ -62,14 +61,10 @@ pub record IsHost (cfg : Config 1) : Type 0 where
   pub shows_vectors : Bits.subsetOf (7 # 64) (CpuModel-userComponents (cfg.cpu (first 0))) ≡ true
   pub has_memory : (page : ℕ) → 0x100 ≤ page → page < 0x4400 → cfg.ramPage page ≡ true
 
--- The timer interrupts as vector 32 of the 8259.
-abbrev pub is_tick : ApicMessage → Bool
-is_tick m = m.signal == ApicSignal.extInt (32 # 8)
-
--- Devices answer reads of ports as they like. They start no access to memory, and the timer's is their only
--- interrupt.
+-- Devices answer reads of ports as they like. They start no access to memory, and don't interrupt. The processor
+-- has a timer of its own.
 abbrev pub quiet : Config 1 → Lts (Label 1) (X86Machine 1)
-quiet cfg = Lts-closed (x86 cfg) is_tick
+quiet cfg = Lts-closed (x86 cfg) λ _. false
 
 -- ## The image
 
@@ -100,13 +95,8 @@ pub record HasHeader (image : List ℕ) : Type 0 where
 abbrev pub in_a_process : X86Machine 1 → Type 0
 in_a_process s = (the_processor s).regs.system.cpl ≡ ring3
 
--- A processor may be about to run an instruction of a process only if this holds: the timer has started, and
--- ends the process's turn.
-abbrev pub IsTimed : List PortEvent → Type 0
-IsTimed used = is_armed used ≡ true
-
 -- What holds after the steps with these labels
-pub record IsGood (Allows Runs : List PortEvent → Type 0) (cfg : Config 1) (labels : List (Label 1))
+pub record IsGood (Allows : List PortEvent → Type 0) (cfg : Config 1) (labels : List (Label 1))
     (s : X86Machine 1) : Type 0 where
   -- The model covers all that the kernel does. A process may try an instruction that it leaves out.
   pub is_modeled : (reason : Unmodelled)
@@ -120,7 +110,6 @@ pub record IsGood (Allows Runs : List PortEvent → Type 0) (cfg : Config 1) (la
       → quiet cfg s (Label.processor i (ProcessorEvent.raise x)) t
       → in_a_process s
   pub ports : Allows (ports_used labels)
-  pub in_turn : (the_processor s).status ≡ Status.ready → in_a_process s → Runs (ports_used labels)
 
 abbrev pub labels_until : (ℕ → Label 1) → ℕ → List (Label 1)
 labels_until label zero = []
@@ -138,13 +127,6 @@ IsBeyond s =
 abbrev pub timers : Accepted
 timers = Accepted.deliver (Interrupt.external (32 # 8))
 
--- The timer's interrupt waits for the processor to take it.
-abbrev pub has_tick : X86Machine 1 → Type 0
-has_tick s = (the_processor s).apic.extIntPending ≡ some (32 # 8)
-
-abbrev pub reaches_us : Config 1 → ApicMessage → Bool
-reaches_us cfg m = is_tick m && Destination-includes (CpuModel-apicId (cfg.cpu (first 0))) m.dest
-
 -- Some instructions keep interrupts waiting until the next one is done, such as a load of SS.
 abbrev pub without_delay : Processor → Processor
 without_delay c = record c { regs.interruptShadow = InterruptShadow.none }
@@ -159,16 +141,9 @@ TakesTimers state label = Often λ now.
       × ¬ Processor-MostUrgent (without_delay (the_processor (state now))) timers)
     ⊎ (label now ≡ Label.processor (first 0) (ProcessorEvent.interrupt timers))
 
--- What can run runs, what is on its way arrives, and the timer does its work. `before` are the labels of the steps
--- that led to where the run starts.
-pub record IsFair {cfg : Config 1} (before : List (Label 1)) (run : Run (quiet cfg)) : Type 0 where
+-- What can run runs, what is on its way arrives, and time passes.
+pub record IsFair {cfg : Config 1} (run : Run (quiet cfg)) : Type 0 where
   pub fair : Fair run.state run.label
-  pub ticks :
-      Ticks
-        (reaches_us cfg)
-        (λ now. has_tick (run.state now))
-        (λ now. before ++ labels_until run.label now)
-        run.label
   pub takes_timers : TakesTimers run.state run.label
 
 -- ## The theorem
@@ -190,20 +165,20 @@ mod _ (Answers Allows Finishes : List PortEvent → Type 0) where
   pub record IsCorrectOn (cfg : Config 1) (s : X86Machine 1) : Type 0 where
     pub is_safe : (labels : List (Label 1)) (t : X86Machine 1)
         → Steps (quiet cfg) s labels t
-        → IsGood Allows IsTimed cfg labels t
+        → IsGood Allows cfg labels t
     -- Whenever a process runs, its turn ends.
     pub turns_end : (labels : List (Label 1)) (t : X86Machine 1)
         → Steps (quiet cfg) s labels t
         → (the_processor t).status ≡ Status.ready
         → in_a_process t
         → (run : Run (quiet cfg)) → run.state 0 ≡ t
-        → IsFair labels run
+        → IsFair run
         → TurnEnds run
     -- An image that does nothing would be safe too. So this says that no run which gets its answers goes on
     -- for ever without having finished. As such a proof is one by contradiction, it doesn't say when.
     pub finishes : (run : Run (quiet cfg))
         → run.state 0 ≡ s
-        → IsFair [] run
+        → IsFair run
         → ((n : ℕ) → Answers (ports_used (labels_until run.label n)))
         → ¬ (
             (n : ℕ) → ¬ (Finishes (ports_used (labels_until run.label n)) ⊎ IsBeyond (run.state n)))

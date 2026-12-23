@@ -2,10 +2,10 @@
 
 from Microkernel.Confined use is_mine
 from Microkernel.Stub.Evaluate use
-    Claims, Hold, Mem, Side, all_of, both, claim, each, for_bits, is_harmless, is_low,
-    is_ordinary, is_code, none_of, overlay, run, saves, shown, still, tree
+    Claims, Hold, Mem, Side, all_of, both, claim, each, for_bits, is_harmless, is_low, is_ordinary,
+    is_code, none_of, overlay, run, saves, shown, still, tree
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌≤◌
-from X86.Base.Address use Bytes, Loc, Loc-Value, Loc-place, PAddr
+from X86.Base.Address use Loc-place, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 from X86.Machine.Memory use Fence
@@ -20,7 +20,8 @@ from native.Bool use leb, leb-eq-true_iff, ltb
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Option use Option, none, some
+from std.Option use none, some
+
 
 from std.Path use ap, refl, subst, sym, ◌≡◌
 
@@ -57,7 +58,8 @@ hold_bits f [] h = h
 hold_bits f (false ∷ rest) h = hold_bits (λ rest. f (false ∷ rest)) rest (hold_both _ _ h).0
 hold_bits f (true ∷ rest) h = hold_bits (λ rest. f (true ∷ rest)) rest (hold_both _ _ h).1
 
-hold_each : (bound : ℕ) (f : ℕ → Claims) → Hold (each bound f) → (i : ℕ) → i ≤ bound → Hold (f i)
+pub hold_each :
+    (bound : ℕ) (f : ℕ → Claims) → Hold (each bound f) → (i : ℕ) → i ≤ bound → Hold (f i)
 hold_each zero f h i l = let e : 0 ≡ i = omega in subst (λ i. Hold (f i)) e h
 hold_each (suc bound) f h i l =
     by_cases (leb i bound)
@@ -68,7 +70,7 @@ hold_each (suc bound) f h i l =
         let last : suc bound ≡ i = grind (leb-eq-true_iff i bound) in
         subst (λ i. Hold (f i)) last (hold_both (f (suc bound)) (each bound f) h).0
 
-hold_cond : (b : Bool) (c : Claims) → Hold (cond b c none) → (b ≡ true) × Hold c
+pub hold_cond : (b : Bool) (c : Claims) → Hold (cond b c none) → (b ≡ true) × Hold c
 hold_cond true c h = (refl, h)
 hold_cond false c h = absurd h
 
@@ -81,84 +83,127 @@ plus (suc n) m = suc (plus n m)
 abbrev pub Ends : Type 1
 Ends = Regs → Mem → Type 0
 
-mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr → Bool) where
+-- How a computation may use the interrupt controller. `State` is what is known of that.
+pub record Tuning : Type 1 where
+  pub State : Type 0
+  pub on_read : State → (Apic → Type 0) → Type 0
+  pub on_write : State → (Apic → Apic) → (State → Type 0) → Type 0
+  pub read_map :
+      (x : State) (P Q : Apic → Type 0) → ((a : Apic) → P a → Q a) → on_read x P → on_read x Q
+  pub write_map : (x : State) (f : Apic → Apic) (P Q : State → Type 0)
+      → ((y : State) → P y → Q y)
+      → on_write x f P
+      → on_write x f Q
+
+-- It asks no more than whether INIT is on its way. All that it may write is whether a priority is, which many
+-- instructions wait for.
+abbrev pub hands_off : Tuning
+hands_off = record {
+  State = Unit;
+  on_read = λ _ then. (a : Apic) → then (record a { initPending = false });
+  on_write =
+      λ _ f next. ((a : Apic) → record (f a) { priorityMoved = a.priorityMoved } ≡ a) × next tt;
+  read_map = λ _ _ _ map then a. map _ (then a);
+  write_map = λ _ _ _ _ map (same, then). (same, map tt then);
+}
+
+mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
   -- What saving registers keeps.
   abbrev pub Next : (old new : Regs) → Type 0
   Next r x = (plain x ≡ x) × (still r x ≡ x)
 
   -- However the machine answers, the computation does nothing that `Evaluate` doesn't cover, and
   -- ends in registers and memory of which `Q` holds, or with an exception of which `E` does. `r` is
-  -- the saved registers, and `m` is memory.
+  -- the saved registers, `m` is memory, and `x` is what is known of the interrupt controller.
+  abbrev pub GoesWith :
+      (T : Tuning) {A : Type 0} (E : Exception → T.State → Ends) (K : A → T.State → Ends)
+      (x : T.State) (r : Regs) (m : Mem)
+      → Prog A
+      → Type 0
+  GoesWith T E K x r m (Prog.ret y) = K y x r m
+  GoesWith T E K x r m (Prog.exit (Exit.raise e)) = E e x r m
+  GoesWith T E K x r m (Prog.exit _) = ⊥
+  GoesWith T E K x r m (Prog.ask (Req.any bound) k) =
+      (i : ℕ) → (ltb bound 64 ≡ true → i ≤ bound) → GoesWith T E K x r m (k i)
+  GoesWith T E K x r m (Prog.ask (Req.choice d) k) = (b : Bool) → GoesWith T E K x r m (k b)
+  GoesWith T E K x r m (Prog.ask (Req.translate la acc) k) =
+      ((is_ordinary acc && is_low la) ≡ true) × GoesWith T E K x r m (k (Translation.ok (toNat la)))
+  GoesWith T E K x r m (Prog.ask (Req.fetch loc) k) =
+      (is_code loc ≡ true) × GoesWith T E K x r m (k (some (map m loc)))
+  GoesWith T E K x r m (Prog.ask (Req.load loc) k) =
+      (all_of is_mine loc ≡ true) × GoesWith T E K x r m (k (shown m loc))
+  GoesWith T E K x r m (Prog.ask (Req.store kind bytes) k) =
+      (none_of fixed bytes ≡ true) × GoesWith T E K x r (overlay bytes m) (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.rmw who loc f) k) =
+      (none_of fixed (Loc-place loc (f (shown m loc))) ≡ true)
+      × GoesWith T E K x r (overlay (Loc-place loc (f (shown m loc))) m) (k (shown m loc))
+  GoesWith T E K x r m (Prog.ask (Req.persist f) k) = Next r (f r) × GoesWith T E K x (f r) m (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.changeTlb v) k) =
+      (is_harmless v ≡ true) × GoesWith T E K x r m (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.fence (Fence.buffered _)) k) = ⊥
+  GoesWith T E K x r m (Prog.ask (Req.fence Fence.lfence) k) = GoesWith T E K x r m (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.fence Fence.drain) k) = GoesWith T E K x r m (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.fence Fence.discardPrefetch) k) = GoesWith T E K x r m (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.fence Fence.discardRewritten) k) = GoesWith T E K x r m (k tt)
+  GoesWith T E K x r m (Prog.ask (Req.writeApic f) k) =
+      T.on_write x f λ y. GoesWith T E K y r m (k tt)
+  GoesWith T E K x r m (Prog.ask Req.readApic k) = T.on_read x λ a. GoesWith T E K x r m (k a)
+  GoesWith T E K x r m (Prog.ask _ k) = ⊥
+
+  -- Most of the kernel leaves the interrupt controller alone.
   abbrev pub Goes :
       {A : Type 0} (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) → Prog A → Type 0
-  Goes E K r m (Prog.ret x) = K x r m
-  Goes E K r m (Prog.exit (Exit.raise e)) = E e r m
-  Goes E K r m (Prog.exit _) = ⊥
-  Goes E K r m (Prog.ask (Req.any bound) k) =
-      (i : ℕ) → (ltb bound 64 ≡ true → i ≤ bound) → Goes E K r m (k i)
-  Goes E K r m (Prog.ask (Req.choice d) k) = (b : Bool) → Goes E K r m (k b)
-  Goes E K r m (Prog.ask (Req.translate la acc) k) =
-      ((is_ordinary acc && is_low la) ≡ true) × Goes E K r m (k (Translation.ok (toNat la)))
-  Goes E K r m (Prog.ask (Req.fetch loc) k) =
-      (is_code loc ≡ true) × Goes E K r m (k (some (map m loc)))
-  Goes E K r m (Prog.ask (Req.load loc) k) =
-      (all_of is_mine loc ≡ true) × Goes E K r m (k (shown m loc))
-  Goes E K r m (Prog.ask (Req.store kind bytes) k) =
-      (none_of fixed bytes ≡ true) × Goes E K r (overlay bytes m) (k tt)
-  Goes E K r m (Prog.ask (Req.rmw who loc f) k) =
-      (none_of fixed (Loc-place loc (f (shown m loc))) ≡ true)
-      × Goes E K r (overlay (Loc-place loc (f (shown m loc))) m) (k (shown m loc))
-  Goes E K r m (Prog.ask (Req.persist f) k) = Next r (f r) × Goes E K (f r) m (k tt)
-  Goes E K r m (Prog.ask (Req.changeTlb v) k) = (is_harmless v ≡ true) × Goes E K r m (k tt)
-  Goes E K r m (Prog.ask (Req.fence (Fence.buffered _)) k) = ⊥
-  Goes E K r m (Prog.ask (Req.fence Fence.lfence) k) = Goes E K r m (k tt)
-  Goes E K r m (Prog.ask (Req.fence Fence.drain) k) = Goes E K r m (k tt)
-  Goes E K r m (Prog.ask (Req.fence Fence.discardPrefetch) k) = Goes E K r m (k tt)
-  Goes E K r m (Prog.ask (Req.fence Fence.discardRewritten) k) = Goes E K r m (k tt)
-  Goes E K r m (Prog.ask (Req.writeApic f) k) =
-      ((a : Apic)
-        → record (calm_apic (f (calm_apic a))) {
-          timerPending = (calm_apic a).timerPending;
-          extIntPending = (calm_apic a).extIntPending;
-        }
-          ≡ f (calm_apic a))
-      × Goes E K r m (k tt)
-  Goes E K r m (Prog.ask Req.readApic k) = (a : Apic) → Goes E K r m (k (calm_apic a))
-  Goes E K r m (Prog.ask _ k) = ⊥
+  Goes E K = GoesWith hands_off (λ e _. E e) (λ y _. K y) tt
 
   -- As `Goes`, for a whole instruction, which ends by saving the registers.
   abbrev pub Good : (E : Exception → Ends) (Q : Ends) (r : Regs) (m : Mem) → Prog Regs → Type 0
   Good E Q = Goes E λ x r m. Next r x × Q x m
 
-  mod _ {A : Type 0} (E F : Exception → Ends) (K L : A → Ends)
-      (on_raise : (e : Exception) (r : Regs) (m : Mem) → E e r m → F e r m)
-      (on_end : (x : A) (r : Regs) (m : Mem) → K x r m → L x r m) where
-    pub goes_map : (p : Prog A) (r : Regs) (m : Mem) → Goes E K r m p → Goes F L r m p
-    goes_map (Prog.ret x) r m h = on_end x r m h
-    goes_map (Prog.exit (Exit.raise e)) r m h = on_raise e r m h
-    goes_map (Prog.exit (Exit.stop _)) r m h = h
-    goes_map (Prog.exit Exit.resume) r m h = h
-    goes_map (Prog.exit (Exit.stuck _)) r m h = h
-    goes_map (Prog.ask (Req.any bound) k) r m h = λ i l. goes_map (k i) r m (h i l)
-    goes_map (Prog.ask (Req.choice d) k) r m h = λ b. goes_map (k b) r m (h b)
-    goes_map (Prog.ask (Req.translate la acc) k) r m (t, h) = (t, goes_map (k _) r m h)
-    goes_map (Prog.ask (Req.fetch loc) k) r m (t, h) = (t, goes_map (k _) r m h)
-    goes_map (Prog.ask (Req.load loc) k) r m (t, h) = (t, goes_map (k _) r m h)
-    goes_map (Prog.ask (Req.store kind bytes) k) r m (t, h) =
-        (t, goes_map (k tt) r (overlay bytes m) h)
-    goes_map (Prog.ask (Req.rmw who loc f) k) r m (t, h) = (t, goes_map (k _) r _ h)
-    goes_map (Prog.ask (Req.persist g) k) r m (n, h) = (n, goes_map (k tt) (g r) m h)
-    goes_map (Prog.ask (Req.changeTlb v) k) r m (t, h) = (t, goes_map (k tt) r m h)
-    goes_map (Prog.ask (Req.fence (Fence.buffered _)) k) r m h = h
-    goes_map (Prog.ask (Req.fence Fence.lfence) k) r m h = goes_map (k tt) r m h
-    goes_map (Prog.ask (Req.fence Fence.drain) k) r m h = goes_map (k tt) r m h
-    goes_map (Prog.ask (Req.fence Fence.discardPrefetch) k) r m h = goes_map (k tt) r m h
-    goes_map (Prog.ask (Req.fence Fence.discardRewritten) k) r m h = goes_map (k tt) r m h
-    goes_map (Prog.ask (Req.writeApic g) k) r m (t, h) = (t, goes_map (k tt) r m h)
-    goes_map (Prog.ask (Req.translatePhysical _ _) k) r m h = h
-    goes_map (Prog.ask Req.readApic k) r m h = λ a. goes_map (k _) r m (h a)
-    goes_map (Prog.ask (Req.platform _) k) r m h = h
-    goes_map (Prog.ask (Req.virt _) k) r m h = h
+  mod _ (T : Tuning) {A : Type 0} (E F : Exception → T.State → Ends) (K L : A → T.State → Ends)
+      (on_raise : (e : Exception) (x : T.State) (r : Regs) (m : Mem) → E e x r m → F e x r m)
+      (on_end : (y : A) (x : T.State) (r : Regs) (m : Mem) → K y x r m → L y x r m) where
+    pub goes_with_map : (p : Prog A) (x : T.State) (r : Regs) (m : Mem)
+        → GoesWith T E K x r m p
+        → GoesWith T F L x r m p
+    goes_with_map (Prog.ret y) x r m h = on_end y x r m h
+    goes_with_map (Prog.exit (Exit.raise e)) x r m h = on_raise e x r m h
+    goes_with_map (Prog.exit (Exit.stop _)) x r m h = h
+    goes_with_map (Prog.exit Exit.resume) x r m h = h
+    goes_with_map (Prog.exit (Exit.stuck _)) x r m h = h
+    goes_with_map (Prog.ask (Req.any bound) k) x r m h = λ i l. goes_with_map (k i) x r m (h i l)
+    goes_with_map (Prog.ask (Req.choice d) k) x r m h = λ b. goes_with_map (k b) x r m (h b)
+    goes_with_map (Prog.ask (Req.translate la acc) k) x r m (t, h) =
+        (t, goes_with_map (k _) x r m h)
+    goes_with_map (Prog.ask (Req.fetch loc) k) x r m (t, h) = (t, goes_with_map (k _) x r m h)
+    goes_with_map (Prog.ask (Req.load loc) k) x r m (t, h) = (t, goes_with_map (k _) x r m h)
+    goes_with_map (Prog.ask (Req.store kind bytes) k) x r m (t, h) =
+        (t, goes_with_map (k tt) x r (overlay bytes m) h)
+    goes_with_map (Prog.ask (Req.rmw who loc f) k) x r m (t, h) = (t, goes_with_map (k _) x r _ h)
+    goes_with_map (Prog.ask (Req.persist g) k) x r m (n, h) = (n, goes_with_map (k tt) x (g r) m h)
+    goes_with_map (Prog.ask (Req.changeTlb v) k) x r m (t, h) = (t, goes_with_map (k tt) x r m h)
+    goes_with_map (Prog.ask (Req.fence (Fence.buffered _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.fence Fence.lfence) k) x r m h = goes_with_map (k tt) x r m h
+    goes_with_map (Prog.ask (Req.fence Fence.drain) k) x r m h = goes_with_map (k tt) x r m h
+    goes_with_map (Prog.ask (Req.fence Fence.discardPrefetch) k) x r m h =
+        goes_with_map (k tt) x r m h
+    goes_with_map (Prog.ask (Req.fence Fence.discardRewritten) k) x r m h =
+        goes_with_map (k tt) x r m h
+    goes_with_map (Prog.ask (Req.writeApic g) k) x r m h =
+        T.write_map x g _ _ (λ y. goes_with_map (k tt) y r m) h
+    goes_with_map (Prog.ask (Req.translatePhysical _ _) k) x r m h = h
+    goes_with_map (Prog.ask Req.readApic k) x r m h =
+        T.read_map x _ _ (λ a. goes_with_map (k a) x r m) h
+    goes_with_map (Prog.ask (Req.platform _) k) x r m h = h
+    goes_with_map (Prog.ask (Req.virt _) k) x r m h = h
+
+  pub goes_map : {A : Type 0} (E F : Exception → Ends) (K L : A → Ends)
+      → ((e : Exception) (r : Regs) (m : Mem) → E e r m → F e r m)
+      → ((x : A) (r : Regs) (m : Mem) → K x r m → L x r m)
+      → (p : Prog A) (r : Regs) (m : Mem) → Goes E K r m p
+      → Goes F L r m p
+  goes_map E F K L on_raise on_end p r m =
+      goes_with_map hands_off (λ e _. E e) (λ e _. F e) (λ y _. K y) (λ y _. L y)
+        (λ e _. on_raise e) (λ y _. on_end y) p tt r m
 
   -- What holds for each `q` holds for all of them at once.
   mod _ {A B : Type 0} (b0 : B) (E : Exception → Ends) (K : B → A → Ends) where
@@ -210,16 +255,13 @@ mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr �
   abbrev pub Catch : Type 0
   Catch = Apic → Exception → (ℕ → ℕ) → Regs → Mem → Claims
 
-  next : (r x : Regs) (rest : Claims)
-      → Hold (saves calm plain calm_apic fixed idle r x rest)
-      → Next r x
+  next : (r x : Regs) (rest : Claims) → Hold (saves calm plain fixed idle r x rest) → Next r x
   next r x rest h =
       let (e, more) = hold_claim _ _ _ h in
       let (f, _) = hold_claim _ _ _ more in (ap (λ p. p.0) e, ap (λ p. p.0) f)
 
-  after : (r x : Regs) (rest : Claims) (a : Apic)
-      → Hold (saves calm plain calm_apic fixed a r x rest)
-      → Hold rest
+  after :
+      (r x : Regs) (rest : Claims) (a : Apic) → Hold (saves calm plain fixed a r x rest) → Hold rest
   after r x rest a h = (hold_claim _ _ _ (hold_claim _ _ _ h).1).1
 
   -- What is claimed at the end may also speak of the numbers that were there at the start, which `seen` gives
@@ -228,11 +270,10 @@ mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr �
     -- All that `tree` claims, for each controller and each choice of numbers.
     abbrev Claimed : (seen : (ℕ → ℕ) → ℕ → ℕ) (r : Regs) (m : Mem) → Prog Regs → Type 0
     Claimed seen r m p =
-        (a : Apic) (o : ℕ → ℕ)
-        → Hold (tree calm plain calm_apic fixed a (catch a) (rest (seen o) a) o r m p)
+        (a : Apic) (o : ℕ → ℕ) → Hold (tree calm plain fixed a (catch a) (rest (seen o) a) o r m p)
 
     abbrev step_tree : (start : ℕ → ℕ) → Apic → (ℕ → ℕ) → Regs → Mem → Prog Regs → Claims
-    step_tree start a o r m p = tree calm plain calm_apic fixed a (catch a) (rest start a) o r m p
+    step_tree start a o r m p = tree calm plain fixed a (catch a) (rest start a) o r m p
 
     -- After one more number
     abbrev taken : (narrow : Bool) (i : ℕ) (seen : (ℕ → ℕ) → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
@@ -319,8 +360,7 @@ mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr �
           → ((a : Apic) (o : ℕ → ℕ) → Hold (rest a o x m))
           → Q x m)
       → (p : Prog Regs) (r : Regs) (m : Mem)
-      → ((a : Apic) (o : ℕ → ℕ)
-          → Hold (tree calm plain calm_apic fixed a (catch a) (rest a) o r m p))
+      → ((a : Apic) (o : ℕ → ℕ) → Hold (tree calm plain fixed a (catch a) (rest a) o r m p))
       → Good E Q r m p
   is_good catch rest E Q on_raise on_end p r m h =
       good_from catch (λ _. rest) E Q on_raise (λ x m e _ h. on_end x m e h) p (λ o. o) r m h
@@ -366,14 +406,14 @@ mod _ (calm plain : Regs → Regs) (calm_apic : Apic → Apic) (fixed : PAddr �
     pub is_later : (fast : Regs → Prog Regs)
         → ((r : Regs) → calm r ≡ r → isa r ≡ fast r)
         → (last : Apic → Regs → Mem → Claims) (n : ℕ) (r : Regs) (m : Mem)
-        → ((a : Apic) (o : ℕ → ℕ) → Hold (run calm plain calm_apic fixed a fast (last a) n o r m))
+        → ((a : Apic) (o : ℕ → ℕ) → Hold (run calm plain fixed a fast (last a) n o r m))
         → Later (λ x m. (a : Apic) → Hold (last a x m)) n r m
     is_later fast same last zero r m h = λ a. h a λ i. i
     is_later fast same last (suc n) r m h =
         let starts : calm r ≡ r = ap (λ p. p.0) (hold_claim _ _ _ (h idle λ i. i)).0 in
         (starts,
           subst (Good None (Later _ n) r m) (sym (same r starts)) (
-            is_good (λ _ _ _ _ _. none)
-              (λ a o x m. run calm plain calm_apic fixed a fast (last a) n o x m) None (Later _ n)
-              (λ e r m never. never idle λ i. i) (λ x m _ h. is_later fast same last n x m h)
-              (fast r) r m λ a o. (hold_claim _ _ _ (h a o)).1))
+            is_good (λ _ _ _ _ _. none) (λ a o x m. run calm plain fixed a fast (last a) n o x m)
+              None (Later _ n) (λ e r m never. never idle λ i. i)
+              (λ x m _ h. is_later fast same last n x m h) (fast r) r m
+              λ a o. (hold_claim _ _ _ (h a o)).1))

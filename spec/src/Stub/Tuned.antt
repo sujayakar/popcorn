@@ -1,0 +1,322 @@
+-- Runs the few instructions of the stub that set the interrupt controller up, or that tell it that an interrupt
+-- has been dealt with, on every choice that the model leaves open.
+
+from Microkernel.Confined use is_mine
+from Microkernel.Stub.Evaluate use
+    Claims, Hold, Mem, all_of, both, claim, each, is_code, is_harmless, is_low, is_ordinary, overlay,
+    shown, still
+from Microkernel.Stub.Good use
+    Ends, Good, Goes, GoesWith, Later, Next, None, Tuning, goes_with_map, hold_both, hold_claim,
+    hold_cond, hold_each, plus
+from Microkernel.Stub.Setting use
+    IsTuned, Setting, all_fits, blank, carried, form, form_fits, in_view, read
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Machine.Memory use Fence
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.State.Apic use Apic, idle
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Translation
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use map
+from std.Option use none, some
+
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- What the model leaves open: numbers, and what the controller has besides its setting
+pub record Open : Type 0 where
+  pub numbers : ℕ → ℕ
+  pub apics : ℕ → Apic
+
+abbrev pub fewer_numbers : Open → Open
+fewer_numbers o = record o { numbers = λ i. o.numbers (suc i) }
+
+abbrev pub fewer_apics : Open → Open
+fewer_apics o = record o { apics = λ i. o.apics (suc i) }
+
+abbrev pub LastWith : Type 0
+LastWith = Setting → Regs → Mem → Claims
+
+mod _ (calm plain : Regs → Regs) where
+  abbrev pub saves_with : (old new : Regs) → Claims → Claims
+  saves_with r x rest = claim (plain x, idle) (x, idle) (claim (still r x, idle) (x, idle) rest)
+
+  -- As `tree` of `Evaluate`, for code that stores nothing. `s` is the setting.
+  abbrev pub tree_with :
+      (rest : Open → LastWith) (o : Open) (s : Setting) (r : Regs) (m : Mem) → Prog Regs → Claims
+  tree_with rest o s r m (Prog.ret x) = saves_with r x (rest o s x m)
+  tree_with rest o s r m (Prog.exit _) = none
+  tree_with rest o s r m (Prog.ask (Req.any bound) k) =
+      cond (ltb bound 64) (each bound λ i. tree_with rest o s r m (k i))
+        (tree_with rest (fewer_numbers o) s r m (k (o.numbers 0)))
+  tree_with rest o s r m (Prog.ask (Req.choice d) k) =
+      both (tree_with rest o s r m (k false)) (tree_with rest o s r m (k true))
+  tree_with rest o s r m (Prog.ask (Req.translate la acc) k) =
+      cond (is_ordinary acc && is_low la) (tree_with rest o s r m (k (Translation.ok (toNat la))))
+        none
+  tree_with rest o s r m (Prog.ask (Req.fetch loc) k) =
+      cond (is_code loc) (tree_with rest o s r m (k (some (map m loc)))) none
+  tree_with rest o s r m (Prog.ask (Req.load loc) k) =
+      cond (all_of is_mine loc) (tree_with rest o s r m (k (shown m loc))) none
+  tree_with rest o s r m (Prog.ask (Req.persist f) k) =
+      saves_with r (f r) (tree_with rest o s (f r) m (k tt))
+  tree_with rest o s r m (Prog.ask (Req.changeTlb v) k) =
+      cond (is_harmless v) (tree_with rest o s r m (k tt)) none
+  tree_with rest o s r m (Prog.ask (Req.fence (Fence.buffered _)) k) = none
+  tree_with rest o s r m (Prog.ask (Req.fence _) k) = tree_with rest o s r m (k tt)
+  tree_with rest o s r m (Prog.ask Req.readApic k) =
+      tree_with rest (fewer_apics o) s r m (k (form s (o.apics 0)))
+  tree_with rest o s r m (Prog.ask (Req.writeApic f) k) =
+      let a = form s (o.apics 0) in
+      let s' = read (f (form s blank)) in
+      claim (r, in_view (carried s s' a (f a))) (r, in_view (f a)) (tree_with rest o s' r m (k tt))
+  tree_with rest o s r m (Prog.ask _ k) = none
+
+  -- What has to hold for `n` instructions to end in a setting, registers and memory of which `last` holds.
+  abbrev pub run_with : (isa : Regs → Prog Regs) (last : LastWith) (n : ℕ) → Open → LastWith
+  run_with isa last zero o s r m = last s r m
+  run_with isa last (suc n) o s r m =
+      claim (calm r, idle) (r, idle) (tree_with (run_with isa last n) o s r m (isa r))
+
+-- ## What the claims say
+
+-- A claim about the setting, registers and memory that a computation ends in
+abbrev pub EndsWith : Type 1
+EndsWith = Setting → Ends
+
+-- The controller is set this way, and `Q` holds.
+abbrev pub set_to : Setting → Ends → EndsWith
+set_to s Q s' r m = (s' ≡ s) × Q r m
+
+-- No exception is raised.
+abbrev pub Unraised : Exception → EndsWith
+Unraised _ _ _ _ = ⊥
+
+-- It knows the setting, and what it writes gives another one.
+abbrev pub tuned : Tuning
+tuned = record {
+  State = Setting;
+  on_read = λ s then. (a : Apic) → IsTuned s a → then a;
+  on_write = λ s f next. (s' : Setting) × ((a : Apic) → IsTuned s a → IsTuned s' (f a)) × next s';
+  read_map = λ _ _ _ map then a fits. map _ (then a fits);
+  write_map = λ _ _ _ _ map (s', fits, then). (s', fits, map s' then);
+}
+
+mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
+  abbrev pub GoodWith : (E : Exception → EndsWith) (Q : EndsWith) (s : Setting) (r : Regs) (m : Mem)
+      → Prog Regs
+      → Type 0
+  GoodWith E Q = GoesWith calm plain fixed tuned E λ x s r m. Next calm plain fixed r x × Q s x m
+
+  -- ## Code that leaves the controller alone keeps the setting.
+  mod _ {A : Type 0} (E : Exception → Ends) (K : A → Ends) (s : Setting) where
+    keeps_fit : (f : Apic → Apic) (a : Apic)
+        → record (f a) { priorityMoved = a.priorityMoved } ≡ a
+        → IsTuned s a
+        → IsTuned s (f a)
+    keeps_fit f a same fits = λ i. record (subst (λ a. IsTuned s a) (sym same) fits i) {
+      priorityMoved = (f a).priorityMoved;
+    }
+
+    pub lifted : (p : Prog A) (r : Regs) (m : Mem)
+        → Goes calm plain fixed E K r m p
+        → GoesWith calm plain fixed tuned
+            (λ e. set_to s (E e))
+            (λ x s' r m. (s' ≡ s) × K x r m)
+            s r m p
+    lifted (Prog.ret x) r m h = (refl, h)
+    lifted (Prog.exit (Exit.raise e)) r m h = (refl, h)
+    lifted (Prog.exit (Exit.stop _)) r m h = h
+    lifted (Prog.exit Exit.resume) r m h = h
+    lifted (Prog.exit (Exit.stuck _)) r m h = h
+    lifted (Prog.ask (Req.any bound) k) r m h = λ i l. lifted (k i) r m (h i l)
+    lifted (Prog.ask (Req.choice d) k) r m h = λ b. lifted (k b) r m (h b)
+    lifted (Prog.ask (Req.translate la acc) k) r m (t, h) = (t, lifted (k _) r m h)
+    lifted (Prog.ask (Req.fetch loc) k) r m (t, h) = (t, lifted (k _) r m h)
+    lifted (Prog.ask (Req.load loc) k) r m (t, h) = (t, lifted (k _) r m h)
+    lifted (Prog.ask (Req.store kind bytes) k) r m (t, h) = (t, lifted (k tt) r (overlay bytes m) h)
+    lifted (Prog.ask (Req.rmw who loc f) k) r m (t, h) = (t, lifted (k _) r _ h)
+    lifted (Prog.ask (Req.persist g) k) r m (n, h) = (n, lifted (k tt) (g r) m h)
+    lifted (Prog.ask (Req.changeTlb v) k) r m (t, h) = (t, lifted (k tt) r m h)
+    lifted (Prog.ask (Req.fence (Fence.buffered _)) k) r m h = h
+    lifted (Prog.ask (Req.fence Fence.lfence) k) r m h = lifted (k tt) r m h
+    lifted (Prog.ask (Req.fence Fence.drain) k) r m h = lifted (k tt) r m h
+    lifted (Prog.ask (Req.fence Fence.discardPrefetch) k) r m h = lifted (k tt) r m h
+    lifted (Prog.ask (Req.fence Fence.discardRewritten) k) r m h = lifted (k tt) r m h
+    lifted (Prog.ask (Req.writeApic f) k) r m (same, h) =
+        (s, λ a. keeps_fit f a (same a), lifted (k tt) r m h)
+    lifted (Prog.ask (Req.translatePhysical _ _) k) r m h = h
+    lifted (Prog.ask Req.readApic k) r m h = λ a fits.
+        subst
+          (λ a.
+            GoesWith calm plain fixed tuned (λ e. set_to s (E e)) (λ x s' r m. (s' ≡ s) × K x r m) s
+              r m (k a))
+          (λ i. record a { initPending = ap (λ a. a.initPending) fits i }) (lifted (k _) r m (h a))
+    lifted (Prog.ask (Req.platform _) k) r m h = h
+    lifted (Prog.ask (Req.virt _) k) r m h = h
+
+  -- ## What `tree_with` claims
+
+  put : ℕ → (ℕ → ℕ) → ℕ → ℕ
+  put v o zero = v
+  put v o (suc i) = o i
+
+  put_apic : Apic → (ℕ → Apic) → ℕ → Apic
+  put_apic v o zero = v
+  put_apic v o (suc i) = o i
+
+  -- Any numbers and controllers will do.
+  some_open : Open
+  some_open = record { numbers = λ i. i; apics = λ _. blank }
+
+  next_with : (r x : Regs) (rest : Claims)
+      → Hold (saves_with calm plain r x rest)
+      → Next calm plain fixed r x × Hold rest
+  next_with r x rest h =
+      let (e, more) = hold_claim _ _ _ h in
+      let (f, rest) = hold_claim _ _ _ more in ((ap (λ p. p.0) e, ap (λ p. p.0) f), rest)
+
+  -- Memory stays as it is, so all of this is about the one `m`.
+  mod _ (more : Open → LastWith) (Q : EndsWith) (m : Mem) where
+    abbrev ClaimedWith : (s : Setting) (r : Regs) → Prog Regs → Type 0
+    ClaimedWith s r p = (o : Open) → Hold (tree_with calm plain more o s r m p)
+
+    mod _ (on_end : (s : Setting) (x : Regs) → ((o : Open) → Hold (more o s x m)) → Q s x m) where
+      pub good_with :
+          (p : Prog Regs) (s : Setting) (r : Regs) → ClaimedWith s r p → GoodWith Unraised Q s r m p
+      unfolding put put_apic
+      good_with (Prog.ret x) s r h =
+          ((next_with r x _ (h some_open)).0, on_end s x λ o. (next_with r x _ (h o)).1)
+      good_with (Prog.exit (Exit.raise e)) s r h = h some_open
+      good_with (Prog.exit (Exit.stop _)) s r h = h some_open
+      good_with (Prog.exit Exit.resume) s r h = h some_open
+      good_with (Prog.exit (Exit.stuck _)) s r h = h some_open
+      good_with (Prog.ask (Req.any bound) k) s r h =
+          λ i l. good_with (k i) s r λ o. go (ltb bound 64) i l o λ o. h o
+        where
+          go : (narrow : Bool) (i : ℕ)
+              → (narrow ≡ true → i ≤ bound)
+              → (o : Open)
+              → ((o : Open)
+                  → Hold (
+                      cond narrow
+                        (each bound λ i. tree_with calm plain more o s r m (k i))
+                        (tree_with calm plain more (fewer_numbers o) s r m (k (o.numbers 0)))))
+              → Hold (tree_with calm plain more o s r m (k i))
+          go true i l o h = hold_each bound _ (h o) i (l refl)
+          go false i l o h = h (record o { numbers = put i o.numbers })
+      good_with (Prog.ask (Req.choice d) k) s r h = λ b. good_with (k b) s r (pick b)
+        where
+          pick : (b : Bool) → ClaimedWith s r (k b)
+          pick false o = (hold_both _ _ (h o)).0
+          pick true o = (hold_both _ _ (h o)).1
+      good_with (Prog.ask (Req.translate la acc) k) s r h =
+          ((hold_cond _ _ (h some_open)).0, good_with (k _) s r λ o. (hold_cond _ _ (h o)).1)
+      good_with (Prog.ask (Req.fetch loc) k) s r h =
+          ((hold_cond _ _ (h some_open)).0, good_with (k _) s r λ o. (hold_cond _ _ (h o)).1)
+      good_with (Prog.ask (Req.load loc) k) s r h =
+          ((hold_cond _ _ (h some_open)).0, good_with (k _) s r λ o. (hold_cond _ _ (h o)).1)
+      good_with (Prog.ask (Req.store kind bytes) k) s r h = absurd (h some_open)
+      good_with (Prog.ask (Req.rmw who loc f) k) s r h = absurd (h some_open)
+      good_with (Prog.ask (Req.persist f) k) s r h = ((next_with r (f r) _ (h some_open)).0,
+          good_with (k tt) s (f r) λ o. (next_with r (f r) _ (h o)).1)
+      good_with (Prog.ask (Req.changeTlb v) k) s r h =
+          ((hold_cond _ _ (h some_open)).0, good_with (k tt) s r λ o. (hold_cond _ _ (h o)).1)
+      good_with (Prog.ask (Req.fence (Fence.buffered _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.fence Fence.lfence) k) s r h = good_with (k tt) s r h
+      good_with (Prog.ask (Req.fence Fence.drain) k) s r h = good_with (k tt) s r h
+      good_with (Prog.ask (Req.fence Fence.discardPrefetch) k) s r h = good_with (k tt) s r h
+      good_with (Prog.ask (Req.fence Fence.discardRewritten) k) s r h = good_with (k tt) s r h
+      good_with (Prog.ask (Req.writeApic f) k) s r h = (read (f (form s blank)),
+          λ a fits.
+            subst (λ a. IsTuned (read (f (form s blank))) (f a)) fits
+              (all_fits s (read (f (form s blank))) (form s a) (f (form s a)) (form_fits s a)
+                (ap (λ p. p.1) (hold_claim _ _ _ (h (record some_open { apics = λ _. a }))).0)),
+          good_with (k tt) (read (f (form s blank))) r λ o. (hold_claim _ _ _ (h o)).1)
+      good_with (Prog.ask (Req.translatePhysical _ _) k) s r h = h some_open
+      good_with (Prog.ask Req.readApic k) s r h = λ a fits.
+          subst (λ a. GoodWith Unraised Q s r m (k a)) fits
+            (good_with (k (form s a)) s r λ o. h (record o { apics = put_apic a o.apics }))
+      good_with (Prog.ask (Req.platform _) k) s r h = h some_open
+      good_with (Prog.ask (Req.virt _) k) s r h = h some_open
+
+  -- ## Several instructions
+
+  mod _ (isa : Regs → Prog Regs) where
+    abbrev pub LaterWith : (Q : EndsWith) (n : ℕ) → EndsWith
+    LaterWith Q zero s r m = Q s r m
+    LaterWith Q (suc n) s r m = (calm r ≡ r) × GoodWith Unraised (LaterWith Q n) s r m (isa r)
+
+    pub later_with_map : (Q R : EndsWith)
+        → ((s : Setting) (x : Regs) (m : Mem) → Q s x m → R s x m)
+        → (n : ℕ) (s : Setting) (r : Regs) (m : Mem) → LaterWith Q n s r m
+        → LaterWith R n s r m
+    later_with_map Q R f zero s r m h = f s r m h
+    later_with_map Q R f (suc n) s r m (e, h) = (e,
+        goes_with_map calm plain fixed tuned _ _ _ _ (λ _ _ _ _ never. never)
+          (λ x s _ m (e, h). (e, later_with_map Q R f n s x m h)) (isa r) s r m h)
+
+    pub later_with_join : (Q : EndsWith) (n k : ℕ) (s : Setting) (r : Regs) (m : Mem)
+        → LaterWith (LaterWith Q k) n s r m
+        → LaterWith Q (plus n k) s r m
+    later_with_join Q zero k s r m h = h
+    later_with_join Q (suc n) k s r m (e, h) = (e,
+        goes_with_map calm plain fixed tuned _ _ _ _ (λ _ _ _ _ never. never)
+          (λ x s _ m (e, h). (e, later_with_join Q n k s x m h)) (isa r) s r m h)
+
+    -- `Q` holds, and the controller is still set as it was.
+    lifted_by : (E : Exception → Ends) (F : Exception → EndsWith) (Q : Ends) (n : ℕ) (s : Setting)
+        → ((e : Exception) (s' : Setting) (r : Regs) (m : Mem) → set_to s (E e) s' r m → F e s' r m)
+        → ((r : Regs) (m : Mem)
+            → Later calm plain fixed isa Q n r m
+            → LaterWith (set_to s Q) n s r m)
+        → (p : Prog Regs) (r : Regs) (m : Mem)
+        → Good calm plain fixed E (Later calm plain fixed isa Q n) r m p
+        → GoodWith F (LaterWith (set_to s Q) n) s r m p
+    lifted_by E F Q n s raised next p r m h =
+        goes_with_map calm plain fixed tuned _ _ _ _ raised
+          (λ x s' _ m (same, (e, h)).
+            (e, subst (λ s'. LaterWith (set_to s Q) n s' x m) (sym same) (next x m h)))
+          p s r m (lifted _ _ s p r m h)
+
+    pub later_lifted : (Q : Ends) (n : ℕ) (s : Setting) (r : Regs) (m : Mem)
+        → Later calm plain fixed isa Q n r m
+        → LaterWith (set_to s Q) n s r m
+    later_lifted Q zero s r m h = (refl, h)
+    later_lifted Q (suc n) s r m (e, h) = (e,
+        lifted_by _ Unraised Q n s (λ _ _ _ _ (_, never). never) (later_lifted Q n s) (isa r) r m h)
+
+    pub good_lifted :
+        (E : Exception → Ends) (Q : Ends) (n : ℕ) (s : Setting) (p : Prog Regs) (r : Regs) (m : Mem)
+        → Good calm plain fixed E (Later calm plain fixed isa Q n) r m p
+        → GoodWith (λ e. set_to s (E e)) (LaterWith (set_to s Q) n) s r m p
+    good_lifted E Q n s p r m h =
+        lifted_by E (λ e. set_to s (E e)) Q n s (λ _ _ _ _ h. h) (later_lifted Q n s) p r m h
+
+    pub from_set : (Q : Ends) (n : ℕ) {s s' : Setting} {r : Regs} {m : Mem}
+        → set_to s (Later calm plain fixed isa Q n) s' r m
+        → LaterWith (set_to s Q) n s' r m
+    from_set Q n {s} {r} {m} (same, h) =
+        subst (λ s'. LaterWith (set_to s Q) n s' r m) (sym same) (later_lifted Q n s r m h)
+
+    -- What `run_with` claims of an equal instruction set. Memory stays as it was.
+    pub is_later_with : (fast : Regs → Prog Regs)
+        → ((r : Regs) → calm r ≡ r → isa r ≡ fast r)
+        → (last : LastWith) (m : Mem) (n : ℕ) (s : Setting) (r : Regs)
+        → ((o : Open) → Hold (run_with calm plain fast last n o s r m))
+        → LaterWith (λ s x m'. (m' ≡ m) × Hold (last s x m')) n s r m
+    is_later_with fast same last m zero s r h = (refl, h some_open)
+    is_later_with fast same last m (suc n) s r h =
+        let starts : calm r ≡ r = ap (λ p. p.0) (hold_claim _ _ _ (h some_open)).0 in
+        (starts,
+          subst (GoodWith Unraised (LaterWith (λ s x m'. (m' ≡ m) × Hold (last s x m')) n) s r m)
+            (sym (same r starts))
+            (good_with (run_with calm plain fast last n)
+              (LaterWith (λ s x m'. (m' ≡ m) × Hold (last s x m')) n) m
+              (λ s x h. is_later_with fast same last m n s x h) (fast r) s r
+              λ o. (hold_claim _ _ _ (h o)).1))

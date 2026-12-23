@@ -1,7 +1,7 @@
 from Microkernel.Stub.Checks use
-    among, cycle, fast, load_cr4, load_efer, load_features, load_root, own, within
+    among, cycle, fast, load_base, load_cr4, load_efer, load_features, load_root, own, within
 from Microkernel.Stub.Cycle use own_cycle
-from Microkernel.Stub.Digits use cr4_allowed, efer_allowed
+from Microkernel.Stub.Digits use base_allowed, base_value, cr4_allowed, efer_allowed
 from Prim.Native.Nat use min, ℕ, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
@@ -35,6 +35,7 @@ from native.Bits use two-pow-le-two-pow
 from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use [], ◌∷◌
+
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub small_quotient : (n d : ℕ) → n < d → n / d ≡ 0
@@ -141,6 +142,7 @@ pub record Supports (c : CpuModel) : Type 0 where
   pub says_so : CpuModel-reports c Feature.xsave ≡ true
   pub reported : Bits.subsetOf (7 # 64) (CpuModel-reportedComponents c) ≡ true
   pub works : Bits.subsetOf (7 # 64) (CpuModel-userComponents c) ≡ true
+  pub has_x2 : CpuModel-has c Feature.x2apic ≡ true
 
 -- A test of a number, and what it says when it passes.
 when_equal : {w : ℕ} (x v : Bits w) (n : ℕ) → toNat v ≡ n → eqb (toNat x) n ≡ true → x ≡ v
@@ -196,27 +198,63 @@ same_control env ok ControlReg.cr4 value r =
         (when_equal value (0x40620 # 64) 0x40620 cr4_number t)
       ∙ same_cr4 env r ok.saves ok.says_so
 
-same_specific : (env : Env) (index : Bits 32) (value : Bits 64) (r : Regs)
+same_base : (env : Env) (r : Regs) (first : Bool)
+    → CpuModel-has env.cpu Feature.x2apic ≡ true
+    → within env (Msr.write (Msr.ofIndex (0x1B # 32)) (base_value first)) r
+      ≡ within env (load_base (base_value first)) r
+unfolding X86.Proofs.Unfold.all
+same_base env r false has = rw (base_allowed env.cpu false has (wide env.cpu)) refl
+same_base env r true has = rw (base_allowed env.cpu true has (wide env.cpu)) refl
+
+base_index : toNat (0x1B # 32) ≡ 0x1B
+unfolding X86.Proofs.Unfold.all
+base_index = refl
+
+base_number : (first : Bool) → toNat (base_value first) ≡ cond first 0xFEE00D00 0xFEE00C00
+unfolding X86.Proofs.Unfold.all
+base_number false = refl
+base_number true = refl
+
+same_specific : (env : Env)
+    → Supports env.cpu
+    → (index : Bits 32) (value : Bits 64) (r : Regs)
     → (own env).model_specific index value r ≡ (fast env).model_specific index value r
 unfolding SystemAccess-direct
-same_specific env index value r =
-    by_test (eqb (toNat index) 0xC0000080 && eqb (toNat value) 0x100)
-      (within env (Msr.write (Msr.ofIndex index) value) r) _
-      λ t.
+same_specific env ok index value r =
+    by_test (eqb (toNat index) 0xC0000080 && eqb (toNat value) 0x100) here _ (λ t.
+      let (this, that) = both_true _ _ t in
+      (λ i.
+        within env
+          (Msr.write (Msr.ofIndex (when_equal index (0xC0000080 # 32) 0xC0000080 efer_index this i))
+            (when_equal value (0x100 # 64) 0x100 efer_number that i))
+          r)
+      ∙ is_present env r
+      ∙ same_efer env r)
+    ∙ ap (cond (eqb (toNat index) 0xC0000080 && eqb (toNat value) 0x100) _) (
+        by_test (eqb (toNat index) 0x1B && eqb (toNat value) 0xFEE00C00) here _ (at_base false)
+        ∙ ap (cond (eqb (toNat index) 0x1B && eqb (toNat value) 0xFEE00C00) _) (
+            by_test (eqb (toNat index) 0x1B && eqb (toNat value) 0xFEE00D00) here _ (at_base true)))
+  where
+    here : Prog (Unit × Regs)
+    here = within env (Msr.write (Msr.ofIndex index) value) r
+
+    at_base : (first : Bool)
+        → (eqb (toNat index) 0x1B && eqb (toNat value) (cond first 0xFEE00D00 0xFEE00C00)) ≡ true
+        → here ≡ within env (load_base (base_value first)) r
+    at_base first t =
         let (this, that) = both_true _ _ t in
         (λ i.
           within env
-            (Msr.write
-              (Msr.ofIndex (when_equal index (0xC0000080 # 32) 0xC0000080 efer_index this i))
-              (when_equal value (0x100 # 64) 0x100 efer_number that i))
+            (Msr.write (Msr.ofIndex (when_equal index (0x1B # 32) 0x1B base_index this i)) (
+              when_equal value (base_value first) (cond first 0xFEE00D00 0xFEE00C00)
+                (base_number first) that i))
             r)
-        ∙ is_present env r
-        ∙ same_efer env r
+        ∙ same_base env r first ok.has_x2
 
 pub fast_same : (env : Env) → Supports env.cpu → own env ≡ fast env
 fast_same env ok = λ i. record {
   control = λ which value r. same_control env ok which value r i;
-  model_specific = λ index value r. same_specific env index value r i;
+  model_specific = λ index value r. same_specific env ok index value r i;
   features = λ r. same_features env r ok.reported ok.works i;
   jump = (own env).jump;
   far = (own env).far;

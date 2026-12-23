@@ -17,7 +17,9 @@
 .set GATES, 0xb80                       # klink's stubs know the three below.
 .set POKE, GATES
 .set PEEK, GATES + 0x20
-.set ENTER, 0xe00
+.set ENTER, 0xe80
+.set ENTERS, 0xe00                      # Where `ENTER` goes on
+.set BEGIN, 0xb00
 .set TABLES, 0x1000
 .set PAYLOAD, 0x5000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
@@ -29,6 +31,7 @@
 .set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
 .set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
+.set PERIOD, 10000000                   # Between two interrupts of the timer: 10 ms if its clock has 1 GHz, as QEMU's
 .set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
 .set TRAP_STATUS, 0x7f
@@ -38,10 +41,9 @@
 header:
     .set FLAGS, 0x10000                 # The addresses below are valid, so this needs no ELF32.
     .long 0x1badb002, FLAGS, -(0x1badb002 + FLAGS)
-    .long header, BASE, 0, 0, start     # The zeros mean the whole file, and no .bss.
+    .long header, BASE, 0, 0, begin     # The zeros mean the whole file, and no .bss.
 
-.globl start
-start:                                  # The loader has turned interrupts off.
+start:
     cld
     movl $pml4, %eax
     movl %eax, %cr3
@@ -225,6 +227,34 @@ at_text: .asciz " at "
 end_text: .asciz "\n"
 digits: .ascii "0123456789abcdef"
 
+# Turns the processor's own interrupt controller on, in x2APIC mode, so that its registers are all here. Its timer
+# interrupts again and again. Devices don't: this ignores the pins that they may be wired to. The loader has turned
+# interrupts off.
+.macro set_msr number, value
+    movl $\number, %ecx
+    movl $\value, %eax
+    wrmsr
+.endm
+
+.org BEGIN
+.code32
+.globl begin
+begin:
+    movl $0x1b, %ecx                    # Its address, which stays
+    rdmsr
+    orl $0xc00, %eax
+    movl $0, %edx
+    wrmsr
+    set_msr 0x837, 0x10000              # Errors, which are not to interrupt
+    set_msr 0x835, 0x10000              # LINT0, which the 8259 may be wired to
+    set_msr 0x836, 0x10000              # LINT1
+    set_msr 0x80f, 0x1ff                # On. A spurious interrupt would have vector 255.
+    set_msr 0x83e, 0xb                  # Count each tick of its clock,
+    set_msr 0x832, 0x20020              # interrupt as vector 32, periodically,
+    set_msr 0x838, PERIOD               # and start.
+    jmp start
+.code64
+
 # The kernel's own code comes here by a jump, with the place to go on at in rcx. That code is compiled, and
 # it is proved to keep to memory of its own. The window isn't, so these are its only ways to use that.
 
@@ -332,8 +362,8 @@ leave:
 # A process gets no SSE, which the kernel's own code uses: it traps at its first instruction that would
 # touch those registers. What the kernel left in them, in the x87's, and in cr2 is erased all the same, so
 # that there is nothing of the kernel's for a process to find.
-.org ENTER
-enter:
+.org ENTERS
+enters:
     vzeroall
     movl $0, %eax
     movq %rax, %cr2
@@ -350,6 +380,18 @@ enter:
     fninit
     ldmxcsr default_mxcsr(%rip)
     jmp cleared
+
+# Says that the timer's last interrupt has been dealt with. Until then, there are no more of them. The timer runs on
+# all the time, so if it has interrupted since, the process that starts now loses its turn.
+.org ENTER
+enter:
+    movq %rcx, %rsi
+    movl $0x80b, %ecx                   # EOI
+    movl $0, %eax
+    movl $0, %edx
+    wrmsr
+    movq %rsi, %rcx
+    jmp enters
 
 # The kernel's memory in pages of 2 MiB, all for ring 0, and one of these that is the process's. Of that, only the
 # first two pages of 4 KiB are there. Nothing else is mapped, so the processor can't even read ahead from the

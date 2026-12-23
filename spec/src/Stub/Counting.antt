@@ -1,0 +1,215 @@
+-- The timer comes ever closer to its interrupt, and that is then sent, requested, and may be taken.
+
+from Microkernel.Stub.Setting use
+    Counts, IsTuned, Setting, at_least_1, now_of, only_tick, only_ticks, period, ready, shaped, ticks,
+    vector
+from Microkernel.Stub.Steady use counts_on
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, ◌#◌, ◌-◌, ◌==◌, subBits
+from X86.Machine.ApicRules use
+    Apic-admit, Apic-admitTimer, Apic-deliverable, Apic-preemptionStep, Apic-request, Apic-timerSignal,
+    Apic-timerStep, Countdown-expires, Countdown-step, Countdown-expires
+from X86.Machine.Timers use Apic-pulse
+from X86.Machine.Wake use Apic-promises
+use X86.Proofs.Unfold
+from X86.State.Apic use Apic, ApicSignal, Countdown, TimerKind, Trigger, legalVector
+use X86.State.Regs
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+use X86.Std.Option
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- It is requested.
+abbrev pub IsAsked : Apic → Type 0
+IsAsked a = a.irr ≡ ticks
+
+-- It is on its way.
+abbrev pub IsSent : Apic → Type 0
+IsSent a = a.timerPending ≡ some vector
+
+-- How many steps of the timer there are before the next is sent
+abbrev pub left_of : Apic → ℕ
+left_of a = toNat (now_of a.timer.countdown)
+
+is_legal : legalVector vector ≡ true
+unfolding X86.Proofs.Unfold.all
+is_legal = refl
+
+asks : (z : Bool) → Bits.setBit (cond z (0 # 256) ticks) (Bits.toNat vector) true ≡ ticks
+unfolding X86.Proofs.Unfold.all
+asks true = refl
+asks false = refl
+
+admit_asks : (bsp serving : Bool) (a b : Apic)
+    → IsTuned (ready bsp serving) a
+    → b.irr ≡ a.irr
+    → IsAsked (Apic-admit b vector Trigger.edge)
+unfolding Apic-admit Apic-request
+admit_asks bsp serving a b fits same = rw is_legal (
+    ap (λ irr. Bits.setBit irr (Bits.toNat vector) true) (same ∙ sym (ap (λ a. a.irr) fits))
+    ∙ asks (a.irr == 0 # 256))
+
+-- Once it arrives it is requested.
+pub admits_sent : (bsp serving : Bool) (a : Apic)
+    → IsTuned (ready bsp serving) a
+    → IsSent a
+    → IsAsked (Apic-admitTimer a)
+unfolding Apic-admitTimer
+admits_sent bsp serving a fits sent =
+    rw sent (admit_asks bsp serving a (record a { timerPending = none }) fits refl)
+
+-- One that is requested stays so.
+pub admits_asked : (bsp serving : Bool) (a : Apic)
+    → IsTuned (ready bsp serving) a
+    → IsAsked a
+    → IsAsked (Apic-admitTimer a)
+unfolding Apic-admitTimer
+admits_asked bsp serving a fits asked = go a.timerPending refl
+  where
+    go : (p : Option (Bits 8)) → a.timerPending ≡ p → IsAsked (Apic-admitTimer a)
+    go none e = rw e asked
+    go (some v) e =
+        admits_sent bsp serving a fits (sym (ap (λ a. a.timerPending) fits) ∙ ap only_tick e)
+
+admit_counts : (b : Apic) → (Apic-admit b vector Trigger.edge).timer ≡ b.timer
+unfolding Apic-admit Apic-request
+admit_counts b = rw is_legal refl
+
+pub admits_count : (bsp serving : Bool) (a : Apic)
+    → IsTuned (ready bsp serving) a
+    → (Apic-admitTimer a).timer ≡ a.timer
+unfolding Apic-admitTimer
+admits_count bsp serving a fits = go a.timerPending refl
+  where
+    go : (p : Option (Bits 8)) → a.timerPending ≡ p → (Apic-admitTimer a).timer ≡ a.timer
+    go none e = rw e refl
+    go (some v) e =
+        rw (sym (ap (λ a. a.timerPending) fits) ∙ ap only_tick e)
+          (admit_counts (record a { timerPending = none }))
+
+-- ## A step of the timer
+
+pub record Counted (a a' : Apic) (sent : Option ApicSignal) : Type 0 where
+  pub keeps : IsAsked a → IsAsked a'
+  pub nears :
+      ((left_of a' < left_of a) × (IsSent a → IsSent a'))
+      ⊎ (IsSent a' × (sent ≡ some ApicSignal.timer))
+
+least_1 : (x : Bits 32) → at_least_1 x ≡ x → 0 < toNat x
+unfolding X86.Proofs.Unfold.all
+least_1 x h = go (x == 0 # 32) refl
+  where
+    go : (b : Bool) → (x == 0 # 32) ≡ b → 0 < toNat x
+    go true e = subst (λ x. 0 < toNat x) (sym (ap (λ b. cond b (1 # 32) x) e) ∙ h) omega
+    go false e = grind
+
+less_by_1 : (x : Bits 32) → 0 < toNat x → toNat (x - 1 # 32) < toNat x
+unfolding X86.Proofs.Unfold.all
+less_by_1 x h = grind (X86.Std.BitVec.toNat_lt x, h)
+
+not_zero : (x : Bits 32) → 0 < toNat x → (x == 0 # 32) ≡ false
+unfolding X86.Proofs.Unfold.all
+not_zero x h = grind h
+
+signals : (bsp serving : Bool) (a : Apic) (now : ℕ)
+    → IsTuned (ready bsp serving) a
+    → Countdown-expires now a.timer.countdown ≡ true
+    → Apic-timerSignal a now ≡ some ApicSignal.timer
+unfolding Apic-timerSignal
+signals bsp serving a now fits e = rw e (
+    rw (sym (ap (λ a. a.timer.masked) fits))
+      (rw (sym (ap (λ a. a.timer.vector) fits)) (rw is_legal refl)))
+
+-- The timer goes on from where it stands.
+stepped : (bsp serving : Bool) (a : Apic) (now : ℕ)
+    → IsTuned (ready bsp serving) a
+    → Countdown-expires now a.timer.countdown ≡ false
+    → (Apic-timerStep a now ≡ record a { timer.countdown = Countdown-step a.timer.countdown now })
+      × (toNat (now_of (Countdown-step a.timer.countdown now)) < left_of a)
+unfolding Apic-timerStep Apic-timerSignal Countdown-step Countdown-expires
+stepped bsp serving a now fits e = (rw e refl,
+    subst
+      (λ x.
+        Countdown-expires now x ≡ false → toNat (now_of (Countdown-step x now)) < toNat (now_of x))
+      here from_here e)
+  where
+    n : Bits 32
+    n = at_least_1 (now_of a.timer.countdown)
+
+    here : Countdown.counting true period n ≡ a.timer.countdown
+    here = ap (λ a. a.timer.countdown) fits
+
+    some_left : 0 < toNat n
+    some_left =
+        subst (λ x. 0 < toNat x) (sym (ap now_of here))
+          (least_1 (now_of a.timer.countdown) (ap now_of here))
+
+    from_here :
+        (n == 1 # 32) ≡ false
+        → toNat (now_of (Countdown-step (Countdown.counting true period n) now)) < toNat n
+    from_here e = rw (not_zero n some_left) (rw e (less_by_1 n some_left))
+
+counted : (bsp serving : Bool) (a : Apic) (now : ℕ)
+    → IsTuned (ready bsp serving) a
+    → IsTuned
+        (ready bsp serving)
+        (record a { timer.countdown = Countdown-step a.timer.countdown now })
+counted bsp serving a now fits = λ i. record (fits i) {
+  timer.countdown =
+      counts_on Counts.running a.timer.countdown now (ap (λ a. a.timer.countdown) fits) i;
+}
+
+steps : (bsp serving : Bool) (a : Apic) (now : ℕ)
+    → IsTuned (ready bsp serving) a
+    → Counted a (Apic-timerStep a now) (Apic-timerSignal a now)
+unfolding Apic-timerStep
+steps bsp serving a now fits = go (Countdown-expires now a.timer.countdown) refl
+  where
+    b : Apic
+    b = record a { timer.countdown = Countdown-step a.timer.countdown now }
+
+    go : (b : Bool)
+        → Countdown-expires now a.timer.countdown ≡ b
+        → Counted a (Apic-timerStep a now) (Apic-timerSignal a now)
+    go true e =
+        let is = signals bsp serving a now fits e in
+        record {
+          keeps =
+              λ asked. rw is (admits_asked bsp serving b (counted bsp serving a now fits) asked);
+          nears = inr (rw is (ap some (sym (ap (λ a. a.timer.vector) fits))), is);
+        }
+    go false e =
+        let (is, less) = stepped bsp serving a now fits e in
+        record {
+          keeps = λ asked. ap (λ a. a.irr) is ∙ asked;
+          nears = inl (subst (λ a'. left_of a' < left_of a) (sym is) less,
+              λ sent. ap (λ a. a.timerPending) is ∙ sent);
+        }
+
+pub counts : (bsp serving : Bool) (a : Apic) (r : Regs) (time : ℕ)
+    → IsTuned (ready bsp serving) a
+    → Counted a (Apic-pulse a r time TimerKind.apic).0 (Apic-pulse a r time TimerKind.apic).1
+unfolding Apic-pulse
+counts bsp serving a r time fits = steps bsp serving a (Regs.timerTime r time) fits
+
+-- ## It may be taken
+
+pub deliverable : (bsp : Bool) (a : Apic)
+    → IsTuned (ready bsp false) a
+    → IsAsked a
+    → Apic-deliverable a ≡ some vector
+unfolding X86.Proofs.Unfold.all
+deliverable bsp a fits asked =
+    subst (λ b. Apic-deliverable (record a { irr = b.irr; isr = b.isr }) ≡ some vector) fits
+      (rw asked refl)
+
+pub promises :
+    (bsp serving : Bool) (a : Apic) → IsTuned (ready bsp serving) a → Apic-promises a vector ≡ true
+unfolding X86.Proofs.Unfold.all
+promises bsp serving a fits = subst (λ (b : Apic). Apic-promises b vector ≡ true) fits refl

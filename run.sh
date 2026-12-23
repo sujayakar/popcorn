@@ -11,9 +11,16 @@ if [[ "${1:-}" == --unverified ]]; then
     shift
 fi
 
+# The kernel uses the processor's own interrupt controller in x2APIC mode, which QEMU emulates from version 9 on.
+version=$(qemu-system-x86_64 --version | sed -nE '1s/.*version ([0-9]+).*/\1/p')
+if (( ${version:-0} < 9 )); then
+    echo "This needs QEMU 9 or later, and here is version ${version:-unknown}" >&2
+    exit 1
+fi
+
 bazel build "//:$image"
 status=0
-qemu-system-x86_64 -cpu max -m 128M -display none -serial stdio -no-reboot \
+qemu-system-x86_64 -cpu max,+x2apic -m 128M -display none -serial stdio -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -kernel "bazel-bin/$file" "$@" || status=$?
 

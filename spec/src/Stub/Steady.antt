@@ -1,0 +1,400 @@
+-- What the kernel knows of its interrupt controller stays so while the timer counts, and when it interrupts.
+
+from Microkernel.Stub.Setting use
+    Counts, IsTuned, Setting, at_least_1, first_of, form, now_of, only_tick, only_ticks, period, shaped,
+    ticks, time_of, vector
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, bit_and
+from native.Bits use bit_and-div-two-pow, bit_and-le_left, bit_and_step
+from native.Nat use div-le_self, zero-div
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, eqNat, ◌#◌, ◌!=◌, ◌-◌, ◌==◌, subBits
+from X86.Machine.ApicRules use
+    Apic-admit, Apic-admitTimer, Apic-deliverable, Apic-dispatch, Apic-preemptionStep, Apic-receive,
+    Apic-request, Apic-timerSignal, Apic-timerStep, Countdown-expires, Countdown-step
+from X86.Machine.Timers use Apic-pulse
+from X86.Proofs.Basics use and_left, and_right, beq_self, eq_of_beq
+use X86.Proofs.Unfold
+from X86.State.Apic use Apic, ApicSignal, Countdown, TimerKind, Trigger
+use X86.State.Regs
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+from X86.Std.BitVec use ◌&&&◌
+use X86.Std.Option
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A mask keeps what would be there without it.
+under :
+    {A : Type 0} (masked : Bool) (off on x : A) → cond masked off on ≡ x → masked ≡ false → on ≡ x
+under true off on x h e = absurd (false≢true (sym e))
+under false off on x h e = h
+
+requested : (irr : Bits 256)
+    → only_ticks irr ≡ irr
+    → only_ticks (Bits.setBit irr (Bits.toNat vector) true)
+      ≡ Bits.setBit irr (Bits.toNat vector) true
+unfolding X86.Proofs.Unfold.all
+requested irr h =
+    subst
+      (λ x.
+        only_ticks (Bits.setBit x (Bits.toNat vector) true)
+        ≡ Bits.setBit x (Bits.toNat vector) true)
+      h (go (irr == 0 # 256))
+  where
+    go : (b : Bool)
+        → only_ticks (Bits.setBit (cond b (0 # 256) ticks) (Bits.toNat vector) true)
+          ≡ Bits.setBit (cond b (0 # 256) ticks) (Bits.toNat vector) true
+    go false = refl
+    go true = refl
+
+never_level : (tmr : Bits 256) → 0 # 256 ≡ tmr → 0 # 256 ≡ Bits.setBit tmr (Bits.toNat vector) false
+unfolding X86.Proofs.Unfold.all
+never_level tmr h = subst (λ x. 0 # 256 ≡ Bits.setBit x (Bits.toNat vector) false) h refl
+
+admit : (a : Apic) → Apic-admit a vector Trigger.edge ≡ Apic-request a vector Trigger.edge
+unfolding X86.Proofs.Unfold.all
+admit a = refl
+
+-- An interrupt of the timer that was on its way is requested.
+admitted : (s : Setting) (a : Apic)
+    → IsTuned s a
+    → s.masked ≡ false
+    → IsTuned s (Apic-request (record a { timerPending = none }) vector Trigger.edge)
+unfolding Apic-request
+admitted s a fits on = λ i. record (fits i) {
+  irr = asked i;
+  tmr = never_level a.tmr (ap (λ a. a.tmr) fits) i;
+  timerPending = off s.masked i;
+  offered = (Apic-request (record a { timerPending = none }) vector Trigger.edge).offered;
+}
+  where
+    asked :
+        cond s.masked (0 # 256) (only_ticks (Bits.setBit a.irr (Bits.toNat vector) true))
+        ≡ Bits.setBit a.irr (Bits.toNat vector) true
+    asked = rw on (requested a.irr (under s.masked _ _ _ (ap (λ a. a.irr) fits) on))
+
+    off : (b : Bool) → cond b none (only_tick none) ≡ none
+    off true = refl
+    off false = refl
+
+pub admits : (s : Setting) (a : Apic) → IsTuned s a → IsTuned s (Apic-admitTimer a)
+unfolding Apic-admitTimer
+admits s a fits = go a.timerPending refl
+  where
+    go : (p : Option (Bits 8))
+        → a.timerPending ≡ p
+        → IsTuned s (elim p [
+          | some v ↦ Apic-admit (record a { timerPending = none }) v Trigger.edge
+          | none ↦ a
+        ])
+    go none e = fits
+    go (some v) e =
+        let here : cond s.masked none (only_tick a.timerPending) ≡ a.timerPending =
+          ap (λ a. a.timerPending) fits in
+        let (on, is_vector) =
+          one s.masked v (subst (λ p. cond s.masked none (only_tick p) ≡ p) e here) in
+        subst (λ v. IsTuned s (Apic-admit (record a { timerPending = none }) v Trigger.edge))
+          is_vector
+          (subst (λ x. IsTuned s x) (sym (admit (record a { timerPending = none })))
+            (admitted s a fits on))
+      where
+        some_inj : {x y : Bits 8} → some x ≡ some y → x ≡ y
+        some_inj {x} e = ap (λ o. elim o [ some z ↦ z | none ↦ x ]) e
+
+        one : (m : Bool) (v : Bits 8)
+            → cond m none (only_tick (some v)) ≡ some v
+            → (m ≡ false) × (vector ≡ v)
+        one true v h = absurd cc
+        one false v h = (refl, some_inj h)
+
+-- What may arrive
+abbrev pub is_timer : ApicSignal
+is_timer = ApicSignal.timer
+
+pub receives : (s : Setting) (a : Apic) → IsTuned s a → IsTuned s (Apic-receive a ApicSignal.timer)
+unfolding Apic-receive
+receives s a fits = admits s a fits
+
+-- ## Counting
+
+not_0 : (x : Bits 32) → (at_least_1 x == 0 # 32) ≡ false
+unfolding X86.Proofs.Unfold.all
+not_0 x = go (x == 0 # 32) refl
+  where
+    go : (b : Bool) → (x == 0 # 32) ≡ b → (cond b (1 # 32) x == 0 # 32) ≡ false
+    go true e = refl
+    go false e = e
+
+is_least : (x : Bits 32) → (x == 0 # 32) ≡ false → at_least_1 x ≡ x
+is_least x e = rw e refl
+
+less_1 :
+    (x : Bits 32) → (x == 0 # 32) ≡ false → (x == 1 # 32) ≡ false → ((x - 1 # 32) == 0 # 32) ≡ false
+unfolding X86.Proofs.Unfold.all
+less_1 x h k = grind (X86.Std.BitVec.toNat_lt x)
+
+period_counts : at_least_1 period ≡ period
+unfolding X86.Proofs.Unfold.all
+period_counts = refl
+
+-- The timer counts on in the same way.
+pub counts_on : (c : Counts) (x : Countdown) (now : ℕ)
+    → shaped c x ≡ x
+    → shaped c (Countdown-step x now) ≡ Countdown-step x now
+unfolding Countdown-step Countdown-expires
+counts_on c x now h = subst (λ x. shaped c (Countdown-step x now) ≡ Countdown-step x now) h (go c)
+  where
+    still : (b : Bool) (u v : Bits 64)
+        → shaped Counts.deadline (cond b (Countdown.deadline u) (Countdown.deadline v))
+          ≡ cond b (Countdown.deadline u) (Countdown.deadline v)
+    still true u v = refl
+    still false u v = refl
+
+    same : (p b : Bool) (f n f' n' : Bits 32)
+        → shaped
+            (Counts.counting p)
+            (cond b (Countdown.counting p f n) (Countdown.counting p f' n'))
+          ≡ cond b (Countdown.counting p f n) (Countdown.counting p f' n')
+    same p true f n f' n' = refl
+    same p false f n f' n' = refl
+
+    runs : (z o : Bool) (v : Bits 32)
+        → z ≡ false
+        → (o ≡ false → at_least_1 (v - 1 # 32) ≡ v - 1 # 32)
+        → shaped Counts.running (
+            cond z
+              (Countdown.counting true period v)
+              (Countdown.counting true period (cond o period (v - 1 # 32))))
+          ≡ cond z
+              (Countdown.counting true period v)
+              (Countdown.counting true period (cond o period (v - 1 # 32)))
+    runs true o v e h = absurd (false≢true (sym e))
+    runs false true v e h = ap (λ x. Countdown.counting true period x) period_counts
+    runs false false v e h = ap (λ x. Countdown.counting true period x) (h refl)
+
+    go : (c : Counts) → shaped c (Countdown-step (shaped c x) now) ≡ Countdown-step (shaped c x) now
+    go Counts.deadline =
+        still (Countdown-expires now (Countdown.deadline (time_of x))) (0 # 64) (time_of x)
+    go (Counts.counting p) =
+        same p (now_of x == 0 # 32) (first_of x) (now_of x) (first_of x)
+          (cond (p && (now_of x == 1 # 32)) (first_of x) (now_of x - 1 # 32))
+    go Counts.running =
+        let v = at_least_1 (now_of x) in
+        runs (v == 0 # 32) (v == 1 # 32) v (not_0 (now_of x))
+          λ e. is_least _ (less_1 v (not_0 (now_of x)) e)
+
+-- ## A step of the timer
+
+abbrev pub Silent : Option ApicSignal → Type 0
+Silent signal = (signal ≡ none) ⊎ (signal ≡ some ApicSignal.timer)
+
+fires : (b masked c : Bool) {signal : ApicSignal}
+    → cond (b && not masked && c) (some ApicSignal.timer) none ≡ some signal
+    → (masked ≡ false) × (signal ≡ ApicSignal.timer)
+fires true false true h = (refl, sym (ap (λ o. elim o [ some z ↦ z | none ↦ ApicSignal.timer ]) h))
+fires true false false h = absurd cc
+fires true true c h = absurd cc
+fires false masked c h = absurd cc
+
+aims : (aimed masked : Bool) {v : Bits 8}
+    → masked ≡ false
+    → cond (aimed || not masked) vector v ≡ v
+    → vector ≡ v
+aims true masked e h = h
+aims false false e h = h
+aims false true e h = absurd (false≢true (sym e))
+
+waiting : (masked : Bool) {v : Bits 8}
+    → masked ≡ false
+    → vector ≡ v
+    → cond masked none (only_tick (some v)) ≡ some v
+waiting true e h = absurd (false≢true (sym e))
+waiting false e h = ap some h
+
+pub steps : (s : Setting) (a : Apic) (now : ℕ)
+    → IsTuned s a
+    → IsTuned s (Apic-timerStep a now) × Silent (Apic-timerSignal a now)
+unfolding Apic-timerStep Apic-timerSignal
+steps s a now fits = go (Apic-timerSignal a now) refl
+  where
+    b : Apic
+    b = record a { timer.countdown = Countdown-step a.timer.countdown now }
+
+    on_ : IsTuned s b
+    on_ = λ i. record (fits i) {
+      timer.countdown =
+          counts_on s.counts a.timer.countdown now (ap (λ a. a.timer.countdown) fits) i;
+    }
+
+    go : (o : Option ApicSignal)
+        → Apic-timerSignal a now ≡ o
+        → IsTuned s (
+            cond
+              (Option.isSome o)
+              (record (Apic-admitTimer b) { timerPending = some a.timer.vector })
+              b)
+          × Silent o
+    go none e = (on_, inl refl)
+    go (some signal) e =
+        let (unmasked, is_timer) = fires _ _ _ e in
+        let on = ap (λ a. a.timer.masked) fits ∙ unmasked in
+        let is_vector : vector ≡ a.timer.vector =
+          aims s.aimed s.masked on (ap (λ a. a.timer.vector) fits) in
+        (λ i. record (admits s b on_ i) { timerPending = waiting s.masked on is_vector i },
+          inr (ap some is_timer))
+
+pub pulses : (s : Setting) (a : Apic) (r : Regs) (time : ℕ) (which : TimerKind)
+    → IsTuned s a
+    → IsTuned s (Apic-pulse a r time which).0 × Silent (Apic-pulse a r time which).1
+unfolding Apic-pulse Apic-preemptionStep
+pulses s a r time TimerKind.apic fits = steps s a (Regs.timerTime r time) fits
+pulses s a r time TimerKind.preemption fits =
+    (λ i. record (fits i) { preemptionTimer = (Apic-preemptionStep a time).preemptionTimer },
+      inl refl)
+
+-- ## The processor takes an interrupt
+
+abbrev pub taken : Setting → Setting
+taken s = record s { serving = true }
+
+abbrev requests : (masked none_there serving : Bool) → Apic → Apic
+requests masked none_there serving a = record a {
+  irr = cond masked (0 # 256) (cond none_there (0 # 256) ticks);
+  isr = cond serving ticks (0 # 256);
+}
+
+-- Only the timer interrupts, and only once it has been told that the last interrupt was dealt with.
+delivers : (m z v : Bool) (a : Apic) {x : Bits 8}
+    → Apic-deliverable (requests m z v a) ≡ some x
+    → (x ≡ vector) × (v ≡ false)
+unfolding X86.Proofs.Unfold.all
+delivers true true true a h = absurd cc
+delivers true true false a h = absurd cc
+delivers true false true a h = absurd cc
+delivers true false false a h = absurd cc
+delivers false true true a h = absurd cc
+delivers false true false a h = absurd cc
+delivers false false true a h = absurd cc
+delivers false false false a {x} h = (sym (ap (λ o. elim o [ some z ↦ z | none ↦ x ]) h), refl)
+
+empty : (m z : Bool)
+    → Bits.setBit (cond m (0 # 256) (cond z (0 # 256) ticks)) (Bits.toNat vector) false ≡ 0 # 256
+unfolding X86.Proofs.Unfold.all
+empty true z = refl
+empty false true = refl
+empty false false = refl
+
+twice : (v : Bool) → ticks ≡ Bits.setBit (cond v ticks (0 # 256)) (Bits.toNat vector) true
+unfolding X86.Proofs.Unfold.all
+twice true = refl
+twice false = refl
+
+-- ### Bits
+
+only_32 : ℕ → Bool
+only_32 zero = true
+only_32 (suc n) = only_32 n && (not (2 ^ 32 / 2 ^ n % 2 == 1) || n == 32)
+
+is_32 : (n v : ℕ) → only_32 n ≡ true → v < n → 2 ^ 32 / 2 ^ v % 2 ≡ 1 → v ≡ 32
+unfolding only_32
+is_32 zero v h l is = omega
+is_32 (suc n) v h l is = go (v == n) refl (is_32 n v (and_left (only_32 n) _ h))
+  where
+    here : (b c : Bool) → (not b || c) ≡ true → b ≡ true → c ≡ true
+    here true c h e = h
+    here false c h e = absurd (false≢true e)
+
+    go : (b : Bool) → (v == n) ≡ b → (v < n → 2 ^ 32 / 2 ^ v % 2 ≡ 1 → v ≡ 32) → v ≡ 32
+    go true e before =
+        let same = eq_of_beq v n e in
+        let one : (2 ^ 32 / 2 ^ n % 2 == 1) ≡ true =
+          subst (λ n. (2 ^ 32 / 2 ^ n % 2 == 1) ≡ true) same (ap (λ x. x == 1) is) in
+        same ∙ eq_of_beq n 32 (here _ _ (and_right (only_32 n) _ h) one)
+    go false e before = before (omega (beq_false v n e, l)) is
+      where
+        beq_false : (v n : ℕ) → (v == n) ≡ false → v ≢ n
+        beq_false v n e same = absurd (false≢true (sym e ∙ ap (λ x. x == n) same ∙ beq_self n))
+
+in_both : (x y k : ℕ) → bit_and x y / 2 ^ k % 2 ≡ 1 → x / 2 ^ k % 2 ≡ 1
+in_both x y k h = grind only (bit_and-div-two-pow k x y, bit_and_step (x / 2 ^ k) (y / 2 ^ k), h)
+
+bit_of : (a b : Bits 256) (x : Bits 8)
+    → Bits.bit (a &&& b) (toNat x) ≡ true
+    → toNat a / 2 ^ toNat x % 2 ≡ 1
+unfolding X86.Proofs.Unfold.all
+bit_of a b x h = in_both (toNat a) (toNat b) (toNat x) (
+    grind (bit_and-le_left (toNat a) (toNat b), X86.Std.BitVec.toNat_lt a,
+      X86.Std.BitVec.toNat_lt x, h, div-le_self (bit_and (toNat a) (toNat b)) (2 ^ toNat x)))
+
+nowhere : (k : ℕ) → 0 / 2 ^ k % 2 ≡ 1 → ⊥
+nowhere k h = grind (zero-div (2 ^ k), h)
+
+-- A vector that is requested is the timer's.
+requested_is : (m z : Bool) (offered : Bits 256) (x : Bits 8)
+    → Bits.bit (cond m (0 # 256) (cond z (0 # 256) ticks) &&& offered) (Bits.toNat x) ≡ true
+    → x ≡ vector
+unfolding X86.Proofs.Unfold.all only_32
+requested_is true z offered x h = absurd (nowhere (toNat x) (bit_of (0 # 256) offered x h))
+requested_is false true offered x h = absurd (nowhere (toNat x) (bit_of (0 # 256) offered x h))
+requested_is false false offered x h =
+    X86.Std.BitVec.ext x vector
+      (is_32 256 (toNat x) refl (X86.Std.BitVec.toNat_lt x) (bit_of ticks offered x h))
+
+dispatched : (s : Setting) (a : Apic) → IsTuned s a → IsTuned (taken s) (Apic-dispatch a vector)
+unfolding Apic-dispatch X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+dispatched s a fits = λ i. record (fits i) {
+  irr = cleared i;
+  isr = served i;
+  offered = 0 # 256;
+  priorityRaced = raced i;
+}
+  where
+    rest : Bits 256
+    rest = Bits.setBit a.irr (Bits.toNat vector) false
+
+    still_none : (m : Bool) → cond m (0 # 256) (only_ticks (0 # 256)) ≡ 0 # 256
+    still_none true = refl
+    still_none false = refl
+
+    is_empty : rest ≡ 0 # 256
+    is_empty =
+        subst (λ x. Bits.setBit x (Bits.toNat vector) false ≡ 0 # 256) (ap (λ a. a.irr) fits)
+          (empty s.masked (a.irr == 0 # 256))
+
+    cleared : cond s.masked (0 # 256) (only_ticks rest) ≡ rest
+    cleared =
+        subst (λ x. cond s.masked (0 # 256) (only_ticks x) ≡ x) (sym is_empty) (still_none s.masked)
+
+    served : ticks ≡ Bits.setBit a.isr (Bits.toNat vector) true
+    served =
+        subst (λ x. ticks ≡ Bits.setBit x (Bits.toNat vector) true) (ap (λ a. a.isr) fits)
+          (twice s.serving)
+
+    raced : false ≡ (a.priorityRaced && rest != 0 # 256)
+    raced = ap (λ b. b && rest != 0 # 256) (ap (λ a. a.priorityRaced) fits)
+
+pub dispatches : (s : Setting) (a : Apic) {x : Bits 8}
+    → IsTuned s a
+    → Apic-deliverable a ≡ some x
+    → (x ≡ vector) × IsTuned (taken s) (Apic-dispatch a x)
+unfolding Apic-deliverable
+dispatches s a {x} fits h =
+    let (is, _) = delivers s.masked (a.irr == 0 # 256) s.serving a (
+      subst (λ b. Apic-deliverable (record a { irr = b.irr; isr = b.isr }) ≡ some x) (sym fits)
+        h) in
+    (is, subst (λ x. IsTuned (taken s) (Apic-dispatch a x)) (sym is) (dispatched s a fits))
+
+-- A request may go first that was offered earlier. It is the same one.
+pub dispatches_earlier : (s : Setting) (a : Apic) (x : Bits 8)
+    → IsTuned s a
+    → Bits.bit (a.irr &&& a.offered) (toNat x) ≡ true
+    → (x ≡ vector) × IsTuned (taken s) (Apic-dispatch a x)
+dispatches_earlier s a x fits h =
+    let is = requested_is s.masked (a.irr == 0 # 256) a.offered x (
+      subst (λ irr. Bits.bit (irr &&& a.offered) (toNat x) ≡ true) (sym (ap (λ a. a.irr) fits))
+        h) in
+    (is, subst (λ x. IsTuned (taken s) (Apic-dispatch a x)) (sym is) (dispatched s a fits))
