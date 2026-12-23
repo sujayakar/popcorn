@@ -1,0 +1,564 @@
+-- **To each processor with memory of its own, the machine is one with that processor alone.** Each step that it
+-- takes is a step there, and the steps of others change nothing there.
+
+from Microkernel.Confined use Within
+from Microkernel.Many.Memories use Apart
+from Microkernel.Many.Serves use
+    StaysIn, changes_at, far_copy, lands_mine, lands_other, serve_mine, serve_other
+from Microkernel.Many.Steps use
+    AreParts, IsApart, Keeps, KeepsIn, may_send, post_seen, buffers_after, far_apart, beq_flip,
+    may_arrive, mem_append, platform_mine, processors_mine, processors_other, sent_append, sent_mine,
+    sent_other, some_same
+from Microkernel.Many.View use alone, sent_to, view_of
+from Microkernel.Stub.Lifts use only_one
+from Prim.Native.Nat use ℕ, ◌+◌
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Config.Profile use Profile
+from X86.Init use Fin, eqBits, eqFin, !◌, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label, Lts-closed
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, Internal, MemEvent, Memory, Serve, StoreKind, eqAgent,
+    x86Memory
+use X86.Machine.Platform
+from X86.Machine.Platform use Platform
+use X86.Machine.Processor
+from X86.Machine.Processor use Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal
+from X86.Machine.Request use PlatformReq, PlatformReq-Ans
+from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Step
+use X86.Machine.Timers
+from X86.Machine.Timers use Apic-pulse, Machine-timerStep
+from X86.Model use x86
+use X86.State.Apic
+from X86.State.Apic use Apic, ApicMessage, ApicSignal, TimerKind
+from X86.Proofs.Basics use
+    beq_false_of_ne, beq_self, by_cases, eq_of_beq, get_set_other, get_set_same, mem_split, set_same,
+    split_ne_nil
+from X86.Std.Fin use first
+use X86.Std.List
+use X86.Std.Option
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Which copies of code belong to another
+abbrev pub is_far : (PAddr → Bool) → ProcessorEvent → Bool
+is_far near (ProcessorEvent.speculative (MemEvent.prefetch a)) = ! near a
+is_far _ _ = false
+
+-- A message from another processor could as well be a device's.
+abbrev pub message_of : ProcessorEvent → Option (Label 1)
+message_of (ProcessorEvent.platform (PlatformReq.ipi m) _) = some (Label.deviceInterrupt m)
+message_of _ = none
+
+-- What a step of the machine is to processor `k`, if anything
+abbrev pub label_of : {n : ℕ} → Fin n → (PAddr → Bool) → Label n → Option (Label 1)
+label_of k near (Label.processor i e) =
+    cond (i == k) (cond (is_far near e) none (some (Label.processor (first 0) e))) (message_of e)
+label_of k _ (Label.memory (Agent.processor i)) =
+    cond (i == k) (some (Label.memory (Agent.processor (first 0)))) none
+label_of k _ (Label.tick i) = cond (i == k) (some (Label.tick (first 0))) none
+label_of k _ (Label.timer i which) = cond (i == k) (some (Label.timer (first 0) which)) none
+label_of _ _ _ = none
+
+processor_inj : {n : ℕ} {i j : Fin n} → Agent.processor i ≡ Agent.processor j → i ≡ j
+processor_inj {i} e = ap (λ a. elim a [ Agent.processor j ↦ j | Agent.device _ ↦ i ]) e
+
+pub never : {x : MemEvent} → ¬ (none ≡ some x)
+never e = true≢false (ap (λ o. elim o [ some _ ↦ false | none ↦ true ]) e)
+
+pub empty_stays :
+    {n : ℕ} {p : Profile} {m : Memory (Fin n)} {who : Agent (Fin n)} {after : Memory (Fin n)}
+    → Internal p m who after
+    → ¬ (Table.get m.buffer who ≡ [])
+empty_stays (Internal.propagate older e newer held _) empty =
+    split_ne_nil older e newer (sym empty ∙ held)
+empty_stays (Internal.repeatStore older e newer held _ _ _) empty =
+    split_ne_nil older e newer (sym empty ∙ held)
+
+mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreParts near)
+    (sent : ApicMessage → Bool) where
+  mod _ (k : Fin n) (frozen : Contents) where
+    abbrev V : X86Machine n → X86Machine 1
+    V = view_of k (near k) frozen
+
+    abbrev one : Fin 1
+    one = first 0
+
+    abbrev pub Moves : Option (Label 1) → X86Machine 1 → X86Machine 1 → Type 0
+    Moves (some l) s t = Lts-closed (x86 (alone cfg k)) sent s l t
+    Moves none s t = t ≡ s
+
+    abbrev Serves1 : X86Machine 1 → ProcessorEvent → X86Machine 1 → Type 0
+    Serves1 s e t = Machine-Serve (alone cfg k) (x86Memory cfg.profile) s one e t
+
+    -- ## Its own steps
+
+    takes : {s t : X86Machine n} {e : ProcessorEvent} {c : Processor}
+        → Processor-Step x86Isa cfg.profile
+            (cfg.cpu k)
+            (Config.isRam cfg)
+            (Table.get s.processors k)
+            e c
+        → Serves1 (V s) e (V t)
+        → is_far (near k) e ≡ false
+        → Moves
+            (label_of k (near k) (Label.processor k e))
+            (V s)
+            (V (record t { processors = Table.set s.processors k c }))
+    unfolding Table.get Table.ofFn Config.isRam X86.Machine.Label.closed
+    takes {s} {t} {e} {c} step served close = rw (beq_self k) (
+        rw close
+          (subst⁻¹
+              (λ processors.
+                Machine-Step x86Isa (alone cfg k) (x86Memory cfg.profile) (V s)
+                  (Label.processor one e) (record (V t) { processors = processors }))
+              (processors_mine cfg k (near k) frozen s c) (Machine-Step.processor step served),
+            refl))
+
+    idles : {s t : X86Machine n} {c : Processor}
+        → c ≡ Table.get s.processors k
+        → V t ≡ V s
+        → V (record t { processors = Table.set s.processors k c }) ≡ V s
+    idles {s} {t} {c} same still i = record (still i) {
+      processors =
+          (ap (λ c. (V (record s { processors = Table.set s.processors k c })).processors) same
+              ∙ ap (λ processors. (V (record s { processors = processors })).processors)
+                  (set_same s.processors k))
+            i;
+    }
+
+    accesses :
+        {s : X86Machine n} {c : Processor} {m : Memory (Fin n)} (e : ProcessorEvent) {x : MemEvent}
+        → ProcessorEvent-access e ≡ some x
+        → Serve cfg.profile s.mem (Agent.processor k) x m
+        → Processor-Step x86Isa cfg.profile
+            (cfg.cpu k)
+            (Config.isRam cfg)
+            (Table.get s.processors k)
+            e c
+        → KeepsIn (near k) sent (Table.get s.processors k) e c
+        → Moves
+            (label_of k (near k) (Label.processor k e))
+            (V s)
+            (V (record s { mem = m; processors = Table.set s.processors k c }))
+    unfolding ProcessorEvent-access
+    accesses {s} {c} {m} (ProcessorEvent.memory e) {x} access served step keeps =
+        takes {s = s} {t = record s { mem = m }} step
+          (Machine-Serve.memory refl (
+            serve_mine cfg.profile k (near k) frozen (parts.aligned k)
+              (subst (λ e. Serve cfg.profile s.mem (Agent.processor k) e m) (sym (some_same access))
+                served)
+              keeps))
+          refl
+    accesses {s} {c} {m} (ProcessorEvent.speculative e) {x} access served step (inl keeps) =
+        takes {s = s} {t = record s { mem = m }} step
+          (Machine-Serve.memory refl (
+            serve_mine cfg.profile k (near k) frozen (parts.aligned k)
+              (subst (λ e. Serve cfg.profile s.mem (Agent.processor k) e m) (sym (some_same access))
+                served)
+              keeps))
+          (is_close e keeps)
+      where
+        is_close : (e : MemEvent)
+            → StaysIn (near k) e
+            → is_far (near k) (ProcessorEvent.speculative e) ≡ false
+        is_close (MemEvent.prefetch a) here = rw here refl
+        is_close (MemEvent.load _) _ = refl
+        is_close (MemEvent.store _ _) _ = refl
+        is_close (MemEvent.rmw _ _) _ = refl
+        is_close (MemEvent.fence _) _ = refl
+        is_close (MemEvent.fetch _ _) _ = refl
+        is_close (MemEvent.walkRead _ _) _ = refl
+        is_close (MemEvent.walkUpdate _) _ = refl
+    accesses {s} {c} {m} (ProcessorEvent.speculative e) {x} access served step
+          (inr (a, copies, same)) =
+        subst⁻¹
+          (λ e.
+            Moves (label_of k (near k) (Label.processor k (ProcessorEvent.speculative e))) (V s)
+              (V (record s { mem = m; processors = Table.set s.processors k c })))
+          copies
+          (by_cases (near k a)
+            (λ here.
+              takes {s = s} {t = record s { mem = m }}
+                (subst
+                  (λ e.
+                    Processor-Step x86Isa cfg.profile (cfg.cpu k) (Config.isRam cfg)
+                      (Table.get s.processors k) (ProcessorEvent.speculative e) c)
+                  copies step)
+                (Machine-Serve.memory refl
+                  (serve_mine cfg.profile k (near k) frozen (parts.aligned k) copied here))
+                (rw here refl))
+            λ far. rw (beq_self k) (
+              rw far (
+                idles {s = s} {t = record s { mem = m }} same λ i. record (V s) {
+                  mem = far_copy cfg.profile k (near k) frozen a copied far i;
+                })))
+      where
+        copied : Serve cfg.profile s.mem (Agent.processor k) (MemEvent.prefetch a) m
+        copied =
+            subst (λ e. Serve cfg.profile s.mem (Agent.processor k) e m)
+              (sym (some_same access) ∙ copies) served
+    accesses ProcessorEvent.tau access served step keeps = absurd (never access)
+    accesses (ProcessorEvent.platform _ _) access served step keeps = absurd (never access)
+    accesses (ProcessorEvent.receive _) access served step keeps = absurd (never access)
+    accesses (ProcessorEvent.commit _ _) access served step keeps = absurd (never access)
+    accesses (ProcessorEvent.raise _) access served step keeps = absurd (never access)
+    accesses (ProcessorEvent.interrupt _) access served step keeps = absurd (never access)
+    accesses (ProcessorEvent.early _) access served step keeps = absurd (never access)
+    accesses ProcessorEvent.evict access served step keeps = absurd (never access)
+
+    steps_mine : {s t : X86Machine n} {e : ProcessorEvent} {c : Processor}
+        → s.platform.shootdowns ≡ []
+        → Processor-Step x86Isa cfg.profile
+            (cfg.cpu k)
+            (Config.isRam cfg)
+            (Table.get s.processors k)
+            e c
+        → Machine-Serve cfg (x86Memory cfg.profile) s k e t
+        → KeepsIn (near k) sent (Table.get s.processors k) e c
+        → Moves
+            (label_of k (near k) (Label.processor k e))
+            (V s)
+            (V (record t { processors = Table.set s.processors k c }))
+    unfolding ProcessorEvent-isLocal
+    steps_mine {s} {e} calm step (Machine-Serve.alone isLocal) keeps =
+        takes {s = s} {t = s} step (Machine-Serve.alone isLocal) (is_close e isLocal)
+      where
+        is_close :
+            (e : ProcessorEvent) → ProcessorEvent-isLocal e ≡ true → is_far (near k) e ≡ false
+        is_close ProcessorEvent.tau _ = refl
+        is_close (ProcessorEvent.commit _ _) _ = refl
+        is_close (ProcessorEvent.raise _) _ = refl
+        is_close (ProcessorEvent.interrupt _) _ = refl
+        is_close (ProcessorEvent.early _) _ = refl
+        is_close ProcessorEvent.evict _ = refl
+        is_close (ProcessorEvent.memory _) h = absurd (false≢true h)
+        is_close (ProcessorEvent.platform _ _) h = absurd (false≢true h)
+        is_close (ProcessorEvent.receive _) h = absurd (false≢true h)
+        is_close (ProcessorEvent.speculative _) h = absurd (false≢true h)
+    steps_mine {s} {e} calm step (Machine-Serve.memory access served) keeps =
+        accesses {s = s} e access served step keeps
+    steps_mine {s} calm step (Machine-Serve.platform {t} served) keeps =
+        takes {s = s} {t = record s { platform = t }} step
+          (Machine-Serve.platform
+            (platform_mine cfg k (near k) frozen {sent = sent} served calm keeps))
+          refl
+    steps_mine {s} {e} calm step (Machine-Serve.receive before after {m} queued inTurn) keeps =
+        takes {s = s} {t = record s { platform.inFlight = before ++ after }} step
+          (subst⁻¹
+            (λ signals.
+              Serves1 (V s) (ProcessorEvent.receive m)
+                (record (V s) { platform.inFlight = signals }))
+            (sent_append cfg k (near k) frozen before after)
+            (Machine-Serve.receive (sent_to k before) (sent_to k after)
+              (ap (sent_to k) queued
+                ∙ sent_append cfg k (near k) frozen before ((k, m) ∷ after)
+                ∙ ap (sent_to k before ++◌) (sent_mine cfg k (near k) frozen m after))
+              (may_arrive cfg k (near k) frozen before m inTurn)))
+          refl
+
+    -- ## Those of others
+
+    steps_other : {s t : X86Machine n} {i : Fin n} {e : ProcessorEvent} {c : Processor}
+        → (k == i) ≡ false
+        → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+        → KeepsIn (near i) sent (Table.get s.processors i) e c
+        → Moves (message_of e) (V s) (V (record t { processors = Table.set s.processors i c }))
+    unfolding ProcessorEvent-access ProcessorEvent-isLocal X86.Machine.Label.closed
+    steps_other {s} {i} {e} {c} other (Machine-Serve.alone is_local) keeps =
+        same_event e is_local
+          λ j. record (V s) { processors = processors_other cfg k (near k) frozen s i c other j }
+      where
+        same_event : {t : X86Machine 1} (e : ProcessorEvent)
+            → ProcessorEvent-isLocal e ≡ true
+            → t ≡ V s
+            → Moves (message_of e) (V s) t
+        same_event ProcessorEvent.tau _ same = same
+        same_event (ProcessorEvent.commit _ _) _ same = same
+        same_event (ProcessorEvent.raise _) _ same = same
+        same_event (ProcessorEvent.interrupt _) _ same = same
+        same_event (ProcessorEvent.early _) _ same = same
+        same_event ProcessorEvent.evict _ same = same
+        same_event (ProcessorEvent.memory _) h same = same
+        same_event (ProcessorEvent.receive _) h same = same
+        same_event (ProcessorEvent.speculative _) h same = same
+        same_event (ProcessorEvent.platform _ _) h same = absurd (false≢true h)
+    steps_other {s} {i} {e} {c} other (Machine-Serve.memory {x} {m} access served) keeps =
+        same_event e access λ j. record (V s) {
+          processors = processors_other cfg k (near k) frozen s i c other j;
+          mem =
+              serve_other cfg.profile k (near k) frozen (beq_other other) served
+                (untouched e access keeps) j;
+        }
+      where
+        same_event : {t : X86Machine 1} (e : ProcessorEvent)
+            → ProcessorEvent-access e ≡ some x
+            → t ≡ V s
+            → Moves (message_of e) (V s) t
+        same_event ProcessorEvent.tau _ same = same
+        same_event (ProcessorEvent.commit _ _) _ same = same
+        same_event (ProcessorEvent.raise _) _ same = same
+        same_event (ProcessorEvent.interrupt _) _ same = same
+        same_event (ProcessorEvent.early _) _ same = same
+        same_event ProcessorEvent.evict _ same = same
+        same_event (ProcessorEvent.memory _) _ same = same
+        same_event (ProcessorEvent.receive _) _ same = same
+        same_event (ProcessorEvent.speculative _) _ same = same
+        same_event (ProcessorEvent.platform _ _) access same = absurd (never access)
+
+        beq_other : (k == i) ≡ false → (Agent.processor k == Agent.processor i) ≡ false
+        beq_other other =
+            beq_false_of_ne _ _
+              λ same. false≢true (sym other ∙ ap (k ==◌) (sym (processor_inj same)) ∙ beq_self k)
+
+        changes_mine : (e : MemEvent) → StaysIn (near i) e → Within (near i) (changes_at e)
+        changes_mine (MemEvent.rmw _ _) keeps = keeps
+        changes_mine (MemEvent.walkUpdate _) keeps = keeps
+        changes_mine (MemEvent.load _) keeps = λ a listed. elim listed [ ]
+        changes_mine (MemEvent.store _ _) keeps = λ a listed. elim listed [ ]
+        changes_mine (MemEvent.fence _) keeps = λ a listed. elim listed [ ]
+        changes_mine (MemEvent.fetch _ _) keeps = λ a listed. elim listed [ ]
+        changes_mine (MemEvent.walkRead _ _) keeps = λ a listed. elim listed [ ]
+        changes_mine (MemEvent.prefetch _) keeps = λ a listed. elim listed [ ]
+
+        far :
+            (e : MemEvent) → e ≡ x → Within (near i) (changes_at e) → Apart (near k) (changes_at x)
+        far e same inside =
+            subst (λ e. Apart (near k) (changes_at e)) same
+              (far_apart cfg near parts sent i k other inside)
+
+        untouched : (e : ProcessorEvent)
+            → ProcessorEvent-access e ≡ some x
+            → KeepsIn (near i) sent (Table.get s.processors i) e c
+            → Apart (near k) (changes_at x)
+        untouched (ProcessorEvent.memory e) access keeps =
+            far e (some_same access) (changes_mine e keeps)
+        untouched (ProcessorEvent.speculative e) access (inl keeps) =
+            far e (some_same access) (changes_mine e keeps)
+        untouched (ProcessorEvent.speculative e) access (inr (a, copies, _)) =
+            subst (λ e. Apart (near k) (changes_at e)) (sym copies ∙ some_same access)
+              λ _ listed. elim listed [ ]
+        untouched ProcessorEvent.tau access keeps = absurd (never access)
+        untouched (ProcessorEvent.platform _ _) access keeps = absurd (never access)
+        untouched (ProcessorEvent.receive _) access keeps = absurd (never access)
+        untouched (ProcessorEvent.commit _ _) access keeps = absurd (never access)
+        untouched (ProcessorEvent.raise _) access keeps = absurd (never access)
+        untouched (ProcessorEvent.interrupt _) access keeps = absurd (never access)
+        untouched (ProcessorEvent.early _) access keeps = absurd (never access)
+        untouched ProcessorEvent.evict access keeps = absurd (never access)
+    steps_other {s} {i} {c} other (Machine-Serve.platform served) keeps = go served keeps
+      where
+        same_platform : (V (record s { processors = Table.set s.processors i c })) ≡ V s
+        same_platform j = record (V s) {
+          processors = processors_other cfg k (near k) frozen s i c other j;
+        }
+
+        go : {q : PlatformReq} {a : PlatformReq-Ans q} {t : Platform n}
+            → Platform-Serve cfg s.platform i q a t
+            → may_send sent q ≡ true
+            → Moves
+                (message_of (ProcessorEvent.platform q a))
+                (V s)
+                (V (record s { platform = t; processors = Table.set s.processors i c }))
+        go Platform-Serve.invlpgb may = absurd (false≢true may)
+        go Platform-Serve.writeMsr may = absurd (false≢true may)
+        go (Platform-Serve.ipi {m}) may =
+            (subst⁻¹ (x86 (alone cfg k) (V s) (Label.deviceInterrupt m))
+                (λ j. record (V s) {
+                  processors = processors_other cfg k (near k) frozen s i c other j;
+                  platform = post_seen cfg k (near k) frozen s.platform m j;
+                })
+                Machine-Step.deviceInterrupt,
+              may)
+        go Platform-Serve.tlbsync may = same_platform
+        go Platform-Serve.readMsr may = same_platform
+        go Platform-Serve.eoi may = same_platform
+        go Platform-Serve.portIn may = same_platform
+        go Platform-Serve.portOut may = same_platform
+        go Platform-Serve.random may = same_platform
+        go Platform-Serve.clock may = same_platform
+    steps_other {s} {i} {c} other (Machine-Serve.receive before after {m} queued inTurn) keeps =
+        λ j. record (V s) {
+          processors = processors_other cfg k (near k) frozen s i c other j;
+          platform.inFlight =
+              (sent_append cfg k (near k) frozen before after
+                  ∙ ap (sent_to k before ++◌)
+                      (sym (sent_other cfg k (near k) frozen i m after (beq_flip k i other)))
+                  ∙ sym (sent_append cfg k (near k) frozen before ((i, m) ∷ after))
+                  ∙ sym (ap (sent_to k) queued))
+                j;
+        }
+
+    -- ## The rest of the machine
+
+    timer_mine : (s : X86Machine n) (which : TimerKind)
+        → V (Machine-timerStep s k which) ≡ Machine-timerStep (V s) one which
+    unfolding Machine-timerStep Platform.post Table.get Table.ofFn
+    timer_mine s which i = record {
+      processors = processors_mine cfg k (near k) frozen s (record c { apic = pulse.0 }) i;
+      mem = (V s).mem;
+      platform = record (V s).platform {
+        inFlight =
+            (sent_append cfg k (near k) frozen s.platform.inFlight _
+                ∙ ap (sent_to k s.platform.inFlight ++◌) (signals pulse.1))
+              i;
+      };
+    }
+      where
+        c : Processor
+        c = Table.get s.processors k
+
+        pulse : Apic × Option ApicSignal
+        pulse = Apic-pulse c.apic c.regs (Table.get s.platform.time k) which
+
+        signals : (sent : Option ApicSignal)
+            → sent_to k (List.map (λ signal. (k, signal)) (List.ofOption sent))
+              ≡ List.map (λ signal. (one, signal)) (List.ofOption sent)
+        signals none = refl
+        signals (some m) = sent_mine cfg k (near k) frozen m []
+
+    timer_other : (s : X86Machine n) (i : Fin n) (which : TimerKind)
+        → (k == i) ≡ false
+        → V (Machine-timerStep s i which) ≡ V s
+    unfolding Machine-timerStep Platform.post
+    timer_other s i which other j = record (V s) {
+      processors = processors_other cfg k (near k) frozen s i (record c { apic = pulse.0 }) other j;
+      platform.inFlight =
+          (sent_append cfg k (near k) frozen s.platform.inFlight
+                (List.map (λ signal. (i, signal)) (List.ofOption pulse.1))
+              ∙ ap (sent_to k s.platform.inFlight ++◌) (signals pulse.1)
+              ∙ append_nil (sent_to k s.platform.inFlight))
+            j;
+    }
+      where
+        c : Processor
+        c = Table.get s.processors i
+
+        pulse : Apic × Option ApicSignal
+        pulse = Apic-pulse c.apic c.regs (Table.get s.platform.time i) which
+
+        append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+        append_nil [] = refl
+        append_nil (x ∷ xs) = ap (x ∷◌) (append_nil xs)
+
+        signals : (sent : Option ApicSignal)
+            → sent_to k (List.map (λ signal. (i, signal)) (List.ofOption sent)) ≡ []
+        signals none = refl
+        signals (some m) = sent_other cfg k (near k) frozen i m [] (beq_flip k i other)
+
+    tick_mine : (s : X86Machine n)
+        → V (record s { platform = Platform.tick s.platform k })
+          ≡ record (V s) { platform = Platform.tick (V s).platform one }
+    unfolding Platform.tick Table.get Table.ofFn
+    tick_mine s j = record (V s) {
+      platform.time =
+          Table.ext
+            (Table.ofFn λ (_ : Fin 1).
+              Table.get (Table.set s.platform.time k (Table.get s.platform.time k + 1)) k)
+            (Table.set (V s).platform.time one (Table.get s.platform.time k + 1))
+            (λ i.
+              get_set_same s.platform.time k _
+              ∙ sym (get_set_same (V s).platform.time one _)
+              ∙ ap (Table.get (Table.set (V s).platform.time one _)) (sym (only_one i)))
+            j;
+    }
+
+    tick_other : (s : X86Machine n) (i : Fin n)
+        → (k == i) ≡ false
+        → V (record s { platform = Platform.tick s.platform i }) ≡ V s
+    unfolding Platform.tick Table.get Table.ofFn
+    tick_other s i other j = record (V s) {
+      platform.time =
+          Table.ext _ _
+            (λ _. get_set_other s.platform.time i k (Table.get s.platform.time i + 1) other) j;
+    }
+
+    -- **A step of the machine is a step of the one with just this processor, or changes nothing there.**
+    pub moves : {s t : X86Machine n} {l : Label n}
+        → IsApart cfg near parts sent s
+        → ((i : Fin n) → Keeps cfg near parts sent i (Table.get s.processors i))
+        → Lts-closed (x86 cfg) (λ _. false) s l t
+        → Moves (label_of k (near k) l) (V s) (V t)
+    unfolding X86.Machine.Label.closed Table.get
+    moves {s} {t = t'} apart keeps (Machine-Step.processor {i} {e} {c} {t} step served, _) =
+        by_cases (k == i)
+          (λ mine.
+            subst
+              (λ i.
+                Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg)
+                  (Table.get s.processors i) e c
+                → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+                → KeepsIn (near i) sent (Table.get s.processors i) e c
+                → Moves (label_of k (near k) (Label.processor i e)) (V s)
+                    (V (record t { processors = Table.set s.processors i c })))
+              (eq_of_beq k i mine) (steps_mine apart.no_shootdowns) step served (keeps i e c step))
+          λ other. rw (beq_flip k i other) (steps_other {e = e} other served (keeps i e c step))
+    moves {s} apart keeps (Machine-Step.memory {a = Agent.processor i} {m} step, _) =
+        by_cases (k == i)
+          (λ mine.
+            subst
+              (λ i.
+                Internal cfg.profile s.mem (Agent.processor i) m
+                → Moves (label_of k (near k) (Label.memory (Agent.processor i))) (V s)
+                    (V (record s { mem = m })))
+              (eq_of_beq k i mine)
+              (λ step.
+                rw (beq_self k)
+                  (Machine-Step.memory
+                      (lands_mine cfg.profile k (near k) frozen step (apart.stores k)),
+                    refl))
+              step)
+          λ other. rw (beq_flip k i other) λ j. record (V s) {
+            mem =
+                lands_other cfg.profile k (near k) frozen
+                  (beq_false_of_ne _ _ λ same.
+                    false≢true (sym other ∙ ap (k ==◌) (sym (processor_inj same)) ∙ beq_self k))
+                  step
+                  (λ entry held.
+                    far_apart cfg near parts sent i k other (apart.stores i entry held))
+                  j;
+          }
+    moves {s} apart keeps (Machine-Step.memory {a = Agent.device d} step, _) =
+        absurd (empty_stays step (apart.no_devices d))
+    moves apart keeps (Machine-Step.device _, closed) = absurd (false≢true closed)
+    moves apart keeps (Machine-Step.deviceInterrupt, closed) = absurd (false≢true closed)
+    moves {s} apart keeps (Machine-Step.tick {i}, _) =
+        by_cases (k == i)
+          (λ mine.
+            subst
+              (λ i.
+                Moves (label_of k (near k) (Label.tick i)) (V s)
+                  (V (record s { platform = Platform.tick s.platform i })))
+              (eq_of_beq k i mine)
+              (rw (beq_self k) (
+                subst⁻¹ (Lts-closed (x86 (alone cfg k)) sent (V s) (Label.tick one)) (tick_mine s)
+                  (Machine-Step.tick, refl))))
+          λ other. rw (beq_flip k i other) (tick_other s i other)
+    moves {s} apart keeps (Machine-Step.timer {i} {which}, _) =
+        by_cases (k == i)
+          (λ mine.
+            subst
+              (λ i.
+                Moves (label_of k (near k) (Label.timer i which)) (V s)
+                  (V (Machine-timerStep s i which)))
+              (eq_of_beq k i mine)
+              (rw (beq_self k) (
+                subst⁻¹ (Lts-closed (x86 (alone cfg k)) sent (V s) (Label.timer one which))
+                  (timer_mine s which) (Machine-Step.timer, refl))))
+          λ other. rw (beq_flip k i other) (timer_other s i which other)
+    moves apart keeps (Machine-Step.shootdown before after sent _ _ _ _, _) =
+        absurd (split_ne_nil before _ after (sym apart.no_shootdowns ∙ sent))
+    moves apart keeps (Machine-Step.skipShootdown before after sent _ _ _, _) =
+        absurd (split_ne_nil before _ after (sym apart.no_shootdowns ∙ sent))
+    moves apart keeps (Machine-Step.splitShootdown before after sent _ _ _, _) =
+        absurd (split_ne_nil before _ after (sym apart.no_shootdowns ∙ sent))

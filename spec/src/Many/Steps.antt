@@ -1,0 +1,307 @@
+-- **To each processor with memory of its own, the machine is one with that processor alone.** Each step that it
+-- takes is a step there, and the steps of others change nothing there.
+
+from Microkernel.Confined use Within
+from Microkernel.Many.Memories use Apart
+from Microkernel.Many.Serves use StaysIn, changes_at, lands_mine, lands_other, serve_mine, serve_other
+from Microkernel.Many.Signals use same_targets
+from Microkernel.Many.View use IsAligned, alone, platform_of, sent_to, view_of
+from Microkernel.Stub.Lifts use only_one
+from Prim.Native.Nat use ℕ, ◌+◌
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Loc, PAddr
+use X86.Base.Table
+from X86.Config.Choice use Choice
+use X86.Config.Config
+from X86.Config.Config use Config, MsrScope
+use X86.Config.Profile
+from X86.Init use Fin, eqBits, eqFin, !◌, ◌!=◌, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferedFence, MemEvent, Memory, Serve, StoreKind, enqueue,
+    eqAgent, land, noteWrites, setBuffer, setPrefetched
+use X86.Machine.Platform
+from X86.Machine.Platform use Platform
+use X86.Machine.Processor
+from X86.Machine.Processor use Processor, ProcessorEvent
+from X86.Machine.Request use PlatformReq, PlatformReq-Ans
+from X86.Machine.Step use Platform-Serve, Processor-Step
+use X86.Machine.Timers
+use X86.State.Apic
+from X86.State.Apic use ApicMessage, ApicSignal, ApicSignal-boots, eqApicSignal
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, by_cases, eq_of_beq, get_set_other, get_set_same
+from X86.Std.Fin use first
+use X86.Std.List
+use X86.Std.Option
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub some_same : {x y : A} → some x ≡ some y → x ≡ y
+  some_same {x} e = ap (λ o. elim o [ some z ↦ z | none ↦ x ]) e
+
+  pub mem_append : (xs : List A) {ys : List A} {x : A} → x ∈ xs ++ ys → (x ∈ xs) ⊎ (x ∈ ys)
+  mem_append [] listed = inr listed
+  mem_append (_ ∷ xs) ◌∈◌.head = inl ◌∈◌.head
+  mem_append (_ ∷ xs) (◌∈◌.tail listed) = elim (mem_append xs listed) [
+    | inl first ↦ inl (◌∈◌.tail first)
+    | inr last ↦ inr last
+  ]
+
+  pub the_one : {x y : A} → x ∈ [ y ] → x ≡ y
+  the_one ◌∈◌.head = refl
+  the_one (◌∈◌.tail listed) = elim listed [ ]
+
+-- A processor may only send messages of some kind to others, and may change nothing else that they share.
+abbrev pub may_send : (ApicMessage → Bool) → PlatformReq → Bool
+may_send _ (PlatformReq.invlpgb _) = false
+may_send _ (PlatformReq.writeMsr _ _) = false
+may_send sent (PlatformReq.ipi m) = sent m
+may_send _ _ = true
+
+-- A step of a processor from `c` to `c'` that uses only this memory
+abbrev pub KeepsIn :
+    (PAddr → Bool) → (ApicMessage → Bool) → Processor → ProcessorEvent → Processor → Type 0
+KeepsIn near _ _ (ProcessorEvent.memory e) _ = StaysIn near e
+KeepsIn near _ c (ProcessorEvent.speculative e) c' =
+    StaysIn near e ⊎ ((a : PAddr) × (e ≡ MemEvent.prefetch a) × (c' ≡ c))
+KeepsIn _ sent _ (ProcessorEvent.platform q _) _ = may_send sent q ≡ true
+KeepsIn _ _ _ _ _ = Unit
+
+mod _ {n : ℕ} (cfg : Config n) (k : Fin n) (near : PAddr → Bool) (frozen : Contents) where
+  abbrev V : X86Machine n → X86Machine 1
+  V = view_of k near frozen
+
+  abbrev one : Fin 1
+  one = first 0
+
+  -- ## Processors and signals
+
+  pub processors_mine : (s : X86Machine n) (c : Processor)
+      → Table.ofFn (λ (_ : Fin 1). Table.get (Table.set s.processors k c) k)
+        ≡ Table.set (V s).processors one c
+  unfolding Table.get Table.ofFn
+  processors_mine s c = Table.ext _ _ λ i.
+      get_set_same s.processors k c
+      ∙ sym (get_set_same (V s).processors one c)
+      ∙ ap (Table.get (Table.set (V s).processors one c)) (sym (only_one i))
+
+  pub processors_other : (s : X86Machine n) (i : Fin n) (c : Processor)
+      → (k == i) ≡ false
+      → Table.ofFn (λ (_ : Fin 1). Table.get (Table.set s.processors i c) k) ≡ (V s).processors
+  unfolding Table.get Table.ofFn
+  processors_other s i c other = Table.ext _ _ λ _. get_set_other s.processors i k c other
+
+  the_same : (s : X86Machine n) → Table.get (V s).processors one ≡ Table.get s.processors k
+  unfolding Table.get Table.ofFn
+  the_same s = refl
+
+  abbrev Signals : Type 0
+  Signals = List (Fin n × ApicSignal)
+
+  pub sent_append : (xs ys : Signals) → sent_to k (xs ++ ys) ≡ sent_to k xs ++ sent_to k ys
+  sent_append [] ys = refl
+  sent_append ((i, m) ∷ rest) ys =
+      by_cases (i == k) (λ mine. rw mine (ap ((one, m) ∷◌) (sent_append rest ys)))
+        λ other. rw other (sent_append rest ys)
+
+  pub sent_mine :
+      (m : ApicSignal) (rest : Signals) → sent_to k ((k, m) ∷ rest) ≡ (one, m) ∷ sent_to k rest
+  sent_mine m rest = rw (beq_self k) refl
+
+  pub sent_other : (i : Fin n) (m : ApicSignal) (rest : Signals)
+      → (i == k) ≡ false
+      → sent_to k ((i, m) ∷ rest) ≡ sent_to k rest
+  sent_other i m rest other = rw other refl
+
+  pub may_arrive : (before : Signals) (m : ApicSignal)
+      → Platform.mayArrive cfg before k m ≡ true
+      → Platform.mayArrive (alone cfg k) (sent_to k before) one m ≡ true
+  unfolding Platform.mayArrive
+  may_arrive before m may =
+      or_right (Profile.allows cfg.profile Choice.startupUnordered || ! ApicSignal-boots m)
+        (all_there before) may
+    where
+      or_right : (a : Bool) {b c : Bool} → (b ≡ true → c ≡ true) → a || b ≡ true → a || c ≡ true
+      or_right true f h = refl
+      or_right false f h = f h
+
+      left_of : (a b : Bool) → a && b ≡ true → a ≡ true
+      left_of true b h = refl
+      left_of false b h = h
+
+      right_of : (a b : Bool) → a && b ≡ true → b ≡ true
+      right_of true b h = h
+      right_of false b h = absurd (false≢true h)
+
+      dropped : (a b : Bool) → a ≡ true → (! a) || b ≡ true → b ≡ true
+      dropped true b _ h = h
+      dropped false b h _ = absurd (false≢true h)
+
+      both : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+      both true b _ h = h
+      both false b h _ = absurd (false≢true h)
+
+      all_there : (before : Signals)
+          → List.all before (λ x. x.0 != k || (m == ApicSignal.init && ApicSignal-boots x.1)) ≡ true
+          → List.all
+              (sent_to k before)
+              (λ x. x.0 != one || (m == ApicSignal.init && ApicSignal-boots x.1))
+            ≡ true
+      all_there [] h = refl
+      all_there ((i, x) ∷ rest) h =
+          by_cases (i == k)
+            (λ mine. rw mine (
+              both _ _ (dropped (i == k) _ mine (left_of _ _ h)) (all_there rest (right_of _ _ h))))
+            λ other. rw other (all_there rest (right_of _ _ h))
+
+  -- ## The platform
+
+  pub post_seen : (p : Platform n) (m : ApicMessage)
+      → platform_of k (Platform.post p (Platform.targets cfg m))
+        ≡ Platform.post (platform_of k p) (Platform.targets (alone cfg k) m)
+  unfolding Platform.post
+  post_seen p m i = record (platform_of k p) {
+    inFlight =
+        (sent_append p.inFlight (Platform.targets cfg m)
+            ∙ ap (sent_to k p.inFlight ++◌) (same_targets cfg k m))
+          i;
+  }
+
+  pub platform_mine :
+      {sent : ApicMessage → Bool} {p t : Platform n} {q : PlatformReq} {a : PlatformReq-Ans q}
+      → Platform-Serve cfg p k q a t
+      → p.shootdowns ≡ []
+      → may_send sent q ≡ true
+      → Platform-Serve (alone cfg k) (platform_of k p) one q a (platform_of k t)
+  unfolding Platform.shootdownPending Platform.getMsr Platform.owner Table.get Table.ofFn
+  platform_mine Platform-Serve.invlpgb calm own = absurd (false≢true own)
+  platform_mine {p} Platform-Serve.tlbsync calm own =
+      subst⁻¹
+        (λ a.
+          Platform-Serve (alone cfg k) (platform_of k p) one PlatformReq.tlbsync a
+            (platform_of k p))
+        (ap (λ xs. List.any xs λ x. x.issuer == k) calm) Platform-Serve.tlbsync
+  platform_mine {p} (Platform-Serve.readMsr {index}) calm own =
+      subst
+        (λ a.
+          Platform-Serve (alone cfg k) (platform_of k p) one (PlatformReq.readMsr index) a
+            (platform_of k p))
+        (go (cfg.msrScope index)) Platform-Serve.readMsr
+    where
+      go : (scope : Option _)
+          → Option.map
+              (λ scope.
+                Table.get
+                  (Table.get (platform_of k p).msr (Platform.owner (alone cfg k) one scope))
+                  index)
+              scope
+            ≡ Option.map
+                (λ scope. Table.get (Table.get p.msr (Platform.owner cfg k scope)) index)
+                scope
+      go none = refl
+      go (some MsrScope.processor) = refl
+      go (some MsrScope.core) = refl
+      go (some MsrScope.socket) = refl
+  platform_mine Platform-Serve.writeMsr calm own = absurd (false≢true own)
+  platform_mine {p} (Platform-Serve.ipi {m}) calm own =
+      subst⁻¹ (Platform-Serve (alone cfg k) (platform_of k p) one (PlatformReq.ipi m) tt)
+        (post_seen p m) Platform-Serve.ipi
+  platform_mine Platform-Serve.eoi calm own = Platform-Serve.eoi
+  platform_mine Platform-Serve.portIn calm own = Platform-Serve.portIn
+  platform_mine Platform-Serve.portOut calm own = Platform-Serve.portOut
+  platform_mine Platform-Serve.random calm own = Platform-Serve.random
+  platform_mine Platform-Serve.clock calm own = Platform-Serve.clock
+
+-- ## One of the processors
+
+pub beq_flip : {n : ℕ} (i j : Fin n) → (i == j) ≡ false → (j == i) ≡ false
+beq_flip i j other =
+    beq_false_of_ne j i λ same. false≢true (sym other ∙ ap (i ==◌) same ∙ beq_self i)
+
+-- Each processor has a part of memory, and the parts don't overlap.
+pub record AreParts {n : ℕ} (near : Fin n → PAddr → Bool) : Type 0 where
+  pub aligned : (i : Fin n) → IsAligned (near i)
+  pub disjoint : (i j : Fin n) (a : PAddr) → (i == j) ≡ false → near i a ≡ true → near j a ≡ false
+
+mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreParts near)
+    (sent : ApicMessage → Bool) where
+  -- Nothing on its way leads from one part to another.
+  pub record IsApart (s : X86Machine n) : Type 0 where
+    pub no_shootdowns : s.platform.shootdowns ≡ []
+    pub no_devices : (d : ℕ) → Table.get s.mem.buffer (Agent.device d) ≡ []
+    pub stores : (i : Fin n) (entry : BufferEntry)
+        → entry ∈ Table.get s.mem.buffer (Agent.processor i)
+        → Within (near i) (Bytes-loc (BufferEntry-bytes entry))
+
+  -- What a processor does next, whatever it reads, uses its part.
+  abbrev pub Keeps : Fin n → Processor → Type 0
+  Keeps i c =
+      (e : ProcessorEvent) (c' : Processor)
+      → Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) c e c'
+      → KeepsIn (near i) sent c e c'
+
+  pub far_apart :
+      (i j : Fin n) {loc : Loc} → (j == i) ≡ false → Within (near i) loc → Apart (near j) loc
+  far_apart i j other inside a listed = parts.disjoint i j a (beq_flip j i other) (inside a listed)
+
+  -- ## What stays apart
+
+  pub buffers_after : {who : Agent (Fin n)} {e : MemEvent} {m after : Memory (Fin n)}
+      → Serve cfg.profile m who e after
+      → {P : BufferEntry → Type 0}
+      → ((bytes : Bytes) (kind : StoreKind)
+          → e ≡ MemEvent.store kind bytes
+          → P (BufferEntry.write kind bytes))
+      → ((kind : BufferedFence) → P (BufferEntry.fence kind))
+      → (which : Agent (Fin n)) (entry : BufferEntry) → entry ∈ Table.get after.buffer which
+      → (entry ∈ Table.get m.buffer which) ⊎ ((which ≡ who) × P entry)
+  unfolding enqueue setBuffer noteWrites setPrefetched land Memory.overwrite Memory.addPrefetched
+  buffers_after {who} {m} serve {P} stored fenced which entry listed = go serve stored listed
+    where
+      added : (new : BufferEntry)
+          → P new
+          → entry ∈ Table.get (Table.set m.buffer who (Table.get m.buffer who ++ [ new ])) which
+          → (entry ∈ Table.get m.buffer which) ⊎ ((which ≡ who) × P entry)
+      added new fits listed =
+          by_cases (which == who)
+            (λ same.
+              let same = eq_of_beq which who same in
+              elim (mem_append (Table.get m.buffer who)
+                (subst (entry ∈◌) (ap (Table.get _) same ∙ get_set_same m.buffer who _) listed)) [
+                  | inl old ↦ inl (subst (λ w. entry ∈ Table.get m.buffer w) (sym same) old)
+                  | inr here ↦ inr (same, subst P (sym (the_one here)) fits)
+                ])
+            λ other. inl (subst (entry ∈◌) (get_set_other m.buffer who which _ other) listed)
+
+      go : {e : MemEvent} {after : Memory (Fin n)}
+          → Serve cfg.profile m who e after
+          → ((bytes : Bytes) (kind : StoreKind)
+              → e ≡ MemEvent.store kind bytes
+              → P (BufferEntry.write kind bytes))
+          → entry ∈ Table.get after.buffer which
+          → (entry ∈ Table.get m.buffer which) ⊎ ((which ≡ who) × P entry)
+      go (Serve.store kind bytes) stored listed = added _ (stored bytes kind refl) listed
+      go (Serve.buffered kind) stored listed = added _ (fenced kind) listed
+      go (Serve.load _ _ _) stored listed = inl listed
+      go (Serve.rmw _ _ _ _) stored listed = inl listed
+      go (Serve.lfence _) stored listed = inl listed
+      go (Serve.drain _) stored listed = inl listed
+      go Serve.discardPrefetch stored listed = inl listed
+      go Serve.discardRewritten stored listed = inl listed
+      go (Serve.fetch _) stored listed = inl listed
+      go (Serve.fetchEarly _ _ _ _ _ _ _) stored listed = inl listed
+      go (Serve.fetchKeeping _ _) stored listed = inl listed
+      go (Serve.fetchPatched _ _ _) stored listed = inl listed
+      go (Serve.fetchRewritten _ _ _) stored listed = inl listed
+      go (Serve.fetchUnsettled _ _ _) stored listed = inl listed
+      go (Serve.prefetch _) stored listed = inl listed
+      go (Serve.walkRead _ _) stored listed = inl listed
+      go (Serve.walkReadPastBuffer _ _ _) stored listed = inl listed
+      go (Serve.walkUpdate _ _ _) stored listed = inl listed
