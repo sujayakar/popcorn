@@ -1,18 +1,19 @@
-//! Writes a kernel's boot image, from a boot stub in machine code and the MIR of the kernel's crates.
+//! Writes a boot image with two kernels in it, each for a processor of its own. It makes them from
+//! boot stubs in machine code, and the MIR of the kernels' crates.
 //!
-//! `building`, in `building/`, does the work, and is proved to do it right for MIR that is verified.
-//! This only reads and writes files. It takes the file that `//verdict` writes once it has verified
-//! the kernel, or with `--unverified` what the compiler writes for each crate, which is quicker.
+//! `joining`, in `joining/`, does the work, and is proved to do it right for MIR that is verified.
+//! This only reads and writes files. It takes the files that `//verdict` writes once it has verified
+//! a kernel, or with `--unverified` what the compiler writes for each crate, which is quicker.
 
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
 use base::{IdVec, ItemId};
-use building::Error;
 use cli::header::Kind;
 use cli::mir_file::MirFile;
 use cli::{disk, messages, steps};
 use codegen::Unit;
+use errors::{Error, ImageError};
 use limits::CompilationConfig;
 use mir_library::Foreign;
 use object::Rope;
@@ -20,8 +21,10 @@ use pool::Pool;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-usage: klink BOOT OUTPUT MIR
-       klink --unverified CRATE BOOT OUTPUT MIR...";
+usage: klink OUTPUT BOOT MIR -- BOOT MIR
+       klink --unverified CRATE OUTPUT BOOT MIR... -- BOOT MIR...
+
+The first kernel is for the processor that boots, and the second for the one whose APIC ID is 1.";
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -30,17 +33,40 @@ fn main() -> ExitCode {
 }
 
 fn run(words: &[&str]) -> Result<(), String> {
-    let (boot, output, file) = match words {
-        ["--unverified", name, boot, output, paths @ ..] => (boot, output, read_crates(name, paths)?),
-        [boot, output, path] => (boot, output, read_verified(path)?),
+    let (name, output, rest) = match words {
+        ["--unverified", name, output, rest @ ..] => (Some(*name), output, rest),
+        [output, rest @ ..] => (None, output, rest),
         _ => return Err(String::from(USAGE)),
     };
+    let Some(middle) = rest.iter().position(|it| *it == "--") else {
+        return Err(String::from(USAGE));
+    };
+    let (first, ((limits0, main0), (crates0, _hints0))) = read_kernel(name, &rest[..middle])?;
+    let (second, ((limits1, main1), (crates1, _hints1))) = read_kernel(name, &rest[middle + 1..])?;
 
-    let ((limits, main), (crates, _hints)) = file;
-    match building::build(&disk::read(boot)?, crates.as_slice(), main, limits, &Pool::new(1)) {
+    let built = joining::build(
+        (&first, &second),
+        (crates0.as_slice(), main0, limits0),
+        (crates1.as_slice(), main1, limits1),
+        &Pool::new(1),
+    );
+    match built {
         Ok(image) => disk::write(output, &image),
         Err(error) => Err(format!("error: {}", message(&error))),
     }
+}
+
+/// The boot stub, and what is in the files after it
+fn read_kernel(name: Option<&str>, words: &[&str]) -> Result<(Vec<u8>, MirFile), String> {
+    let [boot, paths @ ..] = words else {
+        return Err(String::from(USAGE));
+    };
+    let file = match (name, paths) {
+        (Some(name), _) => read_crates(name, paths)?,
+        (None, [path]) => read_verified(path)?,
+        _ => return Err(String::from(USAGE)),
+    };
+    Ok((disk::read(boot)?, file))
 }
 
 fn read_verified(path: &str) -> Result<MirFile, String> {
@@ -64,15 +90,18 @@ fn read_crates(name: &str, paths: &[&str]) -> Result<MirFile, String> {
 fn message(error: &Error) -> String {
     match error {
         Error::Build(error) => messages::build_error(error, "main"),
-        Error::Image(boot_image::Error::Link(error)) => messages::link_error(error, "main"),
-        Error::Image(boot_image::Error::NotAStub) => {
+        Error::Image(ImageError::Link(error)) => messages::link_error(error, "main"),
+        Error::Image(ImageError::NotAStub) => {
             String::from("the boot stub should have 16 KiB")
         }
-        Error::Image(boot_image::Error::Misaligned) => {
+        Error::Image(ImageError::Misaligned) => {
             String::from("an item in the kernel asks for more alignment than 16 KiB")
         }
-        Error::Image(boot_image::Error::TooLarge) => {
+        Error::Image(ImageError::TooLarge) => {
             String::from("the kernel would reach its stack")
+        }
+        Error::Image(ImageError::DoesNotFit) => {
+            String::from("the first kernel's image reaches into the second")
         }
         Error::AsksForMore(name) => format!(
             "`{}` asks for threads or pages, which a kernel can't, or names a function that isn't in the MIR",

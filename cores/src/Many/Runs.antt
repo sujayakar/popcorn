@@ -2,11 +2,11 @@
 -- runs alone, whatever messages of the allowed kind it gets, then they never leave their parts, and each does
 -- only what it does alone.
 
-from Microkernel.Many.Moves use label_of, moves, never
-from Microkernel.Many.Serves use StaysIn
-from Microkernel.Many.Steps use AreParts, IsApart, Keeps, KeepsIn, buffers_after, may_send, some_same
-from Microkernel.Many.View use alone, view_of
-from Prim.Native.Nat use ℕ, ◌+◌
+from Cores.Many.Moves use label_of, moves, never
+from Cores.Many.Steps use
+    AreParts, IsApart, Keeps, KeepsIn, KeepsNow, Uses, buffers_after, may_send, some_same
+from Cores.Many.View use alone, view_of
+from Prim.Native.Nat use ℕ
 from X86.Base.Address use Bytes, Bytes-loc, Contents, PAddr
 from X86.Base.Lts use Lts, Steps
 from Microkernel.Confined use Within
@@ -28,24 +28,22 @@ from X86.Machine.Platform use Platform
 from X86.Machine.Processor use Processor, ProcessorEvent, ProcessorEvent-access
 from X86.Machine.Request use PlatformReq, PlatformReq-Ans
 from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Step
-use X86.Machine.Timers
 from X86.Machine.Timers use Machine-timerStep
 from X86.Model use x86
 from X86.Proofs.Basics use
     by_cases, eq_of_beq, get_set_other, get_set_same, mem_append_mono, split_ne_nil
 from X86.State.Apic use ApicMessage
 from X86.Std.Fin use first
-use X86.Std.List
 from X86.Std.List use ◌∈◌
 from std.Bool use Bool, false, false≢true, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from X86.Config.Profile use Profile
 
-mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreParts near)
+mod _ {n : ℕ} (cfg : Config n) (near mine : Fin n → PAddr → Bool) (parts : AreParts near mine)
     (sent : ApicMessage → Bool) where
   -- The machine of all. Devices only answer.
   abbrev All : Lts (Label n) (X86Machine n)
@@ -56,10 +54,13 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
   One k = Lts-closed (x86 (alone cfg k)) sent
 
   abbrev Is : X86Machine n → Type 0
-  Is = IsApart cfg near parts sent
+  Is = IsApart cfg near mine parts sent
 
   abbrev Keep : X86Machine n → Type 0
-  Keep s = (i : Fin n) → Keeps cfg near parts sent i (Table.get s.processors i)
+  Keep s = (i : Fin n) → Keeps cfg near mine parts sent i (Table.get s.processors i)
+
+  now : {s : X86Machine n} {l : Label n} → Keep s → KeepsNow cfg near mine parts sent s l
+  now keep i e c' _ step = keep i e c' step
 
   lands_from : {p : Profile} {m : Memory (Fin n)} {who : Agent (Fin n)} {after : Memory (Fin n)}
       → Internal p m who after
@@ -83,7 +84,7 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
           → entry ∈ Table.get m.buffer which
           → entry ∈ Table.get s.mem.buffer which
             ⊎ ((i : Fin n) × (which ≡ Agent.processor i)
-                × Within (near i) (Bytes-loc (BufferEntry-bytes entry))))
+                × Within (mine i) (Bytes-loc (BufferEntry-bytes entry))))
       → (platform : Platform n) → platform.shootdowns ≡ []
       → (processors : Table (Fin n) Processor)
       → Is (record { processors = processors; mem = m; platform = platform })
@@ -108,39 +109,43 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
 
       stores : (i : Fin n) (entry : BufferEntry)
           → entry ∈ Table.get m.buffer (Agent.processor i)
-          → Within (near i) (Bytes-loc (BufferEntry-bytes entry))
+          → Within (mine i) (Bytes-loc (BufferEntry-bytes entry))
       stores i entry listed = elim (old (Agent.processor i) entry listed) [
         | inl before ↦ apart.stores i entry before
         | inr (j, is, inside) ↦
-            subst (λ i. Within (near i) (Bytes-loc (BufferEntry-bytes entry)))
+            subst (λ i. Within (mine i) (Bytes-loc (BufferEntry-bytes entry)))
               (sym (processor_inj is)) inside
       ]
 
   -- Nothing on its way leads out of its part, whatever is next.
-  pub apart_after : {s t : X86Machine n} {l : Label n} → Is s → Keep s → All s l t → Is t
+  pub apart_after : {s t : X86Machine n} {l : Label n}
+      → Is s
+      → KeepsNow cfg near mine parts sent s l
+      → All s l t
+      → Is t
   unfolding X86.Machine.Label.closed ProcessorEvent-access Platform.post Platform.tick
       Machine-timerStep BufferEntry-bytes Bytes-loc
   apart_after {s} apart keeps (Machine-Step.processor {i} {e} {c} step served, _) =
-      go e served (keeps i e c step)
+      go e served (keeps i e c refl step)
     where
       stored : (kind : StoreKind) (e x : MemEvent) (bytes : Bytes)
           → e ≡ x
-          → StaysIn (near i) e
+          → Uses (near i) (mine i) e
           → x ≡ MemEvent.store kind bytes
-          → Within (near i) (Bytes-loc bytes)
-      stored kind e x bytes same inside is = subst (StaysIn (near i)) (same ∙ is) inside
+          → Within (mine i) (Bytes-loc bytes)
+      stored kind e x bytes same inside is = (subst (Uses (near i) (mine i)) (same ∙ is) inside).1
 
       served_ : {x : MemEvent} {m : Memory (Fin n)}
           → Serve cfg.profile s.mem (Agent.processor i) x m
           → ((bytes : Bytes) (kind : StoreKind)
               → x ≡ MemEvent.store kind bytes
-              → Within (near i) (Bytes-loc bytes))
+              → Within (mine i) (Bytes-loc bytes))
           → Is (record s { mem = m; processors = Table.set s.processors i c })
       served_ served inside =
           buffers_stay {s = s} apart
             (λ which entry listed.
-              elim (buffers_after cfg near parts sent served
-                {P = λ entry. Within (near i) (Bytes-loc (BufferEntry-bytes entry))} inside
+              elim (buffers_after cfg near mine parts sent served
+                {P = λ entry. Within (mine i) (Bytes-loc (BufferEntry-bytes entry))} inside
                 (λ _ a listed. elim listed [ ]) which entry listed) [
                   | inl before ↦ inl before
                   | inr (is, within) ↦ inr (i, is, within)
@@ -170,7 +175,7 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
 
       go : {t : X86Machine n} (e : ProcessorEvent)
           → Machine-Serve cfg (X86.Machine.Memory.x86Memory cfg.profile) s i e t
-          → KeepsIn (near i) sent (Table.get s.processors i) e c
+          → KeepsIn (near i) (mine i) sent (Table.get s.processors i) e c
           → Is (record t { processors = Table.set s.processors i c })
       go e (Machine-Serve.alone _) keeps = with_platform s.platform apart.no_shootdowns
       go (ProcessorEvent.memory e) (Machine-Serve.memory {x} access served) keeps =
@@ -240,7 +245,7 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
         → (e : ProcessorEvent) (c' : Processor)
         → Processor-Step x86Isa cfg.profile (cfg.cpu k) (Config.isRam cfg)
             (Table.get t.processors (first 0)) e c'
-        → KeepsIn (near k) sent (Table.get t.processors (first 0)) e c'
+        → KeepsIn (near k) (mine k) sent (Table.get t.processors (first 0)) e c'
 
     keep_now : {s : X86Machine n} → StayAlone s → Keep s
     unfolding Table.ofFn Table.get
@@ -249,17 +254,17 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
     stay_after : {s t : X86Machine n} {l : Label n} → Is s → StayAlone s → All s l t → StayAlone t
     stay_after {s} {t} {l} apart stay step k labels u steps =
         go (label_of k (near k) l)
-          (moves cfg near parts sent k frozen apart (keep_now {s = s} stay) step)
+          (moves cfg near mine parts sent k frozen apart (now {s = s} (keep_now {s = s} stay)) step)
       where
         go : (l : Option (Label 1))
-            → Microkernel.Many.Moves.Moves cfg near parts sent k frozen l (V k s) (V k t)
+            → Cores.Many.Moves.Moves cfg near mine parts sent k frozen l (V k s) (V k t)
             → (e : ProcessorEvent) (c' : Processor)
             → Processor-Step x86Isa cfg.profile
                 (cfg.cpu k)
                 (Config.isRam cfg)
                 (Table.get u.processors (first 0))
                 e c'
-            → KeepsIn (near k) sent (Table.get u.processors (first 0)) e c'
+            → KeepsIn (near k) (mine k) sent (Table.get u.processors (first 0)) e c'
         go none still = stay k labels u (subst (λ s. Steps (One k) s labels u) still steps)
         go (some l) moved = stay k (l ∷ labels) u (Steps.cons moved steps)
 
@@ -281,19 +286,19 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
     }
     run_together {s} {t} apart stay (Steps.cons {t = u} {l} {ls} step rest) =
         let after =
-          run_together (apart_after apart (keep_now {s = s} stay) step) (stay_after apart stay step)
+          run_together (apart_after apart (now {s = s} (keep_now {s = s} stay)) step) (stay_after apart stay step)
             rest in
         record {
           is_apart = after.is_apart;
           stay_alone = after.stay_alone;
           each = λ k.
               go k (label_of k (near k) l)
-                (moves cfg near parts sent k frozen apart (keep_now {s = s} stay) step)
+                (moves cfg near mine parts sent k frozen apart (now {s = s} (keep_now {s = s} stay)) step)
                 (after.each k);
         }
       where
         go : (k : Fin n) (l : Option (Label 1))
-            → Microkernel.Many.Moves.Moves cfg near parts sent k frozen l (V k s) (V k u)
+            → Cores.Many.Moves.Moves cfg near mine parts sent k frozen l (V k s) (V k u)
             → Steps (One k) (V k u) (labels_of k ls) (V k t)
             → Steps (One k) (V k s) (with_label l (labels_of k ls)) (V k t)
         go k none still steps = subst (λ s. Steps (One k) s (labels_of k ls) (V k t)) still steps

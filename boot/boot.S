@@ -414,13 +414,18 @@ start_both:
     movl $\value, %eax
     xchgl %eax, TRAMPOLINE + \offset
     .endm
-    put 0x00, 0x16010f66                # lgdtl 0x8016
-    put 0x04, 0x11b08016                # movb $0x11, %al: PE and ET, as INIT has left 0 in eax
-    put 0x08, 0x66c0220f                # movl %eax, %cr0
-    put 0x0c, (OTHER << 8 & 0xffffffff) + 0xea       # ljmpl $8, $OTHER
-    put 0x10, (OTHER >> 24) + 0x800
-    put 0x14, 0x1f0000                  # What `lgdtl` loads: four descriptors,
-    put 0x18, OTHER_GDT                 # and where they are
+    put 0x00, 0x16010f66                # lgdtl 0x801a
+    put 0x04, 0xb866801a                # movl $0x11, %eax: PE and ET
+    put 0x08, 0x11
+    put 0x0c, 0x0fc48966                # movl %eax, %esp, whose upper half INIT may leave as anything
+    put 0x10, 0xea66c022                # movl %eax, %cr0
+    put 0x14, OTHER                     # ljmpl $8, $OTHER
+    put 0x18, 0x1f0008                  # What `lgdtl` loads: four descriptors,
+    put 0x1c, OTHER_GDT                 # and where they are
+    movl $0x837, %ecx                   # Errors, which are not to interrupt: a message may cause one here
+    movl $0x10000, %eax
+    movl $0, %edx
+    wrmsr
     movl $0x830, %ecx                   # A message
     movl $1, %edx                       # to processor 1
     movl $0x4500, %eax                  # INIT

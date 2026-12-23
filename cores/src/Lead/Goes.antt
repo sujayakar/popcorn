@@ -1,0 +1,240 @@
+-- Code that runs before paging is on: what starts the second processor, and what that one runs until it is where
+-- a loader would leave it. It stores nothing but by instructions that read and write at once, and it may send
+-- messages to other processors. `Evaluate.antt`, `Good.antt` and `Tuned.antt` are the same for the kernel's code.
+
+from Microkernel.Stub.Evaluate use Claims, Mem, all_of, both, claim, each, is_harmless, overlay, shown
+from Microkernel.Stub.Good use Ends
+from Microkernel.Stub.Setting use IsTuned, Setting, blank, carried, form, in_view, read
+from Microkernel.Stub.Tuned use Open, fewer_apics, fewer_numbers
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from X86.Base.Address use Bytes, Loc, Loc-place, PAddr
+from X86.Base.Bits use toNat
+from X86.Machine.Memory use Fence
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, Req
+from X86.State.Apic use Apic, ApicMessage, idle
+from X86.State.Regs use Regs
+from X86.State.Translation use Translation
+use X86.State.Virt
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Option use none, some
+
+from std.Path use ◌≡◌
+
+-- The part of memory that the code has
+pub record Part : Type 0 where
+  pub reads : PAddr → Bool
+  -- It writes only while it has so many messages left to send.
+  pub writes : (left : ℕ) → PAddr → Bool
+  -- Where its instructions are. The processor may have copies of others from before, until it drops them all.
+  pub runs : (dropped : Bool) → PAddr → Bool
+  -- What nobody writes, and of which any copies that the processor has are right
+  pub same : (dropped : Bool) → PAddr → Bool
+  -- Whether it may send this message, if it has so many left to send
+  pub allows : (left : ℕ) → ApicMessage → Mem → Bool
+
+-- What is known besides the registers and memory
+pub record Point : Type 0 where
+  pub tune : Setting
+  -- The messages that it has left to send
+  pub left : ℕ
+  -- The processor has dropped its copies of code.
+  pub dropped : Bool
+
+abbrev pub fewer : ℕ → ℕ
+fewer zero = zero
+fewer (suc n) = n
+
+abbrev pub all_at : (PAddr → Bool) → Bytes → Bool
+all_at region [] = true
+all_at region (y ∷ rest) = region y.0 && all_at region rest
+
+abbrev pub any_of : (PAddr → Bool) → Loc → Bool
+any_of region [] = false
+any_of region loc = all_of region loc
+
+-- Paging is off, caches are on, and there are no virtual machines.
+abbrev pub flat : Regs → Regs
+flat r = record r { cr0.pg = false; cr0.cd = false; virt = Virt.initial }
+
+abbrev pub IsFlat : Regs → Type 0
+IsFlat r = flat r ≡ r
+
+abbrev pub After : Type 1
+After = Point → Ends
+
+abbrev pub Then : Type 0
+Then = Open → Point → Regs → Mem → Claims
+
+mod _ (part : Part) where
+  -- However the machine answers, the computation ends in registers and memory of which `K` holds, or stops where
+  -- `H` does.
+  abbrev pub Goes : {A : Type 0} (K : A → After) (H : Stop → After) (x : Point) (r : Regs) (m : Mem)
+      → Prog A
+      → Type 0
+  Goes K H x r m (Prog.ret y) = K y x r m
+  Goes K H x r m (Prog.exit (Exit.stop s)) = H s x r m
+  Goes K H x r m (Prog.exit _) = ⊥
+  Goes K H x r m (Prog.ask (Req.any bound) k) =
+      (i : ℕ) → (ltb bound 64 ≡ true → i ≤ bound) → Goes K H x r m (k i)
+  Goes K H x r m (Prog.ask (Req.choice d) k) = (b : Bool) → Goes K H x r m (k b)
+  Goes K H x r m (Prog.ask (Req.translate la acc) k) =
+      (part.reads (toNat la) ≡ true) × Goes K H x r m (k (Translation.ok (toNat la)))
+  Goes K H x r m (Prog.ask (Req.fetch loc) k) =
+      (any_of (part.runs x.dropped) loc ≡ true) × Goes K H x r m (k (some (map m loc)))
+  Goes K H x r m (Prog.ask (Req.load loc) k) =
+      (all_of part.reads loc ≡ true) × Goes K H x r m (k (shown m loc))
+  Goes K H x r m (Prog.ask (Req.rmw who loc f) k) =
+      (all_at (part.writes x.left) (Loc-place loc (f (shown m loc))) ≡ true)
+      × Goes K H x r (overlay (Loc-place loc (f (shown m loc))) m) (k (shown m loc))
+  Goes K H x r m (Prog.ask (Req.persist f) k) = IsFlat (f r) × Goes K H x (f r) m (k tt)
+  Goes K H x r m (Prog.ask (Req.changeTlb v) k) = (is_harmless v ≡ true) × Goes K H x r m (k tt)
+  Goes K H x r m (Prog.ask (Req.fence (Fence.buffered _)) k) = ⊥
+  Goes K H x r m (Prog.ask (Req.fence Fence.lfence) k) = Goes K H x r m (k tt)
+  Goes K H x r m (Prog.ask (Req.fence Fence.drain) k) = Goes K H x r m (k tt)
+  Goes K H x r m (Prog.ask (Req.fence Fence.discardPrefetch) k) =
+      Goes K H (record x { dropped = true }) r m (k tt)
+  Goes K H x r m (Prog.ask (Req.fence Fence.discardRewritten) k) = Goes K H x r m (k tt)
+  Goes K H x r m (Prog.ask Req.readApic k) =
+      (a : Apic) → IsTuned x.tune a → Goes K H x r m (k a)
+  Goes K H x r m (Prog.ask (Req.writeApic f) k) =
+      (s : Setting) × ((a : Apic) → IsTuned x.tune a → IsTuned s (f a))
+      × Goes K H (record x { tune = s }) r m (k tt)
+  Goes K H x r m (Prog.ask (Req.platform (PlatformReq.ipi message)) k) =
+      (part.allows x.left message m ≡ true)
+      × Goes K H (record x { left = fewer x.left }) r m (k tt)
+  Goes K H x r m (Prog.ask _ k) = ⊥
+
+  mod _ {A : Type 0} (K L : A → After) (H J : Stop → After)
+      (on_end : (y : A) (x : Point) (r : Regs) (m : Mem) → K y x r m → L y x r m)
+      (on_stop : (s : Stop) (x : Point) (r : Regs) (m : Mem) → H s x r m → J s x r m) where
+    pub goes_map : (p : Prog A) (x : Point) (r : Regs) (m : Mem) → Goes K H x r m p → Goes L J x r m p
+    goes_map (Prog.ret y) x r m h = on_end y x r m h
+    goes_map (Prog.exit (Exit.stop s)) x r m h = on_stop s x r m h
+    goes_map (Prog.exit (Exit.raise e)) x r m h = h
+    goes_map (Prog.exit Exit.resume) x r m h = h
+    goes_map (Prog.exit (Exit.stuck _)) x r m h = h
+    goes_map (Prog.ask (Req.any bound) k) x r m h = λ i l. goes_map (k i) x r m (h i l)
+    goes_map (Prog.ask (Req.choice d) k) x r m h = λ b. goes_map (k b) x r m (h b)
+    goes_map (Prog.ask (Req.translate la acc) k) x r m (t, h) = (t, goes_map (k _) x r m h)
+    goes_map (Prog.ask (Req.fetch loc) k) x r m (t, h) = (t, goes_map (k _) x r m h)
+    goes_map (Prog.ask (Req.load loc) k) x r m (t, h) = (t, goes_map (k _) x r m h)
+    goes_map (Prog.ask (Req.store _ _) k) x r m h = h
+    goes_map (Prog.ask (Req.rmw who loc f) k) x r m (t, h) = (t, goes_map (k _) x r _ h)
+    goes_map (Prog.ask (Req.persist f) k) x r m (t, h) = (t, goes_map (k tt) x (f r) m h)
+    goes_map (Prog.ask (Req.changeTlb v) k) x r m (t, h) = (t, goes_map (k tt) x r m h)
+    goes_map (Prog.ask (Req.fence (Fence.buffered _)) k) x r m h = h
+    goes_map (Prog.ask (Req.fence Fence.lfence) k) x r m h = goes_map (k tt) x r m h
+    goes_map (Prog.ask (Req.fence Fence.drain) k) x r m h = goes_map (k tt) x r m h
+    goes_map (Prog.ask (Req.fence Fence.discardPrefetch) k) x r m h = goes_map (k tt) _ r m h
+    goes_map (Prog.ask (Req.fence Fence.discardRewritten) k) x r m h = goes_map (k tt) x r m h
+    goes_map (Prog.ask Req.readApic k) x r m h = λ a fits. goes_map (k a) x r m (h a fits)
+    goes_map (Prog.ask (Req.writeApic f) k) x r m (s, fits, h) = (s, fits, goes_map (k tt) _ r m h)
+    goes_map (Prog.ask (Req.platform (PlatformReq.ipi message)) k) x r m (t, h) =
+        (t, goes_map (k tt) _ r m h)
+    goes_map (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) x r m h = h
+    goes_map (Prog.ask (Req.platform PlatformReq.tlbsync) k) x r m h = h
+    goes_map (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) x r m h = h
+    goes_map (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) x r m h = h
+    goes_map (Prog.ask (Req.platform (PlatformReq.eoi _)) k) x r m h = h
+    goes_map (Prog.ask (Req.platform (PlatformReq.portIn _)) k) x r m h = h
+    goes_map (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) x r m h = h
+    goes_map (Prog.ask (Req.platform PlatformReq.random) k) x r m h = h
+    goes_map (Prog.ask (Req.platform PlatformReq.clock) k) x r m h = h
+    goes_map (Prog.ask (Req.translatePhysical _ _) k) x r m h = h
+    goes_map (Prog.ask (Req.virt _) k) x r m h = h
+
+  -- One computation after another
+  mod _ {A B : Type 0} (K : B → After) (H : Stop → After) (f : A → Prog B) where
+    abbrev pub Before : A → After
+    Before y x r m = Goes K H x r m (f y)
+
+    pub goes_bind : (p : Prog A) (x : Point) (r : Regs) (m : Mem)
+        → Goes Before H x r m p
+        → Goes K H x r m (Prog.bind p f)
+    unfolding X86.Machine.Prog.bind
+    goes_bind (Prog.ret y) x r m h = h
+    goes_bind (Prog.exit (Exit.stop s)) x r m h = h
+    goes_bind (Prog.exit (Exit.raise e)) x r m h = h
+    goes_bind (Prog.exit Exit.resume) x r m h = h
+    goes_bind (Prog.exit (Exit.stuck _)) x r m h = h
+    goes_bind (Prog.ask (Req.any bound) k) x r m h = λ i l. goes_bind (k i) x r m (h i l)
+    goes_bind (Prog.ask (Req.choice d) k) x r m h = λ b. goes_bind (k b) x r m (h b)
+    goes_bind (Prog.ask (Req.translate la acc) k) x r m (t, h) = (t, goes_bind (k _) x r m h)
+    goes_bind (Prog.ask (Req.fetch loc) k) x r m (t, h) = (t, goes_bind (k _) x r m h)
+    goes_bind (Prog.ask (Req.load loc) k) x r m (t, h) = (t, goes_bind (k _) x r m h)
+    goes_bind (Prog.ask (Req.store _ _) k) x r m h = h
+    goes_bind (Prog.ask (Req.rmw who loc f) k) x r m (t, h) = (t, goes_bind (k _) x r _ h)
+    goes_bind (Prog.ask (Req.persist f) k) x r m (t, h) = (t, goes_bind (k tt) x (f r) m h)
+    goes_bind (Prog.ask (Req.changeTlb v) k) x r m (t, h) = (t, goes_bind (k tt) x r m h)
+    goes_bind (Prog.ask (Req.fence (Fence.buffered _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.fence Fence.lfence) k) x r m h = goes_bind (k tt) x r m h
+    goes_bind (Prog.ask (Req.fence Fence.drain) k) x r m h = goes_bind (k tt) x r m h
+    goes_bind (Prog.ask (Req.fence Fence.discardPrefetch) k) x r m h = goes_bind (k tt) _ r m h
+    goes_bind (Prog.ask (Req.fence Fence.discardRewritten) k) x r m h = goes_bind (k tt) x r m h
+    goes_bind (Prog.ask Req.readApic k) x r m h = λ a fits. goes_bind (k a) x r m (h a fits)
+    goes_bind (Prog.ask (Req.writeApic f) k) x r m (s, fits, h) = (s, fits, goes_bind (k tt) _ r m h)
+    goes_bind (Prog.ask (Req.platform (PlatformReq.ipi message)) k) x r m (t, h) =
+        (t, goes_bind (k tt) _ r m h)
+    goes_bind (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform PlatformReq.tlbsync) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform (PlatformReq.eoi _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform (PlatformReq.portIn _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform PlatformReq.random) k) x r m h = h
+    goes_bind (Prog.ask (Req.platform PlatformReq.clock) k) x r m h = h
+    goes_bind (Prog.ask (Req.translatePhysical _ _) k) x r m h = h
+    goes_bind (Prog.ask (Req.virt _) k) x r m h = h
+
+  -- ## The same as claims that antt evaluates
+
+  abbrev pub tree : (rest : Then) (o : Open) (x : Point) (r : Regs) (m : Mem) → Prog Regs → Claims
+  tree rest o x r m (Prog.ret y) = claim (flat y, idle) (y, idle) (rest o x y m)
+  tree rest o x r m (Prog.exit _) = none
+  tree rest o x r m (Prog.ask (Req.any bound) k) =
+      cond (ltb bound 64) (each bound λ i. tree rest o x r m (k i))
+        (tree rest (fewer_numbers o) x r m (k (o.numbers 0)))
+  tree rest o x r m (Prog.ask (Req.choice d) k) =
+      both (tree rest o x r m (k false)) (tree rest o x r m (k true))
+  tree rest o x r m (Prog.ask (Req.translate la acc) k) =
+      cond (part.reads (toNat la)) (tree rest o x r m (k (Translation.ok (toNat la)))) none
+  tree rest o x r m (Prog.ask (Req.fetch loc) k) =
+      cond (any_of (part.runs x.dropped) loc) (tree rest o x r m (k (some (map m loc)))) none
+  tree rest o x r m (Prog.ask (Req.load loc) k) =
+      cond (all_of part.reads loc) (tree rest o x r m (k (shown m loc))) none
+  tree rest o x r m (Prog.ask (Req.rmw who loc f) k) =
+      let new = Loc-place loc (f (shown m loc)) in
+      cond (all_at (part.writes x.left) new) (tree rest o x r (overlay new m) (k (shown m loc))) none
+  tree rest o x r m (Prog.ask (Req.persist f) k) =
+      claim (flat (f r), idle) (f r, idle) (tree rest o x (f r) m (k tt))
+  tree rest o x r m (Prog.ask (Req.changeTlb v) k) =
+      cond (is_harmless v) (tree rest o x r m (k tt)) none
+  tree rest o x r m (Prog.ask (Req.fence (Fence.buffered _)) k) = none
+  tree rest o x r m (Prog.ask (Req.fence Fence.discardPrefetch) k) =
+      tree rest o (record x { dropped = true }) r m (k tt)
+  tree rest o x r m (Prog.ask (Req.fence _) k) = tree rest o x r m (k tt)
+  tree rest o x r m (Prog.ask Req.readApic k) =
+      tree rest (fewer_apics o) x r m (k (form x.tune (o.apics 0)))
+  tree rest o x r m (Prog.ask (Req.writeApic f) k) =
+      let a = form x.tune (o.apics 0) in
+      let s = read (f (form x.tune blank)) in
+      claim (r, in_view (carried x.tune s a (f a))) (r, in_view (f a))
+        (tree rest o (record x { tune = s }) r m (k tt))
+  tree rest o x r m (Prog.ask (Req.platform (PlatformReq.ipi message)) k) =
+      cond (part.allows x.left message m)
+        (tree rest o (record x { left = fewer x.left }) r m (k tt)) none
+  tree rest o x r m (Prog.ask _ k) = none
+
+  -- What has to hold for `n` instructions to end where `last` holds. `calm` says what holds of the registers
+  -- when each of them starts.
+  abbrev pub run :
+      (calm : Regs → Regs) (isa : Regs → Prog Regs) (last : Point → Regs → Mem → Claims) (n : ℕ)
+      → Then
+  run calm isa last zero o x r m = last x r m
+  run calm isa last (suc n) o x r m =
+      claim (calm r, idle) (r, idle) (tree (run calm isa last n) o x r m (isa r))

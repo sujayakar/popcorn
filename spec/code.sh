@@ -9,7 +9,7 @@ cat <<'HEAD'
 from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌
 HEAD
-for block in {0..14}; do
+for block in {0..15}; do
     echo
     echo "unfoldable pub block$block : List ℕ"
     echo "block$block ="
@@ -18,6 +18,7 @@ for block in {0..14}; do
 done
 cat <<'TAIL'
 
+-- All but the last block, which has the code that starts a second processor
 unfoldable pub blocks : List (List ℕ)
 blocks = [ block0, block1, block2, block3, block4, block5, block6, block7, block8, block9, block10,
     block11, block12, block13, block14 ]

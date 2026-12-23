@@ -1,0 +1,215 @@
+-- The two messages that start the second processor: how many may still come, and what its interrupt controller
+-- keeps of them until it acts on them.
+
+from Cores.Lead.Works use Welcome
+from Cores.Lead.Ways use Timers
+from Microkernel.Stub.Setting use IsTuned, Setting
+from Microkernel.Stub.Steady use Silent
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits
+from X86.Init use ◌#◌
+from X86.Machine.ApicRules use
+    Apic-preemptionStep, Apic-receive, Apic-timerSignal, Apic-timerStep, Countdown-expires
+from X86.Machine.Timers use Apic-pulse
+use X86.Proofs.Unfold
+from X86.State.Apic use Apic, ApicSignal, TimerKind
+use X86.State.Regs
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## On their way
+
+-- Besides the timer's, there is at most one INIT, if `init`, and at most one start-up message, if `start`.
+abbrev pub Few : (init start : Bool) → List ApicSignal → Type 0
+Few i s [] = Unit
+Few i s (ApicSignal.timer ∷ l) = Few i s l
+Few i s (ApicSignal.init ∷ l) = (i ≡ true) × Few false s l
+Few i s (ApicSignal.sipi page ∷ l) = (s ≡ true) × (page ≡ 8 # 8) × Few i false l
+Few i s (_ ∷ _) = ⊥
+
+pub more_init : (i s : Bool) (l : List ApicSignal) → Few false s l → Few i s l
+more_init i s [] h = h
+more_init i s (ApicSignal.timer ∷ l) h = more_init i s l h
+more_init i s (ApicSignal.init ∷ l) h = absurd (false≢true h.0)
+more_init i s (ApicSignal.sipi page ∷ l) h = (h.0, h.1, more_init i false l h.2)
+more_init i s (ApicSignal.fixed _ _ ∷ l) h = absurd h
+more_init i s (ApicSignal.extInt _ ∷ l) h = absurd h
+more_init i s (ApicSignal.nmi _ ∷ l) h = absurd h
+more_init i s (ApicSignal.doorbell ∷ l) h = absurd h
+
+pub more_start : (i s : Bool) (l : List ApicSignal) → Few i false l → Few i s l
+more_start i s [] h = h
+more_start i s (ApicSignal.timer ∷ l) h = more_start i s l h
+more_start i s (ApicSignal.init ∷ l) h = (h.0, more_start false s l h.1)
+more_start i s (ApicSignal.sipi page ∷ l) h = absurd (false≢true h.0)
+more_start i s (ApicSignal.fixed _ _ ∷ l) h = absurd h
+more_start i s (ApicSignal.extInt _ ∷ l) h = absurd h
+more_start i s (ApicSignal.nmi _ ∷ l) h = absurd h
+more_start i s (ApicSignal.doorbell ∷ l) h = absurd h
+
+pub few_timers : (l : List ApicSignal) → Few false false l → Timers l
+few_timers [] h m listed = elim listed [ ]
+few_timers (ApicSignal.timer ∷ l) h _ ◌∈◌.head = refl
+few_timers (ApicSignal.timer ∷ l) h m (◌∈◌.tail listed) = few_timers l h m listed
+few_timers (ApicSignal.init ∷ l) h m listed = absurd (false≢true h.0)
+few_timers (ApicSignal.sipi page ∷ l) h m listed = absurd (false≢true h.0)
+few_timers (ApicSignal.fixed _ _ ∷ l) h m listed = absurd h
+few_timers (ApicSignal.extInt _ ∷ l) h m listed = absurd h
+few_timers (ApicSignal.nmi _ ∷ l) h m listed = absurd h
+few_timers (ApicSignal.doorbell ∷ l) h m listed = absurd h
+
+-- One arrives, and `rest` are still on their way.
+pub data Comes (i s : Bool) (m : ApicSignal) (rest : List ApicSignal) : Type 0 where
+  ticks : (is : m ≡ ApicSignal.timer) (left : Few i s rest) → Comes i s m rest
+  resets : (is : m ≡ ApicSignal.init) (may : i ≡ true) (left : Few false s rest) → Comes i s m rest
+  starts : (is : m ≡ ApicSignal.sipi (8 # 8)) (may : s ≡ true) (left : Few i false rest) → Comes i s m rest
+
+pub comes : (i s : Bool) (before : List ApicSignal) (m : ApicSignal) (after : List ApicSignal)
+    → Few i s (before ++ m ∷ after)
+    → Comes i s m (before ++ after)
+comes i s [] ApicSignal.timer after h = Comes.ticks refl h
+comes i s [] ApicSignal.init after h = Comes.resets refl h.0 h.1
+comes i s [] (ApicSignal.sipi page) after h = Comes.starts (ap ApicSignal.sipi h.1) h.0 h.2
+comes i s [] (ApicSignal.fixed _ _) after h = absurd h
+comes i s [] (ApicSignal.extInt _) after h = absurd h
+comes i s [] (ApicSignal.nmi _) after h = absurd h
+comes i s [] ApicSignal.doorbell after h = absurd h
+comes i s (ApicSignal.timer ∷ before) m after h = elim (comes i s before m after h) [
+  | Comes.ticks is left ↦ Comes.ticks is left
+  | Comes.resets is may left ↦ Comes.resets is may left
+  | Comes.starts is may left ↦ Comes.starts is may left
+]
+comes i s (ApicSignal.init ∷ before) m after h = elim (comes false s before m after h.1) [
+  | Comes.ticks is left ↦ Comes.ticks is (h.0, left)
+  | Comes.resets is may left ↦ absurd (false≢true may)
+  | Comes.starts is may left ↦ Comes.starts is may (h.0, left)
+]
+comes i s (ApicSignal.sipi page ∷ before) m after h = elim (comes i false before m after h.2) [
+  | Comes.ticks is left ↦ Comes.ticks is (h.0, h.1, left)
+  | Comes.resets is may left ↦ Comes.resets is may (h.0, h.1, left)
+  | Comes.starts is may left ↦ absurd (false≢true may)
+]
+comes i s (ApicSignal.fixed _ _ ∷ before) m after h = absurd h
+comes i s (ApicSignal.extInt _ ∷ before) m after h = absurd h
+comes i s (ApicSignal.nmi _ ∷ before) m after h = absurd h
+comes i s (ApicSignal.doorbell ∷ before) m after h = absurd h
+
+-- One is sent.
+pub sends_init : (s : Bool) (l : List ApicSignal) → Few false s l → Few true s (l ++ [ ApicSignal.init ])
+sends_init s [] h = (refl, tt)
+sends_init s (ApicSignal.timer ∷ l) h = sends_init s l h
+sends_init s (ApicSignal.init ∷ l) h = absurd (false≢true h.0)
+sends_init s (ApicSignal.sipi page ∷ l) h = (h.0, h.1, sends_init false l h.2)
+sends_init s (ApicSignal.fixed _ _ ∷ l) h = absurd h
+sends_init s (ApicSignal.extInt _ ∷ l) h = absurd h
+sends_init s (ApicSignal.nmi _ ∷ l) h = absurd h
+sends_init s (ApicSignal.doorbell ∷ l) h = absurd h
+
+pub sends_start : (i : Bool) (l : List ApicSignal)
+    → Few i false l
+    → Few i true (l ++ [ ApicSignal.sipi (8 # 8) ])
+sends_start i [] h = (refl, refl, tt)
+sends_start i (ApicSignal.timer ∷ l) h = sends_start i l h
+sends_start i (ApicSignal.init ∷ l) h = (h.0, sends_start false l h.1)
+sends_start i (ApicSignal.sipi page ∷ l) h = absurd (false≢true h.0)
+sends_start i (ApicSignal.fixed _ _ ∷ l) h = absurd h
+sends_start i (ApicSignal.extInt _ ∷ l) h = absurd h
+sends_start i (ApicSignal.nmi _ ∷ l) h = absurd h
+sends_start i (ApicSignal.doorbell ∷ l) h = absurd h
+
+pub few_more : (i s : Bool) (l : List ApicSignal) (signal : Option ApicSignal)
+    → Few i s l
+    → Silent signal
+    → Few i s (l ++ List.ofOption signal)
+few_more i s [] signal h silent = elim silent [
+  | inl is ↦ subst (λ o. Few i s (List.ofOption o)) (sym is) tt
+  | inr is ↦ subst (λ o. Few i s (List.ofOption o)) (sym is) tt
+]
+few_more i s (ApicSignal.timer ∷ l) signal h silent = few_more i s l signal h silent
+few_more i s (ApicSignal.init ∷ l) signal h silent = (h.0, few_more false s l signal h.1 silent)
+few_more i s (ApicSignal.sipi page ∷ l) signal h silent =
+    (h.0, h.1, few_more i false l signal h.2 silent)
+few_more i s (ApicSignal.fixed _ _ ∷ l) signal h silent = absurd h
+few_more i s (ApicSignal.extInt _ ∷ l) signal h silent = absurd h
+few_more i s (ApicSignal.nmi _ ∷ l) signal h silent = absurd h
+few_more i s (ApicSignal.doorbell ∷ l) signal h silent = absurd h
+
+pub welcome : (i s : Bool) {m : ApicSignal} {rest : List ApicSignal}
+    → i ≡ false
+    → Comes i s m rest
+    → Welcome m
+welcome i s no_init (Comes.ticks is _) = inl is
+welcome i s no_init (Comes.resets is may _) = absurd (false≢true (sym no_init ∙ may))
+welcome i s no_init (Comes.starts is _ _) = inr (_, is)
+
+-- ## In the controller
+
+-- An INIT is either still to be sent, on its way, or pending, and one is sent at most.
+abbrev pub Resets : (unsent on_way pending : Bool) → Type 0
+Resets unsent on_way true = (unsent ≡ false) × (on_way ≡ false)
+Resets unsent on_way false = unsent ≡ true → on_way ≡ false
+
+abbrev pub Starts : (unsent on_way : Bool) → Option (Bits 8) → Type 0
+Starts unsent on_way (some page) = (unsent ≡ false) × (on_way ≡ false) × (page ≡ 8 # 8)
+Starts unsent on_way none = unsent ≡ true → on_way ≡ false
+
+-- The controller without the INIT that is pending
+abbrev pub forgetting : Apic → Apic
+forgetting a = record a { initPending = false }
+
+pub calm_apic : {tune : Setting} (a : Apic) → IsTuned tune a
+    → (a.initPending ≡ false) × (a.nmiPending ≡ false) × (a.bsp ≡ tune.bsp)
+calm_apic a fits =
+    (sym (ap (λ a. a.initPending) fits), sym (ap (λ a. a.nmiPending) fits),
+      sym (ap (λ a. a.bsp) fits))
+
+pub forgotten : {tune : Setting} (a : Apic) → IsTuned tune a → IsTuned tune (forgetting a)
+forgotten a fits = λ i. record (fits i) { initPending = false }
+
+mod _ (tune : Setting) (masked : tune.masked ≡ true) where
+  nothing_waits : (a : Apic) → IsTuned tune (forgetting a) → a.timerPending ≡ none
+  nothing_waits a fits = sym (ap (λ a. a.timerPending) fits) ∙ rw masked refl
+
+  -- The timer's signal does nothing while it is masked.
+  pub ticks_nothing : (a : Apic) → IsTuned tune (forgetting a) → Apic-receive a ApicSignal.timer ≡ a
+  unfolding X86.Proofs.Unfold.all
+  ticks_nothing a fits = rw (nothing_waits a fits) refl
+
+  silent : (a : Apic) (now : ℕ) → a.timer.masked ≡ true → Apic-timerSignal a now ≡ none
+  unfolding Apic-timerSignal
+  silent a now off = rw off (never (Countdown-expires now a.timer.countdown))
+    where
+      never : (b : Bool) {c : Bool}
+          → cond (b && not true && c) (some ApicSignal.timer) none ≡ none
+      never false = refl
+      never true = refl
+
+  is_off : (a : Apic) → IsTuned tune (forgetting a) → a.timer.masked ≡ true
+  is_off a fits = sym (ap (λ a. a.timer.masked) fits) ∙ masked
+
+  -- Its pulses leave alone what the messages have done.
+  pub pulse_forgets : (a : Apic) (r : Regs) (time : ℕ) (which : TimerKind)
+      → IsTuned tune (forgetting a)
+      → Apic-pulse (forgetting a) r time which
+        ≡ (forgetting (Apic-pulse a r time which).0, (Apic-pulse a r time which).1)
+  unfolding Apic-pulse Apic-timerStep Apic-preemptionStep
+  pulse_forgets a r time TimerKind.apic fits =
+      rw (silent a (Regs.timerTime r time) (is_off a fits),
+        silent (forgetting a) (Regs.timerTime r time) (is_off a fits)) refl
+  pulse_forgets a r time TimerKind.preemption fits = refl
+
+  pub pulse_keeps : (a : Apic) (r : Regs) (time : ℕ) (which : TimerKind)
+      → IsTuned tune (forgetting a)
+      → ((Apic-pulse a r time which).0.initPending ≡ a.initPending)
+        × ((Apic-pulse a r time which).0.sipiVector ≡ a.sipiVector)
+  unfolding Apic-pulse Apic-timerStep Apic-preemptionStep
+  pulse_keeps a r time TimerKind.apic fits =
+      rw (silent a (Regs.timerTime r time) (is_off a fits)) (refl, refl)
+  pulse_keeps a r time TimerKind.preemption fits = (refl, refl)

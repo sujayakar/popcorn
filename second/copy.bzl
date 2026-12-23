@@ -2,7 +2,7 @@
 
 Each core has memory of its own, and all of these have its addresses in them as numbers. So the second core has a
 kernel, a stub and proofs of its own, whose numbers are other ones. Nothing here has to be trusted: AnTT and Rattle
-check the copy as they check the original, and `both/` is about what the copy's theorem says.
+check the copy as they check the original, and `cores/` is about what both theorems say.
 """
 
 # The folders, and how the copies are called. These have to differ where a proof is about both.
@@ -17,7 +17,7 @@ _FOLDERS = {
 }
 
 # These are the same for both cores.
-_SHARED = ["model", "ring3", "session", "calls", "os", "system"]
+_SHARED = ["model", "ring3", "session", "calls", "os", "system", "klink/errors"]
 
 def _build_file(text):
     for name in _SHARED:
@@ -30,6 +30,8 @@ def _build_file(text):
         text = text.replace("klink/%s2" % name + '"', "klink/%s2" % name + '"')
     text = text.replace('    name = "spec"', '    name = "spec2"')
     text = text.replace('"boot_image"', '"boot_image2"').replace(':boot_image"', ':boot_image2"')
+    text = text.replace('//:boot"', '//:boot.bin"').replace("//:boot)", "//:boot.bin)")
+    text = text.replace('    size = "small",', '    size = "small",\n    visibility = ["//visibility:public"],')
     text = text.replace('"//klink:__subpackages__"', '"//visibility:public"')
     return text.replace('"Microkernel"', '"Microkernel2"')
 

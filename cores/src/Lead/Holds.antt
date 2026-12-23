@@ -1,0 +1,158 @@
+-- What holds of the registers that an instruction works on, however the machine answers it. This is for the code of
+-- a processor that wakes up. It makes a dozen independent choices, too many to follow each combination of them.
+
+from Cores.Lead.Goes use After, Goes, Part, Point, goes_bind, goes_map
+from Microkernel.Stub.Setting use IsTuned, Setting
+from Microkernel.Stub.Evaluate use Mem
+from X86.Config.Choice use Choice
+from X86.Config.Config use CpuModel-has
+use X86.Config.Feature
+use X86.Config.Quirk
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Machine.Memory use Fence
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog, Stop
+from X86.Machine.Request use Req
+from X86.Sem.Access use fence
+use X86.Sem.Registers
+from X86.Sem.Registers use writeApic
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌
+from X86.State.Apic use Apic
+from X86.State.Regs use Regs
+use X86.Init
+from X86.Init use eqNat, ◌==◌
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+from std.Path use refl, sym, ◌≡◌, subst
+
+mod _ (part : Part) (H : Stop → After) (Holds : Point → Regs → Type 0) where
+  -- The registers it works on still do, and nothing else has changed.
+  pub record Left (Last : Point → Regs → Type 0) (r : Regs) (m : Mem) (x : Point) (w : Regs)
+      (r' : Regs) (m' : Mem) : Type 0 where
+    pub still : Last x w
+    pub regs : r' ≡ r
+    pub memory : m' ≡ m
+
+  abbrev pub Leaves : {A : Type 0} (Last : Point → Regs → Type 0) (r : Regs) (m : Mem) → A × Regs → After
+  Leaves Last r m y x r' m' = Left Last r m x y.1 r' m'
+
+  -- In the end `Last` holds of them.
+  abbrev pub Leads : {A : Type 0} (Last : Point → Regs → Type 0) → Sem A → Type 0
+  Leads Last s =
+      (env : Env) (x : Point) (w r : Regs) (m : Mem)
+      → Holds x w
+      → Goes part (Leaves Last r m) H x r m (s env w)
+
+  abbrev pub Keeps : {A : Type 0} → Sem A → Type 0
+  Keeps s = Leads Holds s
+
+  pub keeps_pure : {A : Type 0} (a : A) → Keeps (X86.Sem.Sem.pure a)
+  unfolding X86.Sem.Sem.pure
+  keeps_pure a env x w r m h = record { still = h; regs = refl; memory = refl }
+
+  pub keeps_bind : {A B : Type 0} {Last : Point → Regs → Type 0} (s : Sem A) (f : A → Sem B)
+      → Keeps s
+      → ((a : A) → Leads Last (f a))
+      → Leads Last (◌>>=◌ s f)
+  unfolding X86.Sem.Sem.◌>>=◌
+  keeps_bind {Last = Last} s f first next env x w r m h =
+      goes_bind part (Leaves Last r m) H (λ y. f y.0 env y.1) (s env w) x r m
+        (goes_map part (Leaves Holds r m) (λ y x' r' m'. Goes part (Leaves Last r m) H x' r' m' (f y.0 env y.1)) H H
+          (λ y x' r' m' left.
+            subst (λ r'. Goes part (Leaves Last r m) H x' r' m' (f y.0 env y.1)) (sym left.regs)
+              (subst (λ m'. Goes part (Leaves Last r m) H x' r m' (f y.0 env y.1)) (sym left.memory)
+                (next y.0 env x' y.1 r m left.still)))
+          (λ _ _ _ _ h. h) (s env w) x r m (first env x w r m h))
+
+  pub keeps_change : (f : Regs → Regs)
+      → ((x : Point) (w : Regs) → Holds x w → Holds x (f w))
+      → Keeps (X86.Sem.Sem.modifyRegs f)
+  unfolding X86.Sem.Sem.modifyRegs
+  keeps_change f on env x w r m h = record { still = on x w h; regs = refl; memory = refl }
+
+  pub keeps_regs : Keeps X86.Sem.Sem.regs
+  unfolding X86.Sem.Sem.regs
+  keeps_regs env x w r m h = record { still = h; regs = refl; memory = refl }
+
+  pub keeps_cpu : Keeps X86.Sem.Sem.cpu
+  unfolding X86.Sem.Sem.cpu
+  keeps_cpu env x w r m h = record { still = h; regs = refl; memory = refl }
+
+  pub keeps_when : (b : Bool) (s : Sem Unit) → Keeps s → Keeps (X86.Sem.Sem.when b s)
+  unfolding X86.Sem.Sem.when
+  keeps_when true s h = h
+  keeps_when false s h = keeps_pure tt
+
+  pub keeps_shows : (d : Choice) → Keeps (X86.Sem.Sem.shows d)
+  unfolding X86.Sem.Sem.shows X86.Sem.Sem.lift X86.Machine.Prog.shows X86.Machine.Prog.request
+      X86.Machine.Prog.bind
+  keeps_shows d env x w r m h = λ b. record { still = h; regs = refl; memory = refl }
+
+  pub keeps_any : (bound : ℕ) → Keeps (X86.Sem.Sem.anyUpTo bound)
+  unfolding X86.Sem.Sem.lift X86.Machine.Prog.anyUpTo X86.Machine.Prog.request X86.Machine.Prog.bind
+      X86.Machine.Prog.pure
+  keeps_any bound env x w r m h = go (bound == 0)
+    where
+      go : (b : Bool)
+          → Goes part (Leaves Holds r m) H x r m
+              (Prog.bind
+                (X86.Init.if b then Prog.ret 0 else Prog.ask (Req.any bound) Prog.ret)
+                λ a. Prog.ret (a, w))
+      go true = record { still = h; regs = refl; memory = refl }
+      go false = λ i _. record { still = h; regs = refl; memory = refl }
+
+  pub keeps_bool : Keeps X86.Sem.Sem.anyBool
+  unfolding X86.Sem.Sem.anyBool X86.Sem.Sem.lift X86.Machine.Prog.anyBool X86.Machine.Prog.anyUpTo
+      X86.Machine.Prog.request X86.Machine.Prog.bind X86.Machine.Prog.pure
+  keeps_bool env x w r m h = λ i _. record { still = h; regs = refl; memory = refl }
+
+  pub keeps_maybe : (s : Sem Unit) → Keeps s → Keeps (X86.Sem.Sem.maybe s)
+  unfolding X86.Sem.Sem.maybe
+  keeps_maybe s h = keeps_bind _ _ keeps_bool λ b. keeps_when b s h
+
+  pub keeps_bare : (d : Choice) → Keeps (X86.Sem.Sem.showsBare d)
+  unfolding X86.Sem.Sem.showsBare
+  keeps_bare d = keeps_bind _ _ keeps_cpu λ c. go (CpuModel-has c Feature.hypervisor)
+    where
+      go : (b : Bool) → Keeps (X86.Init.if b then X86.Sem.Sem.anyBool else X86.Sem.Sem.shows d)
+      go true = keeps_bool
+      go false = keeps_shows d
+
+  pub keeps_quirk : (q : Quirk) → Keeps (X86.Sem.Sem.quirk q)
+  unfolding X86.Sem.Sem.quirk X86.Sem.Sem.usually
+  keeps_quirk q = keeps_bind _ _ keeps_cpu λ c. go (Quirk.liftedBy q) (CpuModel-hasQuirk c q)
+    where
+      go : (o : Option Choice) (usual : Bool)
+          → Keeps (elim o [ some d ↦ X86.Sem.Sem.usually d usual | none ↦ X86.Sem.Sem.pure usual ])
+      go none usual = keeps_pure usual
+      go (some d) usual = keeps_bind _ _ (keeps_shows d) λ b. keeps_pure _
+
+  pub keeps_apic : (f : Apic → Apic)
+      → ((x : Point) (w : Regs)
+          → Holds x w
+          → (s : Setting) × ((a : Apic) → IsTuned x.tune a → IsTuned s (f a))
+            × Holds (record x { tune = s }) w)
+      → Keeps (writeApic f)
+  unfolding X86.Sem.Registers.writeApic X86.Sem.Sem.ask X86.Sem.Sem.lift X86.Machine.Prog.request
+      X86.Machine.Prog.bind
+  keeps_apic f on env x w r m h =
+      let (s, fits, still) = on x w h in
+      (s, fits, record { still = still; regs = refl; memory = refl })
+
+  pub keeps_all : {A : Type 0} (f : A → Sem Unit) (xs : List A)
+      → ((a : A) → Keeps (f a))
+      → Keeps (X86.Sem.Sem.forM f xs)
+  unfolding X86.Sem.Sem.forM
+  keeps_all f [] h = keeps_pure tt
+  keeps_all f (a ∷ rest) h = keeps_bind _ _ (h a) λ _. keeps_all f rest h
+
+  pub keeps_drop : {Last : Point → Regs → Type 0}
+      → ((x : Point) (w : Regs) → Holds x w → Last (record x { dropped = true }) w)
+      → Leads Last (fence Fence.discardPrefetch)
+  unfolding X86.Sem.Access.fence X86.Sem.Sem.ask X86.Sem.Sem.lift X86.Machine.Prog.request
+      X86.Machine.Prog.bind
+  keeps_drop on env x w r m h = record { still = on x w h; regs = refl; memory = refl }

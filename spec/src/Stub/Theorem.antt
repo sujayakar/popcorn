@@ -6,7 +6,7 @@ from Microkernel.Confined use KeepsToItself
 from Microkernel.Stub.Asks use boot_outside, watched_confined
 from Microkernel.Boots use
     Boots, HasHeader, IsCorrectOn, IsFair, IsGood, IsHost, TurnEnds, base_of, in_a_process, quiet
-from Microkernel.Handoff use Handoff, the_processor
+from Microkernel.Handoff use Handoff, IsFresh, the_processor
 from KernelSession.Ports use PortEvent, ports_used
 from Microkernel.Session use bytes_of, code_from
 from Microkernel.Stub.Ahead use IsSettled
@@ -16,7 +16,7 @@ from Microkernel.Stub.Beginning use Kind, counts_of, untouched
 from Microkernel.Stub.Booting use boot_fixed
 from Microkernel.Stub.Duties use Doing
 from Microkernel.Stub.Emptied use IsEmpty
-from Microkernel.Stub.Evaluate use Mem, is_task, overlay
+from Microkernel.Stub.Evaluate use Mem, is_start, is_task, overlay
 from Microkernel.Stub.Image use HasStub, holds_code, holds_task, tables
 from Microkernel.Stub.Known use image
 use Microkernel.Stub.Laps
@@ -59,18 +59,19 @@ from X86.Config.Feature use Feature
 from X86.Init use Fin, eqBits, eqFin, ◌#◌, ◌==◌
 from X86.Isa use x86Isa
 from X86.Machine.Step use Processor-Step
-from X86.Machine.Fresh use Processor-Fresh
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
-from X86.Machine.Outcome use Machine-outcome, Machine-quiescent, Outcome, Processor-outcome, join
+from X86.Machine.Outcome use Outcome, Processor-outcome
 from X86.Machine.Processor use Processor, ProcessorEvent, Status
 from X86.Machine.Prog use Exit, Prog, Unmodelled
 from X86.State.Apic use ApicSignal
 from X86.State.Interrupt use Exception
 from X86.State.Regs use Regs
 from X86.State.Segment use ring0, ring3
+from X86.Proofs.Bytes use seenBy_drained
 from X86.Std.Fin use first
+use X86.Std.List
 from X86.Std.List use ◌∈◌
 from std.Bool use Bool, cond, false, false≢true, not, true, true≢false
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -108,7 +109,6 @@ pub is_good : {Allows : List PortEvent → Type 0} (cfg : Config 1) (s : X86Mach
         → quiet cfg s (Label.processor i (ProcessorEvent.raise x)) t
         → (the_processor s).regs.system.cpl ≡ ring3)
     → IsGood Allows cfg [] s
-unfolding Machine-outcome join
 is_good cfg s nothing fine confined traps = record {
   is_confined = confined;
   is_modeled = λ reason stuck. modeled reason stuck fine;
@@ -124,24 +124,9 @@ is_good cfg s nothing fine confined traps = record {
     modeled reason stuck (IsFine.on is) = absurd (true≢false (ap goes_on (sym is ∙ stuck)))
     modeled reason stuck (IsFine.beyond user _ _) = user
 
-    runs :
-        (b : Bool) → is_down (join Outcome.running (cond b Outcome.halted Outcome.running)) ≡ false
-    runs true = refl
-    runs false = refl
-
-    ends : (reason : Unmodelled) (b : Bool)
-        → is_down (join (Outcome.stuck reason) (cond b Outcome.halted Outcome.running)) ≡ false
-    ends reason true = refl
-    ends reason false = refl
-
-    up : IsFine (the_processor s) → Machine-outcome s ≢ Outcome.shutdown
-    up (IsFine.on is) down =
-        let not_down : is_down (Machine-outcome s) ≡ false = rw is (runs (Machine-quiescent s)) in
-        true≢false (ap is_down (sym down) ∙ not_down)
-    up (IsFine.beyond _ reason is) down =
-        let not_down : is_down (Machine-outcome s) ≡ false =
-          rw is (ends reason (Machine-quiescent s)) in
-        true≢false (ap is_down (sym down) ∙ not_down)
+    up : IsFine (the_processor s) → Processor-outcome (the_processor s) ≢ Outcome.shutdown
+    up (IsFine.on is) down = true≢false (ap is_down (sym down ∙ is))
+    up (IsFine.beyond _ reason is) down = true≢false (ap is_down (sym down ∙ is))
 
 pub extend :
     {Allows : List PortEvent → Type 0} {cfg : Config 1} (l : Label 1) (labels : List (Label 1))
@@ -210,12 +195,12 @@ watched_fine need fixed c Q {t} {so} {d} {m} watched = go d.status refl watched.
 
 -- ## The stub, one step at a time
 
--- All that the stub leaves alone.
+-- All that the stub leaves alone, in the memory of its processor, but for the code that started that
 abbrev pub Untouched : PAddr → Type 0
-Untouched a = is_task a ≡ false
+Untouched a = (0x10_0000 ≤ a) × (is_task a ≡ false) × (is_start a ≡ false)
 
 untouched_stays : (a : PAddr) → Untouched a → boot_fixed a ≡ true
-untouched_stays a h = ap not h
+untouched_stays a (_, h, _) = ap not h
 
 mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
     (m : Mem) where
@@ -252,7 +237,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         → Later left e empty d now
 
   pub own : (a : PAddr) → Pinned a → Untouched a
-  own _ (_, _, h) = h
+  own _ (above, _, other, start) = (above, other, start)
 
   abbrev Kept : ℕ → Type 0
   Kept left =
@@ -379,19 +364,15 @@ pub has_ram : (cfg : Config 1) → IsHost cfg → HasRam (Config.isRam cfg)
 unfolding Config.isRam
 has_ram cfg host x above below = host.has_memory (x / 4096) grind grind
 
-fresh_shown :
-    (contents : Contents) → IsShown Untouched me contents (Memory.initial {π = Fin 1} contents)
-unfolding Memory.initial Table.get Table.const Memory.view Memory.pending Table.ofFn
-fresh_shown contents = record {
-  same = refl;
-  spares = λ entry m. none_in m;
-  quiet = λ a _. refl;
-  copies = λ a copy m. none_in m;
+fresh_shown : {s : X86Machine 1} → IsFresh 0x10_0000 s → IsShown Untouched me s.mem.contents s.mem
+unfolding Memory.drained
+fresh_shown {s} fresh = record {
+  same =
+      seenBy_drained s.mem me (subst (λ xs. List.isEmpty xs ≡ true) (sym (fresh.no_stores me)) refl);
+  spares = λ entry held. none_in (subst (entry ∈◌) (fresh.no_stores me) held);
+  quiet = λ a _. fresh.no_stores a;
+  copies = λ a copy held y inside (above, _, other). fresh.copies a copy held y inside above other;
 }
-
-fresh_empty : (contents : Contents) → IsEmpty me (Memory.initial {π = Fin 1} contents)
-unfolding Memory.initial Table.get Table.const
-fresh_empty contents = refl
 
 mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg : Config 1)
     (host : IsHost cfg) (Allows : List PortEvent → Type 0) (nothing : Allows []) {s : X86Machine 1}
@@ -413,10 +394,10 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
   pub at_start : OnTheWay s
   at_start = record {
     seen = contents;
-    shown = subst (IsShown Untouched me contents) (sym handoff.is_fresh.mem) (fresh_shown contents);
+    shown = fresh_shown handoff.is_fresh;
     tables = tables has handoff.has_image;
     empty = true;
-    emptied = λ _. subst (IsEmpty me) (sym handoff.is_fresh.mem) (fresh_empty contents);
+    emptied = λ _. handoff.is_fresh.no_stores me;
     past = Past.unknown;
     remembers = record { contents = λ _. tt; entries = λ _ _ _ _. tt; copies = λ _ _ _ _. tt };
     processor = record {
@@ -433,32 +414,29 @@ mod _ {slot : ℕ → Bits 8} {file : List ℕ} (has : HasStub slot file) (cfg :
       rests = record {
         plainly = subst (λ r. plain r ≡ r) before refl;
         tidy = record {
-          cached = λ w m. none_in (subst (λ t. w ∈ t) own_.tlb m);
-          before = λ _. own_.tlb;
-          no_guest = own_.guestTlb;
+          cached = λ w m. none_in (subst (λ t. w ∈ t) handoff.is_fresh.tlb m);
+          before = λ _. handoff.is_fresh.tlb;
+          no_guest = handoff.is_fresh.guest_tlb;
         };
         silent = tuned.1;
-        settled = subst IsSettled (sym own_.readAhead) tt;
+        settled = subst IsSettled (sym handoff.is_fresh.read_ahead) tt;
       };
     };
-    messages = λ x m. none_in (subst (λ xs. x ∈ xs) handoff.is_fresh.inFlight m);
-    no_shootdowns = handoff.is_fresh.shootdowns;
+    messages = handoff.is_fresh.messages;
+    no_shootdowns = handoff.is_fresh.no_shootdowns;
   }
     where
       c : Processor
       c = the_processor s
 
-      own_ : Processor-Fresh c
-      own_ = handoff.is_fresh.processors (first 0)
-
       tuned :
           (kind : Kind) × IsTuned
             (untouched c.apic.bsp c.apic.x2Mode c.apic.enabled (counts_of kind))
             c.apic
-      tuned = starts_silent c own_ handoff.others
+      tuned = starts_silent handoff.is_fresh handoff.others
 
       before : at_rip (0x100b00 # 64) c.regs ≡ c.regs
-      before = starts c own_ handoff.registers handoff.others
+      before = starts handoff.is_fresh handoff.registers handoff.others
 
   abbrev pub far : {s : X86Machine 1} → OnTheWay s → ℕ
   far way = boot_rank cfg runs (has_ram cfg host) m way.processor

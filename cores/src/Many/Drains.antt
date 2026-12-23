@@ -1,0 +1,150 @@
+-- A step takes one store out of a buffer at most. So where a buffer was empty again, the last of its stores left it.
+
+from Microkernel.Boots use quiet
+from Prim.Native.Nat use ℕ
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Config.Profile use Profile
+from X86.Init use Fin, eqFin, !◌, ◌==◌
+from X86.Machine.Fair use Memory-ordered
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Label
+from X86.Machine.Label use Label
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, BufferEntry, Internal, MemEvent, Memory, StoreKind, Serve, eqAgent, setBuffer
+from X86.Machine.Step use Machine-Serve, Machine-Step
+from X86.Machine.Timers use Machine-timerStep
+from X86.Proofs.Basics use by_cases, eq_of_beq, get_set_other, get_set_same, split_ne_nil
+use X86.Std.List as L
+from std.Bool use Bool, false≢true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} (f : A → Bool) where
+  kept_apart : (xs ys : List A) → L.filter f (xs ++ ys) ≡ L.filter f xs ++ L.filter f ys
+  kept_apart [] ys = refl
+  kept_apart (x ∷ xs) ys =
+      by_cases (f x)
+        (λ e. rw e (ap (x ∷◌) (kept_apart xs ys)))
+        λ e. rw e (kept_apart xs ys)
+
+  both_empty : (xs ys : List A) → xs ++ ys ≡ [] → (xs ≡ []) × (ys ≡ [])
+  both_empty [] ys e = (refl, e)
+  both_empty (x ∷ xs) ys e = absurd cc
+
+  -- If nothing is left once one is gone, there was that one, or none.
+  one_gone : (older : List A) (x : A) (newer : List A)
+      → L.filter f (older ++ newer) ≡ []
+      → L.drop 1 (L.filter f (older ++ x ∷ newer)) ≡ []
+  one_gone older x newer empty =
+      let (first, last) = both_empty (L.filter f older) (L.filter f newer) (sym (kept_apart older newer) ∙ empty) in
+      ap (L.drop 1) (kept_apart older (x ∷ newer) ∙ ap (◌++ L.filter f (x ∷ newer)) first)
+      ∙ by_cases (f x) (λ e. rw e last) λ e. rw e (ap (L.drop 1) last)
+
+  -- Nothing was there, if there is nothing once one more is.
+  none_before : (xs : List A) (x : A) → L.filter f (xs ++ x ∷ []) ≡ [] → L.drop 1 (L.filter f xs) ≡ []
+  none_before xs x empty = ap (L.drop 1) (both_empty (L.filter f xs) (L.filter f (x ∷ []))
+      (sym (kept_apart xs (x ∷ [])) ∙ empty)).0
+
+-- Stores that leave in turn
+abbrev in_turn : BufferEntry → Bool
+in_turn e = ! X86.Machine.Memory.BufferEntry-isWrite StoreKind.nonTemporal e
+
+mod _ {n : ℕ} where
+  abbrev Fell : Memory (Fin n) → Memory (Fin n) → Agent (Fin n) → Type 0
+  Fell before after a = Memory-ordered after a ≡ [] → L.drop 1 (Memory-ordered before a) ≡ []
+
+  unchanged : {before after : Memory (Fin n)}
+      → after.buffer ≡ before.buffer
+      → (a : Agent (Fin n)) → Fell before after a
+  unfolding Memory-ordered
+  unchanged {before} same a empty =
+      ap (L.drop 1)
+        (subst (λ buffer. L.filter in_turn (Table.get buffer a) ≡ []) same empty)
+
+  added : {before after : Memory (Fin n)} (i : Agent (Fin n)) (e : BufferEntry)
+      → after.buffer ≡ Table.set before.buffer i (Table.get before.buffer i ++ [ e ])
+      → (a : Agent (Fin n)) → Fell before after a
+  unfolding Memory-ordered
+  added {before} i e same a empty =
+      let there = subst (λ buffer. L.filter in_turn (Table.get buffer a) ≡ []) same empty in
+      by_cases (a == i)
+        (λ it.
+          let it = eq_of_beq a i it in
+          subst (λ i. L.drop 1 (L.filter in_turn (Table.get before.buffer i)) ≡ []) (sym it)
+            (none_before in_turn (Table.get before.buffer i) e
+              (ap (L.filter in_turn) (sym (get_set_same before.buffer i _))
+                ∙ subst (λ a. L.filter in_turn (Table.get (Table.set before.buffer i _) a) ≡ []) it there)))
+        λ other. ap (L.drop 1) (ap (L.filter in_turn) (sym (get_set_other before.buffer i a _ other)) ∙ there)
+
+  served : {p : Profile} {m : Memory (Fin n)} {i : Agent (Fin n)} {e : MemEvent} {after : Memory (Fin n)}
+      → Serve p m i e after
+      → (a : Agent (Fin n)) → Fell m after a
+  unfolding X86.Machine.Memory.enqueue X86.Machine.Memory.noteWrites X86.Machine.Memory.land
+      X86.Machine.Memory.setPrefetched X86.Machine.Memory.overwrite X86.Machine.Memory.dropRewritten
+      X86.Machine.Memory.afterFetch X86.Machine.Memory.addPrefetched setBuffer
+  served (Serve.load _ _ _) = unchanged refl
+  served {i} (Serve.store kind bytes) = added i _ refl
+  served (Serve.rmw _ _ _ _) = unchanged refl
+  served {i} (Serve.buffered k) = added i _ refl
+  served (Serve.lfence _) = unchanged refl
+  served (Serve.drain _) = unchanged refl
+  served Serve.discardPrefetch = unchanged refl
+  served Serve.discardRewritten = unchanged refl
+  served (Serve.fetch _) = unchanged refl
+  served (Serve.fetchEarly _ _ _ _ _ _ _) = unchanged refl
+  served (Serve.fetchKeeping _ _) = unchanged refl
+  served (Serve.fetchPatched _ _ _) = unchanged refl
+  served (Serve.fetchRewritten _ _ _) = unchanged refl
+  served (Serve.fetchUnsettled _ _ _) = unchanged refl
+  served (Serve.prefetch _) = unchanged refl
+  served (Serve.walkRead _ _) = unchanged refl
+  served (Serve.walkReadPastBuffer _ _ _) = unchanged refl
+  served (Serve.walkUpdate _ _ _) = unchanged refl
+
+  left : {p : Profile} {m : Memory (Fin n)} {i : Agent (Fin n)} {after : Memory (Fin n)}
+      → Internal p m i after
+      → (a : Agent (Fin n)) → Fell m after a
+  unfolding X86.Machine.Memory.land X86.Machine.Memory.overwrite setBuffer Memory-ordered
+  left {m} {i} (Internal.propagate older e newer held _) a empty =
+      by_cases (a == i)
+        (λ it.
+          let it = eq_of_beq a i it in
+          subst (λ a. L.drop 1 (L.filter in_turn (Table.get m.buffer a)) ≡ []) (sym it)
+            (subst (λ xs. L.drop 1 (L.filter in_turn xs) ≡ []) (sym held)
+              (one_gone in_turn older e newer
+                (ap (L.filter in_turn) (sym (get_set_same m.buffer i _))
+                  ∙ subst (λ a. L.filter in_turn (Table.get (Table.set m.buffer i _) a) ≡ []) it empty))))
+        λ other. ap (L.drop 1) (ap (L.filter in_turn) (sym (get_set_other m.buffer i a _ other)) ∙ empty)
+  left (Internal.repeatStore _ _ _ _ _ _ _) a empty = ap (L.drop 1) empty
+
+-- **After a step to an empty buffer, all but the oldest of what was in it before is there, as nothing is.**
+pub drained : {cfg : Config 1} {s t : X86Machine 1} {l : Label 1}
+    → quiet cfg s l t
+    → s.platform.shootdowns ≡ []
+    → (a : Agent (Fin 1))
+    → Memory-ordered t.mem a ≡ []
+    → Memory-ordered t.mem a ≡ L.drop 1 (Memory-ordered s.mem a)
+unfolding Machine-timerStep X86.Machine.Label.closed
+drained {cfg} {s} {t} step calm a empty = empty ∙ sym (go step calm a empty)
+  where
+    go : {s t : X86Machine 1} {l : Label 1}
+        → quiet cfg s l t
+        → s.platform.shootdowns ≡ []
+        → (a : Agent (Fin 1)) → Fell s.mem t.mem a
+    go (Machine-Step.processor _ (Machine-Serve.alone _), _) _ = unchanged refl
+    go (Machine-Step.processor _ (Machine-Serve.memory _ step), _) _ = served step
+    go (Machine-Step.processor _ (Machine-Serve.platform _), _) _ = unchanged refl
+    go (Machine-Step.processor _ (Machine-Serve.receive _ _ _ _), _) _ = unchanged refl
+    go (Machine-Step.memory step, _) _ = left step
+    go (Machine-Step.device _, closed) _ = absurd (false≢true closed)
+    go (Machine-Step.deviceInterrupt, closed) _ = absurd (false≢true closed)
+    go (Machine-Step.tick, _) _ = unchanged refl
+    go (Machine-Step.timer, _) _ = unchanged refl
+    go (Machine-Step.shootdown before after waits _ _ _ _, _) calm =
+        absurd (split_ne_nil before _ after (sym calm ∙ waits))
+    go (Machine-Step.skipShootdown before after waits _ _ _, _) calm =
+        absurd (split_ne_nil before _ after (sym calm ∙ waits))
+    go (Machine-Step.splitShootdown before after waits _ _ _, _) calm =
+        absurd (split_ne_nil before _ after (sym calm ∙ waits))

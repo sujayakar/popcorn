@@ -1,0 +1,151 @@
+-- A processor that only looks at its interrupt controller changes nothing there, but receives what comes.
+
+from Cores.Lead.Places use second_part
+from Cores.Lead.Goes use Point
+from Cores.Lead.Works use Does
+from Cores.Lead.Wakes use OnlyWaits
+from Microkernel.Stub.Evaluate use Mem
+from X86.Base.Address use PAddr
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Machine.ApicRules use Apic-receive
+use X86.Machine.Processor
+from X86.Machine.Processor use EntryPoint, Processor, ProcessorEvent, Status
+from X86.Machine.Prog use Prog
+from X86.Machine.Memory use Fence, MemEvent
+from X86.Machine.Request use PlatformReq, Req, Req-Ans
+from X86.Machine.Step use Processor-Answer, Processor-Step
+from X86.Proofs.Basics use and_left
+from X86.Proofs.Bare use useLease_none
+from X86.State.Apic use Apic
+from X86.State.Regs use Regs
+from std.Bool use Bool, false, false≢true, true
+from std.List use []
+from std.Option use none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What an event does to it
+abbrev pub Hears : ProcessorEvent → (old new : Apic) → Type 0
+Hears (ProcessorEvent.receive m) old new = new ≡ Apic-receive old m
+Hears _ old new = new ≡ old
+
+abbrev pub StillWaits : Status → Type 0
+StillWaits (Status.running _ rest) = OnlyWaits rest
+StillWaits _ = Unit
+
+none≢some : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none≢some e = false≢true (ap (λ o. elim o [ some _ ↦ true | none ↦ false ]) e)
+
+mod _ (isa : X86.Machine.Processor.Isa) {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (c : Processor)
+    (other : c.apic.bsp ≡ false) (calm : c.apic.initPending ≡ false) (ahead : c.readAhead ≡ none)
+    {entry : EntryPoint} {rest : Prog Regs} (running : c.status ≡ Status.running entry rest)
+    (only : OnlyWaits rest) where
+  Left : Status → Type 0
+  Left (Status.running _ rest) = OnlyWaits rest
+  Left _ = ⊥
+
+  left : {s : Status} → c.status ≡ s → Left s
+  unfolding Left
+  left e = subst Left (sym running ∙ e) only
+
+  no_leases : Processor.leases c ≡ []
+  unfolding Processor.leases
+  no_leases = subst (λ s. Processor.leases (record c { status = s }) ≡ []) (sym running) refl
+
+  answers : {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q} {e : ProcessorEvent} {c' : Processor}
+      → Processor-Answer p cpu isRam c q a e c'
+      → OnlyWaits (Prog.ask q k)
+      → Hears e c.apic c'.apic × OnlyWaits (k a)
+  answers (Processor-Answer.persist) h = (refl, h)
+  answers Processor-Answer.readApic h = (refl, h c.apic other)
+  answers (Processor-Answer.any _) h = absurd h
+  answers (Processor-Answer.choice _) h = absurd h
+  answers (Processor-Answer.translate _) h = absurd h
+  answers (Processor-Answer.translatePhysical _) h = absurd h
+  answers Processor-Answer.fetch h = absurd h
+  answers Processor-Answer.load h = absurd h
+  answers Processor-Answer.store h = absurd h
+  answers Processor-Answer.rmw h = absurd h
+  answers Processor-Answer.fence h = absurd h
+  answers Processor-Answer.changeTlb h = absurd h
+  answers Processor-Answer.writeApic h = absurd h
+  answers Processor-Answer.platform h = absurd h
+  answers Processor-Answer.virt h = absurd h
+
+  hears_only : (e : ProcessorEvent) {a b : Apic} → Hears e c.apic a → a ≡ b → Hears e c.apic b
+  hears_only (ProcessorEvent.receive _) h e = sym e ∙ h
+  hears_only ProcessorEvent.tau h e = sym e ∙ h
+  hears_only (ProcessorEvent.memory _) h e = sym e ∙ h
+  hears_only (ProcessorEvent.platform _ _) h e = sym e ∙ h
+  hears_only (ProcessorEvent.commit _ _) h e = sym e ∙ h
+  hears_only (ProcessorEvent.raise _) h e = sym e ∙ h
+  hears_only (ProcessorEvent.interrupt _) h e = sym e ∙ h
+  hears_only (ProcessorEvent.speculative _) h e = sym e ∙ h
+  hears_only (ProcessorEvent.early _) h e = sym e ∙ h
+  hears_only ProcessorEvent.evict h e = sym e ∙ h
+
+  pub hears : {e : ProcessorEvent} {c' : Processor}
+      → Processor-Step isa p cpu isRam c e c'
+      → Hears e c.apic c'.apic × StillWaits c'.status
+  unfolding Processor.enter Processor.Status-accepts Left
+  hears (Processor-Step.start ready) = absurd (left ready)
+  hears (Processor-Step.answer asking answer) = answers answer (left asking)
+  hears (Processor-Step.answerEarly _ held _) = absurd (none≢some (sym ahead ∙ held))
+  hears (Processor-Step.commit finished) = absurd (left finished)
+  hears (Processor-Step.stop _) = (refl, tt)
+  hears (Processor-Step.resume resuming) = absurd (left resuming)
+  hears (Processor-Step.wake waiting) = absurd (left waiting)
+  hears (Processor-Step.raise raised) = absurd (left raised)
+  hears (Processor-Step.interrupt {e} admitted accepted) =
+      absurd (false≢true (subst (λ s. Processor.Status-accepts s e ≡ true) running admitted))
+  hears Processor-Step.receive = (refl, subst StillWaits (sym running) only)
+  hears (Processor-Step.lose _ early) = absurd (false≢true (sym calm ∙ and_left _ _ early))
+  hears (Processor-Step.walk _) = (refl, subst StillWaits (sym running) only)
+  hears (Processor-Step.setDirty _ _ _) = (refl, subst StillWaits (sym running) only)
+  hears (Processor-Step.readAhead _ asking _) = absurd (left asking)
+  hears (Processor-Step.evict _) = (refl, subst StillWaits (sym running) only)
+  hears (Processor-Step.prefetch _ _) = (refl, subst StillWaits (sym running) only)
+  hears (Processor-Step.lease {e} used) = let none = useLease_none c no_leases e in absurd cc
+
+-- It sends nothing, so it has as much left to send as before.
+pub sends_nothing : {m : Mem} {x y : Point} (e : ProcessorEvent)
+    → Does second_part m x y e
+    → y.left ≡ x.left
+sends_nothing (ProcessorEvent.platform (PlatformReq.ipi _) _) (may, _, _) = absurd (false≢true may)
+sends_nothing (ProcessorEvent.platform (PlatformReq.invlpgb _) _) d = absurd d
+sends_nothing (ProcessorEvent.platform PlatformReq.tlbsync _) d = absurd d
+sends_nothing (ProcessorEvent.platform (PlatformReq.readMsr _) _) d = absurd d
+sends_nothing (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) d = absurd d
+sends_nothing (ProcessorEvent.platform (PlatformReq.eoi _) _) d = absurd d
+sends_nothing (ProcessorEvent.platform (PlatformReq.portIn _) _) d = absurd d
+sends_nothing (ProcessorEvent.platform (PlatformReq.portOut _ _) _) d = absurd d
+sends_nothing (ProcessorEvent.platform PlatformReq.random _) d = absurd d
+sends_nothing (ProcessorEvent.platform PlatformReq.clock _) d = absurd d
+sends_nothing ProcessorEvent.tau d = d.0
+sends_nothing (ProcessorEvent.receive _) d = d.0
+sends_nothing (ProcessorEvent.commit _ _) d = d.0
+sends_nothing (ProcessorEvent.raise _) d = absurd d
+sends_nothing (ProcessorEvent.interrupt _) d = d.0
+sends_nothing (ProcessorEvent.early _) d = absurd d
+sends_nothing ProcessorEvent.evict d = d.0
+sends_nothing (ProcessorEvent.speculative (MemEvent.prefetch _)) d = d.0
+sends_nothing (ProcessorEvent.speculative (MemEvent.load _)) d = absurd d
+sends_nothing (ProcessorEvent.speculative (MemEvent.store _ _)) d = absurd d
+sends_nothing (ProcessorEvent.speculative (MemEvent.rmw _ _)) d = absurd d
+sends_nothing (ProcessorEvent.speculative (MemEvent.fence _)) d = absurd d
+sends_nothing (ProcessorEvent.speculative (MemEvent.fetch _ _)) d = absurd d
+sends_nothing (ProcessorEvent.speculative (MemEvent.walkRead _ _)) d = absurd d
+sends_nothing (ProcessorEvent.speculative (MemEvent.walkUpdate _)) d = absurd d
+sends_nothing (ProcessorEvent.memory (MemEvent.load _)) (_, d) = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.rmw _ _)) (_, d) = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.fetch _ _)) (_, d) = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.fence Fence.discardPrefetch)) d = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.fence (Fence.buffered _))) d = absurd d
+sends_nothing (ProcessorEvent.memory (MemEvent.fence Fence.lfence)) d = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.fence Fence.drain)) d = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.fence Fence.discardRewritten)) d = d.0
+sends_nothing (ProcessorEvent.memory (MemEvent.store _ _)) d = absurd d
+sends_nothing (ProcessorEvent.memory (MemEvent.walkRead _ _)) d = absurd d
+sends_nothing (ProcessorEvent.memory (MemEvent.walkUpdate _)) d = absurd d
+sends_nothing (ProcessorEvent.memory (MemEvent.prefetch _)) d = absurd d

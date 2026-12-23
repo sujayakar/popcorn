@@ -1,6 +1,6 @@
 -- The loader's registers are those that the stub starts from.
 
-from Microkernel.Handoff use IsFlat, IsProtected, IsUntouched
+from Microkernel.Handoff use IsFlat, IsFresh, IsProtected, IsUntouched, the_processor
 from Microkernel.Stub.Beginning use Kind, counts_of, untouched
 from Microkernel.Stub.Begun use at_rip
 from Microkernel.Stub.Setting use IsTuned, shaped
@@ -8,17 +8,16 @@ from Microkernel.Stub.States use flat_as
 from Prim.Native.Nat use ℕ
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
-from X86.Init use eqBool, !◌, if◌then◌else◌, ◌#◌, ◌==◌
-from X86.Machine.Fresh use Processor-Fresh
-from X86.Machine.Processor use Processor
-from X86.Proofs.Basics use and_left, and_right
+from X86.Init use ◌#◌
+from X86.Machine.Machine use X86Machine
 use X86.Proofs.Unfold
-from X86.State.Mode use Regs-consistent
+from X86.Machine.Processor use Processor
+use X86.State.Virt
 use X86.State.Regs
 from X86.State.Regs use HiddenRegs, HiddenRegs-initial, Regs
 from X86.State.Segment use Segment, SegmentKind
 use X86.Std.BitVec
-from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌
+from std.Bool use Bool, false, true
 from std.List use []
 from std.Option use Option, none, some
 use X86.Std.Option
@@ -37,27 +36,19 @@ is_flat kind s flat =
     let limit : 0xffffffff # 32 ≡ s.limit = is_number _ _ 0xffff_ffff refl flat.limit in
     λ i. record s { kind = sym flat.kind i; base = base i; limit = limit i; dpl = sym flat.level i }
 
-no_long_mode : (active enabled paging : Bool)
-    → paging ≡ false
-    → (active == (enabled && paging)) ≡ true
-    → active ≡ false
-no_long_mode false enabled paging off h = refl
-no_long_mode true false paging off h = absurd (false≢true h)
-no_long_mode true true true off h = absurd (true≢false off)
-no_long_mode true true false off h = absurd (false≢true h)
+-- What else is known of the registers, besides what Multiboot promises
+pub record IsBare (r : Regs) : Type 0 where
+  pub no_long_mode : (r.efer.lma ≡ false) × (r.cr4.pcide ≡ false)
+  pub hidden : record r.hidden { xrstorInfo = none; monitored = [] } ≡ HiddenRegs-initial
+  pub no_guest : r.virt ≡ Virt.initial
 
-no_context : (active a b : Bool) → active ≡ false → (if active then a else ! b) ≡ true → b ≡ false
-no_context true a b off h = absurd (true≢false off)
-no_context false a true off h = absurd (false≢true h)
-no_context false a false off h = refl
-
-pub starts : (c : Processor)
-    → Processor-Fresh c
-    → IsProtected 0x10_0b00 c.regs
+pub starts_at : (rip : Bits 64) (entry : ℕ) → toNat rip ≡ entry → (c : Processor)
+    → IsBare c.regs
+    → IsProtected entry c.regs
     → IsUntouched c
-    → at_rip (0x100b00 # 64) c.regs ≡ c.regs
-unfolding Regs-consistent X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
-starts c fresh protected untouched =
+    → at_rip rip c.regs ≡ c.regs
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+starts_at at entry is_entry c fresh protected untouched =
     let r = c.regs in
     let (pe, pg, cpl) = protected.is_protected in
     let (ie, vm) = protected.takes_no_interrupts in
@@ -65,10 +56,8 @@ starts c fresh protected untouched =
     let (tf, dr7) = untouched.no_traps in
     let (cet, fred) = untouched.no_extensions in
     let (vmxe, svme) = untouched.no_guests in
-    let modes = and_left _ _ (and_left _ _ fresh.consistent) in
-    let lma : r.efer.lma ≡ false = no_long_mode _ _ _ pg (and_left _ _ modes) in
-    let pcide : r.cr4.pcide ≡ false = no_context _ _ _ lma (and_right _ _ modes) in
-    let rip : 0x100b00 # 64 ≡ r.rip = is_number _ _ 0x10_0b00 refl protected.starts in
+    let (lma, pcide) = fresh.no_long_mode in
+    let rip : at ≡ r.rip = is_number _ _ entry is_entry protected.starts in
     let enables : 0 # 8 ≡ r.debug.dr7.enables = is_number _ _ 0 refl dr7 in
     let cs = is_flat _ _ protected.cs in
     let ss = is_flat _ _ protected.ss in
@@ -109,24 +98,32 @@ starts c fresh protected untouched =
       cr4.pcide = sym pcide i;
       efer.svme = sym svme i;
       efer.lma = sym lma i;
-      virt = sym fresh.virt.0 i;
+      virt = sym fresh.no_guest i;
       tr.size = sym untouched.task i;
       hidden = hidden i;
     }
+
+pub starts : {s : X86Machine 1}
+    → IsFresh 0x10_0000 s
+    → IsProtected 0x10_0b00 (the_processor s).regs
+    → IsUntouched (the_processor s)
+    → at_rip (0x100b00 # 64) (the_processor s).regs ≡ (the_processor s).regs
+starts {s} fresh protected untouched =
+    starts_at (0x100b00 # 64) 0x10_0b00 (X86.Std.BitVec.toNat_ofNat 64 0x10_0b00) (the_processor s)
+      (record { no_long_mode = fresh.no_long_mode; hidden = fresh.hidden; no_guest = fresh.no_guest })
+      protected untouched
 
 kind_of : (x : Countdown) → (kind : Kind) × (shaped (counts_of kind) x ≡ x)
 kind_of (Countdown.deadline _) = (none, refl)
 kind_of (Countdown.counting p _ _) = (some p, refl)
 
 -- And so is its interrupt controller.
-pub starts_silent : (c : Processor)
-    → Processor-Fresh c
+pub silent_at : (c : Processor)
+    → c.apic.timerPending ≡ none
     → IsUntouched c
-    → (kind : Kind) × IsTuned
-        (untouched c.apic.bsp c.apic.x2Mode c.apic.enabled (counts_of kind))
-        c.apic
-starts_silent c fresh untouched =
-    let (nmi, init, _) = untouched.nothing_waits in
+    → (kind : Kind) × IsTuned (untouched c.apic.bsp c.apic.x2Mode c.apic.enabled (counts_of kind)) c.apic
+silent_at c timer untouched =
+    let (nmi, init) = untouched.nothing_waits in
     let (irr, isr, tmr, raced, masked, external) = untouched.no_interrupts in
     let (kind, counts) = kind_of c.apic.timer.countdown in
     (kind,
@@ -136,9 +133,18 @@ starts_silent c fresh untouched =
         irr = sym irr i;
         isr = sym isr i;
         tmr = sym tmr i;
-        timerPending = sym fresh.timer i;
+        timerPending = sym timer i;
         timer.masked = sym masked i;
         timer.countdown = counts i;
         priorityRaced = sym raced i;
         extIntPending = sym external i;
       })
+
+pub starts_silent : {s : X86Machine 1}
+    → IsFresh 0x10_0000 s
+    → IsUntouched (the_processor s)
+    → (kind : Kind) × IsTuned
+        (untouched (the_processor s).apic.bsp (the_processor s).apic.x2Mode (the_processor s).apic.enabled
+          (counts_of kind))
+        (the_processor s).apic
+starts_silent {s} fresh untouched = silent_at (the_processor s) fresh.timer untouched

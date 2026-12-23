@@ -2,12 +2,12 @@
 -- takes is a step there, and the steps of others change nothing there.
 
 from Microkernel.Confined use Within
-from Microkernel.Many.Memories use Apart
-from Microkernel.Many.Serves use StaysIn, changes_at, lands_mine, lands_other, serve_mine, serve_other
-from Microkernel.Many.Signals use same_targets
-from Microkernel.Many.View use IsAligned, alone, platform_of, sent_to, view_of
+from Cores.Many.Memories use Apart
+from Cores.Many.Serves use StaysIn, written_by
+from Cores.Many.Signals use same_targets
+from Cores.Many.View use IsAligned, alone, platform_of, sent_to, view_of
 from Microkernel.Stub.Lifts use only_one
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ
 from X86.Base.Address use Bytes, Bytes-loc, Contents, Loc, PAddr
 use X86.Base.Table
 from X86.Config.Choice use Choice
@@ -16,6 +16,7 @@ from X86.Config.Config use Config, MsrScope
 use X86.Config.Profile
 from X86.Init use Fin, eqBits, eqFin, !◌, ◌!=◌, ◌==◌
 from X86.Isa use x86Isa
+from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
 from X86.Machine.Memory use
@@ -23,12 +24,9 @@ from X86.Machine.Memory use
     eqAgent, land, noteWrites, setBuffer, setPrefetched
 use X86.Machine.Platform
 from X86.Machine.Platform use Platform
-use X86.Machine.Processor
 from X86.Machine.Processor use Processor, ProcessorEvent
 from X86.Machine.Request use PlatformReq, PlatformReq-Ans
 from X86.Machine.Step use Platform-Serve, Processor-Step
-use X86.Machine.Timers
-use X86.State.Apic
 from X86.State.Apic use ApicMessage, ApicSignal, ApicSignal-boots, eqApicSignal
 from X86.Proofs.Basics use beq_false_of_ne, beq_self, by_cases, eq_of_beq, get_set_other, get_set_same
 from X86.Std.Fin use first
@@ -65,14 +63,23 @@ may_send _ (PlatformReq.writeMsr _ _) = false
 may_send sent (PlatformReq.ipi m) = sent m
 may_send _ _ = true
 
+-- What an event may touch, if its processor sees one part of memory and writes one within that
+abbrev pub Uses : (near mine : PAddr → Bool) → MemEvent → Type 0
+Uses near mine e = StaysIn near e × Within mine (written_by e)
+
 -- A step of a processor from `c` to `c'` that uses only this memory
 abbrev pub KeepsIn :
-    (PAddr → Bool) → (ApicMessage → Bool) → Processor → ProcessorEvent → Processor → Type 0
-KeepsIn near _ _ (ProcessorEvent.memory e) _ = StaysIn near e
-KeepsIn near _ c (ProcessorEvent.speculative e) c' =
-    StaysIn near e ⊎ ((a : PAddr) × (e ≡ MemEvent.prefetch a) × (c' ≡ c))
-KeepsIn _ sent _ (ProcessorEvent.platform q _) _ = may_send sent q ≡ true
-KeepsIn _ _ _ _ _ = Unit
+    (near mine : PAddr → Bool)
+    → (ApicMessage → Bool)
+    → Processor
+    → ProcessorEvent
+    → Processor
+    → Type 0
+KeepsIn near mine _ _ (ProcessorEvent.memory e) _ = Uses near mine e
+KeepsIn near mine _ c (ProcessorEvent.speculative e) c' =
+    Uses near mine e ⊎ ((a : PAddr) × (e ≡ MemEvent.prefetch a) × (c' ≡ c))
+KeepsIn _ _ sent _ (ProcessorEvent.platform q _) _ = may_send sent q ≡ true
+KeepsIn _ _ _ _ _ _ = Unit
 
 mod _ {n : ℕ} (cfg : Config n) (k : Fin n) (near : PAddr → Bool) (frozen : Contents) where
   abbrev V : X86Machine n → X86Machine 1
@@ -225,12 +232,13 @@ pub beq_flip : {n : ℕ} (i j : Fin n) → (i == j) ≡ false → (j == i) ≡ f
 beq_flip i j other =
     beq_false_of_ne j i λ same. false≢true (sym other ∙ ap (i ==◌) same ∙ beq_self i)
 
--- Each processor has a part of memory, and the parts don't overlap.
-pub record AreParts {n : ℕ} (near : Fin n → PAddr → Bool) : Type 0 where
+-- Each processor has a part of memory that it sees, and one that it writes. No other sees what it writes.
+pub record AreParts {n : ℕ} (near mine : Fin n → PAddr → Bool) : Type 0 where
   pub aligned : (i : Fin n) → IsAligned (near i)
-  pub disjoint : (i j : Fin n) (a : PAddr) → (i == j) ≡ false → near i a ≡ true → near j a ≡ false
+  pub inside : (i : Fin n) (a : PAddr) → mine i a ≡ true → near i a ≡ true
+  pub disjoint : (i j : Fin n) (a : PAddr) → (i == j) ≡ false → mine i a ≡ true → near j a ≡ false
 
-mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreParts near)
+mod _ {n : ℕ} (cfg : Config n) (near mine : Fin n → PAddr → Bool) (parts : AreParts near mine)
     (sent : ApicMessage → Bool) where
   -- Nothing on its way leads from one part to another.
   pub record IsApart (s : X86Machine n) : Type 0 where
@@ -238,17 +246,26 @@ mod _ {n : ℕ} (cfg : Config n) (near : Fin n → PAddr → Bool) (parts : AreP
     pub no_devices : (d : ℕ) → Table.get s.mem.buffer (Agent.device d) ≡ []
     pub stores : (i : Fin n) (entry : BufferEntry)
         → entry ∈ Table.get s.mem.buffer (Agent.processor i)
-        → Within (near i) (Bytes-loc (BufferEntry-bytes entry))
+        → Within (mine i) (Bytes-loc (BufferEntry-bytes entry))
 
   -- What a processor does next, whatever it reads, uses its part.
   abbrev pub Keeps : Fin n → Processor → Type 0
   Keeps i c =
       (e : ProcessorEvent) (c' : Processor)
       → Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) c e c'
-      → KeepsIn (near i) sent c e c'
+      → KeepsIn (near i) (mine i) sent c e c'
+
+  -- This step uses only the part of the processor that takes it.
+  abbrev pub KeepsNow : X86Machine n → Label n → Type 0
+  KeepsNow s l =
+      (i : Fin n) (e : ProcessorEvent) (c' : Processor)
+      → l ≡ Label.processor i e
+      → Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg)
+          (Table.get s.processors i) e c'
+      → KeepsIn (near i) (mine i) sent (Table.get s.processors i) e c'
 
   pub far_apart :
-      (i j : Fin n) {loc : Loc} → (j == i) ≡ false → Within (near i) loc → Apart (near j) loc
+      (i j : Fin n) {loc : Loc} → (j == i) ≡ false → Within (mine i) loc → Apart (near j) loc
   far_apart i j other inside a listed = parts.disjoint i j a (beq_flip j i other) (inside a listed)
 
   -- ## What stays apart

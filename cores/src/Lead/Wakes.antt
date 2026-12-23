@@ -1,0 +1,357 @@
+-- What INIT and a start-up message do to a processor that has done nothing yet. INIT resets it, and it waits. The
+-- message then has it start in 16-bit mode, at the page that the message names.
+
+from Cores.Lead.Claimed use IsQuiet, quiet_plain
+from Cores.Lead.Goes use After, Goes, IsFlat, Part, Point, goes_bind
+use Cores.Lead.Holds
+from Microkernel.Stub.Beginning use untouched
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Setting use Counts, IsTuned, Setting, form
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Config.Choice
+from X86.Config.Config use CpuModel
+use X86.Config.Quirk
+use X86.Delivery.Startup
+from X86.Delivery.Startup use Regs-afterInit, clearCet, readableCode
+from X86.Init use ◌#◌, ◌+++◌, ◌∷◌
+from X86.Isa use x86Isa
+from X86.Machine.Accept use Accepted
+from X86.Machine.ApicRules use Apic-afterInit
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use Req
+from X86.Proofs.Bare use isaWithin_plain
+use X86.Proofs.Unfold
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌
+from X86.State.Apic use Apic
+use X86.State.Control
+from X86.State.Control use Cr3-ofBits, Cr4-ofBits, Efer-initial, SystemFlags-ofBits
+use X86.State.Debug
+from X86.State.Regs use HiddenRegs-initial, Regs
+use X86.State.Segment
+from X86.State.Segment use Segment, SegmentKind, Selector-null, Selector-ofBits, ring0
+use X86.State.Virt
+from X86.Base.Size use Size16To32
+use X86.Std.Option
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Option use Option
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The registers
+
+-- What INIT keeps and has to be right already
+abbrev pub usable : Regs → Regs
+usable r = record r {
+  cr0.cd = false;
+  cr0.nw = false;
+  debug.debugCtl.btf = false;
+  debug.debugCtl.bld = false;
+  userMsrCtl = 0 # 64;
+  sysenter.cs = Selector-ofBits (0 # 16);
+}
+
+abbrev «data» : Segment
+«data» = record {
+  selector = Selector-null ring0;
+  base = 0 # 64;
+  limit = 0xffff # 32;
+  kind = SegmentKind.dataSegment false true false;
+  dpl = ring0;
+  spareBits = X86.State.Segment.accessedBit;
+}
+
+-- After INIT
+abbrev pub waited : Regs → Regs
+waited r = record (usable r) {
+  systemFlags = SystemFlags-ofBits (0 # 64);
+  ss = «data»;
+  ds = «data»;
+  es = «data»;
+  fs = «data»;
+  gs = «data»;
+  cpl = ring0;
+  tr.size = Size16To32.b32;
+  cr0 = record r.cr0 {
+    pe = false;
+    mp = false;
+    em = false;
+    ts = false;
+    ne = false;
+    wp = false;
+    am = false;
+    pg = false;
+    cd = false;
+    nw = false;
+    spare = 0 # 64;
+  };
+  cr3 = Cr3-ofBits (0 # 64);
+  cr4 = Cr4-ofBits (0 # 64);
+  cr8 = 0 # 4;
+  efer = Efer-initial;
+  debug.dr7 = X86.State.Debug.Dr7-ofBits (0 # 64);
+  virt = Virt.initial;
+  hidden = record HiddenRegs-initial { xrstorInfo = r.xrstorInfo };
+}
+
+-- After the message. AMD's processors may have a segment of code and a 16-bit task.
+abbrev pub awake : (coded narrow : Bool) → Regs → Regs
+awake coded narrow r = record (waited r) {
+  rip = 0 # 64;
+  cs = record {
+    selector = Selector-ofBits (0x800 # 16);
+    base = 0x8000 # 64;
+    limit = 0xffff # 32;
+    kind = cond coded readableCode (SegmentKind.dataSegment false true false);
+    dpl = ring0;
+    spareBits = X86.State.Segment.accessedBit;
+  };
+  tr.size = cond narrow Size16To32.b16 Size16To32.b32;
+}
+
+abbrev pub Wakes : Regs → Type 0
+Wakes r = (coded narrow : Bool) × (awake coded narrow r ≡ r)
+
+pub waits_quiet : (r : Regs) → waited r ≡ r → IsQuiet r
+unfolding X86.Proofs.Unfold.all
+waits_quiet r e = subst IsQuiet e refl
+
+pub wakes_quiet : (r : Regs) → Wakes r → IsQuiet r
+unfolding X86.Proofs.Unfold.all
+wakes_quiet r (coded, narrow, e) = subst IsQuiet e refl
+
+-- ## The interrupt controller
+
+-- After INIT, on a processor that isn't the one that boots
+abbrev pub reset : (x2 : Bool) → Setting
+reset x2 = untouched false x2 false (Counts.counting false)
+
+pub resets_silent : (x2 on : Bool) (counts : Counts) (a : Apic) (page : Option (Bits 8))
+    → IsTuned (untouched false x2 on counts) a
+    → IsTuned (reset x2) (Apic-afterInit (record a { initPending = true; sipiVector = page }))
+unfolding X86.Proofs.Unfold.all
+resets_silent x2 on counts a page fits =
+    subst (λ a. IsTuned (reset x2) (Apic-afterInit (record a { initPending = true; sipiVector = page })))
+      fits refl
+
+-- ## INIT
+
+-- It waits, and memory is still `old`.
+abbrev pub Waits : (old : Mem) → Stop → After
+Waits old Stop.waitForSipi x r m = (waited r ≡ r) × (m ≡ old)
+Waits _ _ x r m = ⊥
+
+abbrev pub Never : {A : Type 0} → A → After
+Never _ _ _ _ = ⊥
+
+waits_there : (r : Regs) (c : CpuModel) → IsQuiet r → usable r ≡ r
+    → waited (Regs-afterInit r c) ≡ Regs-afterInit r c
+unfolding X86.Proofs.Unfold.all
+waits_there r c calm fits =
+    subst (λ r. waited (Regs-afterInit r c) ≡ Regs-afterInit r c) (ap usable calm ∙ fits) refl
+
+mod _ (part : Part) where
+  pub inits : (c : CpuModel) (stopped : Option Stop) (x : Point) (r : Regs) (m : Mem)
+      → IsQuiet r
+      → usable r ≡ r
+      → x.tune.bsp ≡ false
+      → Goes part Never (Waits m) x r m (x86Isa c r (EntryPoint.accepted Accepted.init stopped))
+  unfolding x86Isa X86.Isa.isaWithin X86.Isa.EntryPoint-run X86.Delivery.Startup.init X86.Sem.Sem.run
+      X86.Sem.Sem.◌>>=◌ X86.Sem.Sem.cpu X86.Sem.Sem.persist X86.Sem.Sem.ask X86.Sem.Sem.lift
+      X86.Sem.Sem.modifyRegs X86.Sem.Sem.stop X86.Machine.Prog.request X86.Machine.Prog.bind
+          X86.Init.Basic.if◌then◌else◌
+  inits c stopped x r m calm fits other =
+      let there = waits_there r c calm fits in
+      subst (Goes part Never (Waits m) x r m)
+        (sym (isaWithin_plain r (quiet_plain r calm) _ c (EntryPoint.accepted Accepted.init stopped)))
+        (subst IsFlat there refl,
+          λ a tuned.
+            subst (λ (b : Bool). Goes part Never (Waits m) x (Regs-afterInit r c) m
+                (Prog.bind ((X86.Init.if b then X86.Delivery.Startup.begin
+                    else X86.Sem.Sem.stop Stop.waitForSipi)
+                  (record { cpu = c; start = r }) (Regs-afterInit r c)) λ x. Prog.ret x.1))
+              (sym other ∙ ap (λ a. a.bsp) tuned) (there, refl))
+
+-- A computation that only looks at the controller and saves registers, and then waits
+abbrev pub OnlyWaits : Prog Regs → Type 0
+OnlyWaits (Prog.exit (Exit.stop _)) = Unit
+OnlyWaits (Prog.ask (Req.persist _) k) = OnlyWaits (k tt)
+OnlyWaits (Prog.ask Req.readApic k) = (a : Apic) → a.bsp ≡ false → OnlyWaits (k a)
+OnlyWaits _ = ⊥
+
+pub only_waits : (c : CpuModel) (stopped : Option Stop) (r : Regs)
+    → IsQuiet r
+    → OnlyWaits (x86Isa c r (EntryPoint.accepted Accepted.init stopped))
+unfolding x86Isa X86.Isa.isaWithin X86.Isa.EntryPoint-run X86.Delivery.Startup.init X86.Sem.Sem.run
+    X86.Sem.Sem.◌>>=◌ X86.Sem.Sem.cpu X86.Sem.Sem.persist X86.Sem.Sem.ask X86.Sem.Sem.lift
+    X86.Sem.Sem.modifyRegs X86.Sem.Sem.stop X86.Machine.Prog.request X86.Machine.Prog.bind X86.Init.Basic.if◌then◌else◌
+only_waits c stopped r calm =
+    subst OnlyWaits
+      (sym (isaWithin_plain r (quiet_plain r calm) _ c (EntryPoint.accepted Accepted.init stopped)))
+      λ a other.
+        subst (λ (b : Bool). OnlyWaits (Prog.bind ((X86.Init.if b then X86.Delivery.Startup.begin
+            else X86.Sem.Sem.stop Stop.waitForSipi)
+          (record { cpu = c; start = r }) (Regs-afterInit r c)) λ x. Prog.ret x.1))
+          (sym other) tt
+
+-- ## The message
+
+unfoldable pub starting : Bits 8 → Regs → Regs
+starting page r = record r {
+  cs = X86.State.Segment.initial (Selector-ofBits (page +++ 0 # 8)) (X86.Base.Bits.zext 64 (page +++ 0 # 12));
+  rip = 0 # 64;
+}
+
+starts_there : (r : Regs) → waited r ≡ r → Wakes (starting (8 # 8) r)
+unfolding X86.Proofs.Unfold.all starting
+starts_there r fits = (false, false,
+    subst (λ r. awake false false (starting (8 # 8) r) ≡ starting (8 # 8) r) fits refl)
+
+abbrev Waking : Bool → Point → Regs → Type 0
+Waking x2 x r = (x.tune ≡ reset x2) × Wakes r
+
+abbrev pub Awake : Bool → Point → Regs → Type 0
+Awake x2 x r = (x.dropped ≡ true) × Waking x2 x r
+
+mod _ (part : Part) (x2 : Bool) where
+  apic : (f : Apic → Apic)
+      → ((a : Apic) → IsTuned (reset x2) (f (form (reset x2) a)))
+      → Holds.Keeps part Never (Waking x2) (X86.Sem.Registers.writeApic f)
+  apic f on =
+      Holds.keeps_apic part Never (Waking x2) f λ x w h.
+        (reset x2,
+          λ a fits.
+            subst (λ a. IsTuned (reset x2) (f a))
+              (subst (λ s. IsTuned s a) h.0 fits) (on a),
+          (refl, h.1))
+
+  change : (f : Regs → Regs)
+      → ((coded narrow : Bool) (r : Regs) → Wakes (f (awake coded narrow r)))
+      → Holds.Keeps part Never (Waking x2) (X86.Sem.Sem.modifyRegs f)
+  change f on =
+      Holds.keeps_change part Never (Waking x2) f λ x w h.
+        (h.0, subst (λ r. Wakes (f r)) h.1.2 (on h.1.0 h.1.1 w))
+
+  maybes : (s : Sem Unit) → Holds.Keeps part Never (Waking x2) s
+      → Holds.Keeps part Never (Waking x2) (X86.Sem.Sem.maybe s)
+  maybes s h = Holds.keeps_maybe part Never (Waking x2) s h
+
+  then : {A B : Type 0} {Last : Point → Regs → Type 0} (s : Sem A) (f : A → Sem B)
+      → Holds.Keeps part Never (Waking x2) s
+      → ((a : A) → Holds.Leads part Never (Waking x2) Last (f a))
+      → Holds.Leads part Never (Waking x2) Last (◌>>=◌ s f)
+  then s f h k = Holds.keeps_bind part Never (Waking x2) s f h k
+
+  whens : (b : Bool) (s : Sem Unit) → Holds.Keeps part Never (Waking x2) s
+      → Holds.Keeps part Never (Waking x2) (X86.Sem.Sem.when b s)
+  whens b s h = Holds.keeps_when part Never (Waking x2) b s h
+
+  bare : (s : Sem Unit) → Holds.Keeps part Never (Waking x2) s
+      → Holds.Keeps part Never (Waking x2)
+          (X86.Sem.Sem.unlessShownBare X86.Config.Choice.Choice.initKeepsControls s)
+  bare s h = then _ _ (Holds.keeps_bare part Never (Waking x2) _) λ b. whens _ s h
+
+  clears : Holds.Keeps part Never (Waking x2)
+      (X86.Sem.Sem.forM (λ clear. X86.Sem.Sem.maybe (X86.Sem.Sem.modifyRegs clear)) clearCet)
+  unfolding clearCet X86.Sem.Sem.forM
+  clears =
+      then _ _ (maybes _ (change _ λ c n r. (c, n, refl))) λ _.
+      then _ _ (maybes _ (change _ λ c n r. (c, n, refl))) λ _.
+      then _ _ (maybes _ (change _ λ c n r. (c, n, refl))) λ _.
+      Holds.keeps_pure part Never (Waking x2) tt
+
+  any_bits : (n : ℕ) → Holds.Keeps part Never (Waking x2) (X86.Sem.Sem.anyBits n)
+  unfolding X86.Sem.Sem.anyBits
+  any_bits n =
+      then _ _ (Holds.keeps_any part Never (Waking x2) _) λ _. Holds.keeps_pure part Never (Waking x2) _
+
+  halves : Holds.Keeps part Never (Waking x2)
+      (X86.Sem.Registers.usuallyKeepUpperHalves X86.Config.Choice.Choice.initUpperHalvesFree)
+  unfolding X86.Sem.Registers.usuallyKeepUpperHalves X86.Sem.Sem.whenShown
+      X86.Sem.Registers.forgetUpperHalf X86.Sem.Registers.setGpr X86.Sem.Registers.gpr
+  halves =
+      then _ _ (Holds.keeps_shows part Never (Waking x2) _) λ _.
+      whens _ _ (Holds.keeps_all part Never (Waking x2) _ _ λ g.
+        then _ _
+          (then _ _ (Holds.keeps_regs part Never (Waking x2)) λ _.
+            Holds.keeps_pure part Never (Waking x2) _) λ _.
+        then _ _ (any_bits 32) λ _.
+        change _ λ c n r. (c, n, refl))
+
+  amd : Holds.Keeps part Never (Waking x2)
+      (X86.Sem.Sem.whenQuirk X86.Config.Quirk.Quirk.amdInit do
+        X86.Sem.Sem.maybe (X86.Sem.Sem.modifyRegs λ r. record r { xss = 0 # 64 })
+        X86.Sem.Sem.maybe (X86.Sem.Sem.modifyRegs λ r. record r { cs.kind = readableCode })
+        rights ← X86.Sem.Sem.anyOf (0x83 # 16) [ 0x82 # 16 ]
+        X86.Sem.Sem.maybe
+            (X86.Sem.Sem.modifyRegs λ r.
+              record r { tr.accessRights = rights; tr.size = Size16To32.b16 })
+        X86.Sem.Sem.unlessShownBare X86.Config.Choice.Choice.initKeepsControls
+            (X86.Sem.Sem.modifyRegs λ r.
+              record r { xcr0 = X86.Std.Option.getD (X86.State.Control.Xcr0-ofBits (1 # 64)) r.xcr0 })
+        X86.Sem.Sem.unlessShownBare X86.Config.Choice.Choice.initKeepsControls
+            (X86.Sem.Sem.modifyRegs λ r. record r { debug.mask = X86.State.Debug.initial.mask }))
+  unfolding X86.Sem.Sem.whenQuirk X86.Sem.Sem.anyOf
+  amd =
+      then _ _ (Holds.keeps_quirk part Never (Waking x2) _) λ _.
+      whens _ _
+        (then _ _ (maybes _ (change _ λ c n r. (c, n, refl))) λ _.
+         then _ _ (maybes _ (change _ λ c n r. (true, n, refl))) λ _.
+         then _ _
+           (then _ _ (Holds.keeps_any part Never (Waking x2) _) λ _.
+             Holds.keeps_pure part Never (Waking x2) _) λ _.
+         then _ _ (maybes _ (change _ λ c n r. (c, true, refl))) λ _.
+         then _ _ (bare _ (change _ λ c n r. (c, n, refl))) λ _.
+         bare _ (change _ λ c n r. (c, n, refl)))
+
+  begins : Holds.Leads part Never (Waking x2) (Awake x2) X86.Delivery.Startup.begin
+  unfolding X86.Delivery.Startup.begin X86.Sem.Registers.setUintr
+  begins =
+      then _ _ (maybes _ (apic _ λ a. refl)) λ _.
+      then _ _ (maybes _ (apic _ λ a. refl)) λ _.
+      then _ _ (maybes _ (apic _ λ a. refl)) λ _.
+      then _ _ (Holds.keeps_quirk part Never (Waking x2) _) λ b.
+      then _ _ (settles b) λ _.
+      then _ _ (Holds.keeps_regs part Never (Waking x2)) λ r.
+      then _ _ (whens _ _ (maybes _ (change _ λ c n r. (c, n, refl)))) λ _.
+      then _ _ (maybes _ (change _ λ c n r. (c, n, refl))) λ _.
+      then _ _ (maybes _ (change _ λ c n r. (c, n, refl))) λ _.
+      then _ _ clears λ _.
+      then _ _ (Holds.keeps_quirk part Never (Waking x2) _) λ b.
+      then _ _ (whens _ _ (maybes _ (change _ λ c n r. (c, n, refl)))) λ _.
+      then _ _ amd λ _.
+      then _ _ halves λ _.
+      Holds.keeps_drop part Never (Waking x2) λ x w h. (refl, h)
+    where
+      settles : (b : Bool) → Holds.Keeps part Never (Waking x2)
+          (X86.Init.if b
+            then X86.Sem.Sem.maybe (X86.Sem.Registers.writeApic λ a. record a { priorityRaced = false })
+            else X86.Sem.Registers.writeApic λ a. record a { priorityRaced = false })
+      settles true = maybes _ (apic _ λ a. refl)
+      settles false = apic _ λ a. refl
+
+  abbrev pub Begun : Regs → Mem → Regs → After
+  Begun r m w x r' m' = Holds.Left part Never (Waking x2) (Awake x2) r m x w r' m'
+
+  -- What the processor's own code begins with. The message is the one that names page 8.
+  pub begun : (c : CpuModel) (stopped : Option Stop) (x : Point) (r : Regs) (m : Mem)
+      → waited r ≡ r
+      → x.tune ≡ reset x2
+      → Goes part (Begun r m) Never x r m
+          (x86Isa c r (EntryPoint.accepted (Accepted.sipi (8 # 8)) stopped))
+  unfolding x86Isa X86.Isa.isaWithin X86.Isa.EntryPoint-run X86.Delivery.Startup.sipi X86.Sem.Sem.run
+      X86.Sem.Sem.◌>>=◌ X86.Sem.Sem.modifyRegs X86.Machine.Prog.bind starting
+  begun c stopped x r m fits tuned =
+      let env : Env = record { cpu = c; start = r } in
+      let w = starting (8 # 8) r in
+      subst (Goes part (Begun r m) Never x r m)
+        (sym (isaWithin_plain r (quiet_plain r (waits_quiet r fits)) _ c
+          (EntryPoint.accepted (Accepted.sipi (8 # 8)) stopped)))
+        (goes_bind part (Begun r m) Never (λ y. Prog.ret y.1) (X86.Delivery.Startup.begin env w) x r m
+          (begins env x w r m (tuned, starts_there r fits)))

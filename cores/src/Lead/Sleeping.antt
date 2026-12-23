@@ -1,0 +1,857 @@
+-- The second processor, from its long sleep to its kernel's first instruction. It is halted until INIT makes it
+-- wait for the start-up message, and that message sends it to its start code.
+
+from Cores.Lead.Claimed use Ended, IsQuiet, Later, Unstopped
+from Cores.Lead.Follows use Acts, Claim, Passes, Reads, Same-in
+from Cores.Lead.Goes use After, Goes, Point, goes_map
+from Cores.Lead.Leading use at_offset
+from Cores.Lead.Places use
+    byte_of, descriptors, holds_from, is_descriptors, is_second_code, is_second_kernel, second_code, second_part,
+    wake_code
+from Cores.Lead.Plain use Hears, StillWaits, hears, sends_nothing
+from Cores.Lead.Rising use Stands, starts
+from Cores.Lead.Second use waking
+from Cores.Lead.Signals use
+    Comes, Few, Resets, Starts, calm_apic, comes, forgotten, few_timers, forgetting, ticks_nothing, welcome
+from Cores.Lead.Waits use IsBlank, Waited, quiet_flat, waits
+from Cores.Lead.Wakes use
+    Awake, Begun, Never, OnlyWaits, Waits, begun, inits, only_waits, reset, resets_silent, usable, waited,
+    waits_quiet, wakes_quiet
+from Cores.Lead.Ways use Arrived, OnWay, Timers, its_isa, held, timers_pass, timers_told
+from Cores.Lead.Works use Becomes, Does, Idles, Stepped, Told, stored, works, works_calmly
+from Microkernel.Stub.Beginning use untouched
+from Microkernel.Stub.Evaluate use Mem, overlay
+from Microkernel.Stub.Keeps use Unchanged
+from Microkernel.Stub.Lifts use me
+from Microkernel.Stub.Setting use Counts, IsTuned, Setting
+from Microkernel.Stub.Stages use Runs
+from Microkernel.Stub.Works use is_trap, mem_of
+use Microkernel2.Stub.Code
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Contents, PAddr
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Base.Bits use Bits
+from X86.Machine.Accept use Accepted
+from X86.Init use eqFin, ◌#◌
+from X86.Isa use x86Isa
+from X86.Machine.ApicRules use Apic-afterInit, Apic-receive
+from X86.Machine.Memory use eqAgent
+use X86.Machine.Processor
+from X86.Machine.Processor use EntryPoint, Processor, ProcessorEvent, Status, Status-stop?
+from X86.Machine.Prog use Prog, Stop
+from X86.Machine.Step use Processor-Step
+from X86.Proofs.Basics use and_left, and_right, by_cases
+from X86.State.Apic use Apic, ApicSignal
+from X86.State.Regs use Regs
+from X86.Std.Fin use first
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What only the second processor may ever touch
+abbrev pub is_own : PAddr → Bool
+is_own a = leb 0x90_0000 a && ltb a 0x100_0000
+
+-- Its start code and its descriptors are there.
+abbrev pub own_code : Mem → Mem
+own_code m a =
+    cond (is_second_code a) (byte_of Microkernel2.Stub.Code.block15 (a - 0x90_0f00) # 8)
+      (cond (is_descriptors a) (byte_of descriptors (a - 0x90_0fe0) # 8) (m a))
+
+or_right : (a : Bool) {b : Bool} → b ≡ true → a || b ≡ true
+or_right true h = refl
+or_right false h = h
+
+pub same_code : (dropped : Bool) (a : PAddr)
+    → second_part.runs dropped a ≡ true
+    → second_part.same dropped a ≡ true
+same_code dropped a h = or_right (leb 0x90_1000 a || is_second_kernel a) h
+
+-- ## Memory
+
+-- `left` is how many messages the first processor has still to send. Before the first of them, it writes the code
+-- that the second wakes up to.
+pub record Kept (old : Mem) (left : ℕ) (m : Mem) : Type 0 where
+  pub same : Unchanged is_own old m
+  pub wakes : leb 2 left ≡ false → holds_from 0x8000 wake_code m ≡ true
+
+whole : (old m : Mem)
+    → own_code old ≡ old
+    → Unchanged is_own old m
+    → holds_from 0x8000 wake_code m ≡ true
+    → second_code m ≡ m
+whole old m code same there = λ i a. go a (leb 0x8000 a && ltb a 0x8020) refl i
+  where
+    own_a : (a : ℕ) → 0x90_0000 ≤ a → a < 0x100_0000 → is_own a ≡ true
+    own_a a l k = rw ((leb-eq-true_iff 0x90_0000 a).1 l, (ltb-eq-true_iff a 0x100_0000).1 k) refl
+
+    both : (a : ℕ) (b d : Bool) → is_second_code a ≡ b → is_descriptors a ≡ d
+        → cond b (byte_of Microkernel2.Stub.Code.block15 (a - 0x90_0f00) # 8)
+            (cond d (byte_of descriptors (a - 0x90_0fe0) # 8) (m a))
+          ≡ m a
+    both a false false e f = refl
+    both a true d e f =
+        let inside : is_own a ≡ true =
+          own_a a (at_least ((leb-eq-true_iff 0x90_0f00 a).0 (and_left (leb 0x90_0f00 a) _ e)))
+            (at_most ((ltb-eq-true_iff a 0x90_0fe0).0 (and_right (leb 0x90_0f00 a) _ e))) in
+        subst (λ b. cond b (byte_of Microkernel2.Stub.Code.block15 (a - 0x90_0f00) # 8)
+            (cond (is_descriptors a) (byte_of descriptors (a - 0x90_0fe0) # 8) (old a)) ≡ old a) e
+          (ap (λ m. m a) code)
+        ∙ sym (same a inside)
+      where
+        at_least : 0x90_0f00 ≤ a → 0x90_0000 ≤ a
+        at_least l = omega
+
+        at_most : a < 0x90_0fe0 → a < 0x100_0000
+        at_most l = omega
+    both a false true e f =
+        let inside : is_own a ≡ true =
+          own_a a (at_least ((leb-eq-true_iff 0x90_0fe0 a).0 (and_left (leb 0x90_0fe0 a) _ f)))
+            (at_most ((ltb-eq-true_iff a 0x90_1000).0 (and_right (leb 0x90_0fe0 a) _ f))) in
+        subst (λ d. cond d (byte_of descriptors (a - 0x90_0fe0) # 8) (old a) ≡ old a) f
+          (subst (λ b. cond b (byte_of Microkernel2.Stub.Code.block15 (a - 0x90_0f00) # 8)
+              (cond (is_descriptors a) (byte_of descriptors (a - 0x90_0fe0) # 8) (old a)) ≡ old a) e
+            (ap (λ m. m a) code))
+        ∙ sym (same a inside)
+      where
+        at_least : 0x90_0fe0 ≤ a → 0x90_0000 ≤ a
+        at_least l = omega
+
+        at_most : a < 0x90_1000 → a < 0x100_0000
+        at_most l = omega
+
+    go : (a : ℕ) (b : Bool) → (leb 0x8000 a && ltb a 0x8020) ≡ b → second_code m a ≡ m a
+    go a true e =
+        let from : 0x8000 ≤ a = (leb-eq-true_iff 0x8000 a).0 (and_left (leb 0x8000 a) _ e) in
+        let to : a < 0x8020 = (ltb-eq-true_iff a 0x8020).0 (and_right (leb 0x8000 a) _ e) in
+        rw e (at_offset 0x8000 wake_code m there (a - 0x8000) omega ∙ ap m omega)
+    go a false e = rw e (both a (is_second_code a) (is_descriptors a) refl refl)
+
+-- ## What it is doing
+
+abbrev pub Nowhere : After
+Nowhere _ _ _ = ⊥
+
+mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (x2 on : Bool) (counts : Counts) (old : Mem) where
+  abbrev the_isa : (Regs → EntryPoint → Prog Regs)
+  the_isa r en = x86Isa (cfg.cpu (first 0)) r en
+
+  -- As the loader leaves it
+  abbrev pub resting : Point
+  resting = record { tune = untouched false x2 on counts; left = 0; dropped = false }
+
+  pub record Asleep (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    pub init : Bool
+    pub start : Bool
+    pub at : x ≡ resting
+    pub halted : c.status ≡ Status.stopped Stop.halted
+    pub blank : IsBlank c
+    pub calm : IsQuiet c.regs
+    pub fits : usable c.regs ≡ c.regs
+    pub tuned : IsTuned (untouched false x2 on counts) (forgetting c.apic)
+    pub few : Few init start l
+    pub resets : Resets (leb 2 left) init c.apic.initPending
+    pub starts : Starts (leb 1 left) start c.apic.sipiVector
+    pub kept : Kept old left m
+
+  -- What takes the processor to where it waits
+  abbrev pub is_reset : EntryPoint → Bool
+  is_reset (EntryPoint.accepted Accepted.init _) = true
+  is_reset _ = false
+
+  -- INIT is under way.
+  pub record Entering (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    pub start : Bool
+    pub before : Mem
+    pub tune : x.tune ≡ reset x2
+    pub sends : x.left ≡ 0
+    pub entry : EntryPoint
+    pub by_init : is_reset entry ≡ true
+    pub rest : Prog Regs
+    pub running : c.status ≡ Status.running entry rest
+    pub idles : Idles x.tune c
+    pub goes : Goes second_part (Ended second_part Nowhere) (Waits before) x c.regs m rest
+    pub only : OnlyWaits rest
+    pub few : Few false start l
+    pub sent : leb 2 left ≡ false
+    pub starts : Starts (leb 1 left) start c.apic.sipiVector
+    pub kept : Kept old left before
+
+  -- It waits for the start-up message.
+  pub record Waiting (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    pub start : Bool
+    pub tune : x.tune ≡ reset x2
+    pub sends : x.left ≡ 0
+    pub waiting : c.status ≡ Status.stopped Stop.waitForSipi
+    pub blank : IsBlank c
+    pub fits : waited c.regs ≡ c.regs
+    pub tuned : IsTuned x.tune c.apic
+    pub few : Few false start l
+    pub sent : leb 2 left ≡ false
+    pub starts : Starts (leb 1 left) start c.apic.sipiVector
+    pub kept : Kept old left m
+
+  abbrev pub Awoken : Mem → After
+  Awoken before x r m = Awake x2 x r × (m ≡ before)
+
+  -- The message has come.
+  pub record Leaving (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    pub before : Mem
+    pub sends : x.left ≡ 0
+    pub entry : EntryPoint
+    pub rest : Prog Regs
+    pub running : c.status ≡ Status.running entry rest
+    pub idles : Idles x.tune c
+    pub goes : Goes second_part (Ended second_part (Awoken before)) Unstopped x c.regs m rest
+    pub timers : Timers l
+    pub sent : leb 1 left ≡ false
+    pub kept : Kept old left before
+
+  abbrev pub There : Mem → After
+  There before = Stands (cfg.cpu (first 0)) runs before x2
+
+  pub data Sleeps (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    asleep : (it : Asleep left x c l m) → Sleeps left x c l m
+    entering : (it : Entering left x c l m) → Sleeps left x c l m
+    waiting : (it : Waiting left x c l m) → Sleeps left x c l m
+    leaving : (it : Leaving left x c l m) → Sleeps left x c l m
+    rising :
+        (before : Mem) (on_way : OnWay second_part cfg (There before) x c l m) (sent : leb 1 left ≡ false)
+        (kept : Kept old left before)
+        → Sleeps left x c l m
+
+  -- What the message leads to
+  pub data Leaves (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    leaving : (it : Leaving left x c l m) → Leaves left x c l m
+    rising :
+        (before : Mem) (on_way : OnWay second_part cfg (There before) x c l m) (sent : leb 1 left ≡ false)
+        (kept : Kept old left before)
+        → Leaves left x c l m
+
+  pub it_leaves : {left : ℕ} {x : Point} {c : Processor} {l : List ApicSignal} {m : Mem}
+      → Leaves left x c l m
+      → Sleeps left x c l m
+  it_leaves (Leaves.leaving it) = Sleeps.leaving it
+  it_leaves (Leaves.rising before on_way sent kept) = Sleeps.rising before on_way sent kept
+
+  pub record Risen (left : ℕ) (x : Point) (c : Processor) (l : List ApicSignal) (m : Mem) : Type 0 where
+    pub before : Mem
+    pub there : Arrived second_part cfg (There before) x c l m
+    pub sent : leb 1 left ≡ false
+    pub kept : Kept old left before
+
+  abbrev pub SleepsOrThere : ℕ → Claim
+  SleepsOrThere left x c l m = Sleeps left x c l m ⊎ Risen left x c l m
+
+  -- ## The tokens
+
+  abbrev Tracked : ℕ → Bool → List ApicSignal → Apic → Type 0
+  Tracked left start l a = Few false start l × Starts (leb 1 left) start a.sipiVector
+
+  start_taken : (unsent : Bool) (v : Option (Bits 8)) → Starts unsent true v → unsent ≡ false
+  start_taken false v h = refl
+  start_taken true none h = absurd (false≢true (sym (h refl)))
+  start_taken true (some page) h = h.0
+
+  start_lost : (unsent : Bool) (v : Option (Bits 8)) → Starts unsent true v → Starts unsent false v
+  start_lost unsent none h = λ _. refl
+  start_lost unsent (some page) h = (h.0, refl, h.2)
+
+  init_taken : (unsent pending : Bool) → Resets unsent true pending → unsent ≡ false
+  init_taken false pending h = refl
+  init_taken true false h = absurd (false≢true (sym (h refl)))
+  init_taken true true h = h.0
+
+  no_vector : (unsent on_way : Bool) (v : Option (Bits 8)) → Starts unsent on_way v → Starts unsent on_way none
+  no_vector unsent on_way none h = h
+  no_vector unsent on_way (some page) h = λ _. h.1
+
+  mod _ (code : own_code old ≡ old)
+      (ram : (a : PAddr) → second_part.reads a ≡ true → Config.isRam cfg a ≡ true) where
+    abbrev pub Step : Processor → ProcessorEvent → Processor → Type 0
+    Step = Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg)
+
+    halted_ready : Status.stopped Stop.halted ≡ Status.ready → ⊥
+    halted_ready e = cc
+
+    halted_waits : Status.stopped Stop.halted ≡ Status.stopped Stop.waitForSipi → ⊥
+    halted_waits e = cc
+
+    waits_ready : Status.stopped Stop.waitForSipi ≡ Status.ready → ⊥
+    waits_ready e = cc
+
+    acts : {x : Point} {c' : Processor} {l : List ApicSignal} {m : Mem} (left : ℕ) (e : ProcessorEvent)
+        → Does second_part m x x e
+        → stored e ≡ []
+        → Sleeps left x c' l m
+        → Acts second_part (SleepsOrThere left) x m e c' l
+    acts {x} {c'} {l} {m} left e does nothing h = record {
+      next = x;
+      does = does;
+      holds = inl (subst (λ b. Sleeps left x c' l (overlay b m)) (sym nothing) h);
+    }
+
+    same_apic : {c : Processor} (a : Apic) → a ≡ c.apic → record c { apic = a } ≡ c
+    same_apic {c} a e = ap (λ a. record c { apic = a }) e
+
+    -- ## While it is halted
+
+    from_asleep : {left : ℕ} {x : Point} {c c' : Processor} {e : ProcessorEvent}
+        {now next : List ApicSignal} (m : Mem)
+        → Asleep left x c now m
+        → Waited x86Isa (cfg.cpu (first 0)) c e c'
+        → Passes e now next
+        → Acts second_part (SleepsOrThere left) x m e c' next
+    unfolding Processor.enter Apic-receive Apic-afterInit
+    from_asleep {left} {x} {c} {next} m it (Waited.receives message) (before, after, is, then) =
+        elim (comes it.init it.start before message after (subst (Few it.init it.start) is it.few)) [
+          | Comes.ticks timer few ↦
+              acts left (ProcessorEvent.receive message) (refl, refl) refl
+                (subst (λ c. Sleeps left x c next m)
+                  (sym (same_apic (Apic-receive c.apic message)
+                    (ap (Apic-receive c.apic) timer
+                      ∙ ticks_nothing (untouched false x2 on counts) refl c.apic it.tuned)))
+                  (Sleeps.asleep (record {
+                    init = it.init;
+                    start = it.start;
+                    at = it.at;
+                    halted = it.halted;
+                    blank = it.blank;
+                    calm = it.calm;
+                    fits = it.fits;
+                    tuned = it.tuned;
+                    few = subst (Few it.init it.start) (sym then) few;
+                    resets = it.resets;
+                    starts = it.starts;
+                    kept = it.kept;
+                  })))
+          | Comes.resets is_init may few ↦
+              acts left (ProcessorEvent.receive message) (refl, refl) refl
+                (subst (λ message. Sleeps left x (record c { apic = Apic-receive c.apic message }) next m)
+                  (sym is_init)
+                  (Sleeps.asleep (record {
+                    init = false;
+                    start = it.start;
+                    at = it.at;
+                    halted = it.halted;
+                    blank = record {
+                      no_tlb = it.blank.no_tlb;
+                      no_guest = it.blank.no_guest;
+                      no_ahead = it.blank.no_ahead;
+                    };
+                    calm = it.calm;
+                    fits = it.fits;
+                    tuned = λ i. record (it.tuned i) { sipiVector = none };
+                    few = subst (Few false it.start) (sym then) few;
+                    resets =
+                        (init_taken (leb 2 left) c.apic.initPending
+                          (subst (λ b. Resets (leb 2 left) b c.apic.initPending) may it.resets), refl);
+                    starts = no_vector (leb 1 left) it.start c.apic.sipiVector it.starts;
+                    kept = it.kept;
+                  })))
+          | Comes.starts is_start may few ↦
+              acts left (ProcessorEvent.receive message) (refl, refl) refl
+                (subst (λ message. Sleeps left x (record c { apic = Apic-receive c.apic message }) next m)
+                  (sym is_start)
+                  (Sleeps.asleep (record {
+                    init = it.init;
+                    start = false;
+                    at = it.at;
+                    halted = it.halted;
+                    blank = record {
+                      no_tlb = it.blank.no_tlb;
+                      no_guest = it.blank.no_guest;
+                      no_ahead = it.blank.no_ahead;
+                    };
+                    calm = it.calm;
+                    fits = it.fits;
+                    tuned = λ i. record (it.tuned i) { sipiVector = some (8 # 8) };
+                    few = subst (Few it.init false) (sym then) few;
+                    resets = it.resets;
+                    starts =
+                        (start_taken (leb 1 left) c.apic.sipiVector
+                          (subst (λ b. Starts (leb 1 left) b c.apic.sipiVector) may it.starts), refl, refl);
+                    kept = it.kept;
+                  })))
+        ]
+    from_asleep {left} {x} {c} {next} m it (Waited.loses page pending) (before, after, is, then) =
+        elim (comes it.init it.start before _ after (subst (Few it.init it.start) is it.few)) [
+          | Comes.ticks timer few ↦ absurd cc
+          | Comes.resets is_init may few ↦ absurd cc
+          | Comes.starts is_start may few ↦
+              acts left (ProcessorEvent.receive (ApicSignal.sipi page)) (refl, refl) refl
+                (Sleeps.asleep (record {
+                  init = it.init;
+                  start = false;
+                  at = it.at;
+                  halted = it.halted;
+                  blank = it.blank;
+                  calm = it.calm;
+                  fits = it.fits;
+                  tuned = it.tuned;
+                  few = subst (Few it.init false) (sym then) few;
+                  resets = it.resets;
+                  starts =
+                      start_lost (leb 1 left) c.apic.sipiVector
+                        (subst (λ b. Starts (leb 1 left) b c.apic.sipiVector) may it.starts);
+                  kept = it.kept;
+                }))
+        ]
+    from_asleep {left} {x} {c} {next} m it (Waited.fetches a) same =
+        acts left _ (refl, refl) refl
+          (Sleeps.asleep (subst (λ l. Asleep left x c l m) (sym same) it))
+    from_asleep m it (Waited.starts ready) same = absurd (halted_ready (sym it.halted ∙ ready))
+    from_asleep {left} {x} {c} {now} {next} m it (Waited.resets pending) same =
+        let (sent, no_other) = subst (Resets (leb 2 left) it.init) pending it.resets in
+        let y : Point = record x { tune = reset x2 } in
+        let running = EntryPoint.accepted Accepted.init (Status-stop? c.status) in
+        let still_there : record c.apic { initPending = true } ≡ c.apic =
+          λ i. record c.apic { initPending = sym pending i } in
+        record {
+          next = y;
+          does = (refl, refl);
+          holds =
+              inl (Sleeps.entering (record {
+                start = it.start;
+                before = m;
+                tune = refl;
+                sends = ap (λ x. x.left) it.at;
+                entry = running;
+                by_init = refl;
+                rest = the_isa c.regs running;
+                running = refl;
+                idles = record {
+                  flat = quiet_flat c.regs it.calm;
+                  no_tlb = it.blank.no_tlb;
+                  no_guest = it.blank.no_guest;
+                  silent =
+                      subst (λ a. IsTuned (reset x2) (Apic-afterInit a)) still_there
+                        (resets_silent x2 on counts (forgetting c.apic) c.apic.sipiVector it.tuned);
+                  no_ahead = refl;
+                };
+                goes =
+                    goes_map second_part Never (Ended second_part Nowhere) (Waits m) (Waits m)
+                      (λ _ _ _ _ never. absurd never) (λ _ _ _ _ h. h)
+                      (the_isa c.regs running) y c.regs m
+                      (inits second_part (cfg.cpu (first 0)) (Status-stop? c.status) y c.regs m it.calm
+                        it.fits refl);
+                only = only_waits (cfg.cpu (first 0)) (Status-stop? c.status) c.regs it.calm;
+                few =
+                    subst (Few false it.start) (sym same)
+                      (subst (λ b. Few b it.start now) no_other it.few);
+                sent = sent;
+                starts = it.starts;
+                kept = it.kept;
+              }));
+        }
+    from_asleep m it (Waited.wakes page waits_for sent) same =
+        absurd (halted_waits (sym it.halted ∙ waits_for))
+
+    -- ## While it waits
+
+    from_waiting : {left : ℕ} {x : Point} {c c' : Processor} {e : ProcessorEvent}
+        {now next : List ApicSignal} (m : Mem)
+        → Waiting left x c now m
+        → Waited x86Isa (cfg.cpu (first 0)) c e c'
+        → Passes e now next
+        → Acts second_part (SleepsOrThere left) x m e c' next
+    unfolding Processor.enter Apic-receive
+    from_waiting {left} {x} {c} {next} m it (Waited.receives message) (before, after, is, then) =
+        elim (comes false it.start before message after (subst (Few false it.start) is it.few)) [
+          | Comes.ticks timer few ↦
+              acts left (ProcessorEvent.receive message) (refl, refl) refl
+                (subst (λ c. Sleeps left x c next m)
+                  (sym (same_apic (Apic-receive c.apic message)
+                    (ap (Apic-receive c.apic) timer
+                      ∙ ticks_nothing x.tune (ap (λ s. s.masked) it.tune) c.apic (forgotten c.apic it.tuned))))
+                  (Sleeps.waiting (record {
+                    start = it.start;
+                    tune = it.tune;
+                    sends = it.sends;
+                    waiting = it.waiting;
+                    blank = it.blank;
+                    fits = it.fits;
+                    tuned = it.tuned;
+                    few = subst (Few false it.start) (sym then) few;
+                    sent = it.sent;
+                    starts = it.starts;
+                    kept = it.kept;
+                  })))
+          | Comes.resets is_init may few ↦ absurd (false≢true may)
+          | Comes.starts is_start may few ↦
+              acts left (ProcessorEvent.receive message) (refl, refl) refl
+                (subst (λ message. Sleeps left x (record c { apic = Apic-receive c.apic message }) next m)
+                  (sym is_start)
+                  (Sleeps.waiting (record {
+                    start = false;
+                    tune = it.tune;
+                    sends = it.sends;
+                    waiting = it.waiting;
+                    blank = record {
+                      no_tlb = it.blank.no_tlb;
+                      no_guest = it.blank.no_guest;
+                      no_ahead = it.blank.no_ahead;
+                    };
+                    fits = it.fits;
+                    tuned = λ i. record (it.tuned i) { sipiVector = some (8 # 8) };
+                    few = subst (Few false false) (sym then) few;
+                    sent = it.sent;
+                    starts =
+                        (start_taken (leb 1 left) c.apic.sipiVector
+                          (subst (λ b. Starts (leb 1 left) b c.apic.sipiVector) may it.starts), refl, refl);
+                    kept = it.kept;
+                  })))
+        ]
+    from_waiting {c} m it (Waited.loses page pending) passes =
+        absurd (false≢true (sym (calm_apic c.apic it.tuned).0 ∙ pending))
+    from_waiting {left} {x} {c} {next} m it (Waited.fetches a) same =
+        acts left _ (refl, refl) refl
+          (Sleeps.waiting (subst (λ l. Waiting left x c l m) (sym same) it))
+    from_waiting m it (Waited.starts ready) same = absurd (waits_ready (sym it.waiting ∙ ready))
+    from_waiting {c} m it (Waited.resets pending) same =
+        absurd (false≢true (sym (calm_apic c.apic it.tuned).0 ∙ pending))
+    from_waiting {left} {x} {c} {now} {next} m it (Waited.wakes page waits_for sent) same =
+        let (none_left, no_more, is_8) = subst (Starts (leb 1 left) it.start) sent it.starts in
+        subst
+          (λ page.
+            Acts second_part (SleepsOrThere left) x m (ProcessorEvent.interrupt (Accepted.sipi page))
+              (Processor.enter (record c { readAhead = none }) x86Isa (cfg.cpu (first 0))
+                (EntryPoint.accepted (Accepted.sipi page) (Status-stop? c.status)))
+              next)
+          (sym is_8)
+          (record {
+            next = x;
+            does = (refl, refl);
+            holds =
+                inl (Sleeps.leaving (record {
+                  before = m;
+                  sends = it.sends;
+                  entry = woken;
+                  rest = the_isa c.regs woken;
+                  running = refl;
+                  idles = record {
+                    flat = quiet_flat c.regs (waits_quiet c.regs it.fits);
+                    no_tlb = it.blank.no_tlb;
+                    no_guest = it.blank.no_guest;
+                    silent = it.tuned;
+                    no_ahead = refl;
+                  };
+                  goes =
+                      goes_map second_part (Begun second_part x2 c.regs m)
+                        (Ended second_part (Awoken m)) Never Unstopped
+                        (λ y z r' m' h. (quiet_flat y (wakes_quiet y h.still.1.1), (h.still, h.memory)))
+                        (λ _ _ _ _ never. never) (the_isa c.regs woken) x c.regs m
+                        (begun second_part x2 (cfg.cpu (first 0)) (Status-stop? c.status) x c.regs m
+                          it.fits it.tune);
+                  timers =
+                      few_timers next (
+                        subst (Few false false) (sym same)
+                          (subst (λ b. Few false b now) no_more it.few));
+                  sent = none_left;
+                  kept = it.kept;
+                }));
+          })
+      where
+        woken : EntryPoint
+        woken = EntryPoint.accepted (Accepted.sipi (8 # 8)) (Status-stop? c.status)
+
+    -- ## While it runs
+
+    tracks : (left : ℕ) (start : Bool) (tune : Setting) (masked : tune.masked ≡ true) (a a' : Apic)
+        (e : ProcessorEvent) {now next : List ApicSignal}
+        → IsTuned tune a
+        → Hears e a a'
+        → Passes e now next
+        → Few false start now
+        → Starts (leb 1 left) start a.sipiVector
+        → (start' : Bool) × Few false start' next × Starts (leb 1 left) start' a'.sipiVector
+    unfolding Apic-receive
+    tracks left start tune masked a a' (ProcessorEvent.receive message) {now} {next} tuned hears
+          (before, after, is, then) few starts =
+        elim (comes false start before message after (subst (Few false start) is few)) [
+          | Comes.ticks timer few ↦
+              (start, subst (Few false start) (sym then) few,
+                subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector)
+                  (sym (hears
+                    ∙ ap (Apic-receive a) timer
+                    ∙ ticks_nothing tune masked a (forgotten a tuned)))
+                  starts)
+          | Comes.resets is_init may few ↦ absurd (false≢true may)
+          | Comes.starts is_start may few ↦
+              (false, subst (Few false false) (sym then) few,
+                subst (λ (a : Apic). Starts (leb 1 left) false a.sipiVector)
+                  (sym (hears ∙ ap (Apic-receive a) is_start))
+                  (start_taken (leb 1 left) a.sipiVector
+                    (subst (λ b. Starts (leb 1 left) b a.sipiVector) may starts), refl, refl))
+        ]
+    tracks left start tune masked a a' (ProcessorEvent.memory _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' ProcessorEvent.tau tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' (ProcessorEvent.platform _ _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' (ProcessorEvent.commit _ _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' (ProcessorEvent.raise _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' (ProcessorEvent.interrupt _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' (ProcessorEvent.speculative _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' (ProcessorEvent.early _) tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+    tracks left start tune masked a a' ProcessorEvent.evict tuned hears same few starts =
+        (start, subst (Few false start) (sym same) few,
+          subst (λ (a : Apic). Starts (leb 1 left) start a.sipiVector) (sym hears) starts)
+
+    -- What this processor is told of memory
+    told_few : {Fixed : PAddr → Type 0} (seen : Contents) (start : Bool) (e : ProcessorEvent)
+        {now next : List ApicSignal}
+        → Few false start now
+        → Reads Fixed seen e
+        → Passes e now next
+        → Told Fixed me seen e
+    told_few seen start (ProcessorEvent.receive m) few reads (before, after, is, _) =
+        welcome false start refl (comes false start before m after (subst (Few false start) is few))
+    told_few seen start (ProcessorEvent.memory _) few reads passes = reads
+    told_few seen start ProcessorEvent.tau few reads passes = tt
+    told_few seen start (ProcessorEvent.platform _ _) few reads passes = tt
+    told_few seen start (ProcessorEvent.commit _ _) few reads passes = tt
+    told_few seen start (ProcessorEvent.raise _) few reads passes = tt
+    told_few seen start (ProcessorEvent.interrupt _) few reads passes = tt
+    told_few seen start (ProcessorEvent.speculative _) few reads passes = tt
+    told_few seen start (ProcessorEvent.early _) few reads passes = tt
+    told_few seen start ProcessorEvent.evict few reads passes = tt
+
+    from_entering : {left : ℕ} {x : Point} {c c' : Processor} {e : ProcessorEvent}
+        {now next : List ApicSignal} (seen : Contents)
+        → Entering left x c now (mem_of seen)
+        → Step c e c'
+        → Reads (Same-in second_part x) seen e
+        → Passes e now next
+        → Acts second_part (SleepsOrThere left) x (mem_of seen) e c' next
+    from_entering {left} {x} {c} {c'} {e} {now} {next} seen it step reads passes =
+        let calm = calm_apic c.apic it.idles.silent in
+        let went =
+          works second_part (Same-in second_part x) me seen x (same_code x.dropped) ram x86Isa Nowhere
+            (Waits it.before) it.idles it.running it.goes step
+            (told_few {Fixed = Same-in second_part x} seen it.start e it.few reads passes) in
+        let (hears, still) =
+          hears x86Isa c (calm.2 ∙ ap (λ s. s.bsp) it.tune) calm.0 it.idles.no_ahead it.running it.only step in
+        let (start, few, starts) =
+          tracks left it.start x.tune (ap (λ s. s.masked) it.tune) c.apic c'.apic e it.idles.silent
+            hears passes it.few it.starts in
+        record {
+          next = went.next;
+          does = went.does;
+          holds = inl (after went still start few starts);
+        }
+      where
+        still_so :
+            (went : Stepped second_part (Same-in second_part x) me seen x (same_code x.dropped)
+              {p = cfg.profile} {cpu = cfg.cpu (first 0)} ram x86Isa Nowhere (Waits it.before) it.entry it.rest e c')
+            → went.next.tune ≡ x.tune
+        still_so went = elim went.tunes [
+          | inl same ↦ same
+          | inr (f, k, whole) ↦ absurd (subst OnlyWaits whole it.only)
+        ]
+
+        after :
+            (went : Stepped second_part (Same-in second_part x) me seen x (same_code x.dropped)
+              {p = cfg.profile} {cpu = cfg.cpu (first 0)} ram x86Isa Nowhere (Waits it.before) it.entry it.rest e c')
+            → StillWaits c'.status
+            → (start : Bool) → Few false start next
+            → Starts (leb 1 left) start c'.apic.sipiVector
+            → Sleeps left went.next c' next (overlay (stored e) (mem_of seen))
+        after went still start few starts = elim went.becomes [
+          | Becomes.onwards rest status goes_on ↦
+              Sleeps.entering (record {
+                start = start;
+                before = it.before;
+                tune = still_so went ∙ it.tune;
+                sends = sends_nothing {m = mem_of seen} {x = x} {y = went.next} e went.does ∙ it.sends;
+                entry = it.entry;
+                by_init = it.by_init;
+                rest = rest;
+                running = status;
+                idles = went.idles;
+                goes = goes_on;
+                only = subst StillWaits status still;
+                few = few;
+                sent = it.sent;
+                starts = starts;
+                kept = it.kept;
+              })
+          | Becomes.ends status done ↦ absurd done
+          | Becomes.stops s status done ↦ waits_now s status done
+        ]
+          where
+            waits_now : (s : Stop)
+                → c'.status ≡ Status.stopped s
+                → Waits it.before s went.next c'.regs (overlay (stored e) (mem_of seen))
+                → Sleeps left went.next c' next (overlay (stored e) (mem_of seen))
+            waits_now Stop.waitForSipi status (fits, same) =
+                Sleeps.waiting (record {
+                  start = start;
+                  tune = still_so went ∙ it.tune;
+                  sends = sends_nothing {m = mem_of seen} {x = x} {y = went.next} e went.does ∙ it.sends;
+                  waiting = status;
+                  blank = record {
+                    no_tlb = went.idles.no_tlb;
+                    no_guest = went.idles.no_guest;
+                    no_ahead = went.idles.no_ahead;
+                  };
+                  fits = fits;
+                  tuned = went.idles.silent;
+                  few = few;
+                  sent = it.sent;
+                  starts = starts;
+                  kept = subst (Kept old left) (sym same) it.kept;
+                })
+            waits_now Stop.halted status done = absurd done
+            waits_now Stop.shutdown status done = absurd done
+            waits_now (Stop.waiting _) status done = absurd done
+
+    rises_now : {left : ℕ} {x : Point} {c : Processor} {l : List ApicSignal} {m : Mem}
+        → x.left ≡ 0
+        → c.status ≡ Status.ready
+        → Idles x.tune c
+        → Awake x2 x c.regs
+        → Timers l
+        → leb 1 left ≡ false
+        → Kept old left m
+        → Leaves left x c l m
+    rises_now {left} {x} {c} {l} {m} sends ready idles (dropped, (tune, wakes)) timers sent kept =
+        let there : waking x2 ≡ x =
+          λ i. record { tune = sym tune i; left = sym sends i; dropped = sym dropped i } in
+        let none_first : leb 2 left ≡ false = fewer_yet left sent in
+        Leaves.rising m
+          (OnWay.between 13
+            (record {
+              ready = ready;
+              blank = record {
+                no_tlb = idles.no_tlb;
+                no_guest = idles.no_guest;
+                no_ahead = idles.no_ahead;
+              };
+              tuned = idles.silent;
+              leads =
+                  subst
+                    (λ x.
+                      Later second_part (its_isa second_part cfg (There m)) (There m) 14 x c.regs m)
+                    there
+                    (starts (cfg.cpu (first 0)) runs m x2
+                      (whole old m code kept.same (kept.wakes none_first)) c.regs wakes);
+            })
+            timers)
+          sent kept
+      where
+        fewer_yet : (left : ℕ) → leb 1 left ≡ false → leb 2 left ≡ false
+        fewer_yet left e =
+            by_cases (leb 2 left)
+              (λ two.
+                let l : 2 ≤ left = (leb-eq-true_iff 2 left).0 two in
+                absurd (false≢true (sym e ∙ (leb-eq-true_iff 1 left).1 omega)))
+              λ none_left. none_left
+
+    pub from_leaving : {left : ℕ} {x : Point} {c c' : Processor} {e : ProcessorEvent}
+        {now next : List ApicSignal} (seen : Contents)
+        → Leaving left x c now (mem_of seen)
+        → Step c e c'
+        → Reads (Same-in second_part x) seen e
+        → Passes e now next
+        → Acts second_part (Leaves left) x (mem_of seen) e c' next
+    from_leaving {left} {x} {c} {c'} {e} {now} {next} seen it step reads passes =
+        let went =
+          works second_part (Same-in second_part x) me seen x (same_code x.dropped) ram x86Isa
+            (Awoken it.before) Unstopped it.idles it.running it.goes step
+            (timers_told {Fixed = Same-in second_part x} seen e it.timers reads passes) in
+        record {
+          next = went.next;
+          does = went.does;
+          holds = after went (timers_pass e passes it.timers);
+        }
+      where
+        after :
+            (went : Stepped second_part (Same-in second_part x) me seen x (same_code x.dropped)
+              {p = cfg.profile} {cpu = cfg.cpu (first 0)} ram x86Isa (Awoken it.before) Unstopped
+              it.entry it.rest e c')
+            → Timers next
+            → Leaves left went.next c' next (overlay (stored e) (mem_of seen))
+        after went timers = elim went.becomes [
+          | Becomes.onwards rest status goes_on ↦
+              Leaves.leaving (record {
+                before = it.before;
+                sends = sends_nothing {m = mem_of seen} {x = x} {y = went.next} e went.does ∙ it.sends;
+                entry = it.entry;
+                rest = rest;
+                running = status;
+                idles = went.idles;
+                goes = goes_on;
+                timers = timers;
+                sent = it.sent;
+                kept = it.kept;
+              })
+          | Becomes.ends status done ↦
+              rises_now (sends_nothing {m = mem_of seen} {x = x} {y = went.next} e went.does ∙ it.sends) status
+                  went.idles done.0 timers it.sent
+                (subst (Kept old left) (sym done.1) it.kept)
+          | Becomes.stops s status done ↦ absurd done
+        ]
+
+    -- **Each of its steps**
+    pub from_sleep : {left : ℕ} {x : Point} {c c' : Processor} {e : ProcessorEvent}
+        {now next : List ApicSignal} (seen : Contents)
+        → Sleeps left x c now (mem_of seen)
+        → Step c e c'
+        → Reads (Same-in second_part x) seen e
+        → Passes e now next
+        → Acts second_part (SleepsOrThere left) x (mem_of seen) e c' next
+    from_sleep {x} {c} seen (Sleeps.asleep it) step reads passes =
+        from_asleep (mem_of seen) it
+          (waits x86Isa (cfg.cpu (first 0)) c (inr (inl it.halted)) it.calm it.blank
+            (sym (ap (λ a. a.nmiPending) it.tuned)) step)
+          passes
+    from_sleep seen (Sleeps.entering it) step reads passes = from_entering seen it step reads passes
+    from_sleep {c} seen (Sleeps.waiting it) step reads passes =
+        from_waiting (mem_of seen) it
+          (waits x86Isa (cfg.cpu (first 0)) c (inr (inr it.waiting)) (waits_quiet c.regs it.fits) it.blank
+            (calm_apic c.apic it.tuned).1 step)
+          passes
+    from_sleep seen (Sleeps.leaving it) step reads passes =
+        let went = from_leaving seen it step reads passes in
+        record { next = went.next; does = went.does; holds = inl (it_leaves went.holds) }
+    from_sleep {left} {x} {c' = c'} {e} {next} seen (Sleeps.rising before on_way sent kept) step reads passes =
+        let went = (held second_part cfg (There before) same_code ram).steps seen on_way step reads passes in
+        record {
+          next = went.next;
+          does = went.does;
+          holds =
+              elim went.holds [
+                | inl on ↦ inl (Sleeps.rising before on sent kept)
+                | inr there ↦ inr (record { before = before; there = there; sent = sent; kept = kept })
+              ];
+        }
+
+    -- Once it leaves, nothing takes it from there.
+    pub leaves_calmly : {left : ℕ} {x : Point} {c c' : Processor} {e : ProcessorEvent}
+        {l : List ApicSignal} {m : Mem}
+        → Leaving left x c l m
+        → Step c e c'
+        → is_trap e ≡ false
+    leaves_calmly {x} {m} it step =
+        works_calmly second_part {near = λ _. true} {mine = λ _. true} x (λ _ _. refl) (λ _ _ _. refl)
+          (λ _ _. (refl, refl)) ram x86Isa (Awoken it.before) Unstopped m it.idles it.running it.goes step
