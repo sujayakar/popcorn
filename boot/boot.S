@@ -10,7 +10,9 @@
 #   - rbx and rsp have the stack's lowest address and its top
 # A trap in ring 0 prints its number and address to the first serial port, and ends QEMU.
 
-.set BASE, 0x100000
+# Each core has a copy of all this, in memory of its own: 8 MiB that start at `REGION`, which is a multiple of
+# 2 MiB. The assembler gets `REGION` and `COM`, the core's serial port, by --defsym.
+.set BASE, REGION + 0x100000
 .set LONG_MODE, 0x80
 .set IDT, 0x600
 .set TRAPS, 0x820
@@ -23,16 +25,15 @@
 .set TABLES, 0x1000
 .set PAYLOAD, 0x5000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
-.set STACK_BOTTOM, 0x4000000
-.set STACK_TOP, 0x41f0000
-.set WINDOW, 0x4200000                  # The process that runs. Its code and its memory come first, a page each.
+.set STACK_BOTTOM, REGION + 0x400000
+.set STACK_TOP, REGION + 0x5f0000
+.set WINDOW, REGION + 0x600000         # The process that runs. Its code and its memory come first, a page each.
 .set VIRTUAL, 0x8000000                 # Ring 3 has those two pages here, and nothing else.
-.set WINDOW_END, 0x4400000
+.set WINDOW_END, REGION + 0x800000
 .set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
 .set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
 .set PERIOD, 10000000                   # Between two interrupts of the timer: 10 ms if its clock has 1 GHz, as QEMU's
-.set COM1, 0x3f8
 .set DEBUG_EXIT, 0xf4
 .set TRAP_STATUS, 0x7f
 
@@ -213,12 +214,12 @@ print_hex:
 
 send:
     movb %al, %ah
-    movw $(COM1 + 5), %dx
+    movw $(COM + 5), %dx
 1:  inb %dx, %al
     testb $0x20, %al
     jz 1b
     movb %ah, %al
-    movw $COM1, %dx
+    movw $COM, %dx
     outb %al, %dx
     ret
 
@@ -407,7 +408,7 @@ pdpt:
 pd:
 .set i, 0
 .rept 512
-    .if 0x200000 * i < WINDOW_END
+    .if 0x200000 * i >= REGION && 0x200000 * i < WINDOW_END
     .quad 0x200000 * i + 0xe3
     .elseif 0x200000 * i == VIRTUAL
     .quad pt + 0x27
