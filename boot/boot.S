@@ -4,8 +4,8 @@
 # klink lays out the kernel after them, with its .bss as zeros.
 #
 # At the jump to the kernel's entry:
-#   - long mode, ring 0, interrupts off, and the first GiB mapped to itself, all of it writable and
-#     executable (TODO: map each segment with its own rights)
+#   - long mode, ring 0, interrupts off, and memory up to WINDOW_END mapped to itself, all of it writable
+#     and executable (TODO: map each segment with its own rights)
 #   - SSE and AVX are on, which Rattle's code uses freely
 #   - rbx and rsp have the stack's lowest address and its top
 # A trap in ring 0 prints its number and address to the first serial port, and ends QEMU.
@@ -351,9 +351,10 @@ enter:
     ldmxcsr default_mxcsr(%rip)
     jmp cleared
 
-# The first GiB in pages of 2 MiB, all for ring 0, but for one that is the process's. Of that, only the first two
-# pages of 4 KiB are there. Every entry is marked as accessed, and as dirty where it maps a page, so the
-# processor never writes to these tables.
+# The kernel's memory in pages of 2 MiB, all for ring 0, and one of these that is the process's. Of that, only the
+# first two pages of 4 KiB are there. Nothing else is mapped, so the processor can't even read ahead from the
+# memory of another core. Every entry is marked as accessed, and as dirty where it maps a page, so the processor
+# never writes to these tables.
 .org TABLES
 pml4:
     .quad pdpt + 0x27
@@ -364,10 +365,12 @@ pdpt:
 pd:
 .set i, 0
 .rept 512
-    .if 0x200000 * i == VIRTUAL
+    .if 0x200000 * i < WINDOW_END
+    .quad 0x200000 * i + 0xe3
+    .elseif 0x200000 * i == VIRTUAL
     .quad pt + 0x27
     .else
-    .quad 0x200000 * i + 0xe3
+    .quad 0
     .endif
     .set i, i + 1
 .endr
