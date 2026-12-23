@@ -22,6 +22,10 @@
 .set ENTER, 0xe80
 .set ENTERS, 0xe00                      # Where `ENTER` goes on
 .set BEGIN, 0xb00
+.set START, 0xf00                       # Where a core starts if there are two
+.set TRAMPOLINE, 0x8000                 # Where the second one wakes up
+.set OTHER, BASE + 0x800000 + START + 0xc0
+.set OTHER_GDT, BASE + 0x800000 + START + 0xe0
 .set TABLES, 0x1000
 .set PAYLOAD, 0x5000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
@@ -393,6 +397,57 @@ enter:
     wrmsr
     movq %rsi, %rcx
     jmp enters
+
+# With two cores, the image has two copies of all this, and the loader starts the first one here. It wakes the second,
+# whose APIC has the number 1, and goes on to its own `begin`. A processor wakes up in real mode, in the page below
+# 1 MiB that the second message names. So this puts 28 bytes of code there. Each swap is for its lock, which leaves
+# nothing in the processor's store buffer.
+.org START
+.code32
+start_both:
+    movl $0x1b, %ecx                    # As in `begin`
+    rdmsr
+    orl $0xc00, %eax
+    movl $0, %edx
+    wrmsr
+    .macro put offset, value
+    movl $\value, %eax
+    xchgl %eax, TRAMPOLINE + \offset
+    .endm
+    put 0x00, 0x16010f66                # lgdtl 0x8016
+    put 0x04, 0x11b08016                # movb $0x11, %al: PE and ET, as INIT has left 0 in eax
+    put 0x08, 0x66c0220f                # movl %eax, %cr0
+    put 0x0c, (OTHER << 8 & 0xffffffff) + 0xea       # ljmpl $8, $OTHER
+    put 0x10, (OTHER >> 24) + 0x800
+    put 0x14, 0x1f0000                  # What `lgdtl` loads: four descriptors,
+    put 0x18, OTHER_GDT                 # and where they are
+    movl $0x830, %ecx                   # A message
+    movl $1, %edx                       # to processor 1
+    movl $0x4500, %eax                  # INIT
+    wrmsr
+    movl $0x4600 + TRAMPOLINE / 0x1000, %eax # Start there.
+    wrmsr
+    jmp begin
+
+.org START + 0xc0
+start_other:
+    movl $16, %eax
+    movl %eax, %ds
+    movl %eax, %es
+    movl %eax, %ss
+    movl %eax, %fs
+    movl %eax, %gs
+    movl $24, %eax                      # AMD's INIT may leave a 16-bit task, and long mode takes none.
+    ltr %ax
+    jmp begin
+
+.org START + 0xe0
+start_gdt:
+    .quad 0
+    .quad 0x00cf9b000000ffff            # Ring 0 code, 32-bit
+    .quad 0x00cf93000000ffff            # Ring 0 data
+    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16) << 32)
+.code64
 
 # The kernel's memory in pages of 2 MiB, all for ring 0, and one of these that is the process's. Of that, only the
 # first two pages of 4 KiB are there. Nothing else is mapped, so the processor can't even read ahead from the
