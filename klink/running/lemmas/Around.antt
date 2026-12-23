@@ -3,8 +3,11 @@
 from Microkernel.Around use
     IsCalm, drops_failed, evicts, finds, hears_timer, never_early, never_marks, reads_ahead, refuses,
     ticks, walks
+from Microkernel.Confined use IsConfined, Within, is_mine, is_own
 from Microkernel.Stub.Ahead use answered
+from Microkernel.Stub.Caches use IsTidy
 from Microkernel.Stub.Calm use is_plain
+from Microkernel.Stub.Confines use MayAsk, confined_if, mine_is_near
 from Microkernel.Stub.Duties use left_alone
 from Microkernel.Stub.Evaluate use is_ordinary
 from Microkernel.Stub.Known use is_window
@@ -13,20 +16,29 @@ from Microkernel.Stub.States use calm, plain
 from Microkernel.Stub.Tables use HasTables, field_is, is_table, keeps_tables
 from Microkernel.Stub.Translates use HasRam, IsLow, ShowsEntry
 from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.bare.specs.Lemmas.Answers
+from Rattle.bare.specs.Lemmas.Answers use Reaches
 from Rattle.bare.specs.Lemmas.Setting use
-    IsRight, IsShown, IsShownIfAny, MayTranslate, Setup, Surroundings, count_of, only_reads, pages_in
+    HasControl, is_port, IsRight, IsShown, IsShownIfAny, MayTranslate, Setup, Surroundings, count_of,
+    only_reads, pages_in
 from Rattle.x86_processor.specs.Instruction use ReadsGate, control_state
 from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages, has_right, place_of
-from X86.Base.Address use Contents, PAddr
+from X86.Base.Address use Contents, Loc, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
 use X86.Config.Config
 from X86.Init use eqNat
+from X86.Isa use x86Isa
 from X86.Machine.Memory use MemEvent
 use X86.Machine.Mmu
 from X86.Machine.Mmu use Mmu
+use X86.Machine.Processor
+from X86.Machine.Processor use EntryPoint, Processor, ProcessorEvent, Status
+from X86.Machine.Prog use Prog
 from X86.Machine.ReadAhead use ReadAhead
+from X86.Machine.Request use PlatformReq, Req, Req-Ans
+from X86.Machine.Step use Processor-Step
 from X86.Proofs.Basics use and_right, eq_of_beq
 from X86.State.Apic use Apic, ApicSignal
 from X86.State.Mode use Regs-paging
@@ -36,9 +48,10 @@ from X86.Std.Fin use Fin
 from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
 from X86User.Machine.UserConfig use idtBase
 from native.Bool use leb, ltb
-from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
 from std.Logic use inl, inr, ◌≢◌
 from std.Option use Option, none, some
+
 
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -287,3 +300,67 @@ mod _ (setup : Setup) (was : Contents) (is : IsMapped setup was) (since : Conten
   pub is_timer_there : {signal : ApicSignal} → surroundings.MayArrive signal → signal ≡ is_timer
   unfolding surroundings
   is_timer_there same = same
+
+  -- ## What it uses is its own
+
+  -- Every page that the kernel can use is in its own memory.
+  reaches_own : (kind : AccessKind) (loc : Loc) → Reaches setup kind loc → Within is_mine loc
+  reaches_own kind loc reaches it listed =
+      let (address, placed, right) = reaches it listed in
+      let (above, below) = is.is_kernels kind address right in
+      let same : address ≡ it = sym (stays_put address) ∙ placed in
+      grind_qf only (same, above, below)
+
+  asks_own : (request : Req) → Answers.MayAsk setup request → MayAsk request
+  asks_own (Req.fetch loc) (reaches, some_) =
+      (mine_is_near (reaches_own AccessKind.execute loc reaches), some_)
+  asks_own (Req.load loc) reaches = mine_is_near (reaches_own AccessKind.read loc reaches)
+  asks_own (Req.store _ bytes) reaches = reaches_own AccessKind.write _ reaches
+  asks_own (Req.rmw _ loc _) reaches = reaches_own AccessKind.write loc reaches
+  asks_own (Req.translatePhysical _ _) never = never
+  asks_own (Req.platform asked) port = port_is_own asked port
+    where
+      port_is_own : (asked : PlatformReq) → is_port asked ≡ true → is_own asked ≡ true
+      port_is_own (PlatformReq.portIn _) _ = refl
+      port_is_own (PlatformReq.portOut _ _) _ = refl
+      port_is_own (PlatformReq.readMsr _) _ = refl
+      port_is_own (PlatformReq.writeMsr _ _) never = absurd (false≢true never)
+      port_is_own PlatformReq.random _ = refl
+      port_is_own PlatformReq.clock _ = refl
+      port_is_own (PlatformReq.ipi _) never = absurd (false≢true never)
+      port_is_own (PlatformReq.eoi _) never = absurd (false≢true never)
+      port_is_own (PlatformReq.invlpgb _) never = absurd (false≢true never)
+      port_is_own PlatformReq.tlbsync _ = refl
+  asks_own (Req.any _) _ = tt
+  asks_own (Req.choice _) _ = tt
+  asks_own (Req.translate _ _) _ = tt
+  asks_own (Req.fence _) _ = tt
+  asks_own (Req.persist _) _ = tt
+  asks_own (Req.changeTlb _) _ = tt
+  asks_own Req.readApic _ = tt
+  asks_own (Req.writeApic _) _ = tt
+  asks_own (Req.virt _) _ = tt
+
+  -- **Whatever the kernel's processor does next stays in its own memory.**
+  pub busy_confined : {c after : Processor} {event : ProcessorEvent}
+      → HasControl setup c.regs
+      → surroundings.IsCalm c.mmu c.readAhead c.apic
+      → ((entry : EntryPoint) (request : Req) (next : Req-Ans request → Prog Regs)
+          → c.status ≡ Status.running entry (Prog.ask request next)
+          → Answers.MayAsk setup request)
+      → Processor-Step x86Isa setup.chip.config.cfg.profile
+          (setup.chip.config.cfg.cpu core)
+          (Config.isRam setup.chip.config.cfg)
+          c event after
+      → IsConfined event
+  unfolding control_state
+  busy_confined {c} kept calm may_ask step =
+      let still = stays_calm c.regs setup.boot kept is.paged is.is_calm in
+      let there : IsTidy setup.boot c.mmu = (settled_there calm).tidy in
+      let tidy : IsTidy c.regs c.mmu = record {
+        cached = there.cached;
+        before = λ off. there.before (ap (λ (r : Regs). r.cr0.pg) (sym kept) ∙ off);
+        no_guest = there.no_guest;
+      } in
+      confined_if {c = c} (is_plain c.regs still) tidy x86Isa
+        (λ entry request next asking. asks_own request (may_ask entry request next asking)) step

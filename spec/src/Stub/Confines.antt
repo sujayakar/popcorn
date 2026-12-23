@@ -1,0 +1,471 @@
+-- What the processor does of itself stays in its own memory: it walks only the stub's tables, and reads ahead
+-- only where they lead. What a program asks for is for others to say.
+
+from Microkernel.Confined use IsConfined, Stays, Within, is_mine, is_near, is_own
+from Microkernel.Stub.Ahead use entry_level, from_filter_map, next_entry, next_walk
+from Microkernel.Stub.Caches use IsTidy, is_host, none_held, outside
+from Microkernel.Stub.Calm use is_bare
+from Microkernel.Stub.States use plain
+from Microkernel.Stub.Tables use Cached, free, is_on, large_page, small_page, table_inj
+from Microkernel.Stub.Translates use found, unnoted
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from X86.Init use !◌, if◌then◌else◌, ◌==◌
+from X86.Base.Address use Bytes, Bytes-loc, Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Machine.Memory use MemEvent
+from X86.Machine.Guest.GuestWalk use WalkPair
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageLevel
+use X86.Machine.Processor
+from X86.Machine.Processor use
+    EntryPoint, Isa, Processor, ProcessorEvent, ProcessorEvent-ofTranslation, Status
+from X86.Machine.Prog use Prog
+use X86.Machine.ReadAhead
+from X86.Machine.ReadAhead use ReadAhead
+from X86.Machine.Request use Req, Req-Ans
+from X86.Machine.Step use Processor-Answer, Processor-Step
+use X86.Machine.Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.Proofs.Bare use useLease_none
+from X86.Proofs.Basics use and_left, and_right, by_cases, mem_of_filter
+from X86.Proofs.Bytes use Loc-newBytes_change, Loc-place_loc
+from X86.State.Mode use Regs-paging
+from X86.State.Paging use Paging
+from X86.State.Regs use Regs
+use X86.State.Virt
+from X86.State.Translation use Access, Lookup, Translation
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from native.Bool use leb, leb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use reverse-cons, List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+in_range :
+    (start count : ℕ) {a : ℕ} → a ∈ List.range' start count → (start ≤ a) × (a < start + count)
+in_range start zero m = elim m [ ]
+in_range start (suc count) ◌∈◌.head = (omega, omega)
+in_range start (suc count) (◌∈◌.tail m) =
+    let (above, below) = in_range (suc start) count m in (omega, omega)
+
+near_of : {a : ℕ} → a < 0x440_0000 → is_near a ≡ true
+near_of {a} below = (ltb-eq-true_iff a 0x440_0000).1 below
+
+mine_of : {a : ℕ} → 0x10_0000 ≤ a → a < 0x440_0000 → is_mine a ≡ true
+mine_of {a} above below =
+    rw ((leb-eq-true_iff 0x10_0000 a).1 above, (ltb-eq-true_iff a 0x440_0000).1 below) refl
+
+pub mine_is_near : {loc : Loc} → Within is_mine loc → Within is_near loc
+mine_is_near within a listed = and_right (leb 0x10_0000 a) _ (within a listed)
+
+-- ## Entries of the tables
+
+field_below : (la : Bits 64) (lo len : ℕ) → Bits.field la lo len < 2 ^ len
+unfolding Bits.field
+field_below la lo len = X86.Std.BitVec.toNat_lt (Bits.slice la lo len)
+
+entry_is_mine : {w : Walk}
+    → Cached w
+    → {table : PhysFrame} → w.result ≡ WalkResult.table table
+    → (la : Bits 64) → Within is_mine (Walk.entry w table la)
+unfolding Walk.entry Walk.entryAddress PageEntry.PageLevel-entryBytes PageEntry.PageLevel-is32
+    PageEntry.PageLevel-shift PageEntry.PageLevel-indexBits
+entry_is_mine {w} cached {table} same la a listed = go cached same listed
+  where
+    slot : (base : ℕ)
+        → 0x10_1000 ≤ base
+        → base ≤ 0x10_4000
+        → (lo : ℕ) → a ∈ List.range' (base + 8 * Bits.field la lo 9) 8
+        → is_mine a ≡ true
+    slot base above below lo listed =
+        let (from_, to) = in_range _ 8 listed in
+        let small = field_below la lo 9 in mine_of {a = a} omega omega
+
+    go : {w : Walk}
+        → Cached w
+        → {table : PhysFrame} → w.result ≡ WalkResult.table table
+        → a ∈ Walk.entry w table la
+        → is_mine a ≡ true
+    go Cached.first e listed = slot 0x10_1000 omega omega 39 (rw (← table_inj e) at listed)
+    go Cached.second e listed = slot 0x10_2000 omega omega 30 (rw (← table_inj e) at listed)
+    go Cached.third e listed = slot 0x10_3000 omega omega 21 (rw (← table_inj e) at listed)
+    go Cached.fourth e listed = slot 0x10_4000 omega omega 12 (rw (← table_inj e) at listed)
+    go (Cached.page _ _) e listed = absurd cc
+    go (Cached.ours _ _) e listed = absurd cc
+    go (Cached.unmapped _ _ _ _) e listed = absurd cc
+    go (Cached.absent _ _ _) e listed = absurd cc
+    go (Cached.beyond _) e listed = absurd cc
+    go (Cached.between _) e listed = absurd cc
+
+-- Where a page leads, to the end of a small page
+page_is_near : {w : Walk}
+    → Cached w
+    → {page : Page} → w.result ≡ WalkResult.page page
+    → (la : Bits 64) (count : ℕ) → toNat la % 4096 + count ≤ 4096
+    → Within is_near (List.range' (Walk.target w page la) count)
+unfolding Walk.target PageEntry.PageLevel-shift
+page_is_near cached {page} same la count fits a listed = go cached same listed
+  where
+    go : {w : Walk}
+        → Cached w
+        → {page : Page} → w.result ≡ WalkResult.page page
+        → a ∈ List.range' (Walk.target w page la) count
+        → is_near a ≡ true
+    go Cached.first e listed = absurd cc
+    go Cached.second e listed = absurd cc
+    go Cached.third e listed = absurd cc
+    go Cached.fourth e listed = absurd cc
+    go (Cached.page k within) {page} e listed =
+        let same : large_page k ≡ page = cc in
+        let (from_, to) =
+          in_range (0x20_0000 * k + Bits.field la 0 21) count (rw (← same) at listed) in
+        let offset : Bits.field la 0 21 ≡ toNat la % 2 ^ 21 =
+          Microkernel.Stub.Tables.field_is la 0 21 omega ∙ omega in
+        near_of {a = a} omega
+    go (Cached.ours k within) {page} e listed =
+        let same : small_page k ≡ page = cc in
+        let (from_, to) =
+          in_range (0x420_0000 + 0x1000 * k + Bits.field la 0 12) count (rw (← same) at listed) in
+        let offset : Bits.field la 0 12 ≡ toNat la % 2 ^ 12 =
+          Microkernel.Stub.Tables.field_is la 0 12 omega ∙ omega in
+        near_of {a = a} omega
+    go (Cached.unmapped _ _ _ _) e listed = absurd cc
+    go (Cached.absent _ _ _) e listed = absurd cc
+    go (Cached.beyond _) e listed = absurd cc
+    go (Cached.between _) e listed = absurd cc
+
+read_stays :
+    {loc : Loc} (faults : Bool) (e : Bits 64) → Within is_mine loc → Stays (Tlb.read faults loc e)
+unfolding Tlb.read
+read_stays {loc} faults e within =
+    subst (Within is_near) (sym (Loc-place_loc loc e)) (mine_is_near within)
+
+mark_stays : {loc : Loc} (e : Bits 64) (flag : Bits 64 → Bits 64)
+    → Within is_mine loc
+    → Stays (Tlb.markEvent loc e flag)
+unfolding Tlb.markEvent
+mark_stays {loc} e flag within =
+    subst (Within is_mine)
+      (sym (ap Bytes-loc (Loc-newBytes_change loc e (flag e)) ∙ Loc-place_loc loc (flag e))) within
+
+-- ## Members of lists
+
+of_map : {A B : Type 0} (f : A → B) (P : B → Type 0) (xs : List A)
+    → ((x : A) → x ∈ xs → P (f x))
+    → {y : B} → y ∈ List.map f xs
+    → P y
+of_map f P [] all m = elim m [ ]
+of_map f P (x ∷ xs) all ◌∈◌.head = all x ◌∈◌.head
+of_map f P (x ∷ xs) all (◌∈◌.tail m) = of_map f P xs (λ x m. all x (◌∈◌.tail m)) m
+
+of_append_nil : {A : Type 0} (xs : List A) {y : A} → y ∈ xs ++ [] → y ∈ xs
+of_append_nil [] m = m
+of_append_nil (x ∷ xs) ◌∈◌.head = ◌∈◌.head
+of_append_nil (x ∷ xs) (◌∈◌.tail m) = ◌∈◌.tail (of_append_nil xs m)
+
+of_append : {A : Type 0} (xs ys : List A) {y : A} → y ∈ xs ++ ys → (y ∈ xs) ⊎ (y ∈ ys)
+of_append [] ys m = inr m
+of_append (x ∷ xs) ys ◌∈◌.head = inl ◌∈◌.head
+of_append (x ∷ xs) ys (◌∈◌.tail m) = elim (of_append xs ys m) [
+  | inl here ↦ inl (◌∈◌.tail here)
+  | inr there ↦ inr there
+]
+
+of_reverse : {A : Type 0} (xs : List A) {y : A} → y ∈ List.reverse xs → y ∈ xs
+of_reverse [] m = elim m [ ]
+of_reverse {A} (x ∷ xs) {y} m =
+    elim (of_append (List.reverse xs) [ x ] (subst (y ∈◌) (reverse-cons x xs) m)) [
+      | inl before ↦ ◌∈◌.tail (of_reverse xs before)
+      | inr last ↦ of_last last
+    ]
+  where
+    of_last : {y : A} → y ∈ [ x ] → y ∈ x ∷ xs
+    of_last ◌∈◌.head = ◌∈◌.head
+    of_last (◌∈◌.tail m) = elim m [ ]
+
+within_reverse : (region : PAddr → Bool) (bytes : Bytes)
+    → Within region (Bytes-loc bytes)
+    → Within region (Bytes-loc (List.reverse bytes))
+unfolding Bytes-loc
+within_reverse region bytes all a listed =
+    of_map (λ x. x.0) (λ a. region a ≡ true) (List.reverse bytes)
+      (λ x inside. all x.0 (X86.Proofs.Basics.map_mem _ (of_reverse bytes inside))) listed
+
+placed_from : (a : PAddr) (values : List (Bits 8))
+    → Bytes-loc (ReadAhead.Bytes-from a values) ≡ List.range' a (List.length values)
+unfolding Bytes-loc ReadAhead.Bytes-from
+placed_from a [] = refl
+placed_from a (v ∷ values) = ap (a ∷◌) (placed_from (suc a) values)
+
+never_empty : (bytes : Bytes)
+    → List.isEmpty bytes ≡ false
+    → List.isEmpty (Bytes-loc (List.reverse bytes)) ≡ false
+unfolding Bytes-loc
+never_empty [] some_ = absurd (true≢false some_)
+never_empty (x ∷ bytes) some_ = rw (reverse-cons x bytes) (go (List.reverse bytes))
+  where
+    go : (xs : Bytes) → List.isEmpty (List.map (λ x. x.0) (xs ++ [ x ])) ≡ false
+    go [] = refl
+    go (_ ∷ _) = refl
+
+reads_near : (a : PAddr) (values : List (Bits 8)) (code : Bool)
+    → List.isEmpty values ≡ false
+    → Within is_near (List.range' a (List.length values))
+    → Stays (ReadAhead.Bytes-read (ReadAhead.Bytes-from a values) code)
+unfolding ReadAhead.Bytes-read ReadAhead.Bytes-from
+reads_near a values false some_ near = subst (Within is_near) (sym (placed_from a values)) near
+reads_near a [] true some_ near = absurd (true≢false some_)
+reads_near a (v ∷ values) true some_ near =
+    (within_reverse is_near (ReadAhead.Bytes-from a (v ∷ values))
+        (subst (Within is_near) (sym (placed_from a (v ∷ values))) near),
+      never_empty (ReadAhead.Bytes-from a (v ∷ values)) refl)
+
+-- ## What comes unasked
+
+mod _ {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy r m) where
+  held_is : {la : Bits 64} {w : Walk} → w ∈ Tlb.lookup m.tlb (Regs-paging r) la → Cached (unnoted w)
+  held_is {la} {w} held =
+      by_cases r.cr0.pg
+        (λ pg.
+          (found (free r) la m.tlb w tidy.cached
+            (subst (λ p. w ∈ Tlb.lookup m.tlb p la) (is_on r is_plain pg) held)).0)
+        λ off. absurd (none_held r m.tlb la off held)
+
+  slot_is_mine :
+      {la : Bits 64} {w : Walk} {table : PhysFrame} (held : w ∈ Tlb.lookup m.tlb (Regs-paging r) la)
+      (reached : w.result ≡ WalkResult.table table)
+      → Within is_mine (Walk.entry w table la)
+  unfolding Walk.entry Walk.entryAddress
+  slot_is_mine {la} held reached = entry_is_mine (held_is held) reached la
+
+  fill_stays : {p : Profile} {cpu : CpuModel} {e : MemEvent} {m' : Mmu}
+      → Mmu.Fill p cpu (Regs-paging r) m e m'
+      → Stays e
+  fill_stays (Mmu.Fill.host (Tlb.Fill.extend w table la e held reached _) _) =
+      read_stays false e (slot_is_mine held reached)
+  fill_stays (Mmu.Fill.host (Tlb.Fill.setAccessed w table la e held reached _ _ _) _) =
+      mark_stays e PageEntry.setAccessed (slot_is_mine held reached)
+  fill_stays (Mmu.Fill.host (Tlb.Fill.failEarly w table la e _ held reached _) _) =
+      read_stays false e (slot_is_mine held reached)
+  fill_stays (Mmu.Fill.guest _ inside) = absurd (false≢true (sym (outside is_plain tidy) ∙ inside))
+
+  mark_is_ours : {p : Profile} {cpu : CpuModel} {x : Lookup} {b : Bool} {e : MemEvent} {m' : Mmu}
+      → Mmu.SetDirty p cpu (Regs-paging r) m x b e m'
+      → Stays e
+  mark_is_ours
+        (Mmu.SetDirty.host {la}
+          (Tlb.SetDirty.dirty _ w table _ _ e _ _ _ _ _ _ _ held reached _ _ _)
+          _) =
+      mark_stays e PageEntry.setDirty (slot_is_mine held reached)
+  mark_is_ours (Mmu.SetDirty.guest _ inside) =
+      absurd (false≢true (sym (outside is_plain tidy) ∙ inside))
+
+  translate_stays :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {la : Bits 64} {acc : Access}
+      {e : Option MemEvent} {a : Translation} {m' : Mmu}
+      → Mmu.Translate p cpu isRam (Regs-paging r) m (Lookup.linear la acc) e a m'
+      → IsConfined (ProcessorEvent-ofTranslation e)
+  unfolding ProcessorEvent-ofTranslation Virt.inGuest X86.State.Translation.Lookup-linear?
+  translate_stays (Mmu.Translate.guest _ inside) =
+      absurd (false≢true (sym (ap (λ b. b || false) (outside is_plain tidy)) ∙ inside))
+  translate_stays (Mmu.Translate.host (Tlb.Translate.unpaged _) _) = tt
+  translate_stays (Mmu.Translate.host (Tlb.Translate.tableOutsideRam _ _ _ _ _ _) _) = tt
+  translate_stays (Mmu.Translate.host (Tlb.Translate.hit _ _ _ _ _ _ _) _) = tt
+  translate_stays
+        (Mmu.Translate.host (Tlb.Translate.setDirty w _ table _ e held reached _ _ _ _ _) _) =
+      mark_stays e PageEntry.setDirty (slot_is_mine held reached)
+  translate_stays (Mmu.Translate.host (Tlb.Translate.fault w table e _ held reached _) _) =
+      read_stays _ e (slot_is_mine held reached)
+  translate_stays (Mmu.Translate.host (Tlb.Translate.stalePermissions _ _ _ _ _ _ _) _) = tt
+  translate_stays (Mmu.Translate.host (Tlb.Translate.staleFailure _ _ _ _ _ _) _) = tt
+
+  -- ## Reading ahead
+
+  abbrev LeadsBy : Bits 64 → Walk → WalkResult → Option (Walk × PAddr)
+  LeadsBy la w result = elim result [
+    | WalkResult.page page ↦
+        if w.permissions.accessed && page.writeBack then some (w, Walk.target w page la) else none
+    | _ ↦ none
+  ]
+
+  abbrev Leads : Bits 64 → Walk → Option (Walk × PAddr)
+  Leads la w = LeadsBy la w w.result
+
+  some_same : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+  some_same {x} e = ap (λ o. elim o [ some z ↦ z | none ↦ x ]) e
+
+  leads_near : {la : Bits 64} {w : Walk} {x : Walk × PAddr}
+      → Cached (unnoted w)
+      → Leads la w ≡ some x
+      → (count : ℕ) → toNat la % 4096 + count ≤ 4096
+      → Within is_near (List.range' x.1 count)
+  unfolding Walk.target
+  leads_near {la} {w} {x} cached there count fits = go w.result refl there
+    where
+      picked : {page : Page} (b : Bool)
+          → w.result ≡ WalkResult.page page
+          → (if b then some (w, Walk.target w page la) else none) ≡ some x
+          → Within is_near (List.range' x.1 count)
+      picked {page} true reached e =
+          subst (λ x. Within is_near (List.range' x.1 count)) (some_same e)
+            (page_is_near cached reached la count fits)
+      picked false reached e = absurd cc
+
+      go : (result : WalkResult)
+          → w.result ≡ result
+          → LeadsBy la w result ≡ some x
+          → Within is_near (List.range' x.1 count)
+      go (WalkResult.table _) reached e = absurd cc
+      go (WalkResult.failed _) reached e = absurd cc
+      go (WalkResult.page page) reached e =
+          picked (w.permissions.accessed && page.writeBack) reached e
+
+  sources_near : {isRam : PAddr → Bool} {la : Bits 64} {x : Option WalkPair × PAddr}
+      → x ∈ ReadAhead.Mmu-sources m isRam (Regs-paging r) la
+      → (count : ℕ) → toNat la % 4096 + count ≤ 4096
+      → Within is_near (List.range' x.1 count)
+  unfolding ReadAhead.Mmu-sources Mmu.targets Tlb.targets
+  sources_near {isRam} {la} {x} listed count fits =
+      let host : Paging = record (Regs-paging r) { inGuest = false } in
+      let same : Regs-paging r ≡ host = is_host is_plain tidy in
+      let listed : x ∈ ReadAhead.Mmu-sources m isRam host la =
+        subst (λ p. x ∈ ReadAhead.Mmu-sources m isRam p la) same listed in
+      of_map _ (λ x. Within is_near (List.range' x.1 count)) _
+        (λ y inside.
+          of_map _ (λ x. Within is_near (List.range' x.1 count)) (Tlb.targets m.tlb host la)
+            (λ z here.
+              let (w, held, there) = from_filter_map (Leads la) (Tlb.lookup m.tlb host la) here in
+              leads_near (held_is (subst (λ p. w ∈ Tlb.lookup m.tlb p la) (sym same) held)) there
+                count fits)
+            (mem_of_filter _ _ inside))
+        (of_append_nil _ listed)
+
+  watch_stays :
+      {cpu : CpuModel} {la : Bits 64} {acc : Access} (a : PAddr) (level : PageLevel) (e : Bits 64)
+      → (a, level) ∈ Mmu.entries cpu (Regs-paging r) m la acc
+      → Stays (Tlb.read false (List.range' a (PageEntry.PageLevel-entryBytes level)) e)
+  unfolding Walk.entry Walk.entryAddress
+  watch_stays {cpu} {la} {acc} a level e next =
+      let (w, cached, there) = next_walk is_plain tidy cpu la acc next in
+      read_stays false e (of_table w cached (entry_level la w there) there)
+    where
+      of_table : (w : Walk)
+          → Cached (unnoted w)
+          → w.level ≡ level
+          → next_entry la w ≡ some (a, level)
+          → Within is_mine (List.range' a (PageEntry.PageLevel-entryBytes level))
+      of_table w cached same there = go w.result refl there
+        where
+          go : (result : WalkResult)
+              → w.result ≡ result
+              → next_entry la (record w { result = result }) ≡ some (a, level)
+              → Within is_mine (List.range' a (PageEntry.PageLevel-entryBytes level))
+          go (WalkResult.table table) reached e =
+              subst (λ x. Within is_mine (List.range' x.0 (PageEntry.PageLevel-entryBytes x.1)))
+                (some_same e) (entry_is_mine cached reached la)
+          go (WalkResult.page _) reached e = absurd cc
+          go (WalkResult.failed _) reached e = absurd cc
+
+  ahead_stays :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {la : Bits 64} {acc : Access}
+      {old : Option ReadAhead} {e : MemEvent} {m' : Mmu} {x : ReadAhead}
+      → ReadAhead.Step p cpu isRam (Regs-paging r) la acc m old e m' x
+      → Stays e
+  ahead_stays (ReadAhead.Step.watch a level e next) = watch_stays a level e next
+  ahead_stays (ReadAhead.Step.fill _ _ _ _ fill) = fill_stays fill
+  ahead_stays (ReadAhead.Step.dirty _ _ _ _ marked) = mark_is_ours marked
+  ahead_stays (ReadAhead.Step.read x w la a values _ code _ target inPage) =
+      reads_near a values code (some_there (List.isEmpty values) (and_left _ _ inPage)) (
+        sources_near target (List.length values)
+          ((leb-eq-true_iff _ 4096).0 (and_right (! List.isEmpty values) _ inPage)))
+    where
+      some_there : (b : Bool) → (! b) ≡ true → b ≡ false
+      some_there false h = refl
+      some_there true h = absurd (false≢true h)
+
+-- ## A step
+
+-- What a program may ask for
+abbrev pub MayAsk : Req → Type 0
+MayAsk (Req.load loc) = Within is_near loc
+MayAsk (Req.fetch loc) = Within is_near loc × (List.isEmpty loc ≡ false)
+MayAsk (Req.store _ bytes) = Within is_mine (Bytes-loc bytes)
+MayAsk (Req.rmw _ loc _) = Within is_mine loc
+MayAsk (Req.platform q) = is_own q ≡ true
+MayAsk (Req.translatePhysical _ _) = ⊥
+MayAsk _ = Unit
+
+mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor}
+    (is_plain : plain c.regs ≡ c.regs) (tidy : IsTidy c.regs c.mmu) where
+  answer_stays : {q : Req} {a : Req-Ans q} {e : ProcessorEvent} {c' : Processor}
+      → Processor-Answer p cpu isRam c q a e c'
+      → MayAsk q
+      → IsConfined e
+  answer_stays (Processor-Answer.any _) may = tt
+  answer_stays (Processor-Answer.choice _) may = tt
+  answer_stays (Processor-Answer.translate answer) may = translate_stays is_plain tidy answer
+  answer_stays (Processor-Answer.translatePhysical _) may = absurd may
+  answer_stays Processor-Answer.fetch may = may
+  answer_stays (Processor-Answer.load {loc} {v}) may =
+      subst (Within is_near) (sym (Loc-place_loc loc v)) may
+  answer_stays Processor-Answer.store may = may
+  answer_stays (Processor-Answer.rmw {loc} {f} {old}) may =
+      subst (Within is_mine)
+        (sym (ap Bytes-loc (Loc-newBytes_change loc old (f old)) ∙ Loc-place_loc loc (f old))) may
+  answer_stays Processor-Answer.fence may = tt
+  answer_stays Processor-Answer.persist may = tt
+  answer_stays Processor-Answer.changeTlb may = tt
+  answer_stays Processor-Answer.readApic may = tt
+  answer_stays Processor-Answer.writeApic may = tt
+  answer_stays Processor-Answer.platform may = may
+  answer_stays Processor-Answer.virt may = tt
+
+  no_leases : Processor.leases c ≡ []
+  unfolding Processor.leases Virt.initial
+  no_leases = go c.status
+    where
+      either_way : (b : Bool) → (if b then c.regs.virt.leases else []) ≡ []
+      either_way true = ap (λ v. v.leases) (is_bare c.regs is_plain)
+      either_way false = refl
+
+      go : (s : Status) → Processor.leases (record c { status = s }) ≡ []
+      go (Status.running _ _) = refl
+      go Status.ready = either_way _
+      go (Status.stopped _) = either_way _
+
+  -- **What a processor does next, whatever it reads, stays in its own memory**, if that is so of what its
+  -- program asks for.
+  pub confined_if : (isa : Isa) {e : ProcessorEvent} {c' : Processor}
+      → ((entry : EntryPoint) (q : Req) (k : Req-Ans q → Prog Regs)
+          → c.status ≡ Status.running entry (Prog.ask q k)
+          → MayAsk q)
+      → Processor-Step isa p cpu isRam c e c'
+      → IsConfined e
+  confined_if isa may (Processor-Step.start _) = tt
+  confined_if isa may (Processor-Step.answer asking answer) = answer_stays answer (may _ _ _ asking)
+  confined_if isa may (Processor-Step.answerEarly _ _ _) = tt
+  confined_if isa may (Processor-Step.commit _) = tt
+  confined_if isa may (Processor-Step.stop _) = tt
+  confined_if isa may (Processor-Step.resume _) = tt
+  confined_if isa may (Processor-Step.wake _) = tt
+  confined_if isa may (Processor-Step.raise _) = tt
+  confined_if isa may (Processor-Step.interrupt _ _) = tt
+  confined_if isa may Processor-Step.receive = tt
+  confined_if isa may (Processor-Step.lose _ _) = tt
+  confined_if isa may (Processor-Step.walk fill) = fill_stays is_plain tidy fill
+  confined_if isa may (Processor-Step.setDirty _ marked _) = mark_is_ours is_plain tidy marked
+  confined_if isa may (Processor-Step.readAhead _ _ step) = ahead_stays is_plain tidy step
+  confined_if isa may (Processor-Step.evict _) = tt
+  confined_if isa may (Processor-Step.prefetch _ _) = tt
+  confined_if isa may (Processor-Step.lease {e} used) =
+      let none = useLease_none c no_leases e in absurd cc

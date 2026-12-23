@@ -6,13 +6,14 @@ from Microkernel.Ports use PortEvent, ports_used, wrote_byte
 from Microkernel.Stub.Lifts use only_one
 from Prim.Native.Nat use suc, ℕ, ◌+◌
 from Prim.Native.String use String
+from Rattle.bare.specs.Lemmas.Answers use MayAsk
 from Rattle.bare.specs.Lemmas.Jump use JumpsToItself
 from Rattle.bare.specs.Lemmas.Machine use Cores, HasEnded, IsUp, raises
 from Rattle.bare.specs.Lemmas.PortCalls use UsesPorts, calls as transfers_to, shown_as
 from Rattle.bare.specs.Lemmas.Ports use HasLeft, shows_as_port, tells_port
 from Rattle.bare.specs.Lemmas.Relation use processor_of
 from Rattle.bare.specs.Lemmas.Rest use is_at_rest, resting_runs, uses_none
-from Rattle.bare.specs.Lemmas.Setting use Setup, pages_in
+from Rattle.bare.specs.Lemmas.Setting use HasControl, Setup, pages_in
 from Rattle.running.specs.Lemmas.Ports use
     IsPorts, all_are_bytes, all_go_on, are_bytes, calls_in, only_ports
 from Rattle.running.specs.Lemmas.Setups use chip, config, setup_of
@@ -35,7 +36,9 @@ use X86.Base.Table
 from X86.Config.Config use Config
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
-from X86.Machine.Processor use Processor, ProcessorEvent
+from X86.Machine.Processor use EntryPoint, Processor, ProcessorEvent, Status
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
 from X86.State.Mode use Regs-runsPlainly
 from X86.State.Regs use Regs
 from X86.Std.Fin use Fin
@@ -46,7 +49,7 @@ from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use Option, some
 
 
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- ## The source
 
@@ -116,25 +119,34 @@ no_calls _ _ _ (PortEvent.wrote _ Size32Down.b8 _ ∷ _) never _ = absurd (cc on
 no_calls _ _ _ (PortEvent.read _ Size32Down.b8 _ ∷ _) never _ = absurd (cc only never)
 no_calls _ _ _ (_ ∷ _) _ never = absurd (cc only never)
 
--- Once the kernel has ended, the machine does nothing more that anyone sees.
-pub record IsDone (boot : Regs) (late : List (Label 1)) (after : X86Machine 1) : Type 0 where
-  pub up : (core : Fin 1) → IsUp (Table.get after.processors core)
-  pub never_traps : (core : Fin 1) (event : ProcessorEvent)
-      → Label.processor core event ∈ late
-      → raises event ≡ false
-  pub uses_nothing : ports_used late ≡ []
-  pub same_ring : (core : Fin 1) → (Table.get after.processors core).regs.cpl ≡ boot.cpl
-
-same_privilege : (r boot : Regs) → control_state r ≡ control_state boot → r.cpl ≡ boot.cpl
-unfolding control_state
-same_privilege _ _ same = ap (λ (r : Regs). r.cpl) same
-
 mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
     (executable : Executable (x86 (chip cfg host) abi)) (boot : Regs)
     (is_set_up : KernelMode (config cfg host) boot) (runs_plainly : Regs-runsPlainly boot ≡ true)
     (Serves : Service → Type 0) where
   abbrev the_setup : Setup
   the_setup = setup_of cfg host abi executable boot is_set_up runs_plainly Serves
+
+  -- Once the kernel has ended, the machine does nothing more that anyone sees.
+  pub record IsDone (cores : Cores the_setup) (late : List (Label 1)) (after : X86Machine 1)
+      : Type 0 where
+    pub up : (core : Fin 1) → IsUp (Table.get after.processors core)
+    pub never_traps : (core : Fin 1) (event : ProcessorEvent)
+        → Label.processor core event ∈ late
+        → raises event ≡ false
+    pub uses_nothing : ports_used late ≡ []
+    pub has_control : (core : Fin 1) → HasControl the_setup (Table.get after.processors core).regs
+    pub is_calm : (core : Fin 1)
+        → let c = Table.get after.processors core in
+          (cores.around core).IsCalm c.mmu c.readAhead c.apic
+    -- What its last instructions may ask for
+    pub may_ask :
+        (core : Fin 1) {entry : EntryPoint} {request : Req} {next : Req-Ans request → Prog Regs}
+        → (Table.get after.processors core).status ≡ Status.running entry (Prog.ask request next)
+        → MayAsk the_setup request
+
+  pub same_privilege : (r : Regs) → HasControl the_setup r → r.cpl ≡ boot.cpl
+  unfolding control_state
+  same_privilege _ same = ap (λ (r : Regs). r.cpl) same
 
   mod _ (uses : UsesPorts the_setup) (cores : Cores the_setup) (seat : ℕ → Option ThreadId)
       (are_valid : AreValid (pages_in the_setup))
@@ -152,7 +164,7 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
           {now : Process (processor_of the_setup)}
         → HasEnded cores seat there now how
         → Steps (quiet cfg) there late after
-        → IsDone boot late after
+        → IsDone cores late after
     comes_to_rest is_only_seat leaves jumps {there} {after} {late} {how} ended steps =
         let core = ended.core in
         let is_only_core : (other : Fin 1) → core ≡ other =
@@ -176,8 +188,19 @@ mod _ (cfg : Config 1) (host : IsHost cfg) (abi : Abi)
               no_calls uses.out_name uses.in_name 0 (ports_used late)
                 (all_go_on (uses_none uses) runs 0 ports late rest.goes_on ∙ rest.shows_nothing)
                 (all_are_bytes (uses_none uses) runs 0 ports late rest.goes_on);
-          same_ring = λ other.
-              subst (λ other. (Table.get after.processors other).regs.cpl ≡ boot.cpl)
-                (is_only_core other)
-                (same_privilege (Table.get after.processors core).regs boot rest.has_control);
+          has_control = λ other.
+              subst (λ other. HasControl the_setup (Table.get after.processors other).regs)
+                (is_only_core other) rest.has_control;
+          is_calm = λ other.
+              subst
+                (λ other.
+                  let c = Table.get after.processors other in
+                  (cores.around other).IsCalm c.mmu c.readAhead c.apic)
+                (is_only_core other) rest.is_busy.is_calm;
+          may_ask = λ other {entry} {request} {next} asking. rest.is_busy.may_ask (
+              subst⁻¹
+                (λ other.
+                  (Table.get after.processors other).status
+                  ≡ Status.running entry (Prog.ask request next))
+                (is_only_core other) asking);
         }
