@@ -1,5 +1,12 @@
 -- The machine with one processor, where nothing else changes the memory that is its own.
 
+from Prim.Native.Nat use ◌-◌
+from Prim.Native.Nat use ◌+◌
+from Prim.Native.Nat use zero
+from X86.State.Apic use TimerKind
+from X86.Machine.Fair use ProcessorEvent-executes
+from X86.Machine.Fair use Status-runnable
+from X86.State.Apic use ApicSignal
 from KernelSession.Ports use PortEvent, before
 from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
 from X86.Base.Lts use Lts, Run
@@ -57,6 +64,12 @@ IsBeyond s =
     in_a_process s
     × ((reason : Unmodelled) × (Processor-outcome (the_processor s) ≡ Outcome.stuck reason))
 
+-- The same of any processor of several
+abbrev pub BeyondOn : {n : ℕ} → X86Machine n → Fin n → Type 0
+BeyondOn s k =
+    ((get s.processors k).regs.system.cpl ≡ ring3)
+    × ((reason : Unmodelled) × (Processor-outcome (get s.processors k) ≡ Outcome.stuck reason))
+
 -- The timer's interrupt, as a processor takes it
 abbrev pub timers : Accepted
 timers = Accepted.deliver (Interrupt.external (32 # 8))
@@ -69,28 +82,66 @@ without_delay c = record c { regs.interruptShadow = InterruptShadow.none }
 -- processor is between two instructions, it is taken. But the model's asks nothing if the interrupt has to wait
 -- at some of these times. So a process that only loads SS, again and again, could put it off for good. Here such
 -- a delay is no excuse. A processor has to take the interrupt after the instruction that follows the load.
-abbrev pub TakesTimers : (ℕ → X86Machine 1) → (ℕ → Label 1) → Type 0
-TakesTimers state label = Often λ now.
-    ((Status-atRest (the_processor (state now)).status ≡ true)
-      × ¬ Processor-MostUrgent (without_delay (the_processor (state now))) timers)
-    ⊎ (label now ≡ Label.processor (first 0) (ProcessorEvent.interrupt timers))
+abbrev pub TimersHeard : {n : ℕ} → Fin n → (ℕ → X86Machine n) → (ℕ → Label n) → ℕ → Type 0
+TimersHeard i state label now =
+    ((Status-atRest (get (state now).processors i).status ≡ true)
+      × ¬ Processor-MostUrgent (without_delay (get (state now).processors i)) timers)
+    ⊎ (label now ≡ Label.processor i (ProcessorEvent.interrupt timers))
 
--- What can run runs, what is on its way arrives, and time passes.
-pub record IsFair {cfg : Config 1} (run : Run (quiet cfg)) : Type 0 where
-  pub fair : Fair run.state run.label
-  pub takes_timers : TakesTimers run.state run.label
+abbrev pub is_timer : ApicSignal
+is_timer = ApicSignal.timer
+
+-- The time `more` steps after another
+abbrev pub past : (more t : ℕ) → ℕ
+past zero t = t
+past (suc more) t = suc (past more t)
+
+pub past_is : (more t : ℕ) → past more t ≡ more + t
+past_is zero t = omega
+past_is (suc more) t = omega (past_is more t)
+
+pub past_to : {t v : ℕ} → t ≤ v → past (v - t) t ≡ v
+past_to {t} {v} after = omega (past_is (v - t) t, after)
+
+pub is_past : (more t : ℕ) → t ≤ past more t
+is_past more t = omega (past_is more t)
+
+pub past_on : {now later t : ℕ} → now ≤ later → past now t ≤ past later t
+past_on {now} {later} {t} l = omega (past_is now t, past_is later t, l)
+
+pub from_past : {now v t : ℕ} → past now t ≤ v → (t ≤ v) × (now ≤ v - t)
+from_past {now} {v} {t} l = (omega (past_is now t, l), omega (past_is now t, l))
+
+-- What can run runs, what is on its way arrives, and the timers do their work, on every processor.
+pub record IsFairRun {n : ℕ} (state : ℕ → X86Machine n) (label : ℕ → Label n) : Type 0 where
+  pub fair : Fair state label
+  pub takes_timers : (k : Fin n) → Often (TimersHeard k state label)
+
+-- What a processor does from one time until another, which may never come. From then on, nothing is known of it here.
+pub record Stretch (cfg : Config 1) : Type 1 where
+  pub state : ℕ → X86Machine 1
+  pub label : ℕ → Label 1
+  pub Over : ℕ → Type 0
+  pub step : (now : ℕ) → quiet cfg (state now) (label now) (state (suc now)) ⊎ Over now
+
+-- What can run runs, what is on its way arrives, and time passes, until it is over.
+pub record IsFair {cfg : Config 1} (run : Stretch cfg) : Type 0 where
+  pub executes : Often λ now.
+      (Status-runnable (the_processor (run.state now)).status ≡ false)
+      ⊎ ((e : ProcessorEvent) × (run.label now ≡ Label.processor (first 0) e) × (ProcessorEvent-executes e ≡ true))
+      ⊎ run.Over now
+  pub receives : Often λ now.
+      ¬ ((first 0, is_timer) ∈ (run.state now).platform.inFlight)
+      ⊎ (run.label now ≡ Label.processor (first 0) (ProcessorEvent.receive is_timer))
+      ⊎ run.Over now
+  pub counts : Often λ now. (run.label now ≡ Label.timer (first 0) TimerKind.apic) ⊎ run.Over now
+  pub takes_timers : Often λ now. TimersHeard (first 0) run.state run.label now ⊎ run.Over now
 
 -- An exception, or an interrupt, takes the processor from what it was doing.
 abbrev pub ends_turn : Label 1 → Bool
 ends_turn (Label.processor _ (ProcessorEvent.raise _)) = true
 ends_turn (Label.processor _ (ProcessorEvent.interrupt _)) = true
 ends_turn _ = false
-
--- The process that runs is stopped at some time, or it goes beyond the model.
-abbrev pub TurnEnds : {cfg : Config 1} (run : Run (quiet cfg)) → Type 0
-TurnEnds run =
-    (later : ℕ) × in_a_process (run.state later)
-    × ((ends_turn (run.label later) ≡ true) ⊎ IsBeyond (run.state later))
 
 -- It runs on, or sleeps until another wakes it, or is in a process and beyond the model.
 pub data IsFine (c : Processor) : Type 0 where
@@ -131,11 +182,3 @@ nearer _ less = (omega less, λ _. less)
 
 pub as_far : {left now : ℕ} → now ≡ left → Falls left ProcessorEvent.tau now
 as_far same = calmly_on ProcessorEvent.tau (omega same) refl
-
--- Each step of a run
-pub step_at : {cfg : Config 1} (run : Run (quiet cfg)) (now : ℕ)
-    → quiet cfg (run.state now) (run.label now) (run.state (suc now))
-step_at {cfg} run now =
-    subst (λ next. quiet cfg (run.state now) (run.label now) (run.state next)) (add_one now)
-      (run.step now)
-

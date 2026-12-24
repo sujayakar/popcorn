@@ -5,7 +5,7 @@ from X86.Init use eqBits
 from X86.Init use eqFin
 from X86.Init use eqOption
 from Alone.Machine use
-    Forgets, IsBeyond, IsFair, TurnEnds, closed, ends_turn, in_a_process, only_one, quiet, step_at,
+    Forgets, IsBeyond, IsFair, Stretch, closed, ends_turn, in_a_process, only_one, quiet,
     the_processor, timers, without_delay
 from Alone.Reach use Stays
 from Microkernel.Confined use only_mine
@@ -46,7 +46,6 @@ from Ring3.Stays use Allowed, Holds, Kept, kept
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
-from X86.Base.Lts use Run
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config, CpuModel
@@ -736,25 +735,24 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       go (Status.running (EntryPoint.accepted _ _) _) is _ =
           absurd (false≢true (sym turn.no_handler ∙ ap in_delivery is))
 
-  mod _ (run : Run (quiet cfg)) where
-    -- The turn ends at some time from `now` on.
+  mod _ (run : Stretch cfg) where
+    -- The turn ends at some time from `now` on, as long as anything is known.
     abbrev pub EndsFrom : ℕ → Type 0
     EndsFrom now =
         (later : ℕ) × now ≤ later
-        × in_a_process (run.state later)
-        × ((ends_turn (run.label later) ≡ true) ⊎ IsBeyond (run.state later))
+        × ((ends_turn (run.label later) ≡ true) ⊎ IsBeyond (run.state later) ⊎ run.Over later)
 
     sooner : {now later : ℕ} → now ≤ later → EndsFrom later → EndsFrom now
-    sooner after (last, beyond, user, ends) = (last, omega (after, beyond), user, ends)
+    sooner after (last, beyond, ends) = (last, omega (after, beyond), ends)
 
     -- What holds at each time of the turn, if a step within the turn keeps it
     looks_until : (P : ℕ → Type 0)
-        → ((now : ℕ) → P now → IsOn (run.state now))
-        → ((now : ℕ) → P now → ends_turn (run.label now) ≡ false → P (suc now))
+        → ((now : ℕ) → P now → quiet cfg (run.state now) (run.label now) (run.state (suc now))
+          → ends_turn (run.label now) ≡ false → P (suc now))
         → {now : ℕ} → P now
         → (later : ℕ) → now ≤ later
         → EndsFrom now ⊎ P later
-    looks_until P is_on keeps {now} start later after =
+    looks_until P keeps {now} start later after =
         subst (λ later. EndsFrom now ⊎ P later) there (go (later - now))
       where
         there : now + (later - now) ≡ later
@@ -771,8 +769,11 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
                 → ends_turn (run.label (now + more)) ≡ ends
                 → P (now + more)
                 → EndsFrom now ⊎ P (now + suc more)
-            by_label true ends still = inl (now + more, omega, in_ring_3 (is_on _ still), inl ends)
-            by_label false on still = inr (subst P (next now more) (keeps _ still on))
+            by_label true ends still = inl (now + more, omega, inl ends)
+            by_label false on still = elim (run.step (now + more)) [
+              | inl step ↦ inr (subst P (next now more) (keeps _ still step on))
+              | inr over ↦ inl (now + more, omega, inr (inr over))
+            ]
 
     -- It is requested.
     taken :
@@ -783,38 +784,41 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
     taken fair now way asked =
         let (later, after, then) = fair.takes_timers now in
         elim (looks_until (λ now. IsOn (run.state now) × IsAsked (the_apic (run.state now)))
-          (λ _ (way, _). way)
-          (λ now (way, asked) on.
-            (still_on (step_at run now) way on, (moved (step_at run now) way on).keeps asked))
+          (λ now (way, asked) step on.
+            (still_on step way on, (moved step way on).keeps asked))
           (way, asked) later after) [
             | inl ends ↦ ends
             | inr (way, asked) ↦ elim then [
-              | inl (rests, never) ↦ elim (must_take way asked rests) [
+              | inr over ↦ (later, after, inr (inr over))
+              | inl (inl (rests, never)) ↦ elim (must_take way asked rests) [
                 | inl urgent ↦ absurd (never urgent)
-                | inr beyond ↦ (later, after, in_ring_3 way, inr beyond)
+                | inr beyond ↦ (later, after, inr (inl beyond))
               ]
-              | inr takes ↦ (later, after, in_ring_3 way, inl (ap ends_turn takes))
+              | inl (inr takes) ↦ (later, after, inl (ap ends_turn takes))
             ]
           ]
 
     -- It is on its way.
     arrives : IsFair run → (now : ℕ) → IsOn (run.state now) → IsNear (run.state now) → EndsFrom now
     arrives fair now way near =
-        let (later, after, then) = fair.fair.receives (first 0) is_timer now in
-        elim (looks_until (λ now. IsOn (run.state now) × IsNear (run.state now)) (λ _ (way, _). way)
-          (λ now (way, near) on.
-            (still_on (step_at run now) way on, (moved (step_at run now) way on).nears near))
+        let (later, after, then) = fair.receives now in
+        elim (looks_until (λ now. IsOn (run.state now) × IsNear (run.state now)) 
+          (λ now (way, near) step on.
+            (still_on step way on, (moved step way on).nears near))
           (way, near) later after) [
             | inl ends ↦ ends
             | inr (way, inl asked) ↦ sooner after (taken fair later way asked)
             | inr (way, inr (sent, flies)) ↦ elim then [
               | inl never ↦ absurd (never flies)
-              | inr receives ↦
-                  let on : ends_turn (run.label later) ≡ false = ap ends_turn receives in
-                  let step = step_at run later in
-                  sooner (omega after) (
-                    taken fair (suc later) (still_on step way on)
-                      ((moved step way on).receives sent receives))
+              | inr (inr over) ↦ (later, after, inr (inr over))
+              | inr (inl receives) ↦ elim (run.step later) [
+                | inr over ↦ (later, after, inr (inr over))
+                | inl step ↦
+                    let on : ends_turn (run.label later) ≡ false = ap ends_turn receives in
+                    sooner (omega after) (
+                      taken fair (suc later) (still_on step way on)
+                        ((moved step way on).receives sent receives))
+              ]
             ]
           ]
 
@@ -826,15 +830,14 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         → EndsFrom now
     counts_out fair zero now way few = absurd (omega few)
     counts_out fair (suc most) now way few =
-        let (later, after, then) = fair.fair.timers (first 0) TimerKind.apic now in
+        let (later, after, then) = fair.counts now in
         elim (looks_until
           (λ now.
             IsOn (run.state now)
             × ((left_of (the_apic (run.state now)) < suc most) ⊎ IsNear (run.state now)))
-          (λ _ (way, _). way)
-          (λ now (way, how) on.
-            let it = moved (step_at run now) way on in
-            (still_on (step_at run now) way on,
+          (λ now (way, how) step on.
+            let it = moved step way on in
+            (still_on step way on,
               elim how [
                 | inr near ↦ inr (it.nears near)
                 | inl few ↦ elim it.counts_on [
@@ -845,20 +848,22 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
           (way, inl few) later after) [
             | inl ends ↦ ends
             | inr (way, inr near) ↦ sooner after (arrives fair later way near)
-            | inr (way, inl few) ↦
-                let on : ends_turn (run.label later) ≡ false = ap ends_turn then in
-                let step = step_at run later in
-                let still = still_on step way on in
-                sooner (omega after) (elim ((moved step way on).counts_down then) [
-                  | inl fewer ↦ counts_out fair most (suc later) still (omega (few, fewer))
-                  | inr near ↦ arrives fair (suc later) still near
-                ])
+            | inr (way, inl few) ↦ elim then [
+              | inr over ↦ (later, after, inr (inr over))
+              | inl ticks ↦ elim (run.step later) [
+                | inr over ↦ (later, after, inr (inr over))
+                | inl step ↦
+                    let on : ends_turn (run.label later) ≡ false = ap ends_turn ticks in
+                    let still = still_on step way on in
+                    sooner (omega after) (elim ((moved step way on).counts_down ticks) [
+                      | inl fewer ↦ counts_out fair most (suc later) still (omega (few, fewer))
+                      | inr near ↦ arrives fair (suc later) still near
+                    ])
+              ]
+            ]
           ]
 
     -- **Every turn ends.**
     pub ends_from : IsFair run → (now : ℕ) → IsOn (run.state now) → EndsFrom now
     ends_from fair now way =
         counts_out fair (suc (left_of (the_apic (run.state now)))) now way omega
-
-    pub ends : IsFair run → IsOn (run.state 0) → TurnEnds run
-    ends fair way = let (later, _, user, there) = ends_from fair 0 way in (later, user, there)

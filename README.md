@@ -95,7 +95,9 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 - only processes in ring 3 trap, and never the kernel;
 - nothing leaves what the x86 model describes, but for a process that tries something the model leaves out.
 
-This holds until the kernel writes to the port that ends the machine, and by then it has printed all of it. By `never_shows_odd` in [`Screen.antt`](cores/src/Screen.antt), the numbers are always even, whatever you type.
+And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for four things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; the serial port doesn't keep the kernel waiting forever; and each processor wakes up at some time. The proof is by contradiction, so it doesn't say when the end comes.
+
+The other points hold until the kernel writes to that port, and by then it has printed all of it. By `never_shows_odd` in [`Screen.antt`](cores/src/Screen.antt), the numbers are always even, whatever you type.
 
 How the proof goes, from the top of the kernel down:
 
@@ -104,13 +106,13 @@ How the proof goes, from the top of the kernel down:
 - **The kernel's source.** `bazel build //verdict` checks all the code that `main` reaches as one program, on a machine whose only system calls are those of `calls/`, with threads that run at once and see each other's writes only as x86 and Rattle's memory model let them. It is safe, never panics, ends, and does to its ports only what `Session.antt` allows.
 - **From the source to the machine.** By [`Safe.antt`](klink/world/lemmas/Safe.antt), the machine does what the source does. Rattle's own theorem about compiled threads covers a core for as long as it is in the kernel. When a core leaves through a gate, it is seen as a machine of its own, until it comes back. What that machine has for itself nobody else touches: its stack, its window on the process that runs, and its tables. That goes for every order in which steps of the four cores can mix, on the x86 model's memory, with store buffers and code that is fetched early.
 - **Ring 3.** Whatever code runs there, and whenever the timer stops it, the only way out is back to where the kernel called, with the kernel's memory and registers as they were. That rests on `ring3/`, which goes through every instruction of the x86 model. [`ByItself.antt`](spec/src/ByItself.antt) says what x86 code makes of its registers and its two pages, with nothing about the kernel or any other process in it, and every turn is one of those. So nothing of the kernel or of another process can show in what a process does.
+- **Getting to the end.** By [`Ticking.antt`](spec/src/Stub/Ticking.antt), the timer ends each turn of a process, and by [`Ending.antt`](alone/src/Ending.antt), the stub gets through what it does. So in a fair run, by [`Onwards.antt`](klink/world/lemmas/Onwards.antt), every core that is away comes back to the kernel's code, and every thread goes on. By [`Endless.antt`](klink/world/lemmas/Endless.antt), a run without an end would then be one that the source allows, and the source is proved to end.
 - **Waking a core.** A core sleeps as the loader leaves it until the kernel starts a thread. Then another one writes 32 bytes to a page below 1 MiB and sends it an INIT and a start-up message. By [`Boot.antt`](meets/src/Boot.antt), it gets from there to its thread the way the first core got from the loader to `main`.
 - **The linking.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), a file is correct if it has the four stubs in their places and, behind the first one, what klink links from the objects of a kernel. The proof covers our start code, our other stubs, and how the compiled code uses them. By the contract of `building::build` in [`klink/building`](klink/building/src/lib.rt), those objects are what verified code compiles to. So nothing that the compiler or the linker does on the way has to be trusted.
 
 **Not proved:**
 
-- **That it ever gets to its end.** The theorem above is about what can't happen. It also holds of a machine where no process ever has a turn. The source is proved to end, and the pieces for one core are there: by [`Ticking.antt`](spec/src/Stub/Ticking.antt), the timer ends each turn of a process, and by [`Ending.antt`](alone/src/Ending.antt), the stub gets through what it does. They are yet to be put together for the whole machine. An earlier version of this kernel, for one core, had such a proof.
-- **That the other cores wake up.** In the x86 model, a start-up message that overtakes the INIT is lost, and `boot.S` sends each just once. The first core goes on without the others then. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
+- **That the other cores wake up.** In the x86 model, a start-up message that overtakes the INIT is lost, and `boot.S` sends each just once. So that they wake up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
 - **The few lines of klink's `main`** that read the files and write what `build` returns. Bazel gives it the file that `//verdict` writes, and tests compare the bytes of each boot stub with the proved ones.
 
 **What is assumed:** of the loader, [`IsLoaded`](alone/src/Handoff.antt). By `meets_loaded` in [`Witness.antt`](cores/src/Tests/Witness.antt), there is a machine like that. Of the machine, [`IsHost`](alone/src/Host.antt): four processors that the x86 model covers, with x2APIC and the numbers 0 to 3, and memory up to 32 MiB. Its devices don't write to memory or interrupt, which `closed` in [`Machine.antt`](alone/src/Machine.antt) says. In the end it all rests on the x86 model, on AnTT, and on the machine doing what the model says.
@@ -172,4 +174,4 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 
 ## What is next
 
-A proof that the machine gets to its end. Then programs in a file system image, and drivers in ring 3.
+Programs in a file system image, and drivers in ring 3.

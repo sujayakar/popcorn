@@ -1,3 +1,11 @@
+use X86.Machine.Fair
+from X86.Machine.Fair use Memory-ordered
+from RattleLanguage.Options use any
+from RattleThreads.Runs use is_advance_of, is_landing_of
+from Rattle.bare.specs.Lemmas.Machine use is_commit_of
+from Rattle.bare.specs.Lemmas.Fairness use lands_head
+from Rattle.x86_processor.specs.Lemmas.User.Landing use was_empty, all_are_ordered
+from Rattle.bare.specs.Lemmas.Numbered use same_buffer
 from Rattle.bare.specs.Lemmas.Acting use Spares as DoesNothing, spares_others
 from Rattle.x86_processor.specs.Instruction use Registers
 from Rattle.world.specs.Lemmas.Places use Aims, is_for, Place, dozes, is_asleep, is_away, is_home
@@ -208,6 +216,76 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     abbrev pub is_kernels_step : Label 4 → Bool
     is_kernels_step = is_of_staying cfg host terms rules abi image is_loaded is_loaded_writable stack_room it left all.running all.goes_on are_sound
 
+    abbrev pub KeepsPace : List Told → (Fin 4 → Bool) → Label 4 → Fin 4 → Type 0
+    KeepsPace labels has_retired l k =
+        (has_retired k ≡ true → had k || any (is_advance_of k.val) labels ≡ true)
+        × (is_commit_of (C it (stays left)) seat k l ≡ true
+          → (has_retired k ≡ false) × (had k || any (is_advance_of k.val) labels ≡ true))
+
+    -- What another does is no step of its.
+    keeps_pace : {l : Label 4} (labels : List Told) (k : Fin 4) → is_home (place k) ≡ true → is_kernels_step l ≡ false
+        → KeepsPace labels had l k
+    keeps_pace {l} labels k here not_kernels =
+        (λ early. rw early refl, λ commits. absurd (no_commit l not_kernels commits))
+      where
+        no_commit : (l : Label 4) → is_kernels_step l ≡ false → is_commit_of (C it (stays left)) seat k l ≡ true → ⊥
+        no_commit (Label.processor i e) off commits =
+            let is : (k == i) ≡ true = and_left (k == i) _ commits in
+            false≢true (sym off ∙ all.places i ∙ ap (λ i. is_home (place i)) (sym (eq_of_beq k i is)) ∙ here)
+        no_commit (Label.memory _) _ never = false≢true never
+        no_commit (Label.timer _ _) _ never = false≢true never
+        no_commit (Label.tick _) _ never = false≢true never
+        no_commit (Label.device _ _) _ never = false≢true never
+        no_commit (Label.deviceInterrupt _) _ never = false≢true never
+        no_commit (Label.shootdown _) _ never = false≢true never
+        no_commit Label.silent _ never = false≢true never
+
+    -- It sees its own buffer as it is.
+    ordered_here : (some_left : Fin 4 → Option (List BufferEntry)) (m : Memory (Fin 4)) (k : Fin 4) → some_left k ≡ none
+        → Memory-ordered (shared_memory some_left m) (Agent.processor k) ≡ Memory-ordered m (Agent.processor k)
+    unfolding Memory-ordered
+    ordered_here some_left m k here =
+        ap (List.filter _) (buffer_at some_left m (Agent.processor k)
+          ∙ ap (λ (o : Option (List BufferEntry)). held left o (Table.get m.buffer (Agent.processor k))) here)
+
+    left_none : (some_left : Fin 4 → Option (List BufferEntry)) (k : Fin 4) → stays some_left k ≡ true → some_left k ≡ none
+    left_none some_left k = go (some_left k)
+      where
+        go : (o : Option (List BufferEntry)) → stays (λ (_ : Fin 4). o) k ≡ true → o ≡ none
+        go none _ = refl
+        go (some _) never = absurd (false≢true never)
+
+    -- If nothing has left it, there was nothing.
+    none_lost : {t : X86Machine 4} (k : Fin 4) → is_home (place k) ≡ true → StandsBy k s t
+        → Memory-ordered t.mem (Agent.processor k) ≡ List.drop 1 (Memory-ordered s.mem (Agent.processor k))
+        → now.memory.buffers k.val ≡ []
+    unfolding Memory-ordered
+    none_lost {t} k here by lost =
+        was_empty it.are_valid matches k.val k.val (has_seat k) _ omega
+          (in_order ∙ sym same ∙ ap (List.filter _) (sym by.buffer) ∙ lost ∙ ap (List.drop 1) (same ∙ sym in_order))
+      where
+        matches : MemoryMatches (pages_in (at_time it)) seat (numbered (shared_memory left s.mem)) now.memory
+        matches = all.running.settled.matches
+
+        same : Memory-ordered s.mem (Agent.processor k) ≡ Memory-ordered (shared_memory left s.mem) (Agent.processor k)
+        same = sym (ordered_here left s.mem k (left_none left k (all.places k ∙ here)))
+
+        in_order : Table.get (numbered (shared_memory left s.mem)).buffer (Agent.processor k.val) ≡ Memory-ordered (shared_memory left s.mem) (Agent.processor k)
+        in_order = sym (all_are_ordered it.are_valid matches k.val k.val (has_seat k))
+            ∙ ap (List.filter _) (same_buffer (shared_memory left s.mem) (Agent.processor k))
+
+    -- What the kernel has followed itself
+    lands_so : {t : X86Machine 4} {l : Label 4} {new : Fin 4 → Option (List BufferEntry)}
+        → (followed : HasFollowed (C it (stays left)) seat (shared left s) now had l (shared new t))
+        → ((k : Fin 4) → stays new k ≡ stays left k)
+        → (k : Fin 4) → is_home (place k) ≡ true → followed.later.ended ≡ none
+        → Memory-ordered t.mem (Agent.processor k) ≡ List.drop 1 (Memory-ordered s.mem (Agent.processor k))
+        → (any (is_landing_of k.val) followed.labels ≡ true) ⊎ (now.memory.buffers k.val ≡ [])
+    lands_so {t} {new = new} followed same_stays k here goes_on lost =
+        lands_head it.are_valid all.running followed goes_on k k.val (has_seat k)
+          (ordered_here new t.mem k (left_none new k (same_stays k ∙ all.places k ∙ here)) ∙ lost
+            ∙ ap (List.drop 1) (sym (ordered_here left s.mem k (left_none left k (all.places k ∙ here)))))
+
     pub record Stepped (l : Label 4) (t : X86Machine 4) : Type 0 where
       pub new : Fin 4 → Option (List BufferEntry)
       pub later : Process (processor_of (at_time it))
@@ -225,6 +303,12 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
       pub tells : is_kernels_step l ≡ true → TellsOf (C it (stays left)) seat l later.ended
       pub still_runs : later.ended ≡ none → IsRunning (C it (stays new)) seat (shared new t) later has_retired
       pub held : (k : Fin 4) → is_home (place k) ≡ false → Held cfg host terms rules abi image is_loaded is_loaded_writable stack_room it new later place k (trip k) t.mem
+      -- Between any two instructions of one in the kernel its thread goes on,
+      pub advances : (k : Fin 4) → is_home (place k) ≡ true → KeepsPace labels has_retired l k
+      -- and a store that leaves its buffer is one of the thread's.
+      pub lands : (k : Fin 4) → is_home (place k) ≡ true → later.ended ≡ none
+          → Memory-ordered t.mem (Agent.processor k) ≡ List.drop 1 (Memory-ordered s.mem (Agent.processor k))
+          → (any (is_landing_of k.val) labels ≡ true) ⊎ (now.memory.buffers k.val ≡ [])
 
     abbrev Asks : Type 0
     Asks =
@@ -262,6 +346,8 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
       still_runs = followed.still_runs;
       held = λ k off. elsewhere k {new = left} {later = followed.later} (same k off) off refl
           (stands_by cfg k step close all.running.settled.no_shootdowns (not_by k off l here));
+      advances = λ k _. followed.advances k k.val (has_seat k);
+      lands = lands_so {new = left} followed λ _. refl;
     }
       where
         not_by : (k : Fin 4) → is_home (place k) ≡ false → (l : Label 4) → is_kernels_step l ≡ true → is_by k l ≡ false
@@ -350,6 +436,10 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
               (held_same i (same i) its its.pending (λ is. is) its.gone yet))
             λ other. elsewhere k {new = left} {later = later} (same k) out refl (by k other)
 
+          not_it : (k : Fin 4) → is_home (place k) ≡ true → (k == i) ≡ false
+          not_it k here = by_cases (k == i)
+              (λ is. absurd (true≢false (sym here ∙ ap (λ k. is_home (place k)) (eq_of_beq k i is) ∙ off))) λ other. other
+
           keeping : (trip i).lends ≡ false → Stepped l t
           keeping keeps = record {
             new = left;
@@ -374,6 +464,8 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
                 messages = unseen.messages;
               }) all.running;
             held = all_held now λ _. refl;
+            advances = λ k here. keeps_pace [] k here not_kernels;
+            lands = λ k here _ lost. inr (none_lost k here (by k (not_it k here)) lost);
           }
 
           lending : (trip i).lends ≡ true → Stepped l t
@@ -410,6 +502,8 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
                       (brought_matches cfg host terms rules abi image is_loaded is_loaded_writable stack_room it left (touched cfg host terms rules abi image is_loaded is_loaded_writable stack_room it (trip i)) i empty unseen no_code {now = now} all.goes_on matches)
                       all.running;
                 held = all_held after λ _. refl;
+                advances = λ k here. keeps_pace [ Told.other_step, Told.landing i.val ] k here not_kernels;
+                lands = λ k here _ lost. inr (none_lost k here (by k (not_it k here)) lost);
               }
 
       abbrev with_rest : List BufferEntry → Fin 4 → Option (List BufferEntry)
@@ -444,6 +538,8 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
             (held_same i (same i) its landed.rest (λ empty. absurd (nothing_landed empty)) (rw (beq_self i) refl)
               (record { own = its.yet.own; holds = landed.buffer; inside = its.yet.inside })))
           λ other. elsewhere k {new = (with_rest landed.rest)} {later = followed.later} (same k) out (rw other refl) (by k other);
+        advances = λ k _. followed.advances k k.val (has_seat k);
+        lands = lands_so {new = with_rest landed.rest} followed stays_same;
       }
         where
           stays_same : (k : Fin 4) → stays (with_rest landed.rest) k ≡ stays left k
