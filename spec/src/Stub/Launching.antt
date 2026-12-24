@@ -1,0 +1,340 @@
+-- The gate that wakes another core for a thread: its instructions.
+from std.List use List
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use Mem, lefts, overlay, rights, shown
+from Microkernel.Stub.Framing use at_word
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Evaluates
+from Microkernel.Stub.Strides use Stride, piece_of
+from Microkernel.Stub.Window use put_word, word_from
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from X86.Base.Address use Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+use X86.Init
+from X86.Init use addBits, eqBits, subBits, ◌#◌, ◌<<<◌, ◌>>>◌, ◌&&&◌, ◌|||◌, ~~~◌, ◌==◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+from native.Bool use leb, ltb
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from Microkernel.Stub.Pouring use all_but, low_half, minus, plus, stored, swapped, whole
+from Microkernel.Stub.Reserving use at_half, half_at, put_half
+from Microkernel.Stub.Clears use Other
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+
+
+-- What a core notes for itself, as the `j`th one has it
+abbrev pub own_of : ℕ → ℕ → PAddr
+own_of j a = j * 0x80_0000 + a
+
+-- The page where the `j`th core wakes up
+abbrev pub page_of : ℕ → PAddr
+page_of j = 0x7000 + j * 0x1000
+
+abbrev pub four : PAddr → List PAddr
+four a = [ a, a + 1, a + 2, a + 3 ]
+
+-- What the gate writes that isn't its processor's own
+abbrev pub theirs : ℕ → PAddr → Bool
+theirs j a =
+    (leb (own_of j 0x105fa0) a && ltb a (own_of j 0x105fc8))
+    || (leb (page_of j) a && ltb a (page_of j + 0x20))
+
+-- For each core the gate has its own code.
+abbrev pub in_part : ℕ → ℕ → ℕ
+in_part j a = a + j * 0xb6
+
+-- Is there a core that has a stack, but no thread?
+abbrev pub asks_next : Stride
+asks_next = record {
+  n = 2;
+  from_ = 0x105240;
+  to_ = 0x10524e;
+  first = λ r. r;
+  gpr = λ r m. Table.set r.gpr Gpr.rax (at_half m 0x105f98);
+  mem = λ _ m. m;
+  flag = λ r x m. record x {
+    flags.zf = minus (low_half (Table.get x.gpr Gpr.rax)) (half_at m 0x105f90) == 0 # 32;
+  };
+}
+
+abbrev pub nobody : Stride
+nobody = record {
+  n = 1;
+  from_ = 0x10524e;
+  to_ = 0x105481;
+  first = λ r. record r { flags.zf = true };
+  gpr = λ r _. r.gpr;
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub refuses_core : Stride
+refuses_core = record {
+  n = 1;
+  from_ = 0x105481;
+  to_ = 0x105489;
+  first = λ r. r;
+  gpr = λ r m. Table.set r.gpr Gpr.rax (whole (word_from m 0x105f80));
+  mem = λ r m. put_word 0x105f80 (swapped (Table.get r.gpr Gpr.rax)) m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub says_nobody : Stride
+says_nobody = record {
+  n = 2;
+  from_ = 0x105489;
+  to_ = 0x1051a0;
+  first = λ r. r;
+  gpr = λ r _. Table.set r.gpr Gpr.rax (0xfffffffffffffff5 # 64);
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+-- It is the `j`th.
+abbrev pub finds : ℕ → Stride
+finds j = record {
+  n = 3 + j * 2;
+  from_ = 0x10524e;
+  to_ = in_part j 0x1051b2;
+  first = λ r. record r { gpr = Table.set r.gpr Gpr.rax (j # 64); flags.zf = false };
+  gpr = λ r _. Table.set r.gpr Gpr.r10 (whole (whole (Table.get r.gpr Gpr.rcx)));
+  mem = λ r m. put_half 0x105f98 (plus (half_at m 0x105f98) (1 # 32)) m;
+  flag = λ _ x _. x;
+}
+
+-- Its thread will find its registers there.
+abbrev pub notes_for : ℕ → Stride
+notes_for j = record {
+  n = 5;
+  from_ = in_part j 0x1051b2;
+  to_ = in_part j 0x1051da;
+  first = λ r. r;
+  gpr = λ r _. r.gpr;
+  mem = λ r m.
+      put_word (own_of j 0x105fc0) (stored (Table.get r.gpr Gpr.rsi))
+        (put_word (own_of j 0x105fb8) (stored (Table.get r.gpr Gpr.r9))
+          (put_word (own_of j 0x105fb0) (stored (Table.get r.gpr Gpr.r8))
+            (put_word (own_of j 0x105fa8) (stored (Table.get r.gpr Gpr.rdx))
+              (put_word (own_of j 0x105fa0) (stored (Table.get r.gpr Gpr.rcx)) m))));
+  flag = λ _ x _. x;
+}
+
+-- What a core does first: the code, four bytes at a time
+abbrev pub code_at : ℕ → Mem → Mem
+code_at j m =
+    put_half (page_of j + 0x18) (0x1f0008 # 32)
+      (put_half (page_of j + 0x14) ((j * 0x80_0000 + 0x100fc0) # 32)
+        (put_half (page_of j + 0x10) (0xea66c022 # 32)
+          (put_half (page_of j + 0xc) (0xfc48966 # 32)
+            (put_half (page_of j + 8) (0x11 # 32)
+              (put_half (page_of j + 4) ((0xb866701a + j * 0x1000) # 32)
+                (put_half (page_of j) (0x16010f66 # 32) m))))))
+
+abbrev pub last_half : ℕ → Bits 32
+last_half j = (j * 0x80_0000 + 0x100fe0) # 32
+
+abbrev pub writes_code : ℕ → Stride
+writes_code j = record {
+  n = 15;
+  from_ = in_part j 0x1051da;
+  to_ = in_part j 0x105233;
+  first = λ r. r;
+  gpr = λ r _. Table.set r.gpr Gpr.rax ((j * 0x80_0000 + 0x100fe0) # 64);
+  mem = λ _ m. code_at j m;
+  flag = λ _ x _. x;
+}
+
+-- The last of it waits until all is in memory.
+abbrev pub drains_code : ℕ → Stride
+drains_code j = record {
+  n = 1;
+  from_ = in_part j 0x105233;
+  to_ = in_part j 0x10523a;
+  first = λ r. record r { gpr = Table.set r.gpr Gpr.rax ((j * 0x80_0000 + 0x100fe0) # 64) };
+  gpr = λ r m. Table.set r.gpr Gpr.rax (Bits.zext 64 (Bits.zext 32 (shown m (four (page_of j + 0x1c)))));
+  mem = λ _ m. put_half (page_of j + 0x1c) (last_half j) m;
+  flag = λ _ x _. x;
+}
+
+-- Then all is ready for the messages, which go to this register of the interrupt controller.
+abbrev pub channel : Bits 64
+channel = 0x830 # 64
+
+abbrev pub messages_from : ℕ → ℕ
+messages_from j = in_part j 0x10523f
+
+abbrev pub picks_channel : ℕ → Stride
+picks_channel j = record {
+  n = 1;
+  from_ = in_part j 0x10523a;
+  to_ = messages_from j;
+  first = λ r. r;
+  gpr = λ r _. Table.set r.gpr Gpr.rcx channel;
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+mod _ (used : PAddr → Bool) (place : PAddr) where
+  abbrev pub Works : Care → Stride → Type 0
+  Works care s = Evaluates care (all_but used) 3 (piece_of s place)
+
+  pub asks_next_works : Works Care.any_way asks_next
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82 lefts rights
+  asks_next_works cpu r m a o = refl
+
+  pub nobody_works : Works Care.any_way nobody
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block84 lefts rights
+  nobody_works cpu r m a o = refl
+
+  pub refuses_core_works : Works Care.settling refuses_core
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block84 lefts rights
+  refuses_core_works cpu r m a o = refl
+
+  pub says_nobody_works : Works Care.storeless says_nobody
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block84 lefts rights
+  says_nobody_works cpu r m a o = refl
+
+mod _ (place : PAddr) where
+  abbrev pub WorksFor : (j : ℕ) → Care → Stride → Type 0
+  WorksFor j care s = Evaluates care (all_but (theirs j)) 3 (piece_of s place)
+
+  -- Only the first core does this:
+
+  finds_1 : WorksFor 1 Care.any_way (finds 1)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  finds_1 cpu r m a o = refl
+
+  finds_2 : WorksFor 2 Care.any_way (finds 2)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  finds_2 cpu r m a o = refl
+
+  finds_3 : WorksFor 3 Care.any_way (finds 3)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  finds_3 cpu r m a o = refl
+
+  pub finds_works : {j : ℕ} → Other j → WorksFor j Care.any_way (finds j)
+  finds_works Other.second = finds_1
+  finds_works Other.third = finds_2
+  finds_works Other.fourth = finds_3
+
+  notes_for_1 : WorksFor 1 Care.any_way (notes_for 1)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  notes_for_1 cpu r m a o = refl
+
+  notes_for_2 : WorksFor 2 Care.any_way (notes_for 2)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  notes_for_2 cpu r m a o = refl
+
+  notes_for_3 : WorksFor 3 Care.any_way (notes_for 3)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  notes_for_3 cpu r m a o = refl
+
+  pub notes_for_works : {j : ℕ} → Other j → WorksFor j Care.any_way (notes_for j)
+  notes_for_works Other.second = notes_for_1
+  notes_for_works Other.third = notes_for_2
+  notes_for_works Other.fourth = notes_for_3
+
+  writes_code_1 : WorksFor 1 Care.any_way (writes_code 1)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  writes_code_1 cpu r m a o = refl
+
+  writes_code_2 : WorksFor 2 Care.any_way (writes_code 2)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  writes_code_2 cpu r m a o = refl
+
+  writes_code_3 : WorksFor 3 Care.any_way (writes_code 3)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  writes_code_3 cpu r m a o = refl
+
+  pub writes_code_works : {j : ℕ} → Other j → WorksFor j Care.any_way (writes_code j)
+  writes_code_works Other.second = writes_code_1
+  writes_code_works Other.third = writes_code_2
+  writes_code_works Other.fourth = writes_code_3
+
+  drains_code_1 : WorksFor 1 Care.settling (drains_code 1)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  drains_code_1 cpu r m a o = refl
+
+  drains_code_2 : WorksFor 2 Care.settling (drains_code 2)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  drains_code_2 cpu r m a o = refl
+
+  drains_code_3 : WorksFor 3 Care.settling (drains_code 3)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  drains_code_3 cpu r m a o = refl
+
+  pub drains_code_works : {j : ℕ} → Other j → WorksFor j Care.settling (drains_code j)
+  drains_code_works Other.second = drains_code_1
+  drains_code_works Other.third = drains_code_2
+  drains_code_works Other.fourth = drains_code_3
+
+  picks_channel_1 : WorksFor 1 Care.storeless (picks_channel 1)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  picks_channel_1 cpu r m a o = refl
+
+  picks_channel_2 : WorksFor 2 Care.storeless (picks_channel 2)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  picks_channel_2 cpu r m a o = refl
+
+  picks_channel_3 : WorksFor 3 Care.storeless (picks_channel 3)
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block82
+      Microkernel.Stub.Code.block83
+      Microkernel.Stub.Code.block84 lefts rights
+  picks_channel_3 cpu r m a o = refl
+
+  pub picks_channel_works : {j : ℕ} → Other j → WorksFor j Care.storeless (picks_channel j)
+  picks_channel_works Other.second = picks_channel_1
+  picks_channel_works Other.third = picks_channel_2
+  picks_channel_works Other.fourth = picks_channel_3

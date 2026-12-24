@@ -1,0 +1,88 @@
+-- Which memory a processor uses, whatever it does next. `ours` is what it may use for now: a region of its own, and
+-- what the kernel has lent it, some of it only to load. So processors that own different memory can't disturb each
+-- other.
+
+use X86.Machine.ReadAhead
+from std.List use ◌∷◌
+from X86.State.Apic use ApicMessage
+from X86.Machine.ReadAhead use EarlyRead
+from std.Option use some
+from Prim.Native.Nat use ℕ
+from X86.Machine.ReadAhead use ReadAhead
+from X86.Base.Address use Bytes-loc, Loc, PAddr, newBytes
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Init use Fin
+from X86.Isa use x86Isa
+from X86.Machine.Memory use MemEvent
+from X86.Machine.Processor use Processor, ProcessorEvent
+from X86.Machine.Request use PlatformReq
+from X86.Machine.Step use Processor-Step
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+pub record Reach : Type 0 where
+  pub loads : PAddr → Bool
+  pub stores : PAddr → Bool
+  pub fetches : PAddr → Bool
+  -- The messages that it has still to send to other processors, in this order. It sends no others.
+  pub sends : List ApicMessage
+
+abbrev pub Within : (PAddr → Bool) → Loc → Type 0
+Within region loc = (a : PAddr) → a ∈ loc → region a ≡ true
+
+abbrev pub Stays : (ours : Reach) → MemEvent → Type 0
+Stays ours (MemEvent.load bytes) = Within ours.loads (Bytes-loc bytes)
+Stays ours (MemEvent.fetch loc _) = Within ours.fetches loc × (List.isEmpty loc ≡ false)
+Stays ours (MemEvent.walkRead _ bytes) = Within ours.loads (Bytes-loc bytes)
+Stays ours (MemEvent.store _ bytes) = Within ours.stores (Bytes-loc bytes)
+Stays ours (MemEvent.rmw _ changes) = Within ours.stores (Bytes-loc (newBytes changes))
+Stays ours (MemEvent.walkUpdate changes) = Within ours.stores (Bytes-loc (newBytes changes))
+Stays _ (MemEvent.fence _) = Unit
+Stays _ (MemEvent.prefetch _) = ⊥
+
+-- Loads and fetches
+abbrev pub reads_only : MemEvent → Bool
+reads_only (MemEvent.load _) = true
+reads_only (MemEvent.fetch _ _) = true
+reads_only _ = false
+
+-- The model lets a processor copy any byte before it is needed as code. A copy has no effect until a fetch
+-- uses it.
+abbrev pub OnlyCopies : Processor → MemEvent → Processor → Type 0
+OnlyCopies c e c' = (a : PAddr) × (e ≡ MemEvent.prefetch a) × (c' ≡ c)
+
+-- While it waits for an address, it may read some bytes ahead. They have no effect either until it asks for them.
+pub record OnlyReads (c : Processor) (e : MemEvent) (c' : Processor) : Type 0 where
+  pub before : ReadAhead
+  pub read : EarlyRead
+  pub missed : ℕ
+  pub held : c.readAhead ≡ some before
+  pub event : e ≡ ReadAhead.Bytes-read read.bytes read.code
+  pub after : c' ≡ record c { readAhead = some (ReadAhead.push before read missed) }
+
+-- It changes no setting that they share, and sends a message only when that is the next to send.
+abbrev pub IsOwn : (ours : Reach) → PlatformReq → Type 0
+IsOwn _ (PlatformReq.invlpgb _) = ⊥
+IsOwn _ (PlatformReq.writeMsr _ _) = ⊥
+IsOwn ours (PlatformReq.ipi m) = (rest : List ApicMessage) × (ours.sends ≡ m ∷ rest)
+IsOwn _ _ = Unit
+
+-- A step from `c` to `c'`
+abbrev pub IsConfined : (ours : Reach) → Processor → ProcessorEvent → Processor → Type 0
+IsConfined ours _ (ProcessorEvent.memory e) _ = Stays ours e
+IsConfined ours c (ProcessorEvent.speculative e) c' = Stays ours e ⊎ OnlyCopies c e c' ⊎ OnlyReads c e c'
+IsConfined ours _ (ProcessorEvent.platform q _) _ = IsOwn ours q
+IsConfined _ _ _ _ = Unit
+
+-- Whatever it reads next
+abbrev pub KeepsToItself : (ours : Reach) (cfg : Config 1) → Fin 1 → Processor → Type 0
+KeepsToItself ours cfg i c =
+    (e : ProcessorEvent) (c' : Processor)
+    → Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) c e c'
+    → IsConfined ours c e c'
+

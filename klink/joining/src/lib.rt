@@ -1,13 +1,12 @@
-//! Builds one boot image with two kernels in it, each for a processor of its own.
+//! Builds the boot image: the kernel's, and a copy of the boot stub for each further processor.
 //!
-//! `building/` makes an image of either kernel. The file here has the first one's bytes with another
-//! entry in its header, zeros up to 8 MiB, and the second one's bytes.
+//! `building/` makes the image for the first processor. The file here has that, and then the other stubs, each 8 MiB
+//! further on than the one before, with zeros in between. `specs/Joining.antt` has the statement.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
-ghost { from Cores.Files use one_file };
-ghost { from Rattle.joining.specs.Joining use BothBoot };
+ghost { from Rattle.joining.specs.Joining use Boots, Stacks };
 ghost { from RattleLemmas.Results use IfOk };
 
 use base::ItemId;
@@ -16,47 +15,40 @@ use errors::{Error, ImageError};
 use limits::CompilationConfig;
 use pool::Pool;
 
-/// Where the header has the address of the first instruction.
-const ENTRY: usize = 28;
-
-const HEADER_END: usize = 32;
-
-/// `boot.S` has code there that starts the second processor, and then goes to the image's own entry.
-const STARTS_BOTH: u32 = 0x10_0f00;
-
-/// The second image is made for an address that is 8 MiB further on.
-const SECOND: usize = 0x80_0000;
+/// How far apart the stubs are.
+const REGION: usize = 0x80_0000;
 
 pub fn build<level l>(
-    stubs: (&[u8], &[u8]),
-    first: (&[Unit], ItemId, CompilationConfig),
-    second: (&[Unit], ItemId, CompilationConfig),
+    stubs: &[Vec<u8>],
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
     pool: &Pool,
 ) -> Result<Vec<u8>, Error>
 where
     l >= 1,
     logic l
-    ensures {
-        IfOk result (
-          BothBoot stubs.0.now first.2 first.0.now first.1 stubs.1.now second.2 second.0.now second.1)
-    }
+    ensures { IfOk result (Boots stubs.now limits crates.now main) }
 {
-    let image = building::build(stubs.0, first.0, first.1, first.2, pool)?;
-    let other = building2::build(stubs.1, second.0, second.1, second.2, pool)?;
-    join(&image, &other)
+    let Some((first, others)) = stubs.split_first() else {
+        return Err(Error::Image(ImageError::DoesNotFit));
+    };
+    let image = building::build(first, crates, main, limits, pool)?;
+    join(image, others)
 }
 
-pub fn join(first: &[u8], second: &[u8]) -> Result<Vec<u8>, Error>
-    ensures { IfOk result λ file. file ≡ one_file first.now second.now }
+pub fn join(first: Vec<u8>, others: &[Vec<u8>]) -> Result<Vec<u8>, Error>
+    ensures { IfOk result (Stacks first 0 others.now) }
 {
-    if first.len() < HEADER_END || first.len() > SECOND {
-        return Err(Error::Image(ImageError::DoesNotFit));
+    let mut file = first;
+    let mut start = 0;
+    for stub in others {
+        if file.len() - start > REGION {
+            return Err(Error::Image(ImageError::DoesNotFit));
+        }
+        file.extend_with_copies(0, REGION - (file.len() - start));
+        start = file.len();
+        file.extend_from_bytes(stub);
     }
-    let mut file = Vec::new();
-    file.extend_from_bytes(&first[..ENTRY]);
-    file.extend_from_bytes(&STARTS_BOTH.to_le_bytes());
-    file.extend_from_bytes(&first[HEADER_END..]);
-    file.extend_with_copies(0, SECOND - first.len());
-    file.extend_from_bytes(second);
     Ok(file)
 }

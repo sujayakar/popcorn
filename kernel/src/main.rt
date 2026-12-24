@@ -1,4 +1,4 @@
-//! The kernel. It runs in ring 0, on the one stack that `../boot` sets up.
+//! The kernel. It runs in ring 0, on every core that `../boot` sets up, and there is one of it.
 //!
 //! It asks for the machine code of a process, runs that in ring 3 next to two processes that are proved, and
 //! prints what the first of them has written.
@@ -7,33 +7,132 @@
 #![targets("x86_64-linux")]
 
 mod image;
-mod machine;
-mod process;
+mod kept;
+mod memory;
+mod objects;
 mod programs;
+mod registers;
 mod report;
 mod serial;
+mod shared;
+mod steps;
 mod turns;
 mod typing;
 
-use machine::Processor;
-use process::Registers;
-use programs::FIRST;
-use system::kernel::Kernel;
-use system::process::Budget;
+use core::mem::forget_linear;
+use kept::Kept;
+use ledger::Part;
+use memory::MEMORY;
+use objects::{Fault, Slot};
+use os::session::{self, Session};
+use os::threads::{self, Work};
+use shared::{SHARED, Shared};
 
-/// How many turns each process has.
-const ROUNDS: usize = 300;
+ghost { from Rattle.ledger.specs.Held use first_held, slot };
+ghost { from Rattle.ledger.specs.Cells use Shows };
 
-/// `../klink` calls this, and reports the result to QEMU.
+/// The first core stops after so much work. It counts one for each time that it goes through all the processes,
+const WORK: usize = 300_000;
+
+/// and this much for each turn of one in ring 3, which may take 50 ms. So the end comes after
+/// about half a minute in QEMU, whatever the processes do.
+const TURN: usize = 500;
+
+/// Those of a core other than the first. That is more than it gets to before the first one ends the machine.
+const SHIFT: usize = 1 << 62;
+
+/// `../klink` calls this on the first core, and reports the result to QEMU.
 fn main() -> u8
-    always io { specs.Own specs.IsCourse io.log }
-    ensures io { (result ≡ 0) × specs.HasDone specs.last_write (specs.all_calls io.log) }
+    always io { specs.Keeps {0} io.log }
+    ensures io { (result ≡ 0) × specs.IsDone io.log }
 {
-    serial::start();
-    serial::write("Two proved processes are ready. Type the machine code of a third, in hex:\n".as_bytes());
-    let first = Registers::starting_at(typing::read_code(), FIRST);
-    let mut kernel = Kernel::start(Processor::new(), first, Budget { pages: 256, slots: 63 });
-    turns::rounds(&mut kernel, ROUNDS);
-    report::write(&turns::first_page(&kernel), kernel.machine.fault());
+    let mut console = session::start();
+    serial::start(&mut console);
+    serial::write(
+        &mut console,
+        "Two proved processes are ready. Type the machine code of a third, in hex:\n".as_bytes(),
+    );
+    let code = typing::read_code(&mut console);
+    let (first, fault) = run(Kept::first(code));
+    report::write(&mut console, &first_page(&first), fault);
+    console.end();
     0
+}
+
+/// Runs it, with all the processes that it makes, on all the cores. This gives what it is in the end.
+///
+/// Only the first call can have the memory for that. If there were another, no process would have a turn.
+fn run(first: Kept) -> (Option<Kept>, Option<Fault>)
+    requires starts { first ≡ first_held first.code }
+    requires io { 0 < length io.old }
+    always io { specs.Keeps {0} io.log }
+    ensures shows { specs.IsLast this-call.ends first.code result.0 }
+{
+    let Some(memory) = MEMORY.take() else { return (Some(first), None) };
+    let mut part = Part::nothing();
+    let mut others = Part::nothing();
+    if !ledger::open(&mut part, &mut others) {
+        return (Some(first), None);
+    }
+    if let Err(unused) = SHARED.set(memory.open(others)) {
+        // Nobody else sets it.
+        unsafe { forget_linear(unused) };
+    }
+    let Some(shared) = SHARED.get() else { return (Some(first), None) };
+    let mut slot = Slot { at: 0, body: Some(first), part };
+    if let Some(core) = shared.core() {
+        rounds(&mut slot, shared, &mut core.session);
+        shared.give_core(core);
+    }
+    let Slot { at: _, body, mut part } = slot;
+    part.know();
+    (body, shared.first_fault())
+}
+
+fn rounds(first: &mut Slot, shared: &Shared, session: &mut Session)
+    requires { session.old.id ≢ 1 }
+    ensures { session.new.id ≡ session.old.id }
+    ensures { first.new.at ≡ first.old.at }
+    ensures same_code { specs.HasSameCode first.new.body first.old.body }
+{
+    let mut work = 0;
+    for _ in 0..WORK {
+        // Another core may have nothing to do yet.
+        threads::start::<Helper>();
+        if turns::turn(first, shared, session) {
+            work += TURN;
+        }
+        work += 1 + TURN * turns::round(shared, session);
+        if work >= WORK {
+            return;
+        }
+    }
+}
+
+/// What the other cores do.
+struct Helper {}
+
+impl Work for Helper {
+    fn work() {
+        let Some(shared) = SHARED.get() else { return };
+        let Some(core) = shared.core() else { return };
+        for _ in 0..SHIFT {
+            turns::round(shared, &mut core.session);
+        }
+        shared.give_core(core);
+    }
+}
+
+/// Its first page, unless it has ended.
+fn first_page(first: &Option<Kept>) -> Option<[u64; 32]>
+    ensures { specs.seen_page result ≡ specs.page_shown first.now }
+{
+    let Some(kept) = first else { return None };
+    if !kept.process.is_running() {
+        return None;
+    }
+    match kept.pages.get(0) {
+        Some(page) => Some(page.words),
+        None => Some([0; 32]),
+    }
 }

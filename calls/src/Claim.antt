@@ -1,48 +1,75 @@
 -- What a kernel's contract claims of its whole program, and what that says of the ports.
+--
+-- Its calls are in sessions, each with one owner. Session 1 is the console, which has the ports of the first
+-- core. Each core that runs processes has a session of its own for that, and those may be in any order.
 
-from KernelCalls.Events use ports_used_by
-from KernelCalls.Runs use WasRun
-from KernelSession.Ports use Wires
+from KernelCalls.Events use ports_used_by, uses_append
+from KernelCalls.Runs use WasMade, WasRun, in_the_log, was_already, was_real
+from KernelSession.Ports use PortEvent, Wires
 from KernelSession.Protocol use Protocol, after_all
 from KernelSession.Session use Course, IsOnCourse, last_write, session
+from PopcornModel.Names use Name
 from PopcornModel.Promises use AreReal
-from PopcornModel.X86 use IsRun
-from Prim.Native.Nat use ℕ
+from PopcornModel.X86 use IsRun, Run as Trip
+from Prim.Native.Nat use suc, zero, ℕ
 from RattleDenotation.Platform use Event, Exchange
+from RattleDescriptions.Io.Known use HasEnded, HasMade, MayBe, Run, Session, after
 from RattleDescriptions.Io.Sessions use
-    AlwaysInSessions, Log, OfLastStep, OwnStep, Throughout, all_calls, no_calls, own_calls, then_call
+    AlwaysInSessions, Log, OfLastStep, Preserves, Throughout, a_start, all_calls, history, is_start,
+    no_calls, own_calls, then_call
 from RattleDescriptions.Program use EndsInSessions
 from RattleGenerated.Logic.Special {0} use Both
 from RattleGuarantees.Calls use calls_of
 from RattleGuarantees.Guarantee use AfterEachCall, Claim, OfCalls, usual_assumptions
-from std.Bool use false, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr
-from std.Option use none, some
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
+-- A session's first entry only starts it, and is no call.
+abbrev pub after_start : List Exchange → List Exchange
+after_start [] = []
+after_start (_ ∷ calls) = calls
 
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+abbrev pub console_calls : Log → List Exchange
+console_calls log = after_start (history 1 log)
+
+-- These runs were made, so any log that the program can have by now has them.
+abbrev pub Known : Run → List (Name × Option Trip) → Type 0
+Known run = AreReal (IsRun (WasMade run))
 
 mod _ (here : Wires) where
-  -- All the calls so far have done nothing but this.
-  abbrev pub IsCourse : List Exchange → Type 0
-  IsCourse calls = IsOnCourse here (WasRun calls) (ports_used_by calls)
-
-  abbrev Always : Log → Type 0
-  Always = OfLastStep (OwnStep IsCourse)
-
-  abbrev pub HasDone : (left : Protocol) → List Exchange → Type 0
-  HasDone left calls =
-      (course : Course) × AreReal (IsRun (WasRun calls)) course.order
+  abbrev pub HasDone : (Real : (before after : List ℕ) → Type 0) (left : Protocol)
+      → (console : List Exchange) → Type 0
+  HasDone Real left calls =
+      (course : Course) × AreReal (IsRun Real) course.order
       × (after_all (session here course) (ports_used_by calls) ≡ some left)
 
+  -- This holds at every moment. The console has done nothing but what the session has it do, for some runs
+  -- that were made by then, and nobody else has used a port.
+  pub record IsGoing (log : Log) : Type 0 where
+    pub left : Protocol
+    pub has_done : HasDone (WasRun (all_calls log)) left (console_calls log)
+    pub no_others : ports_used_by (console_calls log) ≡ ports_used_by (all_calls log)
+
+  abbrev pub Going {κ} : Log → Type κ
+  Going log = Lift {0, κ} (IsGoing log)
+
+  abbrev pub Always {κ} : Log → Type κ
+  Always = OfLastStep (Preserves Going)
+
   -- `main` returns once only the last write is left, which ends the machine.
+  abbrev pub IsDone : (log : Log) → Type 0
+  IsDone log = HasDone (WasRun (all_calls log)) (last_write here) (console_calls log)
+
   abbrev pub session_claim : Claim {0, 0}
   session_claim = record {
     always = AfterEachCall (AlwaysInSessions Always);
-    ensures = OfCalls (
-        EndsInSessions Always
-          λ status log. Both (Unit {0}) ((status ≡ 0) × HasDone (last_write here) (all_calls log)));
+    ensures =
+        OfCalls (EndsInSessions Always λ status log. Both (Unit {0}) ((status ≡ 0) × IsDone log));
     may_panic = false;
     total = some usual_assumptions;
     detaches = false;
@@ -51,31 +78,42 @@ mod _ (here : Wires) where
 
   -- ## In terms of the calls alone
 
-  are_all_own : (log : Log) → Throughout Always log → own_calls log ≡ all_calls log
-  are_all_own no_calls _ = refl
-  are_all_own (then_call before session call) (earlier, own) =
-      subst
-        (λ session.
-          own_calls (then_call before session call) ≡ all_calls (then_call before session call))
-        own.is_own (ap (◌++ [ call ]) (are_all_own before earlier))
+  abbrev pub IsCourse : List Exchange → Type 0
+  IsCourse calls = IsOnCourse here (WasRun calls) (ports_used_by calls)
 
-  nothing_yet : IsCourse []
-  nothing_yet = (record { order = []; fault = none }, _, tt, refl)
+  pub going_at_first : IsGoing no_calls
+  going_at_first = record {
+    left = session here (record { order = []; fault = none });
+    has_done = (record { order = []; fault = none }, tt, refl);
+    no_others = refl;
+  }
 
-  stays : (log : Log) → Throughout Always log → IsCourse (all_calls log)
-  stays no_calls _ = nothing_yet
-  stays (then_call before session call) (earlier, own) =
-      subst IsCourse
-        (ap (◌++ [ call ]) (are_all_own before earlier)
-          ∙ ap (λ session. all_calls (then_call before session call)) own.is_own)
-        own.holds
+  pub goes_on : (log : Log) → Throughout {0} Always log → IsGoing log
+  goes_on no_calls _ = going_at_first
+  goes_on (then_call before session call) (earlier, step) =
+      (step.keeps (record { lower = goes_on before earlier })).lower
+
+  on_course : {log : Log} → IsGoing log → IsCourse (all_calls log)
+  on_course it =
+      let (course, are_real, is) = it.has_done in
+      (course, it.left, are_real,
+        subst (λ events. after_all (session here course) events ≡ some it.left) it.no_others is)
 
   pub stays_on_course :
       (events : List Event) → session_claim.always events → IsCourse (calls_of events)
-  stays_on_course _ (inl none_yet) = subst IsCourse none_yet nothing_yet
-  stays_on_course _ (inr (log, always, same)) = subst IsCourse same (stays log always)
+  stays_on_course _ (inl none_yet) = subst IsCourse none_yet (on_course going_at_first)
+  stays_on_course _ (inr (log, always, same)) = subst IsCourse same (on_course (goes_on log always))
 
   pub ends_right : (status : ℕ) (events : List Event)
       → session_claim.ensures status events
-      → (status ≡ 0) × HasDone (last_write here) (calls_of events)
-  ends_right _ _ (_, (_, ends), same) = (ends.io.0, subst (HasDone (last_write here)) same ends.io.1)
+      → (status ≡ 0)
+        × HasDone (WasRun (calls_of events)) (last_write here) (calls_of events)
+  ends_right _ _ (log, (always, ends), same) =
+      (ends.io.0,
+        subst (λ calls. HasDone (WasRun calls) (last_write here) calls) same (done ends.io.1))
+    where
+      done : IsDone log → HasDone (WasRun (all_calls log)) (last_write here) (all_calls log)
+      done (course, are_real, is) =
+          (course, are_real,
+            subst (λ events. after_all (session here course) events ≡ some (last_write here))
+              (goes_on log always).no_others is)

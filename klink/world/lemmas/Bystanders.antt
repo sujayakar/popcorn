@@ -1,0 +1,159 @@
+use Rattle.bare.specs.Lemmas.Setting
+use Rattle.bare.specs.Lemmas.Machine
+use Rattle.bare.specs.Lemmas.Numbered
+use X86.Base.Table
+use X86.Machine.Platform
+use X86.Machine.Timers
+from X86.Machine.Processor use Processor
+from X86.Base.Table use Table
+from X86.Isa use x86Isa
+from X86.Machine.Timers use Machine-timerStep
+from X86.Machine.Processor use ProcessorEvent
+from RattleX86Words.Proofs.Lists use not-mem-nil
+from std.List use ◌∷◌
+from std.List use ◌++◌
+from X86.Init use ◌==◌
+from X86.State.Translation use AccessKind
+from X86.Proofs.Basics use beq_self, beq_false_of_ne, get_set_other, mem_split, mem_of_filter
+from Rattle.world.specs.Lemmas.Around use is_timer_there
+from Rattle.world.specs.Lemmas.Services use Serves
+from Rattle.world.specs.Lemmas.Around use tables_from
+from Rattle.world.specs.Lemmas.Carries use runs_still
+from std.Bool use false≢true
+from Rattle.x86_processor.specs.Lemmas.User.Matches use IsCurrent, BufferMatches
+from std.Path use ◌∙◌
+from X86.Base.Bits use toNat
+from X86.Base.Address use Contents
+from Rattle.x86_processor.specs.Lemmas.User.Matches use MemoryMatches
+from RattleThreads.Buffers use Buffered
+from Rattle.x86_processor.specs.Lemmas.User.Matches use place_of
+from X86.Std.List use ◌∈◌
+from X86.State.Apic use ApicSignal
+from RattleX86Process.Memory use AllPrefetched
+from Rattle.world.specs.Lemmas.Around use is_kernels
+from X86.Base.Address use PAddr
+from std.Path use ◌≡◌
+from X86.Machine.Machine use X86Machine
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages
+from Rattle.bare.specs.Lemmas.Numbered use same_buffers, same_prefetched, same_contents, numbered
+from X86.Machine.Memory use MemEvent, Agent, Memory, BufferEntry
+from Rattle.world.specs.Lemmas.Staying use kernel, seated_at, seat, cores_at
+from Rattle.world.specs.Lemmas.Staying use setup_at
+from Rattle.world.specs.Lemmas.Staying use Time
+from Rattle.bare.specs.Lemmas.Machine use IsRunning, Cores
+from Rattle.bare.specs.Lemmas.Setting use pages_in, Setup
+from RattleLanguage.Bytes use Range
+from Prim.Native.Nat use ℕ
+from Rattle.x86_processor.specs.Processor use Abi
+from Alone.Calm use Rules
+from Alone.Stub use is_constant, region_of, Terms
+from X86.Init use false, [], inl, true, List, Option, Bool, Fin
+from X86.Config.Config use Config
+from std.Path use subst, sym, subst⁻¹, ap, refl
+from Rattle.bare.specs.Lemmas.Relation use processor_of
+from RattleThreads.Machine use Process, Host as Executable
+from Rattle.world.specs.Lemmas.Setups use chip
+from Alone.View use alone
+from Alone.Host use IsHost
+from Alone.Lists use kept_by, passes_by
+from Alone.Shared use is_to_one, shared, shared_memory, stays
+from X86.Init use eqFin, eqNat
+from X86.Machine.Memory use eqAgent, x86Memory, Agent
+from X86.Machine.Step use Machine-Step, Machine-Serve
+from X86.Machine.Label use Label
+from Rattle.world.specs.Lemmas.Copies use HasCopies, copies_kept, copies_landed
+from Rattle.world.specs.Lemmas.Untouched use serve_adds, Adds, land_others
+
+-- **What a step leaves alone of a processor that has no part in it**
+
+abbrev pub is_by : {n : ℕ} → Fin n → Label n → Bool
+is_by k (Label.processor i _) = k == i
+is_by k (Label.memory (Agent.processor i)) = k == i
+is_by k (Label.timer i _) = k == i
+is_by _ _ = false
+
+pub record StandsBy {n : ℕ} (k : Fin n) (s t : X86Machine n) : Type 1 where
+  pub processor : Table.get t.processors k ≡ Table.get s.processors k
+  pub buffer : Table.get t.mem.buffer (Agent.processor k) ≡ Table.get s.mem.buffer (Agent.processor k)
+  pub copies : (mine : PAddr → Bool) (near : PAddr → Type 0)
+      → ((a : PAddr) → near a → Table.get t.mem.contents a ≡ Table.get s.mem.contents a)
+      → HasCopies mine near (Agent.processor k) s.mem
+      → HasCopies mine near (Agent.processor k) t.mem
+
+pub no_part : {A : Type 0} (before : List A) (x : A) (after : List A) → [] ≡ before ++ x ∷ after → ⊥
+no_part before x after never = not-mem-nil (subst⁻¹ (x ∈◌) never (mem_split before after))
+
+pub agent_other : {n : ℕ} (k i : Fin n) → (k == i) ≡ false → (Agent.processor k == Agent.processor i) ≡ false
+agent_other k i other = beq_false_of_ne (Agent.processor k) (Agent.processor i) λ same.
+    false≢true (sym other ∙ ap (k ==◌) (sym (ap (λ (who : Agent (Fin _)). elim who [ Agent.processor j ↦ j | Agent.device _ ↦ k ]) same)) ∙ beq_self k)
+
+mod _ {n : ℕ} (cfg : Config n) (k : Fin n) where
+  served_by : {s t : X86Machine n} {i : Fin n} {e : ProcessorEvent} (c : Processor) → (k == i) ≡ false
+      → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+      → StandsBy k s (record t { processors = Table.set s.processors i c })
+  unfolding Platform.post
+  served_by {s} {i} c other served = go served
+    where
+      mine : Table.get (Table.set s.processors i c) k ≡ Table.get s.processors k
+      mine = get_set_other s.processors i k c other
+
+      quiet_ : {t : X86Machine n} → t.mem ≡ s.mem → StandsBy k s (record t { processors = Table.set s.processors i c })
+      quiet_ {t} same = record {
+        processor = mine;
+        buffer = ap (λ (m : Memory (Fin n)). Table.get m.buffer (Agent.processor k)) same;
+        copies = λ mine near _ copies. subst⁻¹ (HasCopies mine near (Agent.processor k)) same copies;
+      }
+
+      kept : {x : MemEvent} {after : Memory (Fin n)}
+          → Adds {p = cfg.profile} {m = s.mem} {who = Agent.processor i} x after
+          → Table.get after.buffer (Agent.processor k) ≡ Table.get s.mem.buffer (Agent.processor k)
+      kept (Adds.nothing same) = ap (λ (t : Table (Agent (Fin n)) (List BufferEntry)). Table.get t (Agent.processor k)) same
+      kept (Adds.store _ _ _ same) =
+          ap (λ (t : Table (Agent (Fin n)) (List BufferEntry)). Table.get t (Agent.processor k)) same
+          ∙ get_set_other s.mem.buffer (Agent.processor i) (Agent.processor k) _ (agent_other k i other)
+      kept (Adds.fence _ same) =
+          ap (λ (t : Table (Agent (Fin n)) (List BufferEntry)). Table.get t (Agent.processor k)) same
+          ∙ get_set_other s.mem.buffer (Agent.processor i) (Agent.processor k) _ (agent_other k i other)
+
+      go : {t : X86Machine n} {e : ProcessorEvent} → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+          → StandsBy k s (record t { processors = Table.set s.processors i c })
+      go (Machine-Serve.alone _) = quiet_ {t = s} refl
+      go (Machine-Serve.platform {t} _) = quiet_ {t = record s { platform = t }} refl
+      go {t} (Machine-Serve.receive _ _ _ _) = quiet_ {t = t} refl
+      go (Machine-Serve.memory access served) = record {
+        processor = mine;
+        buffer = kept (serve_adds served);
+        copies = λ mine near same copies.
+            copies_kept mine near (Agent.processor k) copies
+              (λ is. absurd (false≢true (sym (agent_other k i other) ∙ is))) served same;
+      }
+
+  pub stands_by : {s t : X86Machine n} {l : Label n}
+      → Machine-Step x86Isa cfg (x86Memory cfg.profile) s l t
+      → X86.Machine.Label.closed (λ _. false) l ≡ true
+      → s.platform.shootdowns ≡ []
+      → is_by k l ≡ false
+      → StandsBy k s t
+  unfolding X86.Machine.Label.closed Machine-timerStep Platform.post Platform.tick
+  stands_by (Machine-Step.processor {c} step served) _ _ other = served_by c other served
+  stands_by {s} (Machine-Step.memory {a = Agent.processor i} landing) _ _ other = record {
+    processor = refl;
+    buffer = land_others landing (Agent.processor k) (agent_other k i other);
+    copies = λ mine near same copies.
+        copies_landed mine near (Agent.processor k) copies
+          (λ is. absurd (false≢true (sym (agent_other k i other) ∙ is))) landing same;
+  }
+  stands_by {s} (Machine-Step.memory {a = Agent.device d} landing) _ _ _ = record {
+    processor = refl;
+    buffer = land_others landing (Agent.processor k) refl;
+    copies = λ mine near same copies.
+        copies_landed mine near (Agent.processor k) copies (λ never. absurd (false≢true never)) landing same;
+  }
+  stands_by (Machine-Step.device _) never _ _ = absurd (false≢true never)
+  stands_by Machine-Step.deviceInterrupt never _ _ = absurd (false≢true never)
+  stands_by Machine-Step.tick _ _ _ = record { processor = refl; buffer = refl; copies = λ _ _ _ copies. copies }
+  stands_by {s} (Machine-Step.timer {i} {which}) _ _ other =
+      record { processor = get_set_other s.processors i k _ other; buffer = refl; copies = λ _ _ _ copies. copies }
+  stands_by (Machine-Step.shootdown before after {x} sent _ _ _ _) _ none_ _ = absurd (no_part before x after (sym none_ ∙ sent))
+  stands_by (Machine-Step.skipShootdown before after {x} sent _ _ _) _ none_ _ = absurd (no_part before x after (sym none_ ∙ sent))
+  stands_by (Machine-Step.splitShootdown before after {x} sent _ _ _) _ none_ _ = absurd (no_part before x after (sym none_ ∙ sent))

@@ -1,56 +1,171 @@
-//! Gives the processes their turns.
+//! Gives the processes their turns. Every core does this at once.
+//!
+//! On its turn, a process runs in ring 3 for a while, or the kernel does the next thing for it. Whoever does that has
+//! taken the locks of the process and of what the turn is about. If another core has one of those just now, nothing
+//! happens, and the process asks again on its next turn. No core ever waits while it holds a lock, so nothing can get
+//! stuck.
+//!
+//! A turn counts at one moment, its `commit`. At that moment the core holds all that the turn is about, so whatever
+//! the cores do at once, it is as if they had done it one after another.
 
-use crate::machine::Processor;
-use system::kernel::Kernel;
-use system::store::PROCESSES;
+use crate::kept::Kept;
+use crate::objects::{Line, Slot};
+use crate::shared::{SLOTS, Shared};
+use crate::steps::Need;
+use core::cell::Seen;
+use ledger::Part;
+use os::session::Session;
+use system::channel::Channel;
 
-/// Gives every process this many turns.
-pub fn rounds(kernel: &mut Kernel<Processor>, count: usize)
-    requires { specs.IsReached (specs.state kernel.old.store kernel.old.machine) }
+ghost { from Rattle.ledger.specs.Held use line, nothing, slot };
 
-    requires io { specs.IsRunning io.old }
-    always io { specs.Own specs.IsCourse io.log }
-    ensures io {
-        specs.RunsOn io.old io.new
-        × specs.LeadsTo (specs.IsRun (specs.WasRun io.new))
-            (specs.state kernel.old.store kernel.old.machine)
-            (specs.state kernel.new.store kernel.new.machine)
-    }
+/// Gives every process a turn that no other core has just now. The first belongs to the first core. This says how
+/// many of them ran in ring 3.
+pub fn round(shared: &Shared, session: &mut Session) -> usize
+    requires { session.old.id ≢ 1 }
+    ensures { session.new.id ≡ session.old.id }
+    ensures { result ≤ 64 }
 {
-    for done in 0..count {
-        for me in 0..PROCESSES {
-            turn(kernel, me);
+    let mut runs = 0;
+    for at in 1..SLOTS {
+        if let Some(slot) = shared.slot(at) {
+            if turn(slot, shared, session) {
+                runs += 1;
+            }
+            shared.give_slot(slot);
+        }
+    }
+    runs
+}
+
+/// Whether it ran in ring 3.
+pub fn turn(slot: &mut Slot, shared: &Shared, session: &mut Session) -> bool
+    requires { session.old.id ≢ 1 }
+    ensures { session.new.id ≡ session.old.id }
+    ensures { slot.new.at ≡ slot.old.at }
+    ensures same_code { specs.HasSameCode slot.new.body slot.old.body }
+{
+    let Slot { at: _, body, part } = slot;
+    let Some(kept) = body else { return false };
+    if kept.can_run() {
+        kept.run(part, session);
+        return true;
+    }
+    if let Some(fault) = kept.registers.fault() {
+        shared.note(fault);
+    }
+    match kept.needs() {
+        Need::Nothing => kept.turn_alone(part, shared),
+        Need::Line(at) => {
+            if let Some(line) = shared.line(at) {
+                kept.turn_on_line(part, line);
+                shared.give_line(line);
+            }
+        }
+        Need::FreeLine => {
+            if let Some(line) = shared.free_line() {
+                kept.turn_on_line(part, line);
+                shared.give_line(line);
+            }
+        }
+        Need::Slot(at) => {
+            if let Some(other) = shared.slot(at) {
+                kept.turn_on_slot(part, other);
+                shared.give_slot(other);
+            }
+        }
+        Need::FreeSlot => {
+            if let Some(other) = shared.free_slot() {
+                kept.turn_on_slot(part, other);
+                shared.give_slot(other);
+            }
+        }
+    }
+    false
+}
+
+impl Kept {
+    fn turn_alone(&mut self, part: &mut Part, shared: &Shared)
+        ghost at: { ℕ }
+        requires is_mine { part.old ≡ slot at (Some self.old) }
+        ensures { part.new ≡ slot at (Some self.new) }
+        ensures same_code { self.new.code ≡ self.old.code }
+    {
+        part.count(&mut Part::nothing());
+        let old = Seen::of(self);
+        if self.alone(shared) {
+            commit_alone(part, &old, self);
+        }
+    }
+
+    fn turn_on_line(&mut self, part: &mut Part, line: &mut Line)
+        ghost at: { ℕ }
+        requires is_mine { part.old ≡ slot at (Some self.old) }
+        ensures { part.new ≡ slot at (Some self.new) }
+        ensures same_code { self.new.code ≡ self.old.code }
+        ensures { line.new.at ≡ line.old.at }
+    {
+        part.count(&mut Part::nothing());
+        let Line { at, channel, part: beside } = line;
+        let old = Seen::of(self);
+        let before = Seen::of(channel);
+        if self.on_line(*at, channel) {
+            commit_on_line(part, &old, self, beside, &before, channel);
+        }
+    }
+
+    fn turn_on_slot(&mut self, part: &mut Part, other: &mut Slot)
+        ghost at: { ℕ }
+        requires is_mine { part.old ≡ slot at (Some self.old) }
+        ensures { part.new ≡ slot at (Some self.new) }
+        ensures same_code { self.new.code ≡ self.old.code }
+        ensures { other.new.at ≡ other.old.at }
+    {
+        let Slot { at, body, part: beside } = other;
+        part.count(beside);
+        let old = Seen::of(self);
+        let before = Seen::of(body);
+        if self.on_slot(*at, body) {
+            commit_on_slot(part, &old, self, beside, &before, body);
         }
     }
 }
 
-fn turn(kernel: &mut Kernel<Processor>, me: usize)
-    requires { specs.IsReached (specs.state kernel.old.store kernel.old.machine) }
-
-    requires io { specs.IsRunning io.old }
-    always io { specs.Own specs.IsCourse io.log }
-    ensures io {
-        specs.RunsOn io.old io.new
-        × specs.LeadsTo (specs.IsRun (specs.WasRun io.new))
-            (specs.state kernel.old.store kernel.old.machine)
-            (specs.state kernel.new.store kernel.new.machine)
-    }
+fn commit_alone(part: &mut Part, old: &Seen<Kept>, now: &Kept)
+    ghost at: { ℕ }
+    requires is_mine { part.old ≡ slot at (Some old.now.1) }
+    requires takes { specs.IsTurn true old.now.1 nothing now.now nothing }
+    ensures { part.new ≡ slot at (Some now.now) }
 {
-    if !kernel.store.settle(me) {
-        return;
-    }
-    let Some(pages) = kernel.store.pages(me) else { return };
-    let ask = kernel.machine.run(me, pages);
-    kernel.carry_out(me, ask);
+    part.commit(&mut Part::nothing());
 }
 
-/// What the first process has in its first page, as long as it runs.
-pub fn first_page(kernel: &Kernel<Processor>) -> Option<[u64; 32]>
-    ensures { specs.seen_page result ≡ specs.page_in (specs.state kernel.now.store kernel.now.machine) }
+fn commit_on_line(
+    part: &mut Part, old: &Seen<Kept>, now: &Kept, beside: &mut Part, before: &Seen<Option<Channel>>,
+    after: &Option<Channel>,
+)
+    ghost at: { ℕ }
+    ghost there: { ℕ }
+    requires is_mine { part.old ≡ slot at (Some old.now.1) }
+    requires is_beside { beside.old ≡ line there before.now.1 }
+    requires takes { specs.IsTurn true old.now.1 (line there before.now.1) now.now (line there after.now) }
+    ensures { part.new ≡ slot at (Some now.now) }
+    ensures { beside.new ≡ line there after.now }
 {
-    let Some(pages) = kernel.first() else { return None };
-    Some(match pages.look(0) {
-        Some(frame) => kernel.machine.page(frame as usize),
-        None => [0; 32],
-    })
+    part.commit(beside);
+}
+
+fn commit_on_slot(
+    part: &mut Part, old: &Seen<Kept>, now: &Kept, beside: &mut Part, before: &Seen<Option<Kept>>,
+    after: &Option<Kept>,
+)
+    ghost at: { ℕ }
+    ghost there: { ℕ }
+    requires is_mine { part.old ≡ slot at (Some old.now.1) }
+    requires is_beside { beside.old ≡ slot there before.now.1 }
+    requires takes { specs.IsTurn true old.now.1 (slot there before.now.1) now.now (slot there after.now) }
+    ensures { part.new ≡ slot at (Some now.now) }
+    ensures { beside.new ≡ slot there after.now }
+{
+    part.commit(beside);
 }

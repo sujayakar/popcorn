@@ -1,0 +1,197 @@
+-- What a processor needs of memory before it can wake up: the stub's code and tables, as nobody has used them yet, and
+-- the code in low memory that another writes for it.
+
+use X86.Base.Bits
+from std.Logic use ◌⊎◌
+from std.Bool use ◌||◌
+from X86.Proofs.Basics use and_right
+from native.Bool use ltb-eq-true_iff
+from X86.Proofs.Basics use and_left
+from native.Bool use leb-eq-true_iff
+from std.Bool use not
+from native.Bool use eqb-eq-true_iff
+from Alone.Rise use HasWakeCode
+from Alone.Stub use is_constant, is_door, number_at, page_of, wake_code
+from Microkernel.Stub.Booting use loaded_from, task, task_bytes
+from Microkernel.Stub.Evaluate use Mem, is_task
+from Microkernel.Stub.Jumps use landing
+from Microkernel.Stub.Keeps use Unchanged
+from Microkernel.Stub.Known use image
+from Microkernel.Stub.Sight use Pinned
+from Microkernel.Stub.Stages use keeps_image
+from Microkernel.Stub.Tables use HasTables, keeps_tables, is_table
+from Microkernel.Stub.Works use mem_of
+from StubMeets.Terms use its_core, its_region, same_there, tables_stay, code_stays
+from StubMeets.Wake.Places use at_offset, byte_of, descriptors, holds_from, is_descriptors, is_mark, is_rising_code, is_wake, its_page, rising_code, wake_bytes
+from StubMeets.Wake.Rising use spared
+from Microkernel.Stub.Code use block15
+from Alone.Stub use SameAt
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌/◌, ◌%◌
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Init use ◌#◌
+use X86.Std.BitVec
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The code in low memory
+
+abbrev bytes_of : List ℕ → List ℕ
+bytes_of [] = []
+bytes_of (n ∷ rest) = n % 256 ∷ n / 256 % 256 ∷ n / 0x1_0000 % 256 ∷ n / 0x100_0000 ∷ bytes_of rest
+
+is_so : {m n : ℕ} {b : Bool} → m ≡ n → b ≡ true → (eqb m n && b) ≡ true
+is_so {m} {n} same more = rw ((eqb-eq-true_iff m n).1 same, more) refl
+
+words_there : (words : List ℕ) (contents : Contents) (start : PAddr)
+    → ((i n : ℕ) → get_elem? words i ≡ some n → number_at contents (start + 4 * i) ≡ n)
+    → holds_from start (bytes_of words) (mem_of contents) ≡ true
+words_there [] contents start all = refl
+words_there (n ∷ rest) contents start all =
+    let at : start ≡ start + 4 * 0 = omega in
+    let first_ : number_at contents start ≡ n = ap (number_at contents) at ∙ all 0 n refl in
+    let b0 = X86.Std.BitVec.toNat_lt (Table.get contents start) in
+    let b1 = X86.Std.BitVec.toNat_lt (Table.get contents (start + 1)) in
+    let b2 = X86.Std.BitVec.toNat_lt (Table.get contents (start + 2)) in
+    let b3 = X86.Std.BitVec.toNat_lt (Table.get contents (start + 3)) in
+    let is1 : suc start ≡ start + 1 = omega in
+    let is2 : suc (suc start) ≡ start + 2 = omega in
+    let is3 : suc (suc (suc start)) ≡ start + 3 = omega in
+    let at0 : toNat (Table.get contents start) ≡ n % 256 = omega (first_, b0, b1, b2, b3) in
+    let at1 : toNat (Table.get contents (suc start)) ≡ n / 256 % 256 =
+      ap (λ a. toNat (Table.get contents a)) is1 ∙ omega (first_, b0, b1, b2, b3) in
+    let at2 : toNat (Table.get contents (suc (suc start))) ≡ n / 0x1_0000 % 256 =
+      ap (λ a. toNat (Table.get contents a)) is2 ∙ omega (first_, b0, b1, b2, b3) in
+    let at3 : toNat (Table.get contents (suc (suc (suc start)))) ≡ n / 0x100_0000 =
+      ap (λ a. toNat (Table.get contents a)) is3 ∙ omega (first_, b0, b1, b2, b3) in
+    is_so at0 (is_so at1 (is_so at2 (is_so at3
+      (words_there rest contents (suc (suc (suc (suc start)))) λ i n at.
+        let there : suc (suc (suc (suc start))) + 4 * i ≡ start + 4 * suc i = omega in
+        ap (number_at contents) there ∙ all (suc i) n at))))
+
+code_written : {contents : Contents} → HasWakeCode its_core contents
+    → holds_from its_page wake_bytes (mem_of contents) ≡ true
+code_written {contents} has = words_there (wake_code its_core) contents its_page has
+
+-- ## The stub
+
+-- Its code for a processor that wakes up
+abbrev pub start_block : Mem → Mem
+start_block m a =
+    cond (is_rising_code a) (byte_of block15 (a - 0x10_0f00) # 8)
+      (cond (is_descriptors a) (byte_of descriptors (a - 0x10_0fe0) # 8) (m a))
+
+pub record IsThere (contents : Contents) : Type 0 where
+  pub tables : HasTables contents
+  pub code : image (mem_of contents) ≡ mem_of contents
+  pub unmarked : task (mem_of contents) ≡ mem_of contents
+  pub block : start_block (mem_of contents) ≡ mem_of contents
+  -- The stub ends where a processor looks for its thread.
+  pub entry : landing (loaded_from (mem_of contents)) ≡ 0x10_5200 # 64
+
+mod _ (m m' : Mem) (same : (a : PAddr) → 0x10_0100 ≤ a → a < 0x10_0138 → m' a ≡ m a) where
+  unmarked_stays : task m ≡ m → task m' ≡ m'
+  unmarked_stays unmarked = λ i a. at a (is_task a) refl i
+    where
+      same_mark : (k : ℕ) → k < 8 → task m' (0x10_0130 + k) ≡ task m (0x10_0130 + k)
+      same_mark zero _ = refl
+      same_mark (suc zero) _ = refl
+      same_mark (suc (suc zero)) _ = refl
+      same_mark (suc (suc (suc zero))) _ = refl
+      same_mark (suc (suc (suc (suc zero)))) _ = refl
+      same_mark (suc (suc (suc (suc (suc zero))))) _ = refl
+      same_mark (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+      same_mark (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+      same_mark (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) small = absurd omega
+
+      at : (a : PAddr) (there : Bool) → is_task a ≡ there → task m' a ≡ m' a
+      at a false e = Microkernel.Stub.Keeps.written (λ a. not (is_task a)) task_bytes m' refl a (rw e refl)
+      at a true e =
+          let above : 0x10_0130 ≤ a = (leb-eq-true_iff 0x10_0130 a).0 (and_left _ _ e) in
+          let below : a < 0x10_0138 = (ltb-eq-true_iff a 0x10_0138).0 (and_right (leb 0x10_0130 a) _ e) in
+          let is : 0x10_0130 + (a - 0x10_0130) ≡ a = omega in
+          subst (λ a. task m' a ≡ task m a) is (same_mark (a - 0x10_0130) omega)
+          ∙ ap (λ m. m a) unmarked
+          ∙ sym (same a omega omega)
+
+  entry_stays : loaded_from m' ≡ loaded_from m
+  entry_stays =
+      let read : List (Bits 8) → Bits 64 = λ bytes.
+        let word = Bits.ofBytes 32 bytes in
+        Bits.zext 64 (0 # 32 X86.Init.||| (Bits.zext 32 word X86.Init.<<< 0)) in
+      λ i. read [
+        same 0x10_0100 omega omega i, same 0x10_0101 omega omega i, same 0x10_0102 omega omega i, same 0x10_0103 omega omega i
+      ]
+
+in_block : (a : PAddr) → 0x10_0f00 ≤ a → a < 0x10_1000 → (is_rising_code a || is_descriptors a) ≡ true
+in_block a above below = grind only (above, below)
+
+block_stays : (m m' : Mem) → ((a : PAddr) → 0x10_0f00 ≤ a → a < 0x10_1000 → m' a ≡ m a)
+    → start_block m ≡ m → start_block m' ≡ m'
+block_stays m m' same block = λ i a. at a (is_rising_code a) (is_descriptors a) refl refl i
+  where
+    at : (a : PAddr) (b c : Bool) → is_rising_code a ≡ b → is_descriptors a ≡ c → start_block m' a ≡ m' a
+    at a true c e f =
+        let above : 0x10_0f00 ≤ a = (leb-eq-true_iff 0x10_0f00 a).0 (and_left _ _ e) in
+        let below : a < 0x10_0fe0 = (ltb-eq-true_iff a 0x10_0fe0).0 (and_right (leb 0x10_0f00 a) _ e) in
+        rw e (subst (λ b. cond b (byte_of block15 (a - 0x10_0f00) # 8) (cond (is_descriptors a) (byte_of descriptors (a - 0x10_0fe0) # 8) (m a)) ≡ m a) e
+          (ap (λ m. m a) block)) ∙ sym (same a above omega)
+    at a false true e f =
+        let above : 0x10_0fe0 ≤ a = (leb-eq-true_iff 0x10_0fe0 a).0 (and_left _ _ f) in
+        let below : a < 0x10_1000 = (ltb-eq-true_iff a 0x10_1000).0 (and_right (leb 0x10_0fe0 a) _ f) in
+        rw (e, f) (subst (λ c. cond c (byte_of descriptors (a - 0x10_0fe0) # 8) (m a) ≡ m a) f
+          (subst (λ b. cond b (byte_of block15 (a - 0x10_0f00) # 8) (cond (is_descriptors a) (byte_of descriptors (a - 0x10_0fe0) # 8) (m a)) ≡ m a) e
+            (ap (λ m. m a) block))) ∙ sym (same a omega below)
+    at a false false e f = rw (e, f) refl
+
+pub stays_there : {before after : Contents} → SameAt (is_constant its_region) before after → IsThere before → IsThere after
+stays_there {before} {after} same it = record {
+  tables = tables_stay same it.tables;
+  code = code_stays same it.code;
+  unmarked = unmarked_stays (mem_of before) (mem_of after) (λ a above below. same_there same a omega omega) it.unmarked;
+  block = block_stays (mem_of before) (mem_of after) (λ a above below. same_there same a omega omega) it.block;
+  entry = ap landing (entry_stays (mem_of before) (mem_of after) λ a above below. same_there same a omega omega) ∙ it.entry;
+}
+
+-- The code that it wakes up to
+pub rising_there : {contents : Contents} → IsThere contents → HasWakeCode its_core contents
+    → rising_code (mem_of contents) ≡ mem_of contents
+rising_there {contents} it has = λ i a. at a (is_wake a) refl i
+  where
+    m : Mem
+    m = mem_of contents
+
+    at : (a : PAddr) (b : Bool) → is_wake a ≡ b → rising_code m a ≡ m a
+    at a true e =
+        let above : its_page ≤ a = (leb-eq-true_iff its_page a).0 (and_left _ _ e) in
+        let below : a < its_page + 0x20 = (ltb-eq-true_iff a (its_page + 0x20)).0 (and_right (leb its_page a) _ e) in
+        let there : its_page + (a - its_page) ≡ a = omega in
+        rw e (at_offset its_page wake_bytes m (code_written has) (a - its_page) omega ∙ ap m there)
+    at a false e = rw e (ap (λ m. m a) it.block)
+
+-- ## Once it is in the stub
+-- It has marked a descriptor as in use, and that is all.
+
+pub record IsRisen (contents : Contents) : Type 0 where
+  pub tables : HasTables contents
+  pub code : image (mem_of contents) ≡ mem_of contents
+  pub unmarked : task (mem_of contents) ≡ mem_of contents
+  pub entry : landing (loaded_from (mem_of contents)) ≡ 0x10_5200 # 64
+
+not_marked : (a : PAddr) → (a < 0x10_0ff8) ⊎ (0x10_1000 ≤ a) → spared a ≡ true
+not_marked a apart = grind only (apart)
+
+pub is_risen : {before after : Contents} → Unchanged spared (mem_of before) (mem_of after) → IsThere before → IsRisen after
+is_risen {before} {after} same it = record {
+  tables = keeps_tables before after (λ a there.
+      same a (not_marked a (inr ((leb-eq-true_iff 0x10_1000 a).0 (and_left _ _ there))))) it.tables;
+  code = keeps_image spared (λ a _ there. grind only (there)) (mem_of before) (mem_of after) same it.code;
+  unmarked = unmarked_stays (mem_of before) (mem_of after) (λ a above below. same a (not_marked a (inl omega))) it.unmarked;
+  entry = ap landing (entry_stays (mem_of before) (mem_of after) λ a above below. same a (not_marked a (inl omega))) ∙ it.entry;
+}

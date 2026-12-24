@@ -1,9 +1,16 @@
 -- Runs the few instructions of the stub that set the interrupt controller up, or that tell it that an interrupt
 -- has been dealt with, on every choice that the model leaves open.
 
+from Microkernel.Stub.Good use hold_sent
+from std.Path use ◌∙◌
+from X86.Machine.Request use PlatformReq
+from std.List use [], ◌∷◌
+from Microkernel.Stub.Evaluate use claim_sent
+from std.List use List
+from X86.State.Apic use ApicMessage
 from Microkernel.Confined use is_mine
 from Microkernel.Stub.Evaluate use
-    Claims, Hold, Mem, all_of, both, claim, each, is_code, is_harmless, is_low, is_ordinary, overlay,
+    Claims, Hold, Mem, all_of, loads_mine, both, claim, each, is_code, is_harmless, is_low, is_ordinary, overlay,
     shown, still
 from Microkernel.Stub.Good use
     Ends, Good, Goes, GoesWith, Later, Next, None, Tuning, goes_with_map, hold_both, hold_claim,
@@ -42,6 +49,11 @@ fewer_apics o = record o { apics = λ i. o.apics (suc i) }
 abbrev pub LastWith : Type 0
 LastWith = Setting → Regs → Mem → Claims
 
+-- A message has to be the next one to send.
+abbrev pub sends_next : ApicMessage → List ApicMessage → (List ApicMessage → Claims) → Claims
+sends_next message [] rest = none
+sends_next message (next ∷ posts) rest = claim_sent message next (rest posts)
+
 mod _ (calm plain : Regs → Regs) where
   abbrev pub saves_with : (old new : Regs) → Claims → Claims
   saves_with r x rest = claim (plain x, idle) (x, idle) (claim (still r x, idle) (x, idle) rest)
@@ -73,8 +85,10 @@ mod _ (calm plain : Regs → Regs) where
       tree_with rest (fewer_apics o) s r m (k (form s (o.apics 0)))
   tree_with rest o s r m (Prog.ask (Req.writeApic f) k) =
       let a = form s (o.apics 0) in
-      let s' = read (f (form s blank)) in
+      let s' = read s.posts (f (form s blank)) in
       claim (r, in_view (carried s s' a (f a))) (r, in_view (f a)) (tree_with rest o s' r m (k tt))
+  tree_with rest o s r m (Prog.ask (Req.platform (PlatformReq.ipi message)) k) =
+      sends_next message s.posts λ posts. tree_with rest o (record s { posts = posts }) r m (k tt)
   tree_with rest o s r m (Prog.ask _ k) = none
 
   -- What has to hold for `n` instructions to end in a setting, registers and memory of which `last` holds.
@@ -102,9 +116,13 @@ abbrev pub tuned : Tuning
 tuned = record {
   State = Setting;
   on_read = λ s then. (a : Apic) → IsTuned s a → then a;
-  on_write = λ s f next. (s' : Setting) × ((a : Apic) → IsTuned s a → IsTuned s' (f a)) × next s';
+  on_write = λ s f next.
+      (s' : Setting) × (s'.posts ≡ s.posts) × ((a : Apic) → IsTuned s a → IsTuned s' (f a)) × next s';
+  on_send = λ s message next.
+      (posts : List ApicMessage) × (s.posts ≡ message ∷ posts) × next (record s { posts = posts });
   read_map = λ _ _ _ map then a fits. map _ (then a fits);
-  write_map = λ _ _ _ _ map (s', fits, then). (s', fits, map s' then);
+  write_map = λ _ _ _ _ map (s', same, fits, then). (s', same, fits, map s' then);
+  send_map = λ _ _ _ _ map (posts, is, then). (posts, is, map _ then);
 }
 
 mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
@@ -149,7 +167,7 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
     lifted (Prog.ask (Req.fence Fence.discardPrefetch) k) r m h = lifted (k tt) r m h
     lifted (Prog.ask (Req.fence Fence.discardRewritten) k) r m h = lifted (k tt) r m h
     lifted (Prog.ask (Req.writeApic f) k) r m (same, h) =
-        (s, λ a. keeps_fit f a (same a), lifted (k tt) r m h)
+        (s, refl, λ a. keeps_fit f a (same a), lifted (k tt) r m h)
     lifted (Prog.ask (Req.translatePhysical _ _) k) r m h = h
     lifted (Prog.ask Req.readApic k) r m h = λ a fits.
         subst
@@ -157,7 +175,16 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
             GoesWith calm plain fixed tuned (λ e. set_to s (E e)) (λ x s' r m. (s' ≡ s) × K x r m) s
               r m (k a))
           (λ i. record a { initPending = ap (λ a. a.initPending) fits i }) (lifted (k _) r m (h a))
-    lifted (Prog.ask (Req.platform _) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) r m h = h
+    lifted (Prog.ask (Req.platform PlatformReq.tlbsync) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.eoi _)) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.portIn _)) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) r m h = h
+    lifted (Prog.ask (Req.platform PlatformReq.random) k) r m h = h
+    lifted (Prog.ask (Req.platform PlatformReq.clock) k) r m h = h
+    lifted (Prog.ask (Req.platform (PlatformReq.ipi _)) k) r m h = absurd h
     lifted (Prog.ask (Req.virt _) k) r m h = h
 
   -- ## What `tree_with` claims
@@ -220,7 +247,7 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
       good_with (Prog.ask (Req.fetch loc) k) s r h =
           ((hold_cond _ _ (h some_open)).0, good_with (k _) s r λ o. (hold_cond _ _ (h o)).1)
       good_with (Prog.ask (Req.load loc) k) s r h =
-          ((hold_cond _ _ (h some_open)).0, good_with (k _) s r λ o. (hold_cond _ _ (h o)).1)
+          (loads_mine fixed loc (hold_cond _ _ (h some_open)).0, good_with (k _) s r λ o. (hold_cond _ _ (h o)).1)
       good_with (Prog.ask (Req.store kind bytes) k) s r h = absurd (h some_open)
       good_with (Prog.ask (Req.rmw who loc f) k) s r h = absurd (h some_open)
       good_with (Prog.ask (Req.persist f) k) s r h = ((next_with r (f r) _ (h some_open)).0,
@@ -232,17 +259,42 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
       good_with (Prog.ask (Req.fence Fence.drain) k) s r h = good_with (k tt) s r h
       good_with (Prog.ask (Req.fence Fence.discardPrefetch) k) s r h = good_with (k tt) s r h
       good_with (Prog.ask (Req.fence Fence.discardRewritten) k) s r h = good_with (k tt) s r h
-      good_with (Prog.ask (Req.writeApic f) k) s r h = (read (f (form s blank)),
+      good_with (Prog.ask (Req.writeApic f) k) s r h = (read s.posts (f (form s blank)), refl,
           λ a fits.
-            subst (λ a. IsTuned (read (f (form s blank))) (f a)) fits
-              (all_fits s (read (f (form s blank))) (form s a) (f (form s a)) (form_fits s a)
+            subst (λ a. IsTuned (read s.posts (f (form s blank))) (f a)) fits
+              (all_fits s (read s.posts (f (form s blank))) (form s a) (f (form s a)) (form_fits s a)
                 (ap (λ p. p.1) (hold_claim _ _ _ (h (record some_open { apics = λ _. a }))).0)),
-          good_with (k tt) (read (f (form s blank))) r λ o. (hold_claim _ _ _ (h o)).1)
+          good_with (k tt) (read s.posts (f (form s blank))) r λ o. (hold_claim _ _ _ (h o)).1)
       good_with (Prog.ask (Req.translatePhysical _ _) k) s r h = h some_open
       good_with (Prog.ask Req.readApic k) s r h = λ a fits.
           subst (λ a. GoodWith Unraised Q s r m (k a)) fits
             (good_with (k (form s a)) s r λ o. h (record o { apics = put_apic a o.apics }))
-      good_with (Prog.ask (Req.platform _) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform PlatformReq.tlbsync) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.eoi _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.portIn _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform PlatformReq.random) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform PlatformReq.clock) k) s r h = h some_open
+      good_with (Prog.ask (Req.platform (PlatformReq.ipi message)) k) s r h =
+          sends (λ posts. good_with (k tt) (record s { posts = posts }) r) s.posts refl h
+        where
+          sends : ((posts : List ApicMessage)
+                → ClaimedWith (record s { posts = posts }) r (k tt)
+                → GoodWith Unraised Q (record s { posts = posts }) r m (k tt))
+              → (posts : List ApicMessage)
+              → s.posts ≡ posts
+              → ((o : Open) → Hold (
+                  sends_next message posts λ posts.
+                    tree_with calm plain more o (record s { posts = posts }) r m (k tt)))
+              → (rest : List ApicMessage) × (s.posts ≡ message ∷ rest)
+                × GoodWith Unraised Q (record s { posts = rest }) r m (k tt)
+          sends then [] is h = absurd (h some_open)
+          sends then (next ∷ rest) is h = (rest,
+              is ∙ ap (◌∷ rest) (sym (hold_sent message next _ (h some_open)).0),
+              then rest λ o. (hold_sent message next _ (h o)).1)
       good_with (Prog.ask (Req.virt _) k) s r h = h some_open
 
   -- ## Several instructions

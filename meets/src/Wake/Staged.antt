@@ -1,0 +1,160 @@
+-- A few instructions that antt evaluates at once, as in `Stub/Staged.antt`, for code that writes memory and sends
+-- messages.
+
+from StubMeets.Wake.Claimed use IsQuiet, Later, is_later, later_join, later_map, quiet
+from StubMeets.Wake.Goes use After, Goes, Part, Point, all_at, goes_map, run
+from Microkernel.Stub.Evaluate use
+    Claims, Hold, Mem, evaluated, for_bits, lefts, none_of, rights
+from Microkernel.Stub.Good use hold_bits, plus
+from Microkernel.Stub.Keeps use Unchanged, written
+from Microkernel.Stub.Stages use Runs, is_host
+from Microkernel.Stub.States use host
+from Microkernel.Stub.Tuned use Open
+from Prim.Native.Nat use suc, zero, ℕ
+from X86.Base.Address use Bytes, PAddr
+from X86.Config.Config use CpuModel, Vendor
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Fence
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, Req
+from X86.Proofs.Basics use and_left, and_right
+from X86.State.Regs use Regs
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- `n` instructions, from registers and memory of these forms. `last` gives what holds then.
+pub record Piece : Type 0 where
+  pub n : ℕ
+  pub from : List Bool → Point
+  pub start : List Bool → Regs → Regs
+  pub code : Mem → Mem
+  pub on : List Bool → CpuModel → CpuModel
+  pub last : List Bool → Point → Regs → Mem → Claims
+
+mod _ (part : Part) (isa : CpuModel → Regs → Prog Regs) where
+  mod _ (p : Piece) (cpu : CpuModel) (r : Regs) (m : Mem) (o : Open) where
+    abbrev pub piece : Vendor → List Bool → Claims
+    piece v bits =
+        run part quiet (isa (host v (p.on bits cpu))) (p.last bits) p.n o (p.from bits)
+          (p.start bits r) (p.code m)
+
+    abbrev pub pieces : Vendor → ℕ → Claims
+    pieces v k = for_bits k (piece v)
+
+  abbrev pub Evaluates : (k : ℕ) → Piece → Vendor → Type 0
+  Evaluates k p v =
+      (cpu : CpuModel) (r : Regs) (m : Mem) (o : Open)
+      → lefts (pieces p cpu r m o v k) ≡ rights (pieces p cpu r m o v k)
+
+  mod _ (c : CpuModel) (runs : Runs c)
+      (same : (r : Regs) → IsQuiet r → x86Isa c r EntryPoint.instruction ≡ isa c r) where
+    abbrev pub Leads : After → ℕ → After
+    Leads = Later part λ r. x86Isa c r EntryPoint.instruction
+
+    pub stage : (p : Piece) (bits : List Bool)
+        → Evaluates (length bits) p c.vendor
+        → (r : Regs) (m : Mem) → p.start bits r ≡ r
+        → p.on bits c ≡ c
+        → p.code m ≡ m
+        → Leads (λ x r m. Hold (p.last bits x r m)) p.n (p.from bits) r m
+    stage p bits works r m starts same_cpu code =
+        is_later part (λ r. x86Isa c r EntryPoint.instruction) (isa c) same (p.last bits) p.n
+          (p.from bits) r m
+          λ o.
+            subst (λ m. Hold (run part quiet (isa c) (p.last bits) p.n o (p.from bits) r m)) code
+              (subst
+                (λ r. Hold (run part quiet (isa c) (p.last bits) p.n o (p.from bits) r (p.code m)))
+                starts
+                (subst
+                  (λ c. Hold (
+                    run part quiet (isa c) (p.last bits) p.n o (p.from bits) (p.start bits r)
+                      (p.code m)))
+                  (ap (host c.vendor) same_cpu ∙ is_host c runs)
+                  (hold_bits (piece p c r m o c.vendor) bits (evaluated _ (works c r m o)))))
+
+-- ## What the code leaves alone
+
+mod _ (part : Part) (fixed : PAddr → Bool)
+    (spares : (left : ℕ) (a : PAddr) → part.writes left a ≡ true → fixed a ≡ false) where
+  apart : (left : ℕ) (bytes : Bytes)
+      → all_at (part.writes left) bytes ≡ true
+      → none_of fixed bytes ≡ true
+  apart left [] h = refl
+  apart left (y ∷ rest) h =
+      rw (spares left y.0 (and_left (part.writes left y.0) _ h))
+        (apart left rest (and_right (part.writes left y.0) _ h))
+
+  mod _ (old : Mem) {A : Type 0} (K : A → After) (H : Stop → After) where
+    abbrev also : (x : Point) (r : Regs) (m : Mem) → Prog A → Type 0
+    also = Goes part (λ y x r m. K y x r m × Unchanged fixed old m) H
+
+    pub goes_keeps : (p : Prog A) (x : Point) (r : Regs) (m : Mem)
+        → Unchanged fixed old m
+        → Goes part K H x r m p
+        → also x r m p
+    goes_keeps (Prog.ret y) x r m u h = (h, u)
+    goes_keeps (Prog.exit (Exit.stop s)) x r m u h = h
+    goes_keeps (Prog.exit (Exit.raise e)) x r m u h = h
+    goes_keeps (Prog.exit Exit.resume) x r m u h = h
+    goes_keeps (Prog.exit (Exit.stuck _)) x r m u h = h
+    goes_keeps (Prog.ask (Req.any bound) k) x r m u h = λ i l. goes_keeps (k i) x r m u (h i l)
+    goes_keeps (Prog.ask (Req.choice d) k) x r m u h = λ b. goes_keeps (k b) x r m u (h b)
+    goes_keeps (Prog.ask (Req.translate la acc) k) x r m u (t, h) = (t, goes_keeps (k _) x r m u h)
+    goes_keeps (Prog.ask (Req.fetch loc) k) x r m u (t, h) = (t, goes_keeps (k _) x r m u h)
+    goes_keeps (Prog.ask (Req.load loc) k) x r m u (t, h) = (t, goes_keeps (k _) x r m u h)
+    goes_keeps (Prog.ask (Req.store _ _) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.rmw who loc f) k) x r m u (t, h) = (t,
+        goes_keeps (k _) x r _
+          (λ a here. written fixed _ m (apart x.left _ t) a here ∙ u a here) h)
+    goes_keeps (Prog.ask (Req.persist f) k) x r m u (t, h) = (t, goes_keeps (k tt) x (f r) m u h)
+    goes_keeps (Prog.ask (Req.changeTlb v) k) x r m u (t, h) = (t, goes_keeps (k tt) x r m u h)
+    goes_keeps (Prog.ask (Req.fence (Fence.buffered _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.fence Fence.lfence) k) x r m u h = goes_keeps (k tt) x r m u h
+    goes_keeps (Prog.ask (Req.fence Fence.drain) k) x r m u h = goes_keeps (k tt) x r m u h
+    goes_keeps (Prog.ask (Req.fence Fence.discardPrefetch) k) x r m u h = goes_keeps (k tt) _ r m u h
+    goes_keeps (Prog.ask (Req.fence Fence.discardRewritten) k) x r m u h = goes_keeps (k tt) x r m u h
+    goes_keeps (Prog.ask Req.readApic k) x r m u h = λ a fits. goes_keeps (k a) x r m u (h a fits)
+    goes_keeps (Prog.ask (Req.writeApic f) k) x r m u (s, fits, h) =
+        (s, fits, goes_keeps (k tt) _ r m u h)
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.ipi message)) k) x r m u (t, h) =
+        (t, goes_keeps (k tt) _ r m u h)
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform PlatformReq.tlbsync) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.eoi _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.portIn _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform PlatformReq.random) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.platform PlatformReq.clock) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.translatePhysical _ _) k) x r m u h = h
+    goes_keeps (Prog.ask (Req.virt _) k) x r m u h = h
+
+  pub later_keeps : (old : Mem) (isa : Regs → Prog Regs) (Q : After) (n : ℕ) (x : Point) (r : Regs)
+      (m : Mem)
+      → Unchanged fixed old m
+      → Later part isa Q n x r m
+      → Later part isa (λ x r m. Q x r m × Unchanged fixed old m) n x r m
+  later_keeps old isa Q zero x r m u h = (h, u)
+  later_keeps old isa Q (suc n) x r m u (e, h) = (e,
+      goes_map part _ _ _ _
+        (λ y x _ m ((e, h), u). (e, later_keeps old isa Q n x y m u h))
+        (λ _ _ _ _ never. never) (isa r) x r m
+        (goes_keeps old _ _ (isa r) x r m u h))
+
+  -- What some instructions leave to the next
+  pub joins : (isa : Regs → Prog Regs) (old : Mem) (Q P : After) (n k : ℕ) (x : Point) (r : Regs)
+      (m : Mem)
+      → Unchanged fixed old m
+      → Later part isa P n x r m
+      → ((x : Point) (r : Regs) (m : Mem) → P x r m → Unchanged fixed old m → Later part isa Q k x r m)
+      → Later part isa Q (plus n k) x r m
+  joins isa old Q P n k x r m u h next =
+      later_join part isa Q n k x r m
+        (later_map part isa (λ x r m. P x r m × Unchanged fixed old m) (Later part isa Q k)
+          (λ x r m (h, u). next x r m h u) n x r m
+          (later_keeps old isa P n x r m u h))

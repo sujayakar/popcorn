@@ -1,13 +1,17 @@
 -- The code that a kernel has for its machine. `src/lib.rt` says what each piece is for.
 
 from Prim.Native.Nat use ℕ, ◌+◌
-from Rattle.assembler.specs.Assembler use Contains, Fragment, Is, RefersToSymbol, ◌▹◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Contains, Fragment, Is, Label, RefersToLabel, RefersToSymbol, WithLabel, ◌▹◌
 from Rattle.assembler.types use
-    Alu, Bits64, Call, Imm, JumpIndirect, Lea, LoadAddress, Locked, Mov, MovAbs, R12, R13, R14, R15,
-    Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Relative, Ret, Rsi, Rsp, Sub, Swap
+    Add, Alu, Bits32, Bits64, Call, CallIndirect, Cmov, Cmp, Equal, Imm, JumpIf, JumpIndirect, Lea,
+    LoadAddress, Locked, Mem, Mov, MovAbs, R10, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi,
+    Rdx, Reg, Relative, Ret, Rsi, Rsp, Store, Sub, Swap, ZeroExtend
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime.specs.Launch use RecordsSettings
-from Rattle.runtime.specs.Routines use FillsInPointers, offset_from
+from Rattle.runtime.specs.Routines use
+    EntersRegion, FillsInPointers, FindsDefaultSize, FindsRegionSize, FindsStackEnd, JumpsIfFailed,
+    LoadsLocalsSize, LoadsStackSize, TakesFrom, offset_from
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from native.List use length
 from std.List use List, [], ◌∷◌
@@ -45,17 +49,90 @@ WriteCode =
 abbrev pub ReadCode : Fragment
 ReadCode = Is (Mov Rdx (Reg Rdi)) ▹ Is (Mov Rax (Imm (pos 0))) ▹ Raw [ 0xEC ] ▹ Is Ret
 
--- The way through a gate of the boot stub, which comes back to where `rcx` says. The jump there has 2 bytes.
-abbrev pub ThroughGate : (gate : ℕ) (Rest : Fragment) → Fragment
-ThroughGate gate Rest =
-    Is (Mov Rax (Imm (pos gate))) ▹ Is (Relative (LoadAddress Rcx) 2) ▹ Is (JumpIndirect Rax) ▹ Rest
+-- ## At the doors
 
-abbrev pub PokeCode : Fragment
-PokeCode = ThroughGate 0x10_0B80 (Is (Mov Rax (Imm (pos 0))) ▹ Is Ret)
+-- The way through a door of the boot stub, which comes back to where `rcx` says. The jump there has 2 bytes.
+abbrev pub GoesThrough : (door : ℤ) → Fragment
+GoesThrough door =
+    Is (Mov Rax (Imm door)) ▹ Is (Relative (LoadAddress Rcx) 2) ▹ Is (JumpIndirect Rax)
 
--- The gate leaves its answer in `rax`.
-abbrev pub PeekCode : Fragment
-PeekCode = ThroughGate 0x10_0BA0 (Is Ret)
+abbrev pub RunCode : Fragment
+RunCode =
+    Is (ZeroExtend Rsi Bits32) ▹ GoesThrough (pos 0x10_5F00) ▹ Is (Mov Rax (Imm (pos 0))) ▹ Is Ret
 
-abbrev pub EnterCode : Fragment
-EnterCode = ThroughGate 0x10_0E80 (Is (Mov Rax (Imm (pos 0))) ▹ Is Ret)
+abbrev pub ReleasesSlot : (slot reserve : ℤ) → Fragment
+ReleasesSlot slot reserve = WithLabel λ done.
+    TakesFrom slot Rdi
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ FindsDefaultSize reserve
+    ▹ GoesThrough (pos 0x10_5F20)
+    ▹ Binds done
+
+abbrev pub EndsChild : Fragment
+EndsChild =
+    Is (Mov Rsi (Reg Rsp))
+    ▹ Is (Mov Rdi (Reg Rbx))
+    ▹ LoadsLocalsSize
+    ▹ Is (Alu Add Rsi (Reg Rcx))
+    ▹ Is (Alu Sub Rsi (Reg Rdi))
+    ▹ GoesThrough (pos 0x10_5F20)
+    ▹ Is (Mov Rax (Imm (pos 0x10_5F30)))
+    ▹ Is (JumpIndirect Rax)
+
+abbrev pub RunsChild : (reserve : ℤ) → Fragment
+RunsChild reserve =
+    Is (Mov Rbx (Reg Rdx))
+    ▹ EntersRegion reserve
+    ▹ Is (Mov Rdi (Reg R8))
+    ▹ Is (Mov R10 (Reg R9))
+    ▹ Is (Mov Rax (Mem (offset_from R10 (negsuc 7))))
+    ▹ Is (CallIndirect Rax)
+    ▹ EndsChild
+
+-- Nothing came of it, and no slot keeps a region that could help the next time.
+abbrev pub GivesFalse : (reserve : ℤ) (child : Label) → Fragment
+GivesFalse reserve child =
+    ReleasesSlot (pos 112) reserve
+    ▹ ReleasesSlot (pos 120) reserve
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+    ▹ Binds child
+    ▹ RunsChild reserve
+
+abbrev pub SplitsThreads : (reserve : ℤ) (child launch_failed map_failed : Label) → Fragment
+SplitsThreads reserve child launch_failed map_failed =
+    JumpsIfFailed launch_failed
+    ▹ RefersToLabel (JumpIf Equal) child
+    ▹ Is (Mov Rax (Imm (pos 1)))
+    ▹ Is Ret
+    ▹ Binds launch_failed
+    ▹ Is (Mov Rdi (Mem (offset_from Rsp (negsuc 31))))
+    ▹ Is (Mov Rsi (Mem (offset_from Rsp (negsuc 23))))
+    ▹ GoesThrough (pos 0x10_5F20)
+    ▹ Binds map_failed
+    ▹ GivesFalse reserve child
+
+abbrev pub Launches : (reserve : ℤ) (child launch_failed map_failed : Label) → Fragment
+Launches reserve child launch_failed map_failed =
+    JumpsIfFailed map_failed
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 31)) Rax)
+    ▹ Is (Mov Rdx (Reg Rax))
+    ▹ Is (Mov Rsi (Mem (offset_from Rsp (negsuc 23))))
+    ▹ FindsStackEnd Rdx
+    ▹ Is (Mov R8 (Mem (offset_from Rsp (negsuc 15))))
+    ▹ Is (Mov R9 (Mem (offset_from Rsp (negsuc 7))))
+    ▹ GoesThrough (pos 0x10_5F40)
+    ▹ SplitsThreads reserve child launch_failed map_failed
+
+abbrev pub SpawnCode : (reserve : ℤ) → Fragment
+SpawnCode reserve = WithLabel λ child. WithLabel λ launch_failed. WithLabel λ map_failed.
+    LoadsStackSize Rax
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ Is (Cmov Equal Rdx Rax)
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 7)) Rdi)
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 15)) Rsi)
+    ▹ Is (Mov Rsi (Reg Rdx))
+    ▹ FindsRegionSize reserve
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 23)) Rsi)
+    ▹ GoesThrough (pos 0x10_5F10)
+    ▹ Launches reserve child launch_failed map_failed

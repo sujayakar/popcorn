@@ -1,0 +1,326 @@
+-- `reserve` clears the stack that it gives out, a byte at a time.
+
+from Alone.Stub use stack_size
+from Microkernel.Confined use is_mine, may_load
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Copies use Same, has_gprs, is_settled, not_marked, other_reg, set_there, still_same
+from Microkernel.Stub.Evaluate use Mem, is_low, overlay
+from Microkernel.Stub.Good use Ends, plus
+from Microkernel.Stub.Jumps use settled
+from Microkernel.Stub.Known use image
+from Microkernel.Stub.Lent use code_but, is_open, shut_when
+from Microkernel.Stub.Paces use Paced, paces, then_
+from Microkernel.Stub.Place use big_memory, is_big, is_memory
+use Microkernel.Stub.Pouring
+from Microkernel.Stub.Pouring use all_but, low_half, minus, wide
+from Microkernel.Stub.Pours use unmarked
+from Microkernel.Stub.Reserving use cleared_all, cleared_all_works, clears_more, clears_more_works, counts_bytes,
+    counts_bytes_works
+use Microkernel.Stub.Singles
+from Microkernel.Stub.Singles use Moved, Site, Site-next, source
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Runs, after_map
+from Microkernel.Stub.Strides use Stride, piece_of, walked
+from X86.Proofs.Basics use and_left, and_right
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+use X86.Proofs.Unfold
+use X86.Std.BitVec
+from X86.Config.Config use CpuModel
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The stack of the `j`th core
+abbrev pub stack_of : ℕ → PAddr
+stack_of j = 0x40_0000 + j * 0x80_0000
+
+abbrev pub in_stack : ℕ → PAddr → Bool
+in_stack j a = leb (stack_of j) a && ltb a (stack_of j + stack_size)
+
+-- The cores that the first one may wake
+pub data Other : ℕ → Type 0 where
+  second : Other 1
+  third : Other 2
+  fourth : Other 3
+
+-- Memory once the first `n` bytes are clear
+unfoldable pub zeroed : (start n : ℕ) → Mem → Mem
+zeroed start zero m = m
+zeroed start (suc n) m = overlay [ (start + n, 0 # 8) ] (zeroed start n m)
+
+is_other : (a b : ℕ) → (a ≡ b → ⊥) → eqb a b ≡ false
+is_other a b n = go (eqb a b) refl
+  where
+    go : (c : Bool) → eqb a b ≡ c → eqb a b ≡ false
+    go false e = e
+    go true e = absurd (n ((eqb-eq-true_iff a b).0 e))
+
+mod _ (start : ℕ) where
+  pub not_zeroed : (n : ℕ) (m : Mem) (a : PAddr) → (a < start) ⊎ (start + n ≤ a) → zeroed start n m a ≡ m a
+  unfolding zeroed
+  not_zeroed zero m a out = refl
+  not_zeroed (suc n) m a out =
+      ap (λ b. cond b (0 # 8) (zeroed start n m a)) (is_other a (start + n) (differ out))
+      ∙ not_zeroed n m a (less out)
+    where
+      differ : (a < start) ⊎ (start + suc n ≤ a) → a ≡ start + n → ⊥
+      differ (inl h) e = omega
+      differ (inr h) e = omega
+
+      less : (a < start) ⊎ (start + suc n ≤ a) → (a < start) ⊎ (start + n ≤ a)
+      less (inl h) = inl h
+      less (inr h) = inr omega
+
+  none : {a : ℕ} → start ≤ a → a < start + zero → ⊥
+  none above below = omega
+
+  pub is_zero : (n : ℕ) (m : Mem) (a : PAddr) → start ≤ a → a < start + n → zeroed start n m a ≡ 0 # 8
+  unfolding zeroed
+  is_zero zero m a above below = absurd (none above below)
+  is_zero (suc n) m a above below = go (eqb a (start + n)) refl (is_zero n m a above)
+    where
+      go : (b : Bool) → eqb a (start + n) ≡ b
+          → (a < start + n → zeroed start n m a ≡ 0 # 8)
+          → zeroed start (suc n) m a ≡ 0 # 8
+      go true e _ = ap (λ b. cond b (0 # 8) (zeroed start n m a)) e
+      go false e before =
+          ap (λ b. cond b (0 # 8) (zeroed start n m a)) e
+          ∙ before (lower λ same. false≢true (sym e ∙ (eqb-eq-true_iff a (start + n)).1 same))
+        where
+          lower : (a ≡ start + n → ⊥) → a < start + n
+          lower n = omega
+
+-- ## Each byte of a stack is there, and nobody else's
+
+in_bounds : (j : ℕ) (a : PAddr) → in_stack j a ≡ true → (stack_of j ≤ a) × (a < stack_of j + stack_size)
+in_bounds j a h =
+    ((leb-eq-true_iff (stack_of j) a).0 (and_left _ (ltb a (stack_of j + stack_size)) h),
+      (ltb-eq-true_iff a (stack_of j + stack_size)).0 (and_right (leb (stack_of j) a) _ h))
+
+at_page : (a p : ℕ) → a / 2 ^ 21 ≡ p → is_big p ≡ true → 2 ^ 20 ≤ a → is_memory a ≡ true
+at_page a p e big above = big_memory a (ap is_big e ∙ big) above
+
+pub stack_there : {j : ℕ} → Other j → (a : PAddr) → in_stack j a ≡ true
+    → (0x80_0000 ≤ a) × (a < 0x200_0000) × (is_memory a ≡ true)
+stack_there Other.second a h =
+    let (l, u) = in_bounds 1 a h in (omega, omega, at_page a 6 omega refl omega)
+stack_there Other.third a h =
+    let (l, u) = in_bounds 2 a h in (omega, omega, at_page a 10 omega refl omega)
+stack_there Other.fourth a h =
+    let (l, u) = in_bounds 3 a h in (omega, omega, at_page a 14 omega refl omega)
+
+pub stack_open : {j : ℕ} → Other j → (a : PAddr) → in_stack j a ≡ true → is_open a ≡ true
+stack_open {j} other_ a h = let (above, _, _) = stack_there other_ a h in open_ a above
+  where
+    open_ : (a : PAddr) → 0x80_0000 ≤ a → is_open a ≡ true
+    open_ a above = grind
+
+-- ## The loop
+
+-- The next number, and whether it is the last
+abbrev pub after_ : Bits 64 → Bits 64
+after_ d = wide (Pouring.plus (low_half d) (1 # 32))
+
+number_next : (n : ℕ) → n < 0xffff_ffff → after_ (n # 64) ≡ suc n # 64
+unfolding X86.Proofs.Unfold.all
+number_next n small = X86.Std.BitVec.ext _ _ grind
+
+not_there : (n top : ℕ) → suc n < top → top < 0x1_0000_0000
+    → (minus (low_half (after_ (n # 64))) (low_half (top # 64)) == 0 # 32) ≡ false
+unfolding X86.Proofs.Unfold.all
+not_there n top less small = grind
+
+is_there : (n top : ℕ) → suc n ≡ top → top < 0x1_0000_0000
+    → (minus (low_half (after_ (n # 64))) (low_half (top # 64)) == 0 # 32) ≡ true
+unfolding X86.Proofs.Unfold.all
+is_there n top same small = grind
+
+number_is : (n : ℕ) → n < 0x1_0000_0000 → toNat (n # 64) ≡ n
+unfolding X86.Proofs.Unfold.all
+number_is n small = grind
+
+zero_byte : Bits.zext 8 (0 # 64) ≡ 0 # 8
+unfolding X86.Proofs.Unfold.all
+zero_byte = refl
+
+-- How many instructions, with `left` bytes after this one
+pub clearing : (left : ℕ) → ℕ
+clearing zero = plus 1 2
+clearing (suc left) = plus (plus 1 2) (plus 1 (clearing left))
+
+mod _ (c : CpuModel) (runs : Runs c) {j : ℕ} (other_ : Other j) (r : Regs) (m0 : Mem) where
+  abbrev fixed : PAddr → Bool
+  fixed = all_but (in_stack j)
+
+  abbrev holds_code : Stages.Holds-code fixed
+  holds_code = code_but (in_stack j) (stack_open other_)
+
+  abbrev A : Ends → ℕ → Regs → Mem → Type 0
+  A = Stages.After Care.any_way fixed c runs
+
+  abbrev base : ℕ
+  base = stack_of j
+
+  abbrev top : ℕ
+  top = stack_of j + stack_size
+
+  below : top < 0x200_0000
+  below = go other_
+    where
+      go : {j : ℕ} → Other j → stack_of j + stack_size < 0x200_0000
+      go Other.second = omega
+      go Other.third = omega
+      go Other.fourth = omega
+
+  -- With `n` bytes behind and `done` of them clear
+  pub record Clearing (at_ n done : ℕ) (x : Regs) (m : Mem) : Type 0 where
+    pub here : settled at_ x ≡ x
+    pub same : Same r x
+    pub rdx : Table.get x.gpr Gpr.rdx ≡ (base + n) # 64
+    pub rax : Table.get x.gpr Gpr.rax ≡ top # 64
+    pub rsi : Table.get x.gpr Gpr.rsi ≡ 0 # 64
+    pub others : (g : Gpr) → (g == Gpr.rax) ≡ false → (g == Gpr.rdx) ≡ false → (g == Gpr.rsi) ≡ false
+        → Table.get x.gpr g ≡ Table.get r.gpr g
+    pub mem : m ≡ zeroed base done m0
+    pub code : image m ≡ m
+
+  mod _ (n : ℕ) (small : n < stack_size) (x : Regs) (m : Mem) where
+    in_there : in_stack j (base + n) ≡ true
+    in_there =
+        rw ((leb-eq-true_iff base (base + n)).1 omega, (ltb-eq-true_iff (base + n) top).1 omega) refl
+
+    clears_it : Clearing 0x105131 n n x m → A (Clearing 0x105134 n (suc n)) 1 x m
+    unfolding zeroed
+    clears_it now =
+        let (above, under, there) = stack_there other_ (base + n) in_there in
+        let aimed : toNat (Table.get x.gpr Gpr.rdx) ≡ base + n =
+          ap toNat now.rdx ∙ number_is (base + n) omega in
+        let low : toNat (Table.get x.gpr Gpr.rdx) < 0x1_0000_0000 = omega (aimed, under) in
+        let there' : is_low (Table.get x.gpr Gpr.rdx) ≡ true = ap is_memory aimed ∙ there in
+        let open_ : fixed (Singles.place fixed c x m low there') ≡ false =
+          ap fixed (Singles.is_place fixed c x m low there' ∙ aimed) ∙ shut_not (base + n) in_there in
+        after_map Care.any_way fixed c runs
+          (λ y m' ((regs, mem), unchanged).
+            let step : walked 0x105134 x.gpr x y ≡ y = subst (λ z. walked 0x105134 x.gpr x z ≡ z) regs refl in
+            let gprs : y.gpr ≡ x.gpr = has_gprs x y 0x105134 x.gpr step in
+            record {
+              here = is_settled x y 0x105134 x.gpr step;
+              same = still_same r x y 0x105134 x.gpr now.same step;
+              rdx = ap (λ t. Table.get t Gpr.rdx) gprs ∙ now.rdx;
+              rax = ap (λ t. Table.get t Gpr.rax) gprs ∙ now.rax;
+              rsi = ap (λ t. Table.get t Gpr.rsi) gprs ∙ now.rsi;
+              others = λ g h1 h2 h3. ap (λ t. Table.get t g) gprs ∙ now.others g h1 h2 h3;
+              mem = mem ∙ (λ i. overlay [ (aimed i, (ap (Bits.zext 8) now.rsi ∙ zero_byte) i) ] (now.mem i));
+              code = Stages.keeps_image fixed holds_code m m' unchanged now.code;
+            })
+          1 x m
+          (Stages.kept Care.any_way fixed c runs _ 1 x m
+            (Singles.moves_byte fixed c x m low there' runs Site.clear now.here now.code open_))
+      where
+        shut_not : (a : PAddr) → in_stack j a ≡ true → fixed a ≡ false
+        shut_not a h = shut_when (in_stack j) a h
+
+    one_more : suc (base + n) ≡ base + suc n
+    one_more = omega
+
+    abbrev Counted : Ends
+    Counted y m' =
+        Clearing 0x105139 (suc n) (suc n) y m'
+        × (y.flags.zf ≡ (minus (low_half (after_ ((base + n) # 64))) (low_half (top # 64)) == 0 # 32))
+
+    counts_it : Clearing 0x105134 n (suc n) x m → A Counted 2 x m
+    counts_it now =
+        let v : Bits 64 = after_ (Table.get x.gpr Gpr.rdx) in
+        after_map Care.any_way fixed c runs
+          (λ y m' next.
+            let zf : y.flags.zf ≡ (minus (low_half (after_ (Table.get x.gpr Gpr.rdx))) (low_half (Table.get x.gpr Gpr.rax)) == 0 # 32) =
+              ap (λ y. y.flags.zf) (sym next.flags) in
+            (record {
+              here = next.here;
+              same = next.same;
+              rdx = ap (λ t. Table.get t Gpr.rdx) next.gprs ∙ set_there x.gpr Gpr.rdx v refl
+                  ∙ ap after_ now.rdx ∙ number_next (base + n) (omega (below, small))
+                  ∙ ap (λ n. n # 64) one_more;
+              rax = ap (λ t. Table.get t Gpr.rax) next.gprs ∙ other_reg x.gpr Gpr.rdx Gpr.rax v refl ∙ now.rax;
+              rsi = ap (λ t. Table.get t Gpr.rsi) next.gprs ∙ other_reg x.gpr Gpr.rdx Gpr.rsi v refl ∙ now.rsi;
+              others = λ g h1 h2 h3.
+                ap (λ t. Table.get t g) next.gprs ∙ other_reg x.gpr Gpr.rdx g v h2 ∙ now.others g h1 h2 h3;
+              mem = next.mem ∙ now.mem;
+              code = next.code;
+            },
+              zf
+              ∙ λ i. minus (low_half (after_ (now.rdx i))) (low_half (now.rax i)) == 0 # 32))
+          2 x m
+          (paces c runs fixed holds_code Care.any_way counts_bytes r x m (counts_bytes_works (in_stack j))
+            (unmarked r x 0x105134 now.here now.same) (now.here ∙ not_marked x 0x105134 now.here) now.code)
+
+  -- At a jump that goes back or not
+  pub jumps : (s : Stride) (n done : ℕ) (x : Regs) (m : Mem)
+      → ((place : PAddr) → Stages.Evaluates Care.any_way fixed 3 (piece_of s place))
+      → Clearing s.from_ n done x m
+      → s.first (settled s.from_ x) ≡ x
+      → s.gpr x m ≡ x.gpr
+      → s.mem x m ≡ m
+      → A (Clearing s.to_ n done) s.n x m
+  jumps s n done x m works now first gprs mem =
+      after_map Care.any_way fixed c runs
+        (λ y m' next.
+          let all : y.gpr ≡ x.gpr = next.gprs ∙ gprs in
+          record {
+            here = next.here;
+            same = next.same;
+            rdx = ap (λ t. Table.get t Gpr.rdx) all ∙ now.rdx;
+            rax = ap (λ t. Table.get t Gpr.rax) all ∙ now.rax;
+            rsi = ap (λ t. Table.get t Gpr.rsi) all ∙ now.rsi;
+            others = λ g h1 h2 h3. ap (λ t. Table.get t g) all ∙ now.others g h1 h2 h3;
+            mem = next.mem ∙ mem ∙ now.mem;
+            code = next.code;
+          })
+        s.n x m
+        (paces c runs fixed holds_code Care.any_way s r x m works (unmarked r x s.from_ now.here now.same)
+          (first ∙ not_marked x s.from_ now.here) now.code)
+
+  one_byte : (n : ℕ) (small : n < stack_size) (x : Regs) (m : Mem)
+      → Clearing 0x105131 n n x m
+      → A (Counted n small x m) (plus 1 2) x m
+  one_byte n small x m now =
+      then_ c runs fixed holds_code Care.any_way 1 2 x m (clears_it n small x m now) now.code
+        λ y m' next. counts_it n small y m' next
+
+  pub all_bytes : (left n : ℕ)
+      → suc n + left ≡ stack_size
+      → (x : Regs) (m : Mem)
+      → Clearing 0x105131 n n x m
+      → A (λ y m'. Clearing 0x105139 stack_size stack_size y m' × (y.flags.zf ≡ true)) (clearing left) x m
+  unfolding clearing
+  all_bytes zero n e x m now =
+      after_map Care.any_way fixed c runs
+        (λ y m' (h, zf).
+          (subst (λ n. Clearing 0x105139 n n y m') (last n e) h,
+            zf ∙ is_there (base + n) top (at_top n e) (omega below)))
+        (plus 1 2) x m (one_byte n omega x m now)
+    where
+      last : (n : ℕ) → suc n + zero ≡ stack_size → suc n ≡ stack_size
+      last n e = omega
+
+      at_top : (n : ℕ) → suc n + zero ≡ stack_size → suc (base + n) ≡ top
+      at_top n e = omega
+  all_bytes (suc left) n e x m now =
+      then_ c runs fixed holds_code Care.any_way (plus 1 2) (plus 1 (clearing left)) x m
+        (one_byte n omega x m now) now.code λ y m' (h, zf).
+          then_ c runs fixed holds_code Care.any_way 1 (clearing left) y m'
+            (jumps clears_more (suc n) (suc n) y m' (clears_more_works (in_stack j)) h
+              ((λ i. record (h.here i) {
+                flags.zf = sym (zf ∙ not_there (base + n) top omega (omega below)) i;
+              }))
+              refl refl)
+            h.code λ z m'' next. all_bytes left (suc n) omega z m'' next

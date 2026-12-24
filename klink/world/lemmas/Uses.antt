@@ -1,0 +1,107 @@
+-- **The ports that calls use**, whatever ports those are. A protocol that has the calls as `ports_used_by` them has the
+-- uses too.
+
+from native.Bool use eqb
+from KernelCalls.Runs use entries
+from KernelCalls.Events use if_ran, byte_in, event_of, if_read, if_wrote, may_send, misuse, ports_used_by
+from KernelCalls.Rows use in_name, is_port, out_name, run_name
+from KernelSession.Ports use PortEvent, read_byte, wrote_byte
+from KernelSession.Protocol use Protocol, after, after_all, awaits, ends, hears, sends
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Platform use Exchange
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use ℤ
+from X86.Base.Size use Size32Down
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub all_wrote : (arguments : List ℕ) → List PortEvent
+all_wrote [ port, value ] = [ wrote_byte port value ]
+all_wrote _ = [ misuse ]
+
+abbrev pub all_read : (arguments : List ℕ) (answer : ℤ) → List PortEvent
+all_read [ port ] answer = [ read_byte port (byte_in answer) ]
+all_read _ _ = [ misuse ]
+
+abbrev pub use_of : Exchange → List PortEvent
+use_of call =
+    cond (is_named out_name call.request.name) (all_wrote call.request.arguments)
+      (cond (is_named in_name call.request.name) (all_read call.request.arguments call.result)
+        (cond (is_named run_name call.request.name) [] [ misuse ]))
+
+abbrev pub used_by : List Exchange → List PortEvent
+used_by [] = []
+used_by (call ∷ calls) = use_of call ++ used_by calls
+
+pub used_append : (early late : List Exchange) → used_by (early ++ late) ≡ used_by early ++ used_by late
+used_append [] _ = refl
+used_append (call ∷ early) late =
+    ap (use_of call ++◌) (used_append early late) ∙ sym (append_assoc (use_of call) (used_by early) _)
+
+no_misuse : (actions : Protocol) → after actions misuse ≡ none
+no_misuse ends = refl
+no_misuse (sends _ _ _) = refl
+no_misuse (awaits _ _ _) = refl
+no_misuse (hears _ _) = refl
+
+abbrev after_that : Option Protocol → List PortEvent → Option Protocol
+after_that found events = elim found [ some next ↦ after_all next events | none ↦ none ]
+
+abbrev AreUsed : (calls used : List PortEvent) → Type 0
+AreUsed calls used = (actions rest : Protocol) → after_all actions calls ≡ some rest → calls ≡ used
+
+one_used : (is : Bool) (event : PortEvent) {calls used : List PortEvent}
+    → AreUsed calls used
+    → AreUsed (cond is event misuse ∷ calls) (event ∷ used)
+one_used true event {calls} {used} later actions rest same =
+    elim (after actions event)
+        as (λ found. after_that found calls ≡ some rest → event ∷ calls ≡ event ∷ used) [
+          | some next ↦ λ same. ap (event ∷◌) (later next rest same)
+          | none ↦ λ never. absurd (none-ne-some rest never)
+        ]
+      same
+one_used false _ {calls} _ actions rest same =
+    absurd (none-ne-some rest (sym (ap (λ found. after_that found calls) (no_misuse actions)) ∙ same))
+
+never_used : (calls used : List PortEvent) → AreUsed (misuse ∷ calls) used
+never_used calls used actions rest same =
+    absurd (none-ne-some rest (sym (ap (λ found. after_that found calls) (no_misuse actions)) ∙ same))
+
+one_run : (arguments : List ℕ) {calls used : List PortEvent}
+    → AreUsed calls used
+    → AreUsed (if_ran arguments ++ calls) used
+one_run [ size, _ ] {calls} {used} later = by_size (eqb size entries)
+  where
+    by_size : (whole : Bool) → AreUsed (cond whole [] [ misuse ] ++ calls) used
+    by_size true = later
+    by_size false = never_used calls used
+one_run [] {calls} {used} _ = never_used calls used
+one_run [ _ ] {calls} {used} _ = never_used calls used
+one_run (_ ∷ _ ∷ _ ∷ _) {calls} {used} _ = never_used calls used
+
+one_call : (call : Exchange) {calls used : List PortEvent}
+    → AreUsed calls used
+    → AreUsed (event_of call ++ calls) (use_of call ++ used)
+one_call call {calls} {used} later =
+    go (is_named out_name call.request.name) (is_named in_name call.request.name) (is_named run_name call.request.name)
+      call.request.arguments call.result
+  where
+    go : (writes reads runs : Bool) (arguments : List ℕ) (answer : ℤ)
+        → AreUsed
+            (cond writes (if_wrote arguments) (cond reads (if_read arguments answer) (cond runs (if_ran arguments) [ misuse ])) ++ calls)
+            (cond writes (all_wrote arguments) (cond reads (all_read arguments answer) (cond runs [] [ misuse ])) ++ used)
+    go true _ _ [ port, value ] _ = one_used (may_send port value) (wrote_byte port value) later
+    go true _ _ [] _ = one_used true misuse later
+    go true _ _ [ _ ] _ = one_used true misuse later
+    go true _ _ (_ ∷ _ ∷ _ ∷ _) _ = one_used true misuse later
+    go false true _ [ port ] answer = one_used (is_port port) (read_byte port (byte_in answer)) later
+    go false true _ [] _ = one_used true misuse later
+    go false true _ (_ ∷ _ ∷ _) _ = one_used true misuse later
+    go false false true arguments _ = one_run arguments later
+    go false false false _ _ = one_used true misuse later
+
+pub are_the_same : (calls : List Exchange) → AreUsed (ports_used_by calls) (used_by calls)
+are_the_same [] = λ _ _ _. refl
+are_the_same (call ∷ calls) = one_call call (are_the_same calls)

@@ -1,155 +1,296 @@
--- `poke` and `peek` over the whole machine: from the kernel's call until it returns, whenever the timer
--- tries to interrupt.
+-- Over the whole machine: code of the stub that stores as it likes, waits until all of that is in memory, and stores
+-- nothing more. The timer may try to interrupt at any time.
 
-from Microkernel.Confined use IsConfined
-from Microkernel.Stub.Asks use doing_confined, watched_confined, window_outside
+from std.List use ◌∷◌
+from Alone.Journey use Posted, sending
+use X86.Machine.Platform
+from std.List use append-nil
+from X86.Machine.Request use PlatformReq
+from X86.Machine.Platform use Platform
+from Microkernel.Stub.Lifts use IsElsewhere
+from Microkernel.Stub.Lifts use is_aside
+from std.Path use ap
+from Microkernel.Stub.Works use Quiet
+from std.List use ◌++◌
+from Microkernel.Stub.Staged use After
+from std.List use []
+from X86.Std.List use ◌∈◌
+from X86.State.Apic use ApicMessage
+from std.List use List
+from X86.Base.Bits use toNat
+from X86.Init use eqFin
+from Alone.Machine use Falls, as_far, calmly_on, nearer
+from Alone.Reach use IsConfined, Reach
+from Microkernel.Stub.Asks use IsOutside, doing_confined, watched_confined
 from Microkernel.Stub.Careful use Care, Need, So, so_far
-from Microkernel.Stub.Pasts use Past, forgets
+from Microkernel.Stub.Confines use Owns
 from Microkernel.Stub.Duties use Does, Doing, does, doing_rank
 from Microkernel.Stub.Emptied use fills_none, waits_for
 from Microkernel.Stub.Evaluate use Mem, overlay
-from Microkernel.Stub.Gates use Passed, Way-before, Way-more, passes, Way-start
-from Microkernel.Stub.Fits use resting
 from Microkernel.Stub.Good use Ends
-from Microkernel.Stub.Jumps use landing
-from Microkernel.Stub.Known use image, trip_fixed, window_fixed
-from Microkernel.Stub.Laps use Raised, outside, quiet_aside, raised, spared_of
-from Microkernel.Stub.Lifts use Carries, Falls, Heedless, IsKept, as_far, calmly_on, me, nearer
+from Microkernel.Stub.Laps use Raised, quiet_aside, raised, spared_of
+from Microkernel.Stub.Lifts use Carries, Heedless, IsKept, me
+from Microkernel.Stub.Pasts use Past, forgets
 from Microkernel.Stub.Roams use Expected, Sees
+from Microkernel.Stub.Setting use IsTuned, Setting, ready
 from Microkernel.Stub.Shadow use Goes, Watched, followed, watched_from, watched_rank
 from Microkernel.Stub.Sight use Pinned
-from Microkernel.Stub.Setting use IsTuned, Setting, ready
-from Microkernel.Stub.Tuned use EndsWith, GoodWith, set_to
 from Microkernel.Stub.Staged use keeps_on, lifts
 use Microkernel.Stub.Stages
 from Microkernel.Stub.Stages use Runs
-from Microkernel.Stub.Starting use cleared
 from Microkernel.Stub.States use calm, plain
-from Microkernel.Stub.Swaps use Way
 from Microkernel.Stub.Tables use HasTables
 from Microkernel.Stub.Translates use HasRam
+from Microkernel.Stub.Tuned use EndsWith, GoodWith, set_to
 from Microkernel.Stub.Works use Rested, Rests, mem_of, stored
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
-from X86.Base.Bits use toNat
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
-from X86.Init use eqFin, ◌#◌
 from X86.Isa use x86Isa
 from X86.Machine.Processor use Processor, ProcessorEvent, Status
 from X86.Machine.Prog use Exit, Prog
 from X86.Machine.Step use Processor-Step
 from X86.State.Interrupt use Exception
-from X86.State.Regs use Gpr, Regs
+from X86.State.Regs use Regs
 from X86.Std.Fin use first
 from std.Bool use Bool, false, false≢true, not, true
 from std.Logic use inl, inr, ◌⊎◌
-
-
 from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+subst2 : {A B : Type 0} (P : A → B → Type 0) {a a' : A} {b b' : B} → a ≡ a' → b ≡ b' → P a b → P a' b'
+subst2 P {a' = a'} {b} p q h = subst (P a') q (subst (λ a. P a b) p h)
+
+-- None of the messages is for the processor itself.
+abbrev pub Elsewhere : (cfg : Config 1) → List ApicMessage → Type 0
+Elsewhere cfg posts = (m : ApicMessage) → m ∈ posts → Platform.targets cfg m ≡ []
 
 mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
     (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a)
-    (held : (a : PAddr) → Held a → trip_fixed a ≡ true)
-    -- Which it is, and the registers and memory as the kernel makes the call
-    (s : Way) (r : Regs) (m : Mem) where
+    -- What stays as it is meanwhile, and what the processor may use
+    (fixed : PAddr → Bool) (held : (a : PAddr) → Held a → fixed a ≡ true)
+    (ours : Reach) (owns : Owns ours) (outside : IsOutside ours fixed)
+    -- The messages that it may send
+    (posts : List ApicMessage) (apart : Elsewhere cfg posts)
+    -- What holds at the end, and how many instructions come after the one that waits for the stores and the next
+    (Ends-in : Ends) (more : ℕ) where
   abbrev c : X86.Config.Config.CpuModel
   c = cfg.cpu (first 0)
 
-  abbrev pub Ends-in : Ends
-  Ends-in = Passed s c runs r m
+  -- How the controller is set until the first message
+  abbrev pub with_posts : (bsp serving : Bool) → Setting
+  with_posts bsp serving = record (ready bsp serving) { posts = posts }
+
+  -- And at the end. Some messages may not have been sent.
+  abbrev pub ended : (bsp serving : Bool) → EndsWith
+  ended bsp serving s r m =
+      (unsent : List ApicMessage) × (s ≡ record (ready bsp serving) { posts = unsent }) × Ends-in r m
+
+  -- It rests so, and has these messages to send.
+  abbrev pub Sending : Setting → Processor → Type 0
+  Sending t d = Rests t d × Elsewhere cfg t.posts
 
   -- What is left once the stores have been waited for
-  abbrev Calmly : Ends
-  Calmly y m' = Stages.After Care.storeless window_fixed c runs Ends-in 1 y m'
+  abbrev pub Calmly : Ends
+  Calmly y m' =
+      (bsp serving : Bool)
+      → After Care.storeless fixed c runs (ended bsp serving) (suc more) (with_posts bsp serving) y m'
 
-  abbrev Settles : Ends
-  Settles x m' = Stages.After Care.settling window_fixed c runs Calmly 1 x m'
+  abbrev pub Settles : Ends
+  Settles x m' = Stages.After Care.settling fixed c runs Calmly 1 x m'
 
   -- `empty` says that the processor's store buffer is known to be.
   pub data Pass (empty : Bool) (d : Processor) (now : Mem) : Type 0 where
     entering :
         {t : Setting} {bsp serving : Bool}
-        (doing : Doing window_fixed c x86Isa
+        (doing : Doing fixed c x86Isa
           (λ _ _ _ _. ⊥)
-          (set_to (ready bsp serving) Settles)
+          (set_to (with_posts bsp serving) Settles)
           t d.status d.regs now)
-        (rests : Rests t d)
+        (rests : Sending t d)
         → Pass empty d now
     waiting :
         {t : Setting} {bsp serving fresh : Bool}
-        (watched : Watched Need.settled window_fixed c
-          (set_to (ready bsp serving) Calmly)
+        (watched : Watched Need.settled fixed c
+          (set_to (with_posts bsp serving) Calmly)
           t
           (record { settled = empty; fresh = fresh })
           d now)
-        (rests : Rests t d)
+        (rests : Sending t d)
         → Pass empty d now
     calming :
         {t : Setting} {bsp serving : Bool} {so : So} (drained : empty ≡ true)
-        (watched : Watched Need.nothing window_fixed c
-          (set_to (ready bsp serving) Ends-in)
+        (watched : Watched Need.nothing fixed c
+          (ended bsp serving)
           t so d now)
-        (rests : Rests t d)
+        (rests : Sending t d)
         → Pass empty d now
+
+  abbrev half : ℕ
+  half = more + 3
 
   -- How far it is
   abbrev pub pass_rank : {empty : Bool} {d : Processor} {now : Mem} → Pass empty d now → ℕ
-  pass_rank (Pass.entering doing _) = 10 + doing_rank _ _ _ _ _ doing
-  pass_rank (Pass.waiting watched _) = 6 + watched_rank _ _ _ _ watched
+  pass_rank (Pass.entering doing _) = (half + 2) + (half + 2) + doing_rank _ _ _ _ _ doing
+  pass_rank (Pass.waiting watched _) = half + half + watched_rank _ _ _ _ watched
   pass_rank (Pass.calming _ watched _) = watched_rank _ _ _ _ watched
 
-  abbrev pub PassAt : ℕ → Bool → Processor → Mem → Type 0
-  PassAt left empty d now = (pass : Pass empty d now) × (pass_rank pass ≡ left)
+  -- What it has still to send
+  abbrev pub pass_posts : {empty : Bool} {d : Processor} {now : Mem} → Pass empty d now → List ApicMessage
+  pass_posts (Pass.entering {t} _ _) = t.posts
+  pass_posts (Pass.waiting {t} _ _) = t.posts
+  pass_posts (Pass.calming {t} _ _ _) = t.posts
 
-  pub data Later (left : ℕ) (e : ProcessorEvent) (empty : Bool) (d : Processor) (now : Mem)
+  abbrev pub PassAt : ℕ → List ApicMessage → Bool → Processor → Mem → Type 0
+  PassAt left before empty d now =
+      (pass : Pass empty d now) × (pass_rank pass ≡ left) × (pass_posts pass ≡ before)
+
+  pub data Later (left : ℕ) (before : List ApicMessage) (e : ProcessorEvent) (empty : Bool) (d : Processor) (now : Mem)
       : Type 0 where
     going :
-        (pass : Pass empty d now) (falls : Falls left e (pass_rank pass)) → Later left e empty d now
+        (pass : Pass empty d now) (falls : Falls left e (pass_rank pass))
+        (posted : Posted e before (pass_posts pass))
+        → Later left before e empty d now
     over :
         (drained : empty ≡ true) (ready : d.status ≡ Status.ready) (back : Ends-in d.regs now)
-        (rests : Rested d)
-        → Later left e empty d now
+        (rests : Rested d) (posted : Posted e before [])
+        → Later left before e empty d now
 
-  held_fixed : (a : PAddr) → Held a → window_fixed a ≡ true
-  held_fixed a h = outside a (held a h)
+  -- What the event shows of the messages
+  unsent_yet : (before after : List ApicMessage) → after ≡ before
+      → (unsent : List ApicMessage) × (before ≡ unsent ++ after)
+  unsent_yet before after same = ([], sym same)
+
+  posts_on : (e : ProcessorEvent) {before after : List ApicMessage}
+      → Quiet e before after
+      → Posted e before after
+  posts_on (ProcessorEvent.platform (PlatformReq.ipi m) _) h = ([], h)
+  posts_on (ProcessorEvent.platform (PlatformReq.invlpgb _) _) h = absurd h
+  posts_on (ProcessorEvent.platform PlatformReq.tlbsync _) h = absurd h
+  posts_on (ProcessorEvent.platform (PlatformReq.readMsr _) _) h = absurd h
+  posts_on (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) h = absurd h
+  posts_on (ProcessorEvent.platform (PlatformReq.eoi _) _) h = absurd h
+  posts_on (ProcessorEvent.platform (PlatformReq.portIn _) _) h = absurd h
+  posts_on (ProcessorEvent.platform (PlatformReq.portOut _ _) _) h = absurd h
+  posts_on (ProcessorEvent.platform PlatformReq.random _) h = absurd h
+  posts_on (ProcessorEvent.platform PlatformReq.clock _) h = absurd h
+  posts_on ProcessorEvent.tau h = ([], sym h)
+  posts_on (ProcessorEvent.memory _) h = ([], sym h)
+  posts_on (ProcessorEvent.receive _) h = ([], sym h)
+  posts_on (ProcessorEvent.commit _ _) h = ([], sym h)
+  posts_on (ProcessorEvent.raise _) h = ([], sym h)
+  posts_on (ProcessorEvent.interrupt _) h = ([], sym h)
+  posts_on (ProcessorEvent.speculative _) h = ([], sym h)
+  posts_on (ProcessorEvent.early _) h = ([], sym h)
+  posts_on ProcessorEvent.evict h = ([], sym h)
+
+  posts_over : (e : ProcessorEvent) {before after : List ApicMessage}
+      → Quiet e before after
+      → Posted e before []
+  posts_over (ProcessorEvent.platform (PlatformReq.ipi m) _) {before} {after} h = (after, h ∙ ap (m ∷◌) (sym (append-nil after)))
+  posts_over (ProcessorEvent.platform (PlatformReq.invlpgb _) _) h = absurd h
+  posts_over (ProcessorEvent.platform PlatformReq.tlbsync _) h = absurd h
+  posts_over (ProcessorEvent.platform (PlatformReq.readMsr _) _) h = absurd h
+  posts_over (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) h = absurd h
+  posts_over (ProcessorEvent.platform (PlatformReq.eoi _) _) h = absurd h
+  posts_over (ProcessorEvent.platform (PlatformReq.portIn _) _) h = absurd h
+  posts_over (ProcessorEvent.platform (PlatformReq.portOut _ _) _) h = absurd h
+  posts_over (ProcessorEvent.platform PlatformReq.random _) h = absurd h
+  posts_over (ProcessorEvent.platform PlatformReq.clock _) h = absurd h
+  posts_over ProcessorEvent.tau {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.memory _) {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.receive _) {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.commit _ _) {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.raise _) {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.interrupt _) {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.speculative _) {before} h = (before, sym (append-nil before))
+  posts_over (ProcessorEvent.early _) {before} h = (before, sym (append-nil before))
+  posts_over ProcessorEvent.evict {before} h = (before, sym (append-nil before))
+
+  sent_aside : (e : ProcessorEvent) {before after : List ApicMessage}
+      → Elsewhere cfg before
+      → Quiet e before after
+      → (is_aside e ≡ true) ⊎ IsElsewhere cfg e
+  sent_aside (ProcessorEvent.platform (PlatformReq.ipi m) _) {before} {after} apart h = inr (apart m (subst (m ∈◌) (sym h) ◌∈◌.head))
+  sent_aside (ProcessorEvent.platform (PlatformReq.invlpgb _) _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform PlatformReq.tlbsync _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform (PlatformReq.readMsr _) _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform (PlatformReq.eoi _) _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform (PlatformReq.portIn _) _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform (PlatformReq.portOut _ _) _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform PlatformReq.random _) apart h = absurd h
+  sent_aside (ProcessorEvent.platform PlatformReq.clock _) apart h = absurd h
+  sent_aside ProcessorEvent.tau apart h = inl refl
+  sent_aside (ProcessorEvent.memory _) apart h = inl refl
+  sent_aside (ProcessorEvent.receive _) apart h = inl refl
+  sent_aside (ProcessorEvent.commit _ _) apart h = inl refl
+  sent_aside (ProcessorEvent.raise _) apart h = inl refl
+  sent_aside (ProcessorEvent.interrupt _) apart h = inl refl
+  sent_aside (ProcessorEvent.speculative _) apart h = inl refl
+  sent_aside (ProcessorEvent.early _) apart h = inl refl
+  sent_aside ProcessorEvent.evict apart h = inl refl
+
+  still_apart : (e : ProcessorEvent) {before after : List ApicMessage}
+      → Elsewhere cfg before
+      → Quiet e before after
+      → Elsewhere cfg after
+  still_apart (ProcessorEvent.platform (PlatformReq.ipi m) _) apart h = λ x there. apart x (subst (x ∈◌) (sym h) (◌∈◌.tail there))
+  still_apart (ProcessorEvent.platform (PlatformReq.invlpgb _) _) apart h = absurd h
+  still_apart (ProcessorEvent.platform PlatformReq.tlbsync _) apart h = absurd h
+  still_apart (ProcessorEvent.platform (PlatformReq.readMsr _) _) apart h = absurd h
+  still_apart (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) apart h = absurd h
+  still_apart (ProcessorEvent.platform (PlatformReq.eoi _) _) apart h = absurd h
+  still_apart (ProcessorEvent.platform (PlatformReq.portIn _) _) apart h = absurd h
+  still_apart (ProcessorEvent.platform (PlatformReq.portOut _ _) _) apart h = absurd h
+  still_apart (ProcessorEvent.platform PlatformReq.random _) apart h = absurd h
+  still_apart (ProcessorEvent.platform PlatformReq.clock _) apart h = absurd h
+  still_apart ProcessorEvent.tau apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.memory _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.receive _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.commit _ _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.raise _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.interrupt _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.speculative _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart (ProcessorEvent.early _) apart h = subst (Elsewhere cfg) (sym h) apart
+  still_apart ProcessorEvent.evict apart h = subst (Elsewhere cfg) (sym h) apart
 
   mod _ (seen : Contents) (has : HasTables seen) {d d' : Processor} {e : ProcessorEvent}
       (step : Processor-Step x86Isa cfg.profile c (Config.isRam cfg) d e d') where
     abbrev now : Mem
     now = mem_of seen
 
-    abbrev Result : ℕ → Bool → Type 0
-    Result left empty =
+    abbrev Result : ℕ → List ApicMessage → Bool → Type 0
+    Result left before empty =
         (past : Past)
-        → Carries Held pinned (λ e. Heedless Held pinned (Later left e)) empty past d d' now e
+        → Carries Held pinned cfg (λ e. Heedless Held pinned (Later left before e)) empty past d d' now e
 
     from_enter :
         {t : Setting} {bsp serving : Bool}
-        (doing : Doing window_fixed c x86Isa
+        (doing : Doing fixed c x86Isa
           (λ _ _ _ _. ⊥)
-          (set_to (ready bsp serving) Settles)
+          (set_to (with_posts bsp serving) Settles)
           t d.status d.regs now)
-        → Rests t d
+        → Sending t d
         → Sees me seen e
         → Expected e
-        → {empty : Bool} → Result (10 + doing_rank _ _ _ _ _ doing) empty
-    from_enter {bsp} {serving} doing rests sees expected =
+        → {empty : Bool} → Result ((half + 2) + (half + 2) + doing_rank _ _ _ _ _ doing) t.posts empty
+    from_enter {t} {bsp} {serving} doing rests sees expected =
         let did =
-          does window_fixed c x86Isa (λ _ _ _ _. ⊥) (set_to (ready bsp serving) Settles) me seen has
-            ram doing rests step sees expected in
+          does fixed c x86Isa (λ _ _ _ _. ⊥) (set_to (with_posts bsp serving) Settles) me seen has
+            ram doing rests.0 step sees expected in
         λ _. record {
-          aside = quiet_aside e did.quiet;
+          aside = sent_aside e rests.1 did.quiet;
           marks = did.marks;
-          spares = spared_of Held window_fixed held_fixed (stored e) did.spared;
+          spares = spared_of Held fixed held (stored e) did.spared;
           traps = λ x same. absurd (never doing x (subst (Raised d d') same (raised step)));
           empty' = false;
           still_empty = λ h. absurd (false≢true h);
           past' = Past.unknown;
           follows = forgets;
-          next = onwards did.rests did.does;
+          next = onwards (did.rests, still_apart e rests.1 did.quiet) (posts_on e did.quiet) did.does;
         }
       where
         left : Status → Type 0
@@ -157,9 +298,9 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         left _ = Unit
 
         never : {t : Setting}
-            → Doing window_fixed c x86Isa
+            → Doing fixed c x86Isa
                 (λ _ _ _ _. ⊥)
-                (set_to (ready bsp serving) Settles)
+                (set_to (with_posts bsp serving) Settles)
                 t d.status d.regs now
             → (x : Exception) → Raised d d' (ProcessorEvent.raise x)
             → ⊥
@@ -169,7 +310,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             subst left (sym running ∙ raises) (of_rest rest goes)
           where
             of_rest : {t : Setting} {K : EndsWith} (rest : Prog Regs)
-                → GoodWith calm plain window_fixed (λ _ _ _ _. ⊥) K t d.regs now rest
+                → GoodWith calm plain fixed (λ _ _ _ _. ⊥) K t d.regs now rest
                 → left (Status.running entry rest)
             of_rest (Prog.exit (Exit.raise x)) h = h
             of_rest (Prog.exit (Exit.stop _)) h = tt
@@ -178,53 +319,55 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             of_rest (Prog.ret _) h = tt
             of_rest (Prog.ask _ _) h = tt
 
-        onwards : {t : Setting} {left : ℕ} {e : ProcessorEvent} {m1 : Mem}
-            → Rests t d'
-            → Does window_fixed c x86Isa
+        onwards : {before : List ApicMessage} {t : Setting} {left : ℕ} {e : ProcessorEvent} {m1 : Mem}
+            → Sending t d'
+            → Posted e before t.posts
+            → Does fixed c x86Isa
                 (λ _ _ _ _. ⊥)
-                (set_to (ready bsp serving) Settles)
+                (set_to (with_posts bsp serving) Settles)
                 left t d' m1 e
-            → Later (10 + left) e false d' m1
-        onwards {e} rests (Does.goes_on doing less calmly) =
-            Later.going (Pass.entering doing rests) (calmly_on e (omega less) calmly)
-        onwards {e} rests (Does.is_done is_ready settles) =
+            → Later ((half + 2) + (half + 2) + left) before e false d' m1
+        onwards {e} rests posted (Does.goes_on doing less calmly) =
+            Later.going (Pass.entering doing rests) (calmly_on e (omega less) calmly) posted
+        onwards {e} rests posted (Does.is_done is_ready settles) =
             Later.going
               (Pass.waiting
-                (watched_from Need.settled window_fixed c (set_to (ready bsp serving) Calmly) so_far
-                  0 is_ready (keeps_on Care.settling window_fixed c runs Calmly 1 settles))
+                (watched_from Need.settled fixed c (set_to (with_posts bsp serving) Calmly) so_far
+                  0 is_ready (keeps_on Care.settling fixed c runs Calmly 1 settles))
                 rests)
-              (nearer e omega)
-        onwards rests (Does.raises _ _ never) = absurd never
+              (nearer e omega) posted
+        onwards rests posted (Does.raises _ _ never) = absurd never
 
     -- Neither of the last two parts raises an exception.
     never_raises : {need : Need} {t : Setting} {so : So} {Q : EndsWith}
-        → Watched need window_fixed c Q t so d now
+        → Watched need fixed c Q t so d now
         → (x : Exception) → e ≡ ProcessorEvent.raise x
         → ⊥
     never_raises {need} {Q = Q} watched x same =
-        Microkernel.Stub.Shadow.no_raise need window_fixed c Q watched
+        Microkernel.Stub.Shadow.no_raise need fixed c Q watched
           (subst (Raised d d') same (raised step)).1
 
     from_waiting :
         {t : Setting} {bsp serving empty fresh : Bool}
-        (watched : Watched Need.settled window_fixed c
-          (set_to (ready bsp serving) Calmly)
+        (watched : Watched Need.settled fixed c
+          (set_to (with_posts bsp serving) Calmly)
           t
           (record { settled = empty; fresh = fresh })
           d now)
-        → Rests t d
+        → Sending t d
         → Sees me seen e
         → Expected e
-        → Result (6 + watched_rank _ _ _ _ watched) empty
-    from_waiting {bsp} {serving} {empty} {fresh} watched rests sees expected =
+        → Result (half + half + watched_rank _ _ _ _ watched) t.posts empty
+    from_waiting {t} {bsp} {serving} {empty} {fresh} watched rests sees expected =
         let did =
-          followed Need.settled window_fixed c (set_to (ready bsp serving) Calmly) me seen has ram
-            watched rests step sees expected in
-        let (empty', still, next) = ends did.rests did.fills did.goes in
+          followed Need.settled fixed c (set_to (with_posts bsp serving) Calmly) me seen has ram
+            watched rests.0 step sees expected in
+        let (empty', still, next) =
+          ends (did.rests, still_apart e rests.1 did.quiet) (posts_on e did.quiet) did.fills did.goes in
         λ _. record {
-          aside = quiet_aside e did.quiet;
+          aside = sent_aside e rests.1 did.quiet;
           marks = did.marks;
-          spares = spared_of Held window_fixed held_fixed (stored e) did.spared;
+          spares = spared_of Held fixed held (stored e) did.spared;
           traps = λ x same. absurd (never_raises watched x same);
           empty' = empty';
           still_empty = still;
@@ -237,73 +380,88 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         was true h = refl
         was false h = absurd (false≢true (sym h))
 
-        ends : {t : Setting} {left : ℕ}
-            → Rests t d'
+        ends : {t' : Setting} {left : ℕ}
+            → Sending t' d'
+            → Posted e t.posts t'.posts
             → fills_none e ≡ true
-            → Goes Need.settled window_fixed c
-                (set_to (ready bsp serving) Calmly)
+            → Goes Need.settled fixed c
+                (set_to (with_posts bsp serving) Calmly)
                 left
                 (record { settled = empty; fresh = fresh })
-                t d'
+                t' d'
                 (overlay (stored e) now)
                 e
             → (empty' : Bool) × (empty' ≡ true
                 → ((empty ≡ true) × (fills_none e ≡ true)) ⊎ (waits_for e ≡ true))
-              × Later (6 + left) e empty' d' (overlay (stored e) now)
-        ends rests fills (Goes.goes_on so' later watched less calmly) = (so'.settled,
+              × Later (half + half + left) t.posts e empty' d' (overlay (stored e) now)
+        ends rests posted fills (Goes.goes_on so' later watched less calmly) = (so'.settled,
             λ h. elim (later.settled h) [ inl was ↦ inl (was, fills) | inr waits ↦ inr waits ],
-            Later.going (Pass.waiting watched rests) (calmly_on e (omega less) calmly))
-        ends rests fills (Goes.is_done is_ready calmly waited) = (true,
+            Later.going (Pass.waiting watched rests) (calmly_on e (omega less) calmly) posted)
+        ends {t'} rests posted fills (Goes.is_done is_ready (same, calmly) waited) = (true,
             λ _. inl (was empty waited, fills),
             Later.going
               (Pass.calming refl
-                (watched_from Need.nothing window_fixed c (set_to (ready bsp serving) Ends-in)
-                  so_far 0 is_ready (keeps_on Care.storeless window_fixed c runs Ends-in 1 calmly))
+                (watched_from Need.nothing fixed c (ended bsp serving) so_far more is_ready
+                  (subst
+                    (λ s. After Care.storeless fixed c runs (ended bsp serving) (suc more) s d'.regs _)
+                    (sym same) (calmly bsp serving)))
                 rests)
-              (nearer e omega))
+              (nearer e omega) posted)
+
+    at_the_end : {bsp serving : Bool} (unsent : List ApicMessage)
+        → Rests (record (ready bsp serving) { posts = unsent }) d'
+        → Rests (ready bsp serving) d'
+    at_the_end unsent rests = record {
+      plainly = rests.plainly;
+      tidy = rests.tidy;
+      silent = rests.silent;
+      settled = rests.settled;
+    }
 
     from_calming : {t : Setting} {bsp serving empty : Bool} {so : So}
         → empty ≡ true
-        → (watched : Watched Need.nothing window_fixed c
-            (set_to (ready bsp serving) Ends-in)
+        → (watched : Watched Need.nothing fixed c
+            (ended bsp serving)
             t so d now)
-        → Rests t d
+        → Sending t d
         → Sees me seen e
         → Expected e
-        → Result (watched_rank _ _ _ _ watched) empty
-    from_calming {bsp} {serving} {empty} {so} drained watched rests sees expected =
+        → Result (watched_rank _ _ _ _ watched) t.posts empty
+    from_calming {t} {bsp} {serving} {empty} {so} drained watched rests sees expected =
         let did =
-          followed Need.nothing window_fixed c (set_to (ready bsp serving) Ends-in) me seen has ram
-            watched rests step sees expected in
+          followed Need.nothing fixed c (ended bsp serving) me seen has ram
+            watched rests.0 step sees expected in
         λ _. record {
-          aside = quiet_aside e did.quiet;
+          aside = sent_aside e rests.1 did.quiet;
           marks = did.marks;
-          spares = spared_of Held window_fixed held_fixed (stored e) did.spared;
+          spares = spared_of Held fixed held (stored e) did.spared;
           traps = λ x same. absurd (never_raises watched x same);
           empty' = true;
           still_empty = λ _. inl (drained, did.fills);
           past' = Past.unknown;
           follows = forgets;
-          next = ends did.rests did.goes;
+          next = ends (did.rests, still_apart e rests.1 did.quiet) did.quiet did.goes;
         }
       where
-        ends : {t : Setting} {left : ℕ}
-            → Rests t d'
-            → Goes Need.nothing window_fixed c
-                (set_to (ready bsp serving) Ends-in)
-                left so t d'
+        ends : {t' : Setting} {left : ℕ}
+            → Sending t' d'
+            → Quiet e t.posts t'.posts
+            → Goes Need.nothing fixed c
+                (ended bsp serving)
+                left so t' d'
                 (overlay (stored e) now)
                 e
-            → Later left e true d' (overlay (stored e) now)
-        ends rests (Goes.goes_on _ _ watched less calmly) =
-            Later.going (Pass.calming refl watched rests) (calmly_on e less calmly)
-        ends rests (Goes.is_done is_ready (same, back) _) =
-            Later.over refl is_ready back (bsp, serving, subst (λ t. Rests t d') same rests)
+            → Later left t.posts e true d' (overlay (stored e) now)
+        ends rests quiet (Goes.goes_on _ _ watched less calmly) =
+            Later.going (Pass.calming refl watched rests) (calmly_on e less calmly) (posts_on e quiet)
+        ends rests quiet (Goes.is_done is_ready (unsent, same, back) _) =
+            Later.over refl is_ready back (bsp, serving, at_the_end unsent (subst (λ t. Rests t d') same rests.0))
+              (posts_over e quiet)
 
     steps : {empty : Bool} (pass : Pass empty d now)
         → Sees me seen e
         → Expected e
-        → Result (pass_rank pass) empty
+        → Result (pass_rank pass) (pass_posts pass) empty
     steps (Pass.entering doing rests) sees expected = from_enter doing rests sees expected
     steps (Pass.waiting watched rests) sees expected = from_waiting watched rests sees expected
     steps (Pass.calming drained watched rests) sees expected =
@@ -321,45 +479,47 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
   }
 
   -- **From anywhere on the way, any step of the machine leads on, or back to the kernel.**
-  pub passing : (left : ℕ)
-      → IsKept Held pinned cfg
-          (Heedless Held pinned (PassAt left))
-          λ e. Heedless Held pinned (Later left e)
-  passing left = record {
-    steps = λ {empty} {past} {c = d} {c' = d'} {e} seen has (pass, same) step sees expected _.
-        subst
-          (λ left.
-            Carries Held pinned (λ e. Heedless Held pinned (Later left e)) empty past d d'
+  pub passing : (left : ℕ) (before : List ApicMessage)
+      → IsKept Held pinned (sending ours before) cfg
+          (Heedless Held pinned (PassAt left before))
+          λ e. Heedless Held pinned (Later left before e)
+  passing left before = record {
+    steps = λ {empty} {past} {c = d} {c' = d'} {e} seen has (pass, same, posts) step sees expected _.
+        subst2
+          (λ left before.
+            Carries Held pinned cfg (λ e. Heedless Held pinned (Later left before e)) empty past d d'
               (mem_of seen) e)
-          same (steps seen has step pass sees expected past);
-    confined = λ (pass, _) e d' step. inside pass step;
-    tuned = λ {empty} {c = d} {m} (pass, same).
+          same posts (steps seen has step pass sees expected past);
+    confined = λ (pass, _, posts) e d' step. inside pass posts step;
+    tuned = λ {empty} {c = d} {m} (pass, same, posts).
         let (t, fits, again) = settings pass in
         (t, fits,
           λ a silent.
-            subst (λ left. Later left ProcessorEvent.tau empty (record d { apic = a }) m) same
-              (again a silent));
+            subst2 (λ left before. Later left before ProcessorEvent.tau empty (record d { apic = a }) m) same
+              posts (again a silent));
   }
     where
       inside : {empty : Bool} {d d' : Processor} {now : Mem} {e : ProcessorEvent}
-          → Pass empty d now
+          → (pass : Pass empty d now) → pass_posts pass ≡ before
           → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) d e d'
-          → IsConfined d e d'
-      inside (Pass.entering doing rests) = doing_confined window_fixed window_outside doing rests
-      inside (Pass.waiting watched rests) =
-          watched_confined window_fixed window_outside watched rests
-      inside (Pass.calming _ watched rests) =
-          watched_confined window_fixed window_outside watched rests
+          → IsConfined (sending ours before) d e d'
+      inside (Pass.entering doing rests) posts =
+          doing_confined {ours = sending ours before} owns fixed outside posts doing rests.0
+      inside (Pass.waiting watched rests) posts =
+          watched_confined {ours = sending ours before} owns fixed outside posts watched rests.0
+      inside (Pass.calming _ watched rests) posts =
+          watched_confined {ours = sending ours before} owns fixed outside posts watched rests.0
 
       settings : {empty : Bool} {d : Processor} {now : Mem} (pass : Pass empty d now)
           → (t : Setting) × IsTuned t d.apic
             × ((a : _)
                 → IsTuned t a
-                → Later (pass_rank pass) ProcessorEvent.tau empty (record d { apic = a }) now)
-      settings {d} (Pass.entering doing rests) = (_, rests.silent,
+                → Later (pass_rank pass) (pass_posts pass) ProcessorEvent.tau empty (record d { apic = a }) now)
+      settings {d} (Pass.entering {t} doing rests) = (t, rests.0.silent,
           λ a silent.
-            Later.going (Pass.entering doing (retimed_rests d a rests silent)) (as_far refl))
-      settings {d} (Pass.waiting watched rests) = (_, rests.silent,
+            Later.going (Pass.entering doing (retimed_rests d a rests.0 silent, rests.1)) (as_far refl)
+              ([], refl))
+      settings {d} (Pass.waiting {t} watched rests) = (t, rests.0.silent,
           λ a silent.
             Later.going
               (Pass.waiting
@@ -368,9 +528,9 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
                   follows = watched.follows;
                   doing = watched.doing;
                 })
-                (retimed_rests d a rests silent))
-              (as_far refl))
-      settings {d} (Pass.calming drained watched rests) = (_, rests.silent,
+                (retimed_rests d a rests.0 silent, rests.1))
+              (as_far refl) ([], refl))
+      settings {d} (Pass.calming {t} drained watched rests) = (t, rests.0.silent,
           λ a silent.
             Later.going
               (Pass.calming drained
@@ -379,22 +539,56 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
                   follows = watched.follows;
                   doing = watched.doing;
                 })
-                (retimed_rests d a rests silent))
-              (as_far refl))
+                (retimed_rests d a rests.0 silent, rests.1))
+              (as_far refl) ([], refl))
+
+  -- ## Setting off
+
+  to_send : (d : Processor) (bsp serving : Bool) → Rests (ready bsp serving) d → Sending (with_posts bsp serving) d
+  to_send d bsp serving rests =
+      (record {
+        plainly = rests.plainly;
+        tidy = rests.tidy;
+        silent = rests.silent;
+        settled = rests.settled;
+      }, apart)
+
+  -- It is about to make its way, and has all its messages to send.
+  abbrev pub SetsOff : Processor → Mem → Type 0
+  SetsOff d now = (pass : Pass false d now) × (pass_posts pass ≡ posts)
 
   -- The processor as the kernel makes the call
-  pub sets_off :
-      resting r ≡ r
-      → image m ≡ m
-      → r.rip ≡ Way-start s # 64
-      → toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000
-      → (d : Processor) → d.status ≡ Status.ready
-      → cleared d.regs ≡ r
+  pub sets_off : (n : ℕ) (now : Mem) (d : Processor)
+      → d.status ≡ Status.ready
       → Rested d
-      → Pass false d m
-  sets_off settled code there low d is_ready same (bsp, serving, rests) =
-      Pass.entering {bsp = bsp} {serving = serving}
-        (Doing.between (Way-more s) is_ready (
-          lifts Care.any_way window_fixed c runs Settles (Way-before s) (ready bsp serving) d.regs m
-            (passes s c runs r m settled code low there d.regs same)))
-        rests
+      → Stages.After Care.any_way fixed c runs Settles (suc n) d.regs now
+      → SetsOff d now
+  sets_off n now d is_ready (bsp, serving, rests) h =
+      (Pass.entering {bsp = bsp} {serving = serving}
+        (Doing.between n is_ready (
+          lifts Care.any_way fixed c runs Settles (suc n) (with_posts bsp serving) d.regs now h))
+        (to_send d bsp serving rests), refl)
+
+  -- As it does if the gate's first instruction already waits for the stores
+  pub sets_off_draining : (now : Mem) (d : Processor)
+      → d.status ≡ Status.ready
+      → Rested d
+      → Settles d.regs now
+      → SetsOff d now
+  sets_off_draining now d is_ready (bsp, serving, rests) h =
+      (Pass.waiting {bsp = bsp} {serving = serving} {fresh = false}
+        (watched_from Need.settled fixed c (set_to (with_posts bsp serving) Calmly) so_far
+          0 is_ready (keeps_on Care.settling fixed c runs Calmly 1 (refl, h)))
+        (to_send d bsp serving rests), refl)
+
+  -- As it does if the processor has no stores to wait for, and the code has none
+  pub sets_off_calmly : (now : Mem) (d : Processor)
+      → d.status ≡ Status.ready
+      → Rested d
+      → ((bsp serving : Bool)
+        → After Care.storeless fixed c runs (ended bsp serving) (suc more) (with_posts bsp serving) d.regs now)
+      → (pass : Pass true d now) × (pass_posts pass ≡ posts)
+  sets_off_calmly now d is_ready (bsp, serving, rests) h =
+      (Pass.calming {bsp = bsp} {serving = serving} refl
+        (watched_from Need.nothing fixed c (ended bsp serving) so_far more is_ready (h bsp serving))
+        (to_send d bsp serving rests), refl)

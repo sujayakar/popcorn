@@ -1,0 +1,252 @@
+-- From what the kernel's contract claims to what the machine may do with its ports.
+
+from KernelCalls.Claim use IsCourse, ends_right, session_claim, stays_on_course
+from KernelCalls.Claim use HasDone
+from KernelCalls.Events use ports_used_by
+from KernelCalls.Host {0} use no_input_loader
+from KernelCalls.Rows use port_calls
+from KernelCalls.Runs use WasRun
+from KernelCalls.Steps use are_real
+from KernelSession.Ports use PortEvent, Wires, first_core, wrote_byte
+from KernelSession.Protocol use Protocol, after, after_all, ends as is_over
+from KernelSession.Session use Allows, Course, Finishes, IsOnCourse, did_all, gave_up, goes_on as goes_on_course, last_write, ran_out, session
+from PopcornModel.Promises use AreReal
+from PopcornModel.X86 use IsRun
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from Rattle.linux.specs.Lemmas.Traces use HeldBeforeExit, before_exit, no_exit_at_start
+from Rattle.world.specs.Lemmas.Services use Reports, ending_by
+from Rattle.world.specs.Lemmas.Traces use ports_of
+from Rattle.world.specs.Lemmas.Uses use are_the_same, used_by
+from RattleBehavior.Behavior use
+    Behavior, HangingCalls, Explains, Shows, Snapshot, Source, StartsIn, Status,
+    all_statics, as_loaded, has_aborted, has_exited, has_returned, is_deadlocked, is_running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use steps_to
+from RattleBehavior.Proofs.Statics use same_steps
+from RattleDenotation.Platform use
+    Event, Exchange, calls_in, map_refused, replied, requested, spawn_refused
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use IsCorrect, MayEndAs, main_call
+from RattleGuarantees.Verified use IsVerified
+use RattleInstances.Behavior as Compiled
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLanguage.Target use x86_64
+from RattleMachine.Fairness use Run
+from RattleMachine.Machine use MayHaveTrace, State, Steps, halted, trace_of
+use RattleThreads.Runs
+from X86.Std.Fin use Fin
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev here : Wires
+here = first_core
+
+-- ## Traces
+
+same_parts : (a b : List Event) (x y : Event) → a ++ [ x ] ≡ b ++ [ y ] → (a ≡ b) × (x ≡ y)
+same_parts [] [] _ _ same = (refl, grind_qf)
+same_parts [] [ _ ] _ _ never = absurd grind_qf
+same_parts [] (_ ∷ _) _ _ never = absurd grind_qf
+same_parts [ _ ] [] _ _ never = absurd grind_qf
+same_parts (_ ∷ _) [] _ _ never = absurd grind_qf
+same_parts (_ ∷ a) (_ ∷ b) x y same =
+    let rest = same_parts a b x y grind_qf in (grind_qf rest.0, rest.1)
+
+-- What is shown is a trace of the run: this state's, or the one before an exit.
+was_a_trace : (Holds : List Event → Type 0) {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → Holds (trace_of state)
+    → HeldBeforeExit Holds state
+    → (trace : List Event) × Holds trace × (calls_in trace ≡ shown)
+was_a_trace _ (has_exited trace id last _) _ (earlier, final, same, holds) =
+    (earlier, holds, ap calls_in (same_parts earlier trace final (requested id last) same).0)
+was_a_trace _ {state} _ holds _ = (trace_of state, holds, refl)
+
+-- ## The whole program
+
+mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) where
+  abbrev pub mir : Source
+  mir = record { program = program; main = main_call main; config = config }
+
+  abbrev pub IsShown : Snapshot → Type 0
+  IsShown seen =
+      (run : Run program) × (time : ℕ) × StartsIn mir (run.state 0) × Explains mir run time seen
+
+  abbrev loaded : Program
+  loaded = as_loaded config program
+
+  abbrev IsPossible : List Event → Type 0
+  IsPossible = MayHaveTrace loaded (main_call main)
+
+  had_traces : (run : Run program)
+      → StartsIn mir (run.state 0)
+      → (time : ℕ)
+      → IsPossible (trace_of (run.state time)) × HeldBeforeExit IsPossible (run.state time)
+  had_traces run starts zero = ((_, _, starts, same_steps program loaded.statics (steps_to run 0),
+        refl),
+      no_exit_at_start _ (main_call main) _ (run.state 0) starts.1)
+  had_traces run starts (suc time) =
+      let earlier = had_traces run starts time in
+      ((_, _, starts, same_steps program loaded.statics (steps_to run (suc time)), refl),
+        before_exit _ (run.step time) earlier.0 earlier.1)
+
+  mod _ (correct : IsCorrect loaded main (session_claim here)) where
+    pub stays : (seen : Snapshot) → IsShown seen → ∥ IsCourse here (calls_of seen.trace) ∥₁
+    stays seen (run, time, starts, explains) =
+        let had = had_traces run starts time in
+        let (trace, is_possible, same) = was_a_trace IsPossible explains.0 had.0 had.1 in
+        ∥∥₁_map (correct.always trace is_possible) λ always.
+          subst (λ events. IsCourse here (calls_of events)) same
+            (stays_on_course here (calls_in trace) always)
+
+    abbrev pub EndsWell : Status → List Event → Type 0
+    EndsWell (Status.exited code) shown = (code ≡ 0) × HasDone here (WasRun (calls_of shown)) (last_write here) (calls_of shown)
+    EndsWell Status.panicked _ = ⊥
+    EndsWell _ _ = Unit
+
+    as_shown : {state : State} {status : Status} {shown : List Event}
+        → Shows state status shown
+        → ((outcome : _) (trace : List Event)
+            → state ≡ halted outcome trace
+            → ∥ MayEndAs (session_claim here) outcome trace ∥₁)
+        → ∥ EndsWell status shown ∥₁
+    as_shown is_running _ = ∣ tt ∣₁
+    as_shown (is_deadlocked _) _ = ∣ tt ∣₁
+    as_shown (has_aborted {kind = user_abort} {trace}) ends =
+        ∥∥₁_map (ends _ trace refl) λ never. absurd (cc only never.lower)
+    as_shown has_aborted _ = ∣ tt ∣₁
+    as_shown (has_returned {code} {trace}) ends =
+        ∥∥₁_map (ends _ trace refl) λ (status, _, same, right).
+          let is_it : status ≡ code = grind_qf only same in
+          let (is_zero, done) = ends_right here status (calls_in trace) right in
+          (sym is_it ∙ is_zero, done)
+    as_shown (has_exited {code} trace id last has_code) ends =
+        ∥∥₁_map (ends _ _ refl) λ (earlier, final, status, same, is_exit, right).
+          let (is_zero, done) = ends_right here (status % 256) (calls_in earlier) right in
+          let (before, last_same) = same_parts earlier trace final (requested id last) same in
+          let is_it : status % 256 ≡ code % 256 =
+            grind_qf only (is_exit.is_it ∙ last_same, has_code, is_exit.arguments) in
+          (sym is_it ∙ is_zero,
+            subst (λ events. HasDone here (WasRun (calls_of (calls_in events))) (last_write here) (calls_of (calls_in events))) before done)
+
+    pub ends : (seen : Snapshot) → IsShown seen → ∥ EndsWell seen.status seen.trace ∥₁
+    ends seen (run, time, starts, explains) = as_shown explains.0 λ outcome trace same.
+        correct.ends_well outcome trace (run.state 0, starts,
+          subst (Steps loaded (run.state 0)) same
+            (same_steps program loaded.statics (steps_to run time)))
+
+-- ## What the machine may do
+
+abbrev after_that : Option Protocol → List PortEvent → Option Protocol
+after_that found events = elim found [ some next ↦ after_all next events | none ↦ none ]
+
+after_more : (actions : Protocol) (early late : List PortEvent) {rest : Protocol}
+    → after_all actions early ≡ some rest
+    → after_all actions (early ++ late) ≡ after_all rest late
+after_more _ [] late same = ap (λ actions. after_all actions late) (cc only same)
+after_more actions (event ∷ early) late {rest} same =
+    elim (after actions event)
+        as (λ found.
+          (elim found [ some next ↦ after_all next early | none ↦ none ]) ≡ some rest
+          → (elim found [ some next ↦ after_all next (early ++ late) | none ↦ none ])
+            ≡ after_all rest late) [
+              | some next ↦ after_more next early late
+              | none ↦ λ never. absurd (none-ne-some rest never)
+            ]
+      same
+
+mod _ (Real : (before after : List ℕ) → Type 0) where
+  mod _ (source : Compiled.Source) (config : RuntimeConfig) (program : Program) (main : FunctionId)
+      (shows_no_more : (seen : Snapshot) → Runs.IsShown source seen → ∥ IsShown config program main seen ∥₁)
+      (correct : IsCorrect (as_loaded config program) main (session_claim here)) where
+    -- The ports were used as its trace says, and all its runs were real.
+    pub record Fits (seen : Snapshot) (used : List PortEvent) : Type 0 where
+      pub shown : Runs.IsShown source seen
+      pub same : used ≡ ports_of seen.trace
+      pub honest : (before after : List ℕ) → WasRun (calls_of seen.trace) before after → Real before after
+
+    pub was_on_course : (seen : Snapshot) (used : List PortEvent) → Fits seen used
+        → ∥ IsOnCourse here Real used ∥₁
+    was_on_course seen used fits =
+        ∥∥₁_elim (shows_no_more seen fits.shown) ∥∥₁_prop λ shown.
+          ∥∥₁_map (stays config program main correct seen shown) λ (course, left, turned, has_left).
+            (course, left, are_real fits.honest course.order turned,
+              ap (after_all (session here course)) (fits.same ∙ sym (are_the_same (calls_of seen.trace) (session here course) left has_left))
+              ∙ has_left)
+
+    abbrev IsDone : List PortEvent → ℕ → Type 0
+    IsDone used code =
+        (course : Course) × AreReal (IsRun Real) course.order
+        × (after_all (session here course) (used ++ [ wrote_byte here.exit code ]) ≡ some is_over)
+
+    -- The source has returned 0, so what is left is the write that says so.
+    after_exit : (seen : Snapshot) (used : List PortEvent) (code : ℕ) → Fits seen used
+        → seen.status ≡ Status.exited code
+        → ∥ IsDone used code ∥₁
+    after_exit seen used code fits is_it =
+        ∥∥₁_map done λ (is_zero, (course, turned, left)). (course,
+          are_real fits.honest course.order turned,
+          after_more (session here course) used [ wrote_byte here.exit code ]
+              (ap (after_all (session here course)) (fits.same ∙ sym (are_the_same (calls_of seen.trace) (session here course) (last_write here) left))
+                ∙ left)
+            ∙ ap (λ code. after_all (last_write here) [ wrote_byte here.exit code ]) is_zero)
+      where
+        done : ∥ (code ≡ 0) × HasDone here (WasRun (calls_of seen.trace)) (last_write here) (calls_of seen.trace) ∥₁
+        done =
+            subst (λ status. ∥ EndsWell config program main correct status seen.trace ∥₁) is_it
+              (∥∥₁_elim (shows_no_more seen fits.shown) ∥∥₁_prop (ends config program main correct seen))
+
+    ends_so : (seen : Snapshot) (used : List PortEvent) (port code : ℕ) (is_exit is_overflow : Bool)
+        → eqb port here.exit ≡ is_exit
+        → eqb port here.overflow ≡ is_overflow
+        → Fits seen used
+        → Reports seen.status port code
+        → Allows here Real (used ++ [ wrote_byte port code ]) × Finishes here Real (used ++ [ wrote_byte port code ])
+    ends_so seen used port code true _ is_exit _ fits reports =
+        let is_it : port ≡ here.exit = grind_qf only is_exit in
+        let done = after_exit seen used code fits (reports.is_so ∙ ap (λ port. ending_by port code) is_it) in
+        subst
+          (λ port. Allows here Real (used ++ [ wrote_byte port code ]) × Finishes here Real (used ++ [ wrote_byte port code ]))
+          (sym is_it)
+          (goes_on_course (∥∥₁_map done λ (course, real, all). (course, is_over, real, all)), did_all done)
+    ends_so seen used port code false true _ is_overflow fits reports =
+        let is_it : port ≡ here.overflow = grind_qf only is_overflow in
+        let adds = ap (λ port. used ++ [ wrote_byte port code ]) (sym is_it) in
+        (ran_out used code (was_on_course seen used fits) adds, gave_up used code adds)
+    ends_so _ _ port _ false false no_exit no_overflow _ reports =
+        absurd (grind_qf only (reports.ends, no_exit, no_overflow))
+
+    -- **So it does only what the session allows**,
+    pub starts_well : (seen : Snapshot) (used : List PortEvent) → Fits seen used → Allows here Real used
+    starts_well seen used fits = goes_on_course (was_on_course seen used fits)
+
+    -- **and it ends only when that is over.**
+    pub ends_well : (seen : Snapshot) (used : List PortEvent) (port code : ℕ) → Fits seen used
+        → Reports seen.status port code
+        → Allows here Real (used ++ [ wrote_byte port code ]) × Finishes here Real (used ++ [ wrote_byte port code ])
+    ends_well seen used port code = ends_so seen used port code _ _ refl refl
+
+-- ## From what the whole program's check states
+
+-- `../../../verdict` checks this of the kernel and the crates below it.
+pub is_correct :
+    (config : RuntimeConfig) (limits : CompilationConfig) (crates : List CrateCode)
+    (main : FunctionId)
+    → config.inputs ≡ none
+    → IsVerified x86_64 limits port_calls no_input_loader crates main (λ _. session_claim here)
+    → IsCorrect (as_loaded config (link x86_64 limits port_calls crates)) main (session_claim here)
+is_correct config limits crates main no_inputs verified =
+    let program = link x86_64 limits port_calls crates in
+    let (input, starts) = verified.correct.starts in
+    subst (λ statics. IsCorrect (record program { statics = statics }) main (session_claim here))
+      (append-nil program.statics
+        ∙ ap (λ inputs. all_statics inputs program.statics) (sym no_inputs))
+      (verified.correct.given input starts)

@@ -1,0 +1,135 @@
+-- A journey may as well be allowed more memory than it uses, and end with less being said of its end.
+
+from Alone.Stub use Visit
+from Alone.Journey use Next
+from Prim.Native.Nat use ℕ
+from Alone.Machine use the_processor
+from Alone.Journey use Journey
+from X86.Machine.Machine use X86Machine
+from X86.Config.Config use Config
+from Alone.Reach use IsConfined
+from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Processor use Processor
+from Alone.Reach use Stays
+from X86.Machine.Memory use MemEvent
+from Alone.Journey use sending
+from Alone.Reach use IsOwn
+from X86.Machine.Request use PlatformReq
+from X86.State.Apic use ApicMessage
+from std.List use List
+from std.Bool use true
+from std.Path use ◌≡◌
+from X86.Base.Address use PAddr
+from Alone.Reach use Reach
+from std.Path use refl
+from std.Logic use inl, inr
+
+pub record IsWithin (small big : Reach) : Type 0 where
+  pub loads : (a : PAddr) → small.loads a ≡ true → big.loads a ≡ true
+  pub stores : (a : PAddr) → small.stores a ≡ true → big.stores a ≡ true
+  pub fetches : (a : PAddr) → small.fetches a ≡ true → big.fetches a ≡ true
+
+mod _ {small big : Reach} (within : IsWithin small big) where
+  own_there : {messages : List ApicMessage} (q : PlatformReq)
+      → IsOwn (sending small messages) q
+      → IsOwn (sending big messages) q
+  own_there (PlatformReq.ipi m) own = own
+  own_there (PlatformReq.invlpgb _) own = own
+  own_there (PlatformReq.writeMsr _ _) own = own
+  own_there PlatformReq.tlbsync own = own
+  own_there (PlatformReq.readMsr _) own = own
+  own_there (PlatformReq.eoi _) own = own
+  own_there (PlatformReq.portIn _) own = own
+  own_there (PlatformReq.portOut _ _) own = own
+  own_there PlatformReq.random own = own
+  own_there PlatformReq.clock own = own
+
+  stays_there : {messages : List ApicMessage} (e : MemEvent)
+      → Stays (sending small messages) e
+      → Stays (sending big messages) e
+  stays_there (MemEvent.load _) own = λ a there. within.loads a (own a there)
+  stays_there (MemEvent.fetch _ _) own = (λ a there. within.fetches a (own.0 a there), own.1)
+  stays_there (MemEvent.walkRead _ _) own = λ a there. within.loads a (own a there)
+  stays_there (MemEvent.store _ _) own = λ a there. within.stores a (own a there)
+  stays_there (MemEvent.rmw _ _) own = λ a there. within.stores a (own a there)
+  stays_there (MemEvent.walkUpdate _) own = λ a there. within.stores a (own a there)
+  stays_there (MemEvent.fence _) own = own
+  stays_there (MemEvent.prefetch _) own = own
+
+  pub confined_there : {messages : List ApicMessage} (c : Processor) (e : ProcessorEvent) (c' : Processor)
+      → IsConfined (sending small messages) c e c'
+      → IsConfined (sending big messages) c e c'
+  confined_there {messages} c (ProcessorEvent.platform q _) c' own = own_there {messages = messages} q own
+  confined_there {messages} c (ProcessorEvent.memory e) c' own = stays_there {messages = messages} e own
+  confined_there {messages} c (ProcessorEvent.speculative e) c' own = elim own [
+    | inl stays ↦ inl (stays_there {messages = messages} e stays)
+    | inr other ↦ inr other
+  ]
+  confined_there c ProcessorEvent.tau c' own = own
+  confined_there c (ProcessorEvent.receive _) c' own = own
+  confined_there c (ProcessorEvent.commit _ _) c' own = own
+  confined_there c (ProcessorEvent.raise _) c' own = own
+  confined_there c (ProcessorEvent.interrupt _) c' own = own
+  confined_there c (ProcessorEvent.early _) c' own = own
+  confined_there c ProcessorEvent.evict c' own = own
+
+  mod _ (cfg : Config 1) {Home End : X86Machine 1 → Type 0} (so : (t : X86Machine 1) → Home t → End t) where
+    unfoldable pub widens : Journey cfg small Home → Journey cfg big End
+    widens journey = record {
+      way = journey.way;
+      fine = journey.fine;
+      confined = λ {s} on e c' step.
+          confined_there {messages = journey.way.posts s on} (the_processor s) e c'
+            (journey.confined on e c' step);
+      next = λ {s} {t} {l} step on.
+          let went = journey.next step on in
+          record { unseen = went.unseen; traps = went.traps; next = go went.next };
+      stands = journey.stands;
+      turn_ends = journey.turn_ends;
+    }
+      where
+        go : {left : ℕ} {posts : List ApicMessage} {e : ProcessorEvent} {t : X86Machine 1}
+            → Next cfg Home journey.way left posts e t
+            → Next cfg End journey.way left posts e t
+        go (Next.away still falls posted) = Next.away still falls posted
+        go {t} (Next.home_again there posted) = Next.home_again (so t there) posted
+
+    pub visits_too : {posts : List ApicMessage} {s : X86Machine 1}
+        → Visit cfg small posts Home s
+        → Visit cfg big posts End s
+    unfolding widens
+    visits_too visit = record { journey = widens visit.journey; on = visit.on; sends = visit.sends }
+
+-- One of these journeys, and which one is known only once it begins
+mod _ (cfg : Config 1) {ours : Reach} {End : X86Machine 1 → Type 0} {A : Type 0} (each : A → Journey cfg ours End) where
+  unfoldable pub some_journey : Journey cfg ours End
+  some_journey = record {
+    way = record {
+      On = λ s. (a : A) × (each a).way.On s;
+      far = λ s on. (each on.0).way.far s on.1;
+      posts = λ s on. (each on.0).way.posts s on.1;
+      Idles = (a : A) × (each a).way.Idles;
+    };
+    fine = λ on. (each on.0).fine on.1;
+    confined = λ on. (each on.0).confined on.1;
+    next = λ step on.
+        let went = (each on.0).next step on.1 in
+        record { unseen = went.unseen; traps = went.traps; next = go on.0 went.next };
+    stands = λ run fair now on. elim ((each on.0).stands run fair now on.1) [
+      | inl it ↦ inl it
+      | inr (inl ticks) ↦ inr (inl ticks)
+      | inr (inr may) ↦ inr (inr (on.0, may))
+    ];
+    turn_ends = λ on. (each on.0).turn_ends on.1;
+  }
+    where
+      go : (a : A) {left : ℕ} {posts : List ApicMessage} {e : ProcessorEvent} {t : X86Machine 1}
+          → Next cfg End (each a).way left posts e t
+          → Next cfg End (record {
+            On = λ s. (a : A) × (each a).way.On s;
+            far = λ s on. (each on.0).way.far s on.1;
+            posts = λ s on. (each on.0).way.posts s on.1;
+            Idles = (a : A) × (each a).way.Idles;
+          }) left posts e t
+      go a (Next.away still falls posted) = Next.away (a, still) (elim falls [ | inl falls ↦ inl falls | inr may ↦ inr (a, may) ]) posted
+      go a (Next.home_again there posted) = Next.home_again there posted

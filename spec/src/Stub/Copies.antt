@@ -1,0 +1,555 @@
+-- The two loops of `run`: each copies the image a byte at a time, one into the window and one back.
+
+from Microkernel.Confined use beyond, may_load
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use Mem, is_low, overlay
+from Microkernel.Stub.Good use Ends, plus
+from Microkernel.Stub.Jumps use settled
+from Microkernel.Stub.Keeps use Unchanged
+from Microkernel.Stub.Known use image
+from Microkernel.Stub.Lent use Buffer, buffer_at, count_at, is_last, place_at, aimed_buffer, aimed_place, code_shut, goes_on, in_buffer, in_place, is_in_buffer,
+    load_buffer, load_place, next, shut_place, shut_when, stops
+from Microkernel.Stub.Giving use aims_back, aims_back_works, aims_from, aims_from_works, counts_back,
+    counts_back_works, repeats_back, repeats_back_works
+from Microkernel.Stub.Place use is_memory, own_memory
+from Microkernel.Stub.Pouring use Copying, aims_in, aims_in_works, aims_out, aims_out_works, counts, counts_works, repeats,
+    repeats_works, is_lent, shut
+use Microkernel.Stub.Singles
+from Microkernel.Stub.Singles use Moved, Site, Site-next, Site-place, after_load, in_register, is_load, source
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Evaluates, Runs, after, after_map, keeps_image
+from Microkernel.Stub.Starting use cleared
+from Microkernel.Stub.Strides use Stride, piece_of, strides, walked
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+use X86.Proofs.Unfold
+use X86.Std.BitVec
+from Microkernel.Stub.Lent use is_open
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The registers
+
+-- `x` is `r`, but for the registers and flags of a program.
+abbrev pub Same : (r x : Regs) → Type 0
+Same r x =
+    record (settled 0 r) {
+      rip = x.rip;
+      gpr = x.gpr;
+      flags = record x.flags { df = r.flags.df };
+    }
+    ≡ x
+
+-- The loops use three registers, and keep all others.
+abbrev pub KeepsRest : (r x : Regs) → Type 0
+KeepsRest r x =
+    (g : Gpr) → (g == Gpr.rdx) ≡ false → (g == Gpr.rsi) ≡ false → (g == Gpr.rdi) ≡ false
+    → Table.get x.gpr g ≡ Table.get r.gpr g
+
+pub still_same : (r x y : Regs) (to_ : ℕ) (t : Table Gpr (Bits 64))
+    → Same r x
+    → walked to_ t x y ≡ y
+    → Same r y
+still_same r x y to_ t same e =
+    subst (λ z. Same r z) e
+      (subst (λ x. Same r (walked to_ t x y)) same refl)
+
+pub is_settled : (x y : Regs) (to_ : ℕ) (t : Table Gpr (Bits 64)) → walked to_ t x y ≡ y → settled to_ y ≡ y
+is_settled x y to_ t e = subst (λ z. settled to_ z ≡ z) e refl
+
+pub has_gprs : (x y : Regs) (to_ : ℕ) (t : Table Gpr (Bits 64)) → walked to_ t x y ≡ y → y.gpr ≡ t
+has_gprs x y to_ t e = ap (λ z. z.gpr) (sym e)
+
+pub other_reg : (t : Table Gpr (Bits 64)) (k g : Gpr) (v : Bits 64)
+    → (g == k) ≡ false
+    → Table.get (Table.set t k v) g ≡ Table.get t g
+other_reg t k g v h = Table.get_set t k g v ∙ ap (λ b. cond b v (Table.get t g)) h
+
+pub set_there : (t : Table Gpr (Bits 64)) (k : Gpr) (v : Bits 64)
+    → (k == k) ≡ true
+    → Table.get (Table.set t k v) k ≡ v
+set_there t k v h = Table.get_set t k k v ∙ ap (λ b. cond b v (Table.get t k)) h
+
+pub not_marked : (x : Regs) (at_ : ℕ) → settled at_ x ≡ x → x ≡ cleared x
+not_marked x at_ e = subst (λ z. z ≡ cleared z) e refl
+
+-- ## The two loops
+
+abbrev pub first_aim : Copying → Stride
+first_aim Copying.into = aims_in
+first_aim Copying.out_of = aims_from
+
+abbrev pub second_aim : Copying → Stride
+second_aim Copying.into = aims_out
+second_aim Copying.out_of = aims_back
+
+abbrev pub counting : Copying → Stride
+counting Copying.into = counts
+counting Copying.out_of = counts_back
+
+abbrev pub repeating : Copying → Stride
+repeating Copying.into = repeats
+repeating Copying.out_of = repeats_back
+
+abbrev pub loads : Copying → Site
+loads Copying.into = Site.give_out
+loads Copying.out_of = Site.from_window
+
+abbrev pub stores : Copying → Site
+stores Copying.into = Site.into_window
+stores Copying.out_of = Site.give_back
+
+-- Its first instruction, and the jump at its end
+abbrev pub top : Copying → ℕ
+top Copying.into = 0x105021
+top Copying.out_of = 0x105085
+
+abbrev pub bottom : Copying → ℕ
+bottom Copying.into = 0x105045
+bottom Copying.out_of = 0x1050a9
+
+-- Where the `n`th byte is, and where it goes
+abbrev pub from_there : Copying → (buffer n : ℕ) → PAddr
+from_there Copying.into buffer n = in_buffer buffer n
+from_there Copying.out_of _ n = in_place n
+
+abbrev pub to_there : Copying → (buffer n : ℕ) → PAddr
+to_there Copying.into _ n = in_place n
+to_there Copying.out_of buffer n = in_buffer buffer n
+
+-- Memory once `n` bytes are copied
+unfoldable pub copied : Copying → (buffer n : ℕ) → Mem → Mem
+copied w buffer zero m = m
+copied w buffer (suc n) m = overlay [ (to_there w buffer n, m (from_there w buffer n)) ] (copied w buffer n m)
+
+other : (a b : ℕ) → (a ≡ b → ⊥) → eqb a b ≡ false
+other a b n = go (eqb a b) refl
+  where
+    go : (c : Bool) → eqb a b ≡ c → eqb a b ≡ false
+    go false e = e
+    go true e = absurd (n ((eqb-eq-true_iff a b).0 e))
+
+byte_back : (b : Bits 8) → Bits.zext 8 (in_register b) ≡ b
+unfolding X86.Proofs.Unfold.all
+byte_back b = X86.Std.BitVec.ext _ _ (grind (X86.Std.BitVec.toNat_lt b))
+
+mod _ (buffer : ℕ) (lent : Buffer buffer) where
+  inside : (a : PAddr) → is_open a ≡ true → (0x60_0000 ≤ a → a < 0x80_0000 → ⊥)
+  inside a o above below = grind
+
+  -- No byte is copied over one that is still to come.
+  separate : (w : Copying) (n k : ℕ) → n < 0x20b0 → k < 0x20b0
+      → eqb (from_there w buffer k) (to_there w buffer n) ≡ false
+  separate Copying.into n k small smaller =
+      other _ _ λ e.
+        inside (in_buffer buffer k) (lent.apart (in_buffer buffer k) (is_in_buffer buffer k smaller)) omega omega
+  separate Copying.out_of n k small smaller =
+      other _ _ λ e.
+        inside (in_buffer buffer n) (lent.apart (in_buffer buffer n) (is_in_buffer buffer n small)) omega omega
+
+  pub still_there : (w : Copying) (n k : ℕ) (m : Mem) → n ≤ 0x20b0 → k < 0x20b0
+      → copied w buffer n m (from_there w buffer k) ≡ m (from_there w buffer k)
+  unfolding copied
+  still_there w zero k m small smaller = refl
+  still_there w (suc n) k m small smaller =
+      ap (λ b. cond b (m (from_there w buffer n)) (copied w buffer n m (from_there w buffer k)))
+        (separate w n k omega smaller)
+      ∙ still_there w n k m omega smaller
+
+mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (lent : Buffer (toNat (Table.get r.gpr Gpr.rbx)))
+    (m0 : Mem) (w : Copying) where
+  abbrev buffer : ℕ
+  buffer = toNat (Table.get r.gpr Gpr.rbx)
+
+  abbrev pub A : Ends → ℕ → Regs → Mem → Type 0
+  A = Stages.After Care.any_way (shut w buffer) c runs
+
+  -- It may load from there, or store there.
+  abbrev pub Free : (load : Bool) → PAddr → Type 0
+  Free true a = may_load (shut w buffer) a ≡ true
+  Free false a = shut w buffer a ≡ false
+
+  -- What holds at one place of the loop, in the `n`th turn, once `done` bytes are there
+  pub record Round (at_ n done : ℕ) (x : Regs) (m : Mem) : Type 0 where
+    pub here : settled at_ x ≡ x
+    pub same : Same r x
+    pub rest : KeepsRest r x
+    pub turn : Table.get x.gpr Gpr.rdi ≡ n # 64
+    pub mem : m ≡ copied w buffer done m0
+    pub code : image m ≡ m
+
+  mod _ (at_ n done : ℕ) (x : Regs) (m : Mem) (now : Round at_ n done x m) where
+    -- After an instruction or more that change no memory
+    pub record Went (s : Stride) (y : Regs) (m' : Mem) : Type 0 where
+      pub gprs : y.gpr ≡ s.gpr x m
+      pub flags : s.flag x y m ≡ y
+
+    goes : (s : Stride) (n' : ℕ)
+        → ((place : PAddr) → Evaluates Care.any_way (shut w buffer) 3 (piece_of s place))
+        → s.first (settled s.from_ x) ≡ cleared x
+        → s.mem x m ≡ m
+        → KeepsRest x (record x { gpr = s.gpr x m })
+        → Table.get (s.gpr x m) Gpr.rdi ≡ n' # 64
+        → A (λ y m'. Round s.to_ n' done y m' × Went s y m') s.n x m
+    goes s n' works first mem keeps turn =
+        after_map Care.any_way (shut w buffer) c runs
+          (λ y m' strode.
+            let gprs : y.gpr ≡ s.gpr x m = has_gprs x y s.to_ (s.gpr x m) strode.regs in
+            let still : m' ≡ m = strode.mem ∙ mem in
+            (record {
+              here = is_settled x y s.to_ (s.gpr x m) strode.regs;
+              same = still_same r x y s.to_ (s.gpr x m) now.same strode.regs;
+              rest = λ g d s' i. ap (λ t. Table.get t g) gprs ∙ keeps g d s' i ∙ now.rest g d s' i;
+              turn = ap (λ t. Table.get t Gpr.rdi) gprs ∙ turn;
+              mem = still ∙ now.mem;
+              code = subst (λ m. image m ≡ m) (sym still) now.code;
+            }, record { gprs = gprs; flags = strode.flags }))
+          s.n x m (strides s Care.any_way (shut w buffer) c runs works x m first now.code)
+
+  chain : (P Q : Ends) (n k : ℕ) (x : Regs) (m : Mem)
+      → A P n x m
+      → image m ≡ m
+      → ((y : Regs) (m' : Mem) → P y m' → A Q k y m')
+      → A Q (plus n k) x m
+  chain P Q n k x m h code next =
+      after Care.any_way (shut w buffer) c runs (code_shut w buffer lent) P Q n k x m h code λ y m' p _ _.
+        after_map Care.any_way (shut w buffer) c runs (λ z m'' q _. q) k y m' (next y m' p)
+
+  not_other : (r x : Regs) (k g : Gpr) (v : Bits 64)
+      → (g == k) ≡ false
+      → Table.get (Table.set x.gpr k v) g ≡ Table.get x.gpr g
+  not_other r x k g v h = other_reg x.gpr k g v h
+
+  -- ## Each part of a turn
+
+  abbrev reaches : (at_ n done : ℕ) (a : PAddr) (P : Regs → Type 0) → Ends
+  reaches at_ n done a P y m' =
+      Round at_ n done y m' × (toNat (Table.get y.gpr Gpr.rdx) ≡ a) × P y
+
+  mod _ (n done : ℕ) (small : n < 0x20b0) (x : Regs) (m : Mem) where
+    abbrev base : Round 0 n done x m → Table.get x.gpr Gpr.rbx ≡ Table.get r.gpr Gpr.rbx
+    base now = now.rest Gpr.rbx refl refl refl
+
+    -- An aim changes rdx alone.
+    aims : (s : Stride) (a : PAddr) (v : Bits 64)
+        → ((place : PAddr) → Evaluates Care.any_way (shut w buffer) 3 (piece_of s place))
+        → Round s.from_ n done x m
+        → ((y : Regs) → s.first y ≡ y)
+        → s.mem x m ≡ m
+        → s.gpr x m ≡ Table.set x.gpr Gpr.rdx v
+        → toNat v ≡ a
+        → A (reaches s.to_ n done a λ y. Table.get y.gpr Gpr.rsi ≡ Table.get x.gpr Gpr.rsi) s.n x m
+    aims s a v works now first mem gprs there =
+        after_map Care.any_way (shut w buffer) c runs
+          (λ y m' (round, went).
+            let all : y.gpr ≡ Table.set x.gpr Gpr.rdx v = went.gprs ∙ gprs in
+            (round,
+              ap (λ t. toNat (Table.get t Gpr.rdx)) all ∙ ap toNat (set_there x.gpr Gpr.rdx v refl) ∙ there,
+              ap (λ t. Table.get t Gpr.rsi) all ∙ other_reg x.gpr Gpr.rdx Gpr.rsi v refl))
+          s.n x m
+          (goes s.from_ n done x m now s n works
+            (first (settled s.from_ x) ∙ now.here ∙ not_marked x s.from_ now.here) mem
+            (λ g d _ _. ap (λ t. Table.get t g) gprs ∙ other_reg x.gpr Gpr.rdx g v d)
+            (ap (λ t. Table.get t Gpr.rdi) gprs ∙ other_reg x.gpr Gpr.rdx Gpr.rdi v refl ∙ now.turn))
+
+    -- The byte at rdx, or for it
+    moves : (s : Site) (a : PAddr)
+        → Round (Site-place s) n done x m
+        → toNat (Table.get x.gpr Gpr.rdx) ≡ a
+        → a < 0x1_0000_0000
+        → is_memory a ≡ true
+        → Free (is_load s) a
+        → A (Moved (is_load s) s x m) 1 x m
+    moves s a now at_a low there open_ =
+        let low' : toNat (Table.get x.gpr Gpr.rdx) < 0x1_0000_0000 = subst (λ n. n < 0x1_0000_0000) (sym at_a) low in
+        let there' : is_low (Table.get x.gpr Gpr.rdx) ≡ true = ap is_memory at_a ∙ there in
+        Singles.moves_byte (shut w buffer) c x m low' there' runs s now.here now.code
+          (free s (sym (Singles.is_place (shut w buffer) c x m low' there' ∙ at_a)) open_)
+      where
+        free : (s : Site) {there : PAddr} → a ≡ there → Free (is_load s) a
+            → elim (is_load s) [ | true ↦ may_load (shut w buffer) there ≡ true | false ↦ shut w buffer there ≡ false ]
+        free Site.give_out same h = subst (Free true) same h
+        free Site.from_window same h = subst (Free true) same h
+        free Site.into_window same h = subst (Free false) same h
+        free Site.give_back same h = subst (Free false) same h
+        free Site.clear same h = subst (Free false) same h
+
+    -- What the byte leaves
+    loaded : (s : Site) (a : PAddr) (b : Bits 8) (y : Regs) (m' : Mem)
+        → Round (Site-place s) n done x m
+        → toNat (Table.get x.gpr Gpr.rdx) ≡ a
+        → m a ≡ b
+        → Moved true s x m y m'
+        → Round (Site-next s) n done y m' × (Table.get y.gpr Gpr.rsi ≡ in_register b)
+    loaded s a b y m' now at_a is_b (regs, mem) =
+        let v : Bits 64 = in_register (m (toNat (Table.get x.gpr Gpr.rdx))) in
+        let t : Table Gpr (Bits 64) = Table.set x.gpr Gpr.rsi v in
+        let step : walked (Site-next s) t x y ≡ y = subst (λ z. walked (Site-next s) t x z ≡ z) regs refl in
+        let gprs : y.gpr ≡ t = has_gprs x y (Site-next s) t step in
+        (record {
+          here = is_settled x y (Site-next s) t step;
+          same = still_same r x y (Site-next s) t now.same step;
+          rest = λ g d s' i.
+            ap (λ t. Table.get t g) gprs ∙ other_reg x.gpr Gpr.rsi g v s' ∙ now.rest g d s' i;
+          turn = ap (λ t. Table.get t Gpr.rdi) gprs ∙ other_reg x.gpr Gpr.rsi Gpr.rdi v refl ∙ now.turn;
+          mem = mem ∙ now.mem;
+          code = subst (λ m. image m ≡ m) (sym mem) now.code;
+        },
+          ap (λ t. Table.get t Gpr.rsi) gprs ∙ set_there x.gpr Gpr.rsi v refl
+          ∙ ap (λ a. in_register (m a)) at_a ∙ ap in_register is_b)
+
+    stored_it : (s : Site) (a : PAddr) (b : Bits 8) (y : Regs) (m' : Mem)
+        → Round (Site-place s) n done x m
+        → toNat (Table.get x.gpr Gpr.rdx) ≡ a
+        → Table.get x.gpr Gpr.rsi ≡ in_register b
+        → overlay [ (a, b) ] (copied w buffer done m0) ≡ copied w buffer (suc done) m0
+        → image m' ≡ m'
+        → Moved false s x m y m'
+        → Round (Site-next s) n (suc done) y m'
+    stored_it s a b y m' now at_a is_b more code (regs, mem) =
+        let step : walked (Site-next s) x.gpr x y ≡ y =
+          subst (λ z. walked (Site-next s) x.gpr x z ≡ z) regs refl in
+        let gprs : y.gpr ≡ x.gpr = has_gprs x y (Site-next s) x.gpr step in
+        let byte : source x ≡ b = ap (Bits.zext 8) is_b ∙ byte_back b in
+        record {
+          here = is_settled x y (Site-next s) x.gpr step;
+          same = still_same r x y (Site-next s) x.gpr now.same step;
+          rest = λ g d s' i. ap (λ t. Table.get t g) gprs ∙ now.rest g d s' i;
+          turn = ap (λ t. Table.get t Gpr.rdi) gprs ∙ now.turn;
+          mem = mem ∙ (λ i. overlay [ (at_a i, byte i) ] (now.mem i)) ∙ more;
+          code = code;
+        }
+
+-- ## A turn, and all of them
+
+-- How many instructions there are, with `left` turns after this one
+abbrev pub turn_steps : Copying → ℕ
+turn_steps w = plus (first_aim w).n (plus 1 (plus (second_aim w).n (plus 1 (counting w).n)))
+
+pub steps : Copying → (left : ℕ) → ℕ
+steps w zero = turn_steps w
+steps w (suc left) = plus (turn_steps w) (plus (repeating w).n (steps w left))
+
+mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (lent : Buffer (toNat (Table.get r.gpr Gpr.rbx)))
+    (m0 : Mem) where
+  abbrev b : ℕ
+  b = toNat (Table.get r.gpr Gpr.rbx)
+
+  abbrev pub At : Copying → (at_ n done : ℕ) → Regs → Mem → Type 0
+  At w = Round c runs r lent m0 w
+
+  abbrev B : Copying → Ends → ℕ → Regs → Mem → Type 0
+  B w = Stages.After Care.any_way (shut w b) c runs
+
+  -- Each byte is in memory that the gate may use so.
+  abbrev Usable : Copying → (load : Bool) → PAddr → Type 0
+  Usable w load a = (a < 0x1_0000_0000) × (is_memory a ≡ true) × Free c runs r lent m0 w load a
+
+  use_from : (w : Copying) (n : ℕ) → n < 0x20b0 → Usable w true (from_there w b n)
+  use_from Copying.into n small =
+      let here = is_in_buffer b n small in
+      let low = lent.low in
+      (omega, lent.there (in_buffer b n) here, load_buffer b (in_buffer b n) here)
+  use_from Copying.out_of n small = (omega, own_memory (in_place n) omega omega, load_place b n small)
+
+  use_to : (w : Copying) (n : ℕ) → n < 0x20b0 → Usable w false (to_there w b n)
+  use_to Copying.into n small =
+      (omega, own_memory (in_place n) omega omega, shut_place (is_lent (b + beyond)) n small)
+  use_to Copying.out_of n small =
+      let here = is_in_buffer b n small in
+      let low = lent.low in
+      (omega, lent.there (in_buffer b n) here, shut_when (is_lent b) (in_buffer b n) here)
+
+  mod _ (n done : ℕ) (small : n < 0x20b0) (x : Regs) (m : Mem) where
+    at_buffer : (w : Copying) {at_ : ℕ}
+        → At w at_ n done x m
+        → toNat (buffer_at (Table.get x.gpr Gpr.rdi) (Table.get x.gpr Gpr.rbx)) ≡ in_buffer b n
+    at_buffer w now =
+        (λ i. toNat (buffer_at (now.turn i) (now.rest Gpr.rbx refl refl refl i)))
+        ∙ aimed_buffer n small (Table.get r.gpr Gpr.rbx) lent.low
+
+    at_place : (w : Copying) {at_ : ℕ}
+        → At w at_ n done x m
+        → toNat (place_at (Table.get x.gpr Gpr.rdi)) ≡ in_place n
+    at_place w now = ap (λ d. toNat (place_at d)) now.turn ∙ aimed_place n small
+
+    abbrev Aimed : Copying → (at_ : ℕ) → PAddr → Ends
+    Aimed w at_ a y m' =
+        At w at_ n done y m' × (toNat (Table.get y.gpr Gpr.rdx) ≡ a)
+        × (Table.get y.gpr Gpr.rsi ≡ Table.get x.gpr Gpr.rsi)
+
+    aims_first : (w : Copying)
+        → At w (top w) n done x m
+        → B w (Aimed w (Site-place (loads w)) (from_there w b n)) (first_aim w).n x m
+    aims_first Copying.into now =
+        aims c runs r lent m0 Copying.into n done small x m aims_in (in_buffer b n)
+          (buffer_at (Table.get x.gpr Gpr.rdi) (Table.get x.gpr Gpr.rbx)) (aims_in_works b) now
+          (λ _. refl) refl refl (at_buffer Copying.into now)
+    aims_first Copying.out_of now =
+        aims c runs r lent m0 Copying.out_of n done small x m aims_from (in_place n)
+          (place_at (Table.get x.gpr Gpr.rdi)) (aims_from_works b) now (λ _. refl) refl refl
+          (at_place Copying.out_of now)
+
+    aims_second : (w : Copying)
+        → At w (Site-next (loads w)) n done x m
+        → B w (Aimed w (Site-place (stores w)) (to_there w b n)) (second_aim w).n x m
+    aims_second Copying.into now =
+        aims c runs r lent m0 Copying.into n done small x m aims_out (in_place n)
+          (place_at (Table.get x.gpr Gpr.rdi)) (aims_out_works b) now (λ _. refl) refl refl
+          (at_place Copying.into now)
+    aims_second Copying.out_of now =
+        aims c runs r lent m0 Copying.out_of n done small x m aims_back (in_buffer b n)
+          (buffer_at (Table.get x.gpr Gpr.rdi) (Table.get x.gpr Gpr.rbx)) (aims_back_works b) now
+          (λ _. refl) refl refl (at_buffer Copying.out_of now)
+
+    -- At the jump, which goes back unless that was the last byte
+    abbrev Counted : Copying → Ends
+    Counted w y m' = At w (bottom w) (suc n) done y m' × (y.flags.zf ≡ is_last (n # 64))
+
+    counted : (w : Copying) (s : Stride)
+        → ((place : PAddr) → Evaluates Care.any_way (shut w b) 3 (piece_of s place))
+        → At w s.from_ n done x m
+        → ((y : Regs) → s.first y ≡ y)
+        → s.mem x m ≡ m
+        → s.gpr x m ≡ Table.set x.gpr Gpr.rdi (count_at (Table.get x.gpr Gpr.rdi))
+        → ((y : Regs) → (s.flag x y m).flags.zf ≡ is_last (Table.get x.gpr Gpr.rdi))
+        → B w (λ y m'. At w s.to_ (suc n) done y m' × (y.flags.zf ≡ is_last (n # 64))) s.n x m
+    counted w s works now first mem gprs flag =
+        let v : Bits 64 = count_at (Table.get x.gpr Gpr.rdi) in
+        after_map Care.any_way (shut w b) c runs
+          (λ y m' (round, went).
+            (round, ap (λ y. y.flags.zf) (sym went.flags) ∙ flag y ∙ ap is_last now.turn))
+          s.n x m
+          (goes c runs r lent m0 w s.from_ n done x m now s (suc n) works
+            (first (settled s.from_ x) ∙ now.here ∙ not_marked x s.from_ now.here) mem
+            (λ g _ _ i. ap (λ t. Table.get t g) gprs ∙ other_reg x.gpr Gpr.rdi g v i)
+            (ap (λ t. Table.get t Gpr.rdi) gprs ∙ set_there x.gpr Gpr.rdi v refl
+              ∙ ap count_at now.turn ∙ next n small))
+
+    counts_it : (w : Copying)
+        → At w (Site-next (stores w)) n done x m
+        → B w (Counted w) (counting w).n x m
+    counts_it Copying.into now =
+        counted Copying.into counts (counts_works b) now (λ _. refl) refl refl λ _. refl
+    counts_it Copying.out_of now =
+        counted Copying.out_of counts_back (counts_back_works b) now (λ _. refl) refl refl λ _. refl
+
+    -- Back to the first instruction
+    jumps : (w : Copying) (s : Stride)
+        → ((place : PAddr) → Evaluates Care.any_way (shut w b) 3 (piece_of s place))
+        → At w s.from_ n done x m
+        → s.mem x m ≡ m
+        → s.gpr x m ≡ x.gpr
+        → s.first (settled s.from_ x) ≡ x
+        → B w (At w s.to_ n done) s.n x m
+    jumps w s works now mem gprs first =
+        after_map Care.any_way (shut w b) c runs (λ y m' (round, _). round) s.n x m
+          (goes c runs r lent m0 w s.from_ n done x m now s n works
+            (first ∙ not_marked x s.from_ now.here) mem (λ g _ _ _. ap (λ t. Table.get t g) gprs)
+            (ap (λ t. Table.get t Gpr.rdi) gprs ∙ now.turn))
+
+    repeats_it : (w : Copying)
+        → At w (bottom w) n done x m
+        → x.flags.zf ≡ false
+        → B w (At w (top w) n done) (repeating w).n x m
+    repeats_it Copying.into now zf = jumps Copying.into repeats (repeats_works b) now refl refl
+        (λ i. record (now.here i) { flags.zf = sym zf i })
+    repeats_it Copying.out_of now zf =
+        jumps Copying.out_of repeats_back (repeats_back_works b) now refl refl
+          λ i. record (now.here i) { flags.zf = sym zf i }
+
+  linked : (w : Copying) {P Q : Ends} (n k : ℕ) (x : Regs) (m : Mem)
+      → B w P n x m
+      → image m ≡ m
+      → ((y : Regs) (m' : Mem) → P y m' → B w Q k y m')
+      → B w Q (plus n k) x m
+  linked w {P} {Q} = chain c runs r lent m0 w P Q
+
+  -- One byte more
+  one_turn : (w : Copying) (n : ℕ) (small : n < 0x20b0) (x : Regs) (m : Mem)
+      → At w (top w) n n x m
+      → B w (λ y m'. At w (bottom w) (suc n) (suc n) y m' × (y.flags.zf ≡ is_last (n # 64)))
+          (turn_steps w) x m
+  unfolding copied
+  one_turn w n small x m now =
+      linked w (first_aim w).n (plus 1 (plus (second_aim w).n (plus 1 (counting w).n))) x m
+        (aims_first n n small x m w now) now.code λ x1 m1 (now1, at1, _).
+          let (low1, there1, open1) = use_from w n small in
+          let byte : m1 (from_there w b n) ≡ m0 (from_there w b n) =
+            ap (λ m. m (from_there w b n)) now1.mem ∙ still_there b lent w n n m0 omega small in
+          linked w 1 (plus (second_aim w).n (plus 1 (counting w).n)) x1 m1
+            (moves c runs r lent m0 w n n small x1 m1 (loads w) (from_there w b n) now1 at1 low1 there1 (a_load w open1))
+            now1.code λ x2 m2 moved.
+              let (now2, is2) =
+                loaded c runs r lent m0 w n n small x1 m1 (loads w) (from_there w b n)
+                  (m0 (from_there w b n)) x2 m2 now1 at1 byte (by_load w moved) in
+              linked w (second_aim w).n (plus 1 (counting w).n) x2 m2
+                (aims_second n n small x2 m2 w now2) now2.code λ x3 m3 (now3, at3, same3).
+                  let (low3, there3, open3) = use_to w n small in
+                  linked w 1 (counting w).n x3 m3
+                    (Stages.kept Care.any_way (shut w b) c runs _ 1 x3 m3
+                      (moves c runs r lent m0 w n n small x3 m3 (stores w) (to_there w b n) now3 at3 low3
+                        there3 (a_store w open3)))
+                    now3.code λ x4 m4 (moved4, same4).
+                      counts_it n (suc n) small x4 m4 w (
+                        stored_it c runs r lent m0 w n n small x3 m3 (stores w) (to_there w b n)
+                          (m0 (from_there w b n)) x4 m4 now3 at3 (same3 ∙ is2) refl
+                          (keeps_image (shut w b) (code_shut w b lent) m3 m4 same4 now3.code) (by_store w moved4))
+    where
+      a_load : (w : Copying) {a : PAddr}
+          → Free c runs r lent m0 w true a
+          → Free c runs r lent m0 w (is_load (loads w)) a
+      a_load Copying.into h = h
+      a_load Copying.out_of h = h
+
+      a_store : (w : Copying) {a : PAddr}
+          → Free c runs r lent m0 w false a
+          → Free c runs r lent m0 w (is_load (stores w)) a
+      a_store Copying.into h = h
+      a_store Copying.out_of h = h
+
+      by_load : (w : Copying) {x y : Regs} {m m' : Mem}
+          → Moved (is_load (loads w)) (loads w) x m y m'
+          → Moved true (loads w) x m y m'
+      by_load Copying.into h = h
+      by_load Copying.out_of h = h
+
+      by_store : (w : Copying) {x y : Regs} {m m' : Mem}
+          → Moved (is_load (stores w)) (stores w) x m y m'
+          → Moved false (stores w) x m y m'
+      by_store Copying.into h = h
+      by_store Copying.out_of h = h
+
+  -- What the loop leaves: the whole image, copied
+  abbrev pub Over : Copying → Ends
+  Over w y m' = At w (bottom w) 0x20b0 0x20b0 y m' × (y.flags.zf ≡ true)
+
+  last : (n : ℕ) → suc n + zero ≡ 0x20b0 → suc n ≡ 0x20b0
+  last n e = omega
+
+  pub all_turns : (w : Copying) (left n : ℕ)
+      → suc n + left ≡ 0x20b0
+      → (x : Regs) (m : Mem)
+      → At w (top w) n n x m
+      → B w (Over w) (steps w left) x m
+  unfolding steps
+  all_turns w zero n e x m now =
+      after_map Care.any_way (shut w b) c runs
+        (λ y m' (h, zf).
+          (subst (λ n. At w (bottom w) n n y m') (last n e) h, zf ∙ stops n omega omega))
+        (turn_steps w) x m (one_turn w n omega x m now)
+  all_turns w (suc left) n e x m now =
+      linked w (turn_steps w) (plus (repeating w).n (steps w left)) x m (one_turn w n omega x m now)
+        now.code λ y m' (h, zf).
+          linked w (repeating w).n (steps w left) y m'
+            (repeats_it (suc n) (suc n) omega y m' w h (zf ∙ goes_on n omega omega)) h.code λ z m'' next.
+              all_turns w left (suc n) omega z m'' next

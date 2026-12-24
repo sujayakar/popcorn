@@ -1,0 +1,242 @@
+-- **What a processor does on its own while the kernel runs**, as the compiler's theorem asks for it. The stub's page
+-- tables stay as they are, and interrupts stay off, so it only reads.
+
+use X86.Base.Bits
+use X86.Base.Table
+use X86.State.Mxcsr
+use X86.Machine.Mmu
+use X86.State.Segment
+use X86.Config.Config
+use X86.Std.Option
+from X86.Base.Address use PAddr
+from Prim.Native.Nat use ◌%◌
+from Prim.Native.Nat use ◌/◌
+from Prim.Native.Nat use ◌≤◌
+from std.Bool use ◌||◌
+from X86.State.Mode use Regs-trapPending
+from X86.State.Regs use InterruptShadow
+from X86.Init use ◌#◌
+from X86.Std.Fin use first
+from X86.Machine.Processor use Status
+from X86.State.Translation use TlbOp
+from X86.State.Translation use Lookup
+from X86.Base.Bits use Bits
+from X86.Machine.ReadAhead use ReadAhead
+from X86.State.Segment use CodeSize
+from X86.Machine.Accept use Accept
+from X86.Machine.Processor use Status-accepts
+from X86.Machine.Accept use Accepted
+from X86.State.Apic use ApicSignal
+from X86.Machine.Timers use Apic-pulse
+from X86.State.Apic use TimerKind
+from X86.Machine.ApicRules use Apic-receive
+from std.Option use none
+from X86.Machine.Request use Req
+from X86.State.Translation use PageFaultCause
+from Prim.Native.Nat use ◌<◌
+from X86.Base.Bits use toNat
+from X86.State.Mode use Regs-paging
+from X86.State.Translation use Translation
+from X86.Machine.Processor use Processor
+from Alone.Stub use is_constant
+from Alone.Reach use Reach
+from Alone.View use only_kept
+from Alone.Stub use SameAt
+from Alone.Stub use cleared
+from X86.State.Apic use Apic
+from X86.Machine.Mmu use Mmu
+from X86.Config.Config use CpuModel
+from X86.State.Translation use AccessKind
+from X86.State.Segment use Segment
+from Alone.Stub use Terms
+from X86.State.Translation use Privilege
+from Prim.Native.Nat use ℕ
+from X86.State.Segment use ring0
+from std.Option use some
+from X86.Config.Config use Config
+from X86.State.Translation use Access
+from std.Option use Option
+from std.Bool use Bool
+from X86.Base.Address use oldBytes
+from std.Path use ◌≡◌
+from X86.Base.Address use Contents-holds
+from X86.Machine.Memory use MemEvent
+from X86.Base.Address use Contents
+from X86.State.Mode use Regs-runsPlainly
+from std.Bool use true
+from X86.State.Control use Xcr0
+from std.Bool use false
+from X86.State.Regs use Regs
+use X86.Machine.ReadAhead
+
+-- What instructions may change of the registers is blank here.
+unfoldable pub blanked : Regs → Regs
+blanked r = record r {
+  user = record r.user {
+    gpr = Table.const (Bits.ofNat 64 0);
+    rip = Bits.ofNat 64 0;
+    vec = Table.const (Bits.ofNat 512 0);
+    mask = Table.const (Bits.ofNat 64 0);
+    flags = record r.flags {
+      cf = false;
+      pf = false;
+      af = false;
+      zf = false;
+      sf = false;
+      of = false;
+    };
+    mxcsr = record r.mxcsr { raised = Table.const false };
+    systemFlags = record r.systemFlags { rf = false };
+  };
+}
+
+-- XSAVE is for x87, SSE and AVX.
+abbrev pub saved_state : Xcr0
+saved_state = record {
+  x87 = true;
+  sse = true;
+  avx = true;
+  bndregs = false;
+  bndcsr = false;
+  opmask = false;
+  zmmHi256 = false;
+  hi16Zmm = false;
+  pkru = false;
+  tilecfg = false;
+  tiledata = false;
+  apx = false;
+}
+
+-- How a kernel has its registers
+pub record IsKernels (r : Regs) : Type 0 where
+  pub plainly : Regs-runsPlainly r ≡ true
+  pub paged : r.cr0.pg ≡ true
+  pub ring_0 : r.cpl ≡ ring0
+  pub is_64_bit :
+      (r.cr0.pe ≡ true) × (r.efer.lma ≡ true) × (Segment.codeSize r.cs ≡ CodeSize.code64)
+      × (r.systemFlags.vm ≡ false)
+  pub copies_forward : r.flags.df ≡ false
+  pub has_floats : (r.cr4.osfxsr ≡ true) × (r.cr0.em ≡ false) × (r.cr0.ts ≡ false)
+  pub has_default_floats : record r.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
+  pub has_vectors : (r.cr4.osxsave ≡ true) × (r.system.xcr0 ≡ saved_state)
+  pub has_no_traps : (r.systemFlags.tf ≡ false) × (r.systemFlags.ac ≡ false)
+  pub no_breakpoints : r.debug.dr7.enables ≡ 0 # 8
+  pub owes_nothing : (r.interruptShadow ≡ InterruptShadow.none) × (Regs-trapPending r ≡ false)
+  pub no_extensions : (r.cr4.cet || r.efer.uaie || r.cr4.pvi || r.cr4.lass) ≡ false
+
+-- What memory shows. A fetch may find an old copy.
+abbrev pub Shows : Contents → MemEvent → Type 0
+Shows contents (MemEvent.load bytes) = Contents-holds contents bytes ≡ true
+Shows contents (MemEvent.walkRead _ bytes) = Contents-holds contents bytes ≡ true
+Shows contents (MemEvent.walkUpdate changes) = Contents-holds contents (oldBytes changes) ≡ true
+Shows contents _ = Unit
+
+abbrev pub is_read : MemEvent → Bool
+is_read (MemEvent.load _) = true
+is_read (MemEvent.walkRead _ _) = true
+is_read (MemEvent.fetch _ _) = true
+is_read _ = false
+
+abbrev pub only_reads : Option MemEvent → Bool
+only_reads none = true
+only_reads (some event) = is_read event
+
+-- The kernel asks for no more.
+abbrev pub is_ordinary : Access → Bool
+is_ordinary access = elim access.privilege [
+  | Privilege.user ↦ false
+  | _ ↦ elim access.kind [
+    | AccessKind.read ↦ true
+    | AccessKind.write ↦ true
+    | AccessKind.execute ↦ true
+    | _ ↦ false
+  ]
+]
+
+mod _ (cfg : Config 1) (region : ℕ) (terms : Terms) where
+  abbrev cpu : CpuModel
+  cpu = cfg.cpu (first 0)
+
+  pub record Rules : Type 1 where
+    -- What it caches, and its interrupt controller, where the registers are like these
+    pub IsCalm : Regs → Mmu → Option ReadAhead → Apic → Type 0
+    pub is_kernels : {r : Regs} → terms.IsSet r → IsKernels r
+    pub stays_set : {boot r : Regs} → terms.IsSet boot → blanked r ≡ blanked boot → terms.IsSet (cleared r)
+    pub stays_ready : {before after : Contents}
+        → SameAt (is_constant region) before after → terms.IsReady before → terms.IsReady after
+    -- Between instructions this is the same as what the gates ask.
+    pub calms : {c : Processor} → terms.IsSet (cleared c.regs) → terms.Rested c
+        → IsCalm (cleared c.regs) c.mmu c.readAhead c.apic
+    pub rests : {c : Processor} {boot : Regs} → terms.IsSet boot → blanked c.regs ≡ blanked boot
+        → IsCalm boot c.mmu c.readAhead c.apic
+        → terms.Rested c
+    -- What nothing changes is where the stub's code and tables are.
+    pub pins : {a : PAddr} → terms.Pinned a → is_constant region a ≡ true
+    -- What it has read ahead makes no difference.
+    pub without : {boot : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic} (ours : Reach)
+        → IsCalm boot mmu ahead apic → IsCalm boot mmu (Option.map (only_kept ours) ahead) apic
+    pub with_all : {boot : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic} (ours : Reach)
+        → IsCalm boot mmu (Option.map (only_kept ours) ahead) apic → IsCalm boot mmu ahead apic
+    -- The kernel's memory is mapped where it is, and may be written and run.
+    pub finds : {boot : Regs} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic} {contents : Contents}
+        {address : Bits 64} {access : Access} {event : Option MemEvent} {found : Translation}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic → terms.IsReady contents
+        → Mmu.Translate cfg.profile cpu (Config.isRam cfg) (Regs-paging boot) mmu (Lookup.linear address access)
+            event found after
+        → ((it : MemEvent) → event ≡ some it → Shows contents it)
+        → 0x10_0000 ≤ toNat address → toNat address < 0x200_0000
+        -- The last 2 MiB of each processor's memory are for its processes.
+        → toNat address / 0x20_0000 % 4 < 3
+        → is_ordinary access ≡ true
+        → (only_reads event ≡ true) × IsCalm boot after ahead apic × (found ≡ Translation.ok (toNat address))
+    -- Nothing is mapped in the upper half.
+    pub refuses : {boot : Regs} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic} {contents : Contents}
+        {address : Bits 64} {access : Access} {event : Option MemEvent} {found : Translation}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic → terms.IsReady contents
+        → Mmu.Translate cfg.profile cpu (Config.isRam cfg) (Regs-paging boot) mmu (Lookup.linear address access)
+            event found after
+        → ((it : MemEvent) → event ≡ some it → Shows contents it)
+        → (Bits.field address 39 9 ≡ 0 → ⊥)
+        → (only_reads event ≡ true) × IsCalm boot after ahead apic
+          × ((cause : PageFaultCause) × (found ≡ Translation.pageFault cause))
+    pub walks : {boot : Regs} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic} {contents : Contents}
+        {event : MemEvent}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic → terms.IsReady contents
+        → Mmu.Fill cfg.profile cpu (Regs-paging boot) mmu event after
+        → Shows contents event
+        → (is_read event ≡ true) × IsCalm boot after ahead apic
+    pub never_marks : {boot : Regs} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic} {contents : Contents}
+        {address : Bits 64} {access : Access} {is_nested : Bool} {event : MemEvent}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic → terms.IsReady contents
+        → Mmu.SetDirty cfg.profile cpu (Regs-paging boot) mmu (Lookup.linear address access) is_nested event after
+        → ⊥
+    pub reads_ahead : {boot : Regs} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic} {contents : Contents}
+        {address : Bits 64} {access : Access} {event : MemEvent} {it : ReadAhead}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic → terms.IsReady contents
+        → ReadAhead.Step cfg.profile cpu (Config.isRam cfg) (Regs-paging boot) address access mmu ahead event after it
+        → Shows contents event
+        → (is_read event ≡ true) × IsCalm boot after (some it) apic
+    pub drops_failed : {boot : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic
+        → IsCalm boot (Mmu.change (Regs-paging boot) mmu TlbOp.dropFailedWalks) ahead apic
+    pub evicts : {boot : Regs} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+        → terms.IsSet boot → IsCalm boot mmu ahead apic → Mmu.Evict mmu after → IsCalm boot after ahead apic
+    pub answered : {boot : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic} (request : Req)
+        → IsCalm boot mmu ahead apic
+        → IsCalm boot mmu (Option.bind ahead λ it. ReadAhead.after it (Regs-paging boot) false request) apic
+    pub never_early : {boot : Regs} {mmu : Mmu} {it : ReadAhead} {apic : Apic} (request : Req)
+        → IsCalm boot mmu (some it) apic
+        → ReadAhead.answer it request ≡ none
+    pub hears_timer : {boot : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+        → IsCalm boot mmu ahead apic → IsCalm boot mmu ahead (Apic-receive apic ApicSignal.timer)
+    pub ticks : {boot : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic} (r : Regs) (time : ℕ)
+        (which : TimerKind)
+        → IsCalm boot mmu ahead apic
+        → IsCalm boot mmu ahead (Apic-pulse apic r time which).0
+          × ((signal : ApicSignal) → (Apic-pulse apic r time which).1 ≡ some signal → signal ≡ ApicSignal.timer)
+    -- Interrupts are off.
+    pub left_alone : {boot r : Regs} {mmu : Mmu} {ahead : Option ReadAhead} {apic after : Apic} {e : Accepted}
+        → terms.IsSet boot → blanked r ≡ blanked boot → IsCalm boot mmu ahead apic
+        → Status-accepts Status.ready e ≡ true
+        → Accept cfg.profile r apic e after
+        → ⊥

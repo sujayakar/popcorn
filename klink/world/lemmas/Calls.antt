@@ -1,0 +1,172 @@
+-- What a call of a gate is to the kernel's process, once the gate has done its work.
+
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Proofs.Tests use eqb_self
+from Rattle.bare.specs.Lemmas.Acting use AllBy
+from std.Logic use inr
+from std.Bool use ◌||◌
+from std.Logic use inl
+from RattleThreads.Buffers use seen_by, assigned
+from std.List use ◌++◌
+from RattleThreads.Buffers use Store
+from Rattle.x86_processor.specs.Lemmas.User.Memory use assigned_other
+from RattleThreads.Buffers use CanAct
+from RattleThreads.Buffers use lets_write
+from RattleThreads.Buffers use after_action
+from RattleThreads.Buffers use IsPlain
+from RattleThreads.Buffers use Action
+from RattleThreads.Buffers use Log
+from RattleThreads.Buffers use patched
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Patch
+from std.List use ◌∷◌
+from RattleLanguage.Options use any
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Permits, Holds
+from std.Path use ap, ◌∙◌
+from Prim.Native.Nat use ◌<◌
+from std.Logic use ◌≢◌
+from std.List use [], List
+from RattleThreads.Kernel use whole_pages, wakes
+from RattleThreads.Kernel use claims_stack
+from native.Bool use eqb-eq-true_iff, eqb
+from X86.Proofs.Basics use by_cases
+from Prim.Native.Nat use ℕ
+from std.Option use Option, none, some
+from std.Path use sym, subst, ◌≡◌
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use remaps
+from std.Bool use false≢true, cond, true
+from std.Bool use false
+from std.Bool use Bool
+from RattleThreads.Kernel use found_in, Service
+from std.Path use refl
+from RattleThreads.Runs use is_update, MayWrite, is_pinned, IsSound, ProcessSteps, service_of
+from RattleFunction.Processor use Rights, Processor
+from RattleThreads.Machine use other_step, advancing, MayRetire, MayBeAlone, ProcessStep, woken_up, KernelStep, Phase, UserStep, Label, with_task, Task, Process, Host
+
+pub assigned_same : {A : Type 0} (f : ℕ → A) (id : ℕ) (x : A) → assigned f id x id ≡ x
+assigned_same f id x = rw (eqb_self id) refl
+
+pub assigned_else : {A : Type 0} (f : ℕ → A) (id : ℕ) (x : A) (other : ℕ) → other ≢ id → assigned f id x other ≡ f other
+assigned_else f id x other differs = rw (is_other (eqb other id) refl) refl
+  where
+    is_other : (b : Bool) → eqb other id ≡ b → eqb other id ≡ false
+    is_other true same = absurd (differs ((eqb-eq-true_iff other id).0 same))
+    is_other false off = off
+
+mod _ {processor : Processor} (host : Host processor) (id : ThreadId) where
+  -- The process has had an answer, and goes on with `after`. Nothing else has changed that anyone sees.
+  pub record Called (now : Process processor) (after : processor.Registers) : Type 0 where
+    pub labels : List Label
+    pub later : Process processor
+    pub steps : ProcessSteps host now labels later
+    pub goes_on : later.ended ≡ none
+    pub task : later.tasks id ≡ Task.ready after
+    pub others : (other : ThreadId) → other ≢ id
+        → (later.tasks other ≡ now.tasks other) × (later.stable other ≡ now.stable other)
+    pub memory : later.memory ≡ now.memory
+    pub mapped : later.mapped ≡ now.mapped
+    pub task_count : later.task_count ≡ now.task_count
+    pub trace : later.trace ≡ now.trace
+    pub own : AllBy id steps
+    pub leaving : later.leaving ≡ now.leaving
+
+  mod _ (now : Process processor) {before after : processor.Registers} {service : Service}
+      (goes_on : now.ended ≡ none) (is_ready : now.tasks id ≡ Task.ready before)
+      (asks : host.kernel.service_at before ≡ some service) where
+    abbrev task_in : Phase → Task processor
+    task_in phase = Task.in_kernel before (found_in (seen_by now.memory id) service) phase
+
+    abbrev inside : Phase → Process processor → Process processor
+    inside phase p = with_task p id (task_in phase)
+
+    -- One step of the kernel's answers.
+    pub answers : {result : ℤ} (then : Process processor)
+        → KernelStep host (inside Phase.entered now) id before (found_in (seen_by now.memory id) service) Phase.entered
+            (Phase.answered result) then
+        → host.kernel.Resumes before result after
+        → then.ended ≡ none
+        → then.tasks ≡ (inside Phase.entered now).tasks
+        → then.stable ≡ now.stable
+        → then.memory ≡ now.memory
+        → then.mapped ≡ now.mapped
+        → then.task_count ≡ now.task_count
+        → then.trace ≡ now.trace
+        → then.leaving ≡ now.leaving
+        → Called now after
+    answers {result} then step resumes going tasks stable memory mapped count trace leaving = record {
+      labels = [ advancing id, other_step, other_step ];
+      later = with_task (inside (Phase.answered result) then) id (Task.ready after);
+      steps =
+          ProcessSteps.then_steps id goes_on (ProcessStep.by_user is_ready (UserStep.enters asks))
+            (ProcessSteps.then_steps id goes_on
+              (ProcessStep.by_kernel (assigned_same now.tasks id _) step)
+              (ProcessSteps.then_steps id going
+                (ProcessStep.by_user (assigned_same then.tasks id _) (UserStep.resumes resumes))
+                ProcessSteps.stays));
+      goes_on = going;
+      task = assigned_same (inside (Phase.answered result) then).tasks id (Task.ready after);
+      others = λ other differs.
+          (assigned_else (inside (Phase.answered result) then).tasks id (Task.ready after) other differs
+            ∙ assigned_else then.tasks id (task_in (Phase.answered result)) other differs ∙ ap (λ f. f other) tasks
+            ∙ assigned_else now.tasks id (task_in Phase.entered) other differs, ap (λ f. f other) stable);
+      memory = memory;
+      mapped = mapped;
+      task_count = count;
+      trace = trace;
+      own = (refl, (refl, (refl, tt)));
+      leaving = leaving;
+    }
+
+  -- The kernel has its answer already,
+  pub resumes_now : {now : Process processor} {before after : processor.Registers} {service : Service} {result : ℤ}
+      → now.ended ≡ none
+      → now.tasks id ≡ Task.in_kernel before service (Phase.answered result)
+      → host.kernel.Resumes before result after
+      → Called now after
+  resumes_now {now} {after} goes_on waits resumes = record {
+    labels = [ other_step ];
+    later = with_task now id (Task.ready after);
+    steps =
+        ProcessSteps.then_steps id goes_on
+          (ProcessStep.by_user waits (UserStep.resumes resumes)) ProcessSteps.stays;
+    goes_on = goes_on;
+    task = assigned_same now.tasks id (Task.ready after);
+    others = λ other differs. (assigned_else now.tasks id (Task.ready after) other differs, refl);
+    memory = refl;
+    mapped = refl;
+    task_count = refl;
+    trace = refl;
+    own = (refl, tt);
+    leaving = refl;
+  }
+
+  -- or it comes to that by a step that nobody else sees.
+  pub answers_now : {now : Process processor} {before after : processor.Registers} {service : Service} {phase : Phase} {result : ℤ}
+      → now.ended ≡ none
+      → now.tasks id ≡ Task.in_kernel before service phase
+      → KernelStep host now id before service phase (Phase.answered result) now
+      → host.kernel.Resumes before result after
+      → Called now after
+  answers_now {now} {before} {after} {service} {result} goes_on waits step resumes = record {
+    labels = [ other_step, other_step ];
+    later = with_task between id (Task.ready after);
+    steps =
+        ProcessSteps.then_steps id goes_on (ProcessStep.by_kernel waits step)
+          (ProcessSteps.then_steps id goes_on
+            (ProcessStep.by_user (assigned_same now.tasks id _) (UserStep.resumes resumes)) ProcessSteps.stays);
+    goes_on = goes_on;
+    task = assigned_same between.tasks id (Task.ready after);
+    others = λ other differs.
+        (assigned_else between.tasks id (Task.ready after) other differs ∙ assigned_else now.tasks id _ other differs, refl);
+    memory = refl;
+    mapped = refl;
+    task_count = refl;
+    trace = refl;
+    own = (refl, (refl, tt));
+    leaving = refl;
+  }
+    where
+      between : Process processor
+      between = with_task now id (Task.in_kernel before service (Phase.answered result))

@@ -1,0 +1,498 @@
+-- What a processor finds in memory doesn't change as the memory of others is taken for frozen, and what it
+-- writes changes both alike.
+
+use X86.Config.Profile
+from X86.Base.Bits use Byte
+from std.Bool use cond
+from X86.Std.List use ◌∈◌
+from std.Bool use false≢true
+from Alone.Masks use never_there
+from X86.Config.Choice use Choice
+from Alone.Lists use filter_map_same
+from X86.Machine.Memory use BufferedFence
+from Alone.Masks use masked_none
+from Alone.Masks use Apart
+from X86.Proofs.Basics use map_same
+from Alone.Masks use apart_from
+from Alone.Masks use map_append
+from X86.Machine.Memory use enqueue
+from X86.Proofs.Basics use and_left
+from Alone.Masks use overlaps_here
+from X86.Machine.Memory use RmwKind
+from Alone.Masks use forwards_here
+from X86.Machine.Memory use forwardsWhole
+from X86.Config.Profile use Profile
+from Alone.Masks use avoided_here
+from X86.Base.Address use overlap
+from Alone.Masks use same_fences
+from X86.Machine.Memory use BufferEntry-isFence
+from Alone.Reach use Within
+from Alone.Masks use entry_bytes
+from Alone.Masks use same_snooped
+from X86.Machine.Memory use BufferEntry-snooped
+from Alone.Masks use written_here
+from Alone.Masks use entries_bytes
+from X86.Machine.Memory use BufferEntry-bytes
+from Alone.Masks use masked_entry
+from Alone.Masks use writes_nowhere_else
+from Alone.Masks use writes_here
+from Alone.Masks use masked
+from Alone.Machine use only_one
+from Alone.View use IsReach
+from Alone.Reach use Reach
+from Alone.Lists use filter_map, filter_twice, flatMap_same, holds_same
+from Alone.View use contents_of, held_by, is_near_copy, memory_of
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, Loc, PAddr, byteAfter
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use !◌, Fin, eqBits, eqBool, eqFin, eqNat, ◌!=◌, ◌==◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, Memory, Prefetched, Prefetched-miss, Prefetched-note, StoreKind, codeView,
+    eqAgent, fetched, land, markMissed, noteWrites, setBuffer, setPrefetched, stale, unsettled
+from X86.Proofs.Basics use beq_false_of_ne, by_cases, eq_of_beq, get_set_other, get_set_same, map_congr_left
+from X86.Proofs.Bytes use Contents-get_write
+from X86.Std.Fin use first
+use X86.Std.List
+use X86.Std.Option
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (k : Fin n) (ours : Reach) (fits : IsReach ours) (frozen : Contents) where
+  abbrev me : Agent (Fin n)
+  me = Agent.processor k
+
+  abbrev one : Agent (Fin 1)
+  one = Agent.processor (first 0)
+
+  abbrev V : Memory (Fin n) → Memory (Fin 1)
+  V = memory_of k ours frozen
+
+  abbrev near : PAddr → Bool
+  near = ours.loads
+
+  abbrev C : Contents → Contents
+  C = contents_of ours frozen
+
+  -- ## What every agent has
+
+  mod _ {A : Type 0} (pick : List A → List A) (none : pick [] ≡ []) where
+    abbrev seen : Table (Agent (Fin n)) (List A) → Table (Agent (Fin 1)) (List A)
+    seen t = Table.ofFn (held_by k λ who. pick (Table.get t who))
+
+    pub set_mine : (t : Table (Agent (Fin n)) (List A)) (x : List A)
+        → seen (Table.set t me x) ≡ Table.set (seen t) one (pick x)
+    unfolding Table.get Table.ofFn
+    set_mine t x = Table.ext _ _ at
+      where
+        at : (who : Agent (Fin 1))
+            → Table.get (seen (Table.set t me x)) who
+              ≡ Table.get (Table.set (seen t) one (pick x)) who
+        at (Agent.processor i) =
+            ap pick (get_set_same t me x)
+            ∙ sym (get_set_same (seen t) one (pick x))
+            ∙ ap (λ i. Table.get (Table.set (seen t) one (pick x)) (Agent.processor i))
+                (sym (only_one i))
+        at (Agent.device d) = sym (
+            get_set_other (seen t) one (Agent.device d) (pick x)
+              (beq_false_of_ne (Agent.device d) one cc))
+
+    pub set_other : (t : Table (Agent (Fin n)) (List A)) (who : Agent (Fin n)) (x : List A)
+        → (me == who) ≡ false
+        → seen (Table.set t who x) ≡ seen t
+    unfolding Table.get Table.ofFn
+    set_other t who x other = Table.ext _ _ at
+      where
+        at : (which : Agent (Fin 1))
+            → Table.get (seen (Table.set t who x)) which ≡ Table.get (seen t) which
+        at (Agent.processor _) = ap pick (get_set_other t who me x other)
+        at (Agent.device _) = refl
+
+  -- ## Contents
+
+  pub is_near_there : (now : Contents) (a : PAddr)
+      → near a ≡ true
+      → Table.get (C now) a ≡ Table.get now a
+  unfolding Table.get Table.ofFn
+  is_near_there now a inside = rw inside refl
+
+  pub is_far_there : (now : Contents) (a : PAddr)
+      → near a ≡ false
+      → Table.get (C now) a ≡ Table.get frozen a
+  unfolding Table.get Table.ofFn
+  is_far_there now a outside = rw outside refl
+
+  pub write_seen :
+      (now : Contents) (bytes : Bytes) → C (Contents-write now bytes) ≡ Contents-write (C now) (masked near bytes)
+  write_seen now bytes = Table.ext _ _ λ a.
+      by_cases (near a)
+        (λ here.
+          is_near_there _ a here
+          ∙ Contents-get_write now bytes a
+          ∙ ap (λ b. byteAfter a b bytes) (sym (is_near_there now a here))
+          ∙ sym (writes_here near bytes a _ here)
+          ∙ sym (Contents-get_write _ (masked near bytes) a))
+        λ far.
+          is_far_there _ a far
+          ∙ sym (is_far_there now a far)
+          ∙ sym (writes_nowhere_else near bytes a _ far)
+          ∙ sym (Contents-get_write _ (masked near bytes) a)
+
+  -- ## What the processor sees of it
+
+  mod _ (m : Memory (Fin n)) where
+    pub near_buffer :
+        Table.get (V m).buffer one ≡ List.map (masked_entry near) (Table.get m.buffer me)
+    unfolding Table.get Table.ofFn
+    near_buffer = refl
+
+    pub near_copies :
+        Table.get (V m).prefetched one ≡ List.filter (is_near_copy ours) (Table.get m.prefetched me)
+    unfolding Table.get Table.ofFn
+    near_copies = refl
+
+    pub near_pending : Memory.pending (V m) one ≡ List.map (masked near) (Memory.pending m me)
+    unfolding Memory.pending
+    near_pending =
+        ap (List.map BufferEntry-bytes) near_buffer ∙ entries_bytes near (Table.get m.buffer me)
+
+    pub same_view : (a : PAddr)
+        → near a ≡ true
+        → Table.get (Memory.view (V m) one) a ≡ Table.get (Memory.view m me) a
+    unfolding Memory.view
+    same_view a here =
+        Table.get_ofFn _ a
+        ∙ ap (List.foldl (byteAfter a) (Table.get (C m.contents) a)) near_pending
+        ∙ written_here near (Memory.pending m me) a _ here
+        ∙ ap (λ b. List.foldl (byteAfter a) b (Memory.pending m me)) (is_near_there m.contents a here)
+        ∙ sym (Table.get_ofFn _ a)
+
+    pub same_code :
+        (a : PAddr) → near a ≡ true → Table.get (codeView (V m) one) a ≡ Table.get (codeView m me) a
+    unfolding codeView
+    same_code a here =
+        Table.get_ofFn _ a
+        ∙ ap
+            (λ q.
+              List.foldl (byteAfter a) (Table.get (C m.contents) a)
+                (List.map BufferEntry-bytes (List.filter BufferEntry-snooped q)))
+            near_buffer
+        ∙ ap (List.foldl (byteAfter a) (Table.get (C m.contents) a)) (snooped (Table.get m.buffer me))
+        ∙ written_here near
+            (List.map BufferEntry-bytes (List.filter BufferEntry-snooped (Table.get m.buffer me))) a
+            (Table.get (C m.contents) a) here
+        ∙ ap
+            (λ b.
+              List.foldl (byteAfter a) b
+                (List.map BufferEntry-bytes (List.filter BufferEntry-snooped (Table.get m.buffer me))))
+            (is_near_there m.contents a here)
+        ∙ sym (Table.get_ofFn _ a)
+      where
+        snooped : (q : List BufferEntry)
+            → List.map BufferEntry-bytes
+                (List.filter BufferEntry-snooped (List.map (masked_entry near) q))
+              ≡ List.map (masked near)
+                  (List.map BufferEntry-bytes (List.filter BufferEntry-snooped q))
+        snooped [] = refl
+        snooped (e ∷ rest) =
+            by_cases (BufferEntry-snooped e)
+              (λ is.
+                rw (same_snooped near e ∙ is) (
+                  rw is λ i. entry_bytes near e i ∷ snooped rest i))
+              λ isnt. rw (same_snooped near e ∙ isnt) (rw isnt (snooped rest))
+
+    pub same_holds : (bytes : Bytes)
+        → Within near (Bytes-loc bytes)
+        → Contents-holds (Memory.view (V m) one) bytes ≡ Contents-holds (Memory.view m me) bytes
+    same_holds bytes inside = holds_same _ _ bytes λ a listed. same_view a (inside a listed)
+
+    pub same_contents : (bytes : Bytes)
+        → Within near (Bytes-loc bytes)
+        → Contents-holds (V m).contents bytes ≡ Contents-holds m.contents bytes
+    same_contents bytes inside =
+        holds_same _ _ bytes λ a listed. is_near_there m.contents a (inside a listed)
+
+    -- ## Its buffer
+
+    pub same_drained : Memory.drained (V m) one ≡ Memory.drained m me
+    unfolding Memory.drained
+    same_drained = ap List.isEmpty near_buffer ∙ go (Table.get m.buffer me)
+      where
+        go : (q : List BufferEntry) → List.isEmpty (List.map (masked_entry near) q) ≡ List.isEmpty q
+        go [] = refl
+        go (_ ∷ _) = refl
+
+    pub same_fenced : Memory.fenced (V m) one ≡ Memory.fenced m me
+    unfolding Memory.fenced
+    same_fenced =
+        ap (λ q. List.any q (BufferEntry-isFence BufferedFence.mfence)) near_buffer
+        ∙ same_fences near BufferedFence.mfence (Table.get m.buffer me)
+
+    pub same_avoids : (loc : Loc) → Within near loc → Memory.avoids (V m) one loc ≡ Memory.avoids m me loc
+    unfolding Memory.avoids
+    same_avoids loc inside =
+        ap (λ stores. ! List.any stores λ s. overlap loc (Bytes-loc s)) near_pending
+        ∙ ap !◌ (avoided_here near (Memory.pending m me) loc inside)
+
+    pub same_canLoad : (p : Profile) (loc : Loc)
+        → Within near loc
+        → Memory.canLoad p (V m) one loc ≡ Memory.canLoad p m me loc
+    unfolding Memory.canLoad
+    same_canLoad p loc inside = λ i.
+        ! same_fenced i
+        && (Profile.allows p Choice.partialForwarding
+          || (ap (λ stores. forwardsWhole stores loc) near_pending
+                ∙ forwards_here near (Memory.pending m me) loc inside)
+              i)
+
+    pub same_canRmw : (p : Profile) (loc : Loc) (who : RmwKind)
+        → Within near loc
+        → Memory.canRmw p (V m) one loc who ≡ Memory.canRmw p m me loc who
+    unfolding Memory.canRmw
+    same_canRmw p loc RmwKind.lock inside = same_drained
+    same_canRmw p loc RmwKind.implicit inside = λ i.
+        same_drained i || (Profile.allows p Choice.postingKeepsBuffer && same_avoids loc inside i)
+
+    pub same_canWalkUpdate : (p : Profile) (loc : Loc)
+        → Within near loc
+        → Memory.canWalkUpdate p (V m) one loc ≡ Memory.canWalkUpdate p m me loc
+    unfolding Memory.canWalkUpdate
+    same_canWalkUpdate p loc inside = λ i.
+        same_drained i
+        || (Profile.allows p Choice.markKeepsBuffer
+          && (same_avoids loc inside i
+            || (Profile.allows p Choice.markPassesStore && ! same_fenced i)))
+
+    pub same_unsettled :
+        (loc : Loc) → Within near loc → Memory.unsettled (V m) one loc ≡ Memory.unsettled m me loc
+    unfolding Memory.unsettled
+    same_unsettled loc inside =
+        ap
+            (λ q.
+              List.any q
+                λ e. ! BufferEntry-snooped e && overlap loc (Bytes-loc (BufferEntry-bytes e)))
+            near_buffer
+          ∙ go (Table.get m.buffer me)
+      where
+        go : (q : List BufferEntry)
+            → List.any (List.map (masked_entry near) q)
+                (λ e. ! BufferEntry-snooped e && overlap loc (Bytes-loc (BufferEntry-bytes e)))
+              ≡ List.any q
+                  (λ e. ! BufferEntry-snooped e && overlap loc (Bytes-loc (BufferEntry-bytes e)))
+        go [] = refl
+        go (e ∷ rest) = λ i.
+            (! same_snooped near e i
+              && (ap (λ bytes. overlap loc (Bytes-loc bytes)) (entry_bytes near e)
+                    ∙ overlaps_here near loc (BufferEntry-bytes e) inside)
+                  i)
+            || go rest i
+
+    -- ## Its copies of code
+
+    abbrev Code : Loc → Type 0
+    Code = Within ours.fetches
+
+    pub same_stale : (a : PAddr) → ours.fetches a ≡ true → stale (V m) one a ≡ stale m me a
+    unfolding stale
+    same_stale a here = rw (same_view a (fits.loads_code a here)) (
+        ap (List.filter _) near_copies
+        ∙ filter_twice (is_near_copy ours) _ (Table.get m.prefetched me) λ x found.
+          subst (λ a. ours.fetches a ≡ true)
+            (sym (eq_of_beq x.addr a (and_left (x.addr == a) _ found))) here)
+
+    pub same_stales :
+        (loc : Loc) → Code loc → List.flatMap (stale (V m) one) loc ≡ List.flatMap (stale m me) loc
+    same_stales loc inside = flatMap_same _ _ loc λ a listed. same_stale a (inside a listed)
+
+    pub same_fetched : (loc : Loc) → Code loc → fetched (V m) one loc ≡ fetched m me loc
+    unfolding fetched
+    same_fetched loc inside =
+        rw (same_stales loc inside,
+            map_congr_left (Table.get (Memory.view (V m) one)) (Table.get (Memory.view m me)) loc
+              λ a listed. same_view a (fits.loads_code a (inside a listed)))
+          refl
+
+  -- ## How it changes
+
+  mod _ (m : Memory (Fin n)) where
+    pub buffer_mine : (q : List BufferEntry)
+        → V (setBuffer m me q) ≡ setBuffer (V m) one (List.map (masked_entry near) q)
+    unfolding setBuffer
+    buffer_mine q =
+        λ i. record (V m) { buffer = set_mine (List.map (masked_entry near)) refl m.buffer q i }
+
+    pub buffer_other : (who : Agent (Fin n)) (q : List BufferEntry)
+        → (me == who) ≡ false
+        → V (setBuffer m who q) ≡ V m
+    unfolding setBuffer
+    buffer_other who q other =
+        λ i. record (V m) {
+          buffer = set_other (List.map (masked_entry near)) refl m.buffer who q other i;
+        }
+
+    pub added : (e : BufferEntry)
+        → V (enqueue m me e) ≡ enqueue (V m) one (masked_entry near e)
+    unfolding enqueue
+    added e =
+        buffer_mine _
+        ∙ ap (setBuffer (V m) one) (
+            map_append (masked_entry near) (Table.get m.buffer me) [ e ]
+            ∙ ap (◌++ [ masked_entry near e ]) (sym (near_buffer m)))
+
+    pub copies_mine : (copies : List Prefetched)
+        → V (setPrefetched m me copies)
+          ≡ setPrefetched (V m) one (List.filter (is_near_copy ours) copies)
+    unfolding setPrefetched
+    copies_mine copies = λ i. record (V m) {
+      prefetched = set_mine (List.filter (is_near_copy ours)) refl m.prefetched copies i;
+    }
+
+    pub copies_other : (who : Agent (Fin n)) (copies : List Prefetched)
+        → (me == who) ≡ false
+        → V (setPrefetched m who copies) ≡ V m
+    unfolding setPrefetched
+    copies_other who copies other = λ i. record (V m) {
+      prefetched =
+          set_other (List.filter (is_near_copy ours)) refl m.prefetched who copies other i;
+    }
+
+    pub note_mine : (kind : StoreKind) (loc : Loc)
+        → V (noteWrites m me kind loc) ≡ noteWrites (V m) one kind loc
+    unfolding noteWrites Prefetched-note
+    note_mine kind loc =
+        copies_mine _
+        ∙ ap (setPrefetched (V m) one) (
+            filter_map (is_near_copy ours) (λ x. Prefetched-note x kind loc)
+              (Table.get m.prefetched me) (λ x. refl)
+            ∙ ap (List.map λ x. Prefetched-note x kind loc) (sym (near_copies m)))
+
+    pub note_other : (who : Agent (Fin n)) (kind : StoreKind) (loc : Loc)
+        → (me == who) ≡ false
+        → V (noteWrites m who kind loc) ≡ V m
+    unfolding noteWrites
+    note_other who kind loc other = copies_other who _ other
+
+  mod _ (m : Memory (Fin n)) (bytes : Bytes) where
+    abbrev changed : Contents → Bytes → Loc
+    changed now bytes = Bytes-loc (List.filter (λ y. y.1 != Table.get now y.0) bytes)
+
+    changed_here : (bytes : Bytes) (a : PAddr)
+        → near a ≡ true
+        → List.contains (changed (V m).contents (masked near bytes)) a
+          ≡ List.contains (changed m.contents bytes) a
+    unfolding Bytes-loc
+    changed_here [] a here = refl
+    changed_here (y ∷ rest) a here =
+        by_cases (near y.0)
+          (λ kept.
+            rw kept (
+              rw (is_near_there m.contents y.0 kept) (
+                by_cases (y.1 != Table.get m.contents y.0)
+                  (λ new. rw new (ap ((a == y.0) ||◌) (changed_here rest a here)))
+                  λ old. rw old (changed_here rest a here))))
+          λ far.
+            rw far (
+              by_cases (y.1 != Table.get m.contents y.0)
+                (λ new. rw new (rw (apart_from near here far) (changed_here rest a here)))
+                λ old. rw old (changed_here rest a here))
+
+    missed_seen :
+        Table.ofFn (held_by k λ who. List.filter (is_near_copy ours) (Table.get (markMissed m bytes) who))
+        ≡ markMissed (V m) (masked near bytes)
+    unfolding markMissed Prefetched-miss Table.get Table.ofFn Table.map
+    missed_seen = Table.ext _ _ at
+      where
+        at : (who : Agent (Fin 1))
+            → Table.get
+                (Table.ofFn
+                  (held_by k λ who.
+                    List.filter (is_near_copy ours) (Table.get (markMissed m bytes) who)))
+                who
+              ≡ Table.get (markMissed (V m) (masked near bytes)) who
+        at (Agent.processor _) =
+            filter_map_same (is_near_copy ours)
+              (λ x. Prefetched-miss x (changed m.contents bytes))
+              (λ x. Prefetched-miss x (changed (V m).contents (masked near bytes)))
+              (Table.get m.prefetched me) (λ x. refl)
+              λ x kept i. record x {
+                missed =
+                    x.missed || sym (changed_here bytes x.addr (fits.loads_code x.addr kept)) i;
+              }
+        at (Agent.device _) = refl
+
+    -- **Whatever is written, the processor sees what of it lies in its own memory.**
+    pub landed : (noticed : Bool) → V (land m noticed bytes) ≡ land (V m) noticed (masked near bytes)
+    unfolding land Memory.overwrite
+    landed true = λ i. record (V m) { contents = write_seen m.contents bytes i }
+    landed false = λ i. record (V m) {
+      contents = write_seen m.contents bytes i;
+      prefetched = missed_seen i;
+    }
+
+  -- What others may write: it leaves the bytes that this processor may load as they are, and is no code of its own.
+  abbrev pub Unharmed : Contents → Bytes → Type 0
+  Unharmed now bytes =
+      ((a : PAddr) → near a ≡ true → Table.get (Contents-write now bytes) a ≡ Table.get now a)
+      × Apart ours.fetches (Bytes-loc bytes)
+
+  pub land_other : (m : Memory (Fin n)) (bytes : Bytes) (noticed : Bool)
+      → Unharmed m.contents bytes
+      → V (land m noticed bytes) ≡ V m
+  unfolding land Memory.overwrite markMissed Prefetched-miss Table.get Table.ofFn Table.map Bytes-loc
+  land_other m bytes noticed (same, apart) = go noticed
+    where
+      not_mine : (a : PAddr) (loc : Loc) → ours.fetches a ≡ true → Apart ours.fetches loc → List.contains loc a ≡ false
+      not_mine a loc code apart = never_there loc a λ listed. false≢true (sym (apart a listed) ∙ code)
+
+      with_first : (b : Bool) (y : PAddr × Byte) (rest : Bytes) → ours.fetches y.0 ≡ false
+          → Apart ours.fetches (Bytes-loc rest)
+          → Apart ours.fetches (Bytes-loc (cond b (y ∷ rest) rest))
+      with_first true y rest first others _ ◌∈◌.head = first
+      with_first true y rest first others a (◌∈◌.tail listed) = others a listed
+      with_first false y rest first others a listed = others a listed
+
+      fewer : (ys : Bytes) → Apart ours.fetches (Bytes-loc ys)
+          → Apart ours.fetches (Bytes-loc (List.filter (λ y. y.1 != Table.get m.contents y.0) ys))
+      fewer [] apart = apart
+      fewer (y ∷ rest) apart =
+          let others = fewer rest λ a listed. apart a (◌∈◌.tail listed) in
+          by_cases (y.1 != Table.get m.contents y.0)
+            (λ new. rw new (with_first true y _ (apart y.0 ◌∈◌.head) others))
+            λ old. rw old others
+
+      or_false : (b c : Bool) → c ≡ false → b || c ≡ b
+      or_false true c _ = refl
+      or_false false c is_not = is_not
+
+      loads_same : contents_of ours frozen (Contents-write m.contents bytes) ≡ contents_of ours frozen m.contents
+      loads_same = Table.ext _ _ λ a. at a (ours.loads a) refl
+        where
+          at : (a : PAddr) (b : Bool) → ours.loads a ≡ b
+              → cond (ours.loads a) (Table.get (Contents-write m.contents bytes) a) (Table.get frozen a)
+                ≡ cond (ours.loads a) (Table.get m.contents a) (Table.get frozen a)
+          at a true here = ap (λ b. cond (ours.loads a) b (Table.get frozen a)) (same a here)
+          at a false away = rw away refl
+
+      copies_same : Table.ofFn (held_by k λ who. List.filter (is_near_copy ours) (Table.get (markMissed m bytes) who))
+          ≡ (V m).prefetched
+      copies_same = Table.ext _ _ at
+        where
+          at : (who : Agent (Fin 1))
+              → Table.get (Table.ofFn
+                    (held_by k λ who. List.filter (is_near_copy ours) (Table.get (markMissed m bytes) who))) who
+                ≡ Table.get (V m).prefetched who
+          at (Agent.processor _) =
+              filter_map_same (is_near_copy ours)
+                (λ x. Prefetched-miss x (changed m bytes m.contents bytes)) (λ x. x)
+                (Table.get m.prefetched me) (λ x. refl)
+                (λ x kept i. record x {
+                  missed = or_false x.missed _ (not_mine x.addr _ kept (fewer bytes apart)) i;
+                })
+              ∙ map_same (λ x. x) _ λ x. refl
+          at (Agent.device _) = refl
+
+      go : (noticed : Bool) → V (land m noticed bytes) ≡ V m
+      go true = λ i. record (V m) { contents = loads_same i }
+      go false = λ i. record (V m) { contents = loads_same i; prefetched = copies_same i }

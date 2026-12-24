@@ -1,6 +1,10 @@
 -- What the claims of `Evaluate` say about a computation, whatever the machine answers.
 
-from Microkernel.Confined use is_mine
+from X86.Machine.Request use PlatformReq
+from Microkernel.Stub.Evaluate use claim_posts
+from Microkernel.Stub.Evaluate use claim_sent
+from X86.State.Apic use ApicMessage
+from Microkernel.Confined use may_load
 from Microkernel.Stub.Evaluate use
     Claims, Hold, Mem, Side, all_of, both, claim, each, for_bits, is_harmless, is_low, is_ordinary,
     is_code, none_of, overlay, run, saves, shown, still, tree
@@ -31,6 +35,7 @@ first_or a _ = a
 
 later_of : Side → Side
 later_of (Side.this _ rest) = rest
+later_of (Side.sends _ rest) = rest
 later_of side = side
 
 left_of : Side → Side
@@ -45,6 +50,26 @@ pub hold_claim : (x y : Regs × Apic) (rest : Claims) → Hold (claim x y rest) 
 unfolding first_or later_of
 hold_claim x y none h = absurd h
 hold_claim x y (some (l, r)) h = (ap (first_or x) h, ap later_of h)
+
+sent_or : ApicMessage → Side → ApicMessage
+sent_or a (Side.sends x _) = x
+sent_or a _ = a
+
+pub hold_sent : (x y : ApicMessage) (rest : Claims) → Hold (claim_sent x y rest) → (x ≡ y) × Hold rest
+unfolding sent_or later_of
+hold_sent x y none h = absurd h
+hold_sent x y (some (l, r)) h = (ap (sent_or x) h, ap later_of h)
+
+pub hold_posts : (xs ys : List ApicMessage) (rest : Claims)
+    → Hold (claim_posts xs ys rest)
+    → (xs ≡ ys) × Hold rest
+hold_posts [] [] rest h = (refl, h)
+hold_posts (x ∷ xs) (y ∷ ys) rest h =
+    let (one, more) = hold_sent x y (claim_posts xs ys rest) h in
+    let (others, last) = hold_posts xs ys rest more in
+    ((λ i. one i ∷ others i), last)
+hold_posts [] (_ ∷ _) rest h = absurd h
+hold_posts (_ ∷ _) [] rest h = absurd h
 
 pub hold_both : (a b : Claims) → Hold (both a b) → Hold a × Hold b
 unfolding left_of right_of
@@ -83,17 +108,23 @@ plus (suc n) m = suc (plus n m)
 abbrev pub Ends : Type 1
 Ends = Regs → Mem → Type 0
 
--- How a computation may use the interrupt controller. `State` is what is known of that.
+-- How a computation may use the interrupt controller. `State` is what is known of that. `on_send` is for the
+-- messages to other processors.
 pub record Tuning : Type 1 where
   pub State : Type 0
   pub on_read : State → (Apic → Type 0) → Type 0
   pub on_write : State → (Apic → Apic) → (State → Type 0) → Type 0
+  pub on_send : State → ApicMessage → (State → Type 0) → Type 0
   pub read_map :
       (x : State) (P Q : Apic → Type 0) → ((a : Apic) → P a → Q a) → on_read x P → on_read x Q
   pub write_map : (x : State) (f : Apic → Apic) (P Q : State → Type 0)
       → ((y : State) → P y → Q y)
       → on_write x f P
       → on_write x f Q
+  pub send_map : (x : State) (m : ApicMessage) (P Q : State → Type 0)
+      → ((y : State) → P y → Q y)
+      → on_send x m P
+      → on_send x m Q
 
 -- It asks no more than whether INIT is on its way. All that it may write is whether a priority is, which many
 -- instructions wait for.
@@ -103,8 +134,10 @@ hands_off = record {
   on_read = λ _ then. (a : Apic) → then (record a { initPending = false });
   on_write =
       λ _ f next. ((a : Apic) → record (f a) { priorityMoved = a.priorityMoved } ≡ a) × next tt;
+  on_send = λ _ _ _. ⊥;
   read_map = λ _ _ _ map then a. map _ (then a);
   write_map = λ _ _ _ _ map (same, then). (same, map tt then);
+  send_map = λ _ _ _ _ _ never. never;
 }
 
 mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
@@ -131,7 +164,7 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
   GoesWith T E K x r m (Prog.ask (Req.fetch loc) k) =
       (is_code loc ≡ true) × GoesWith T E K x r m (k (some (map m loc)))
   GoesWith T E K x r m (Prog.ask (Req.load loc) k) =
-      (all_of is_mine loc ≡ true) × GoesWith T E K x r m (k (shown m loc))
+      (all_of (may_load fixed) loc ≡ true) × GoesWith T E K x r m (k (shown m loc))
   GoesWith T E K x r m (Prog.ask (Req.store kind bytes) k) =
       (none_of fixed bytes ≡ true) × GoesWith T E K x r (overlay bytes m) (k tt)
   GoesWith T E K x r m (Prog.ask (Req.rmw who loc f) k) =
@@ -148,6 +181,8 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
   GoesWith T E K x r m (Prog.ask (Req.writeApic f) k) =
       T.on_write x f λ y. GoesWith T E K y r m (k tt)
   GoesWith T E K x r m (Prog.ask Req.readApic k) = T.on_read x λ a. GoesWith T E K x r m (k a)
+  GoesWith T E K x r m (Prog.ask (Req.platform (PlatformReq.ipi message)) k) =
+      T.on_send x message λ y. GoesWith T E K y r m (k tt)
   GoesWith T E K x r m (Prog.ask _ k) = ⊥
 
   -- Most of the kernel leaves the interrupt controller alone.
@@ -193,7 +228,17 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
     goes_with_map (Prog.ask (Req.translatePhysical _ _) k) x r m h = h
     goes_with_map (Prog.ask Req.readApic k) x r m h =
         T.read_map x _ _ (λ a. goes_with_map (k a) x r m) h
-    goes_with_map (Prog.ask (Req.platform _) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform PlatformReq.tlbsync) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.eoi _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.portIn _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform PlatformReq.random) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform PlatformReq.clock) k) x r m h = h
+    goes_with_map (Prog.ask (Req.platform (PlatformReq.ipi message)) k) x r m h =
+        T.send_map x message _ _ (λ y. goes_with_map (k tt) y r m) h
     goes_with_map (Prog.ask (Req.virt _) k) x r m h = h
 
   pub goes_map : {A : Type 0} (E F : Exception → Ends) (K L : A → Ends)
@@ -233,7 +278,16 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
     goes_all (Prog.ask (Req.writeApic g) k) r m h = ((h b0).0, goes_all (k tt) r m λ q. (h q).1)
     goes_all (Prog.ask (Req.translatePhysical _ _) k) r m h = h b0
     goes_all (Prog.ask Req.readApic k) r m h = λ a. goes_all (k _) r m λ q. h q a
-    goes_all (Prog.ask (Req.platform _) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform PlatformReq.tlbsync) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.eoi _)) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.portIn _)) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform PlatformReq.random) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform PlatformReq.clock) k) r m h = h b0
+    goes_all (Prog.ask (Req.platform (PlatformReq.ipi _)) k) r m h = h b0
     goes_all (Prog.ask (Req.virt _) k) r m h = h b0
 
   pub good_all :
@@ -348,7 +402,16 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) where
             good_from (k tt) seen r m λ a o. (hold_claim _ _ _ (h a o)).1)
       good_from (Prog.ask (Req.translatePhysical _ _) k) seen r m h = h idle λ i. i
       good_from (Prog.ask Req.readApic k) seen r m h = absurd (h idle λ i. i)
-      good_from (Prog.ask (Req.platform _) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.invlpgb _)) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform PlatformReq.tlbsync) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.readMsr _)) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.writeMsr _ _)) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.eoi _)) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.portIn _)) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.portOut _ _)) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform PlatformReq.random) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform PlatformReq.clock) k) seen r m h = h idle λ i. i
+      good_from (Prog.ask (Req.platform (PlatformReq.ipi _)) k) seen r m h = h idle λ i. i
       good_from (Prog.ask (Req.virt _) k) seen r m h = h idle λ i. i
 
   pub is_good : (catch : Catch) (rest : Rest) (E : Exception → Ends) (Q : Ends)

@@ -1,0 +1,739 @@
+-- **To a processor that has some memory of its own for now, the machine is one with that processor alone**, as long
+-- as the others keep out of that memory. Each step that it takes is a step there, and those of others change nothing.
+
+from X86.State.Apic use ApicMessage
+from Alone.View use memory_of
+from X86.Base.Address use PAddr
+from Prim.Native.Nat use ◌*◌
+from X86.Std.BitVec use ◌#◌
+from Alone.Steps use the_same
+from X86.Proofs.Encode.Feed use some_inj
+from X86.Machine.Step use Processor-Answer
+from X86.Machine.Step use Processor-Answer
+from X86.Base.Bits use Bits
+from Alone.Machine use closed
+from X86.Machine.Processor use Status
+from Alone.Machine use Forgets
+from Alone.Serves use lands_other
+from Alone.Serves use lands_mine
+from Alone.Machine use the_processor
+from X86.Machine.Memory use BufferEntry-bytes
+from X86.Std.List use ◌∈◌
+from X86.Machine.Memory use BufferEntry
+from Alone.Machine use only_one
+from Alone.Steps use beq_flip
+from Alone.Steps use sent_other
+from Alone.Signals use same_targets
+from Alone.View use platform_of
+from Alone.Steps use post_seen
+from Alone.Serves use serve_other
+from Alone.Steps use processors_other
+from Alone.Serves use written_at
+from Alone.Masks use Apart
+from Alone.Ahead use same_step
+from Alone.Ahead use IsIdle
+from Alone.Steps use may_arrive
+from Alone.Steps use sent_mine
+from Alone.View use sent_to
+from Alone.Steps use sent_append
+from Alone.Steps use platform_mine
+from Alone.Steps use is_private
+from Alone.Reach use IsOwn
+from Alone.Ahead use twice
+from Alone.Ahead use only_far
+from Alone.Reach use OnlyReads
+from Alone.Ahead use read_event
+from Alone.Serves use far_copy
+from Alone.Serves use copies_code
+from Alone.Serves use serve_mine
+from Alone.Reach use IsConfined
+from X86.Proofs.Basics use and_left
+from X86.Proofs.Basics use and_right
+from Alone.Ahead use from_all
+from X86.Base.Address use Loc
+from X86.Base.Address use Bytes-loc
+from Alone.Reach use Stays
+from Alone.Serves use reads_any
+from Alone.Reach use reads_only
+from X86.Proofs.Bytes use Loc-place_loc
+from Alone.Reach use Within
+from Alone.Ahead use all_of
+from X86.Base.Address use Loc-Value
+from Alone.Ahead use AsksOwn
+from X86.State.Regs use Regs
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req-Ans
+from X86.Machine.Request use Req
+from X86.Machine.Processor use EntryPoint
+from Alone.Steps use processors_mine
+from Alone.Reach use KeepsToItself
+from Alone.View use alone
+from Alone.Machine use quiet
+from Alone.View use processor_of
+from Alone.View use view_of
+from Alone.View use IsReach
+from Alone.Ahead use is_far
+from Alone.Reach use Reach
+from Prim.Native.Nat use ℕ, ◌+◌
+from X86.Base.Address use Contents
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Config.Profile use Profile
+from X86.Init use !◌, Fin, eqBits, eqBool, eqFin, eqNat, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use Agent, Internal, MemEvent, Memory, Serve, eqAgent, x86Memory
+use X86.Machine.Platform
+from X86.Machine.Platform use Platform
+from X86.Machine.Processor use Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal
+from X86.Machine.Request use PlatformReq, PlatformReq-Ans
+from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Step
+from X86.Machine.Timers use Apic-pulse, Machine-timerStep
+from X86.Proofs.Basics use
+    beq_false_of_ne, beq_self, by_cases, eq_of_beq, get_set_other, get_set_same, set_same, split_ne_nil
+from X86.State.Apic use Apic, ApicSignal, TimerKind
+from X86.Std.Fin use first
+use X86.Std.List
+use X86.Std.Option
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What a step of the machine is to processor `k`
+abbrev pub label_of : {n : ℕ} → Fin n → Reach → Label n → Label 1
+label_of k ours (Label.processor i e) =
+    cond (i == k) (cond (is_far ours e) Label.silent (Label.processor (first 0) e)) Label.silent
+label_of k _ (Label.memory (Agent.processor i)) =
+    cond (i == k) (Label.memory (Agent.processor (first 0))) Label.silent
+label_of k _ (Label.tick i) = cond (i == k) (Label.tick (first 0)) Label.silent
+label_of k _ (Label.timer i which) = cond (i == k) (Label.timer (first 0) which) Label.silent
+label_of _ _ _ = Label.silent
+
+processor_inj : {n : ℕ} {i j : Fin n} → Agent.processor i ≡ Agent.processor j → i ≡ j
+processor_inj {i} e = ap (λ a. elim a [ Agent.processor j ↦ j | Agent.device _ ↦ i ]) e
+
+pub never : {x : MemEvent} → ¬ (none ≡ some x)
+never e = true≢false (ap (λ o. elim o [ some _ ↦ false | none ↦ true ]) e)
+
+pub empty_stays :
+    {n : ℕ} {p : Profile} {m : Memory (Fin n)} {who : Agent (Fin n)} {after : Memory (Fin n)}
+    → Internal p m who after
+    → ¬ (Table.get m.buffer who ≡ [])
+empty_stays (Internal.propagate older e newer held _) empty =
+    split_ne_nil older e newer (sym empty ∙ held)
+empty_stays (Internal.repeatStore older e newer held _ _ _) empty =
+    split_ne_nil older e newer (sym empty ∙ held)
+
+mod _ {n : ℕ} (cfg : Config n) (k : Fin n) (ours : Reach) (fits : IsReach ours) (frozen : Contents)
+    where
+  abbrev V : X86Machine n → X86Machine 1
+  V = view_of k ours frozen
+
+  abbrev P : Processor → Processor
+  P = processor_of ours
+
+  abbrev one : Fin 1
+  one = first 0
+
+  abbrev Sees : Label 1 → X86Machine 1 → X86Machine 1 → Type 0
+  Sees l s t = quiet (alone cfg k) s l t
+
+  -- A step that doesn't show
+  nothing : {s t : X86Machine 1} → t ≡ s → Sees Label.silent s t
+  nothing {s} same =
+      subst⁻¹ (Sees Label.silent s) same (inr (Forgets.forgets s.mem.prefetched λ _ _ listed. listed))
+
+  abbrev Serves1 : X86Machine 1 → ProcessorEvent → X86Machine 1 → Type 0
+  Serves1 s e t = Machine-Serve (alone cfg k) (x86Memory cfg.profile) s one e t
+
+  -- ## Its own steps
+
+  abbrev Keeps : Processor → Type 0
+  Keeps c = KeepsToItself ours (alone cfg k) one c
+
+  abbrev Takes : Processor → ProcessorEvent → Processor → Type 0
+  Takes c e c' = Processor-Step x86Isa cfg.profile (cfg.cpu k) (Config.isRam cfg) c e c'
+
+  takes : {s t : X86Machine n} {e : ProcessorEvent} {c : Processor}
+      → Takes (P (Table.get s.processors k)) e (P c)
+      → Serves1 (V s) e (V t)
+      → is_far ours e ≡ false
+      → Sees
+          (label_of k ours (Label.processor k e))
+          (V s)
+          (V (record t { processors = Table.set s.processors k c }))
+  unfolding Table.get Table.ofFn Config.isRam X86.Machine.Label.closed
+  takes {s} {t} {e} {c} step served close = rw (beq_self k) (
+      rw close (
+        inl
+          (subst⁻¹
+              (λ processors.
+                Machine-Step x86Isa (alone cfg k) (x86Memory cfg.profile) (V s)
+                  (Label.processor one e) (record (V t) { processors = processors }))
+              (processors_mine cfg k ours frozen s c) (Machine-Step.processor step served),
+            refl)))
+
+  -- It asks for nothing that isn't its own.
+  pub asks_own : {c : Processor} → Keeps (P c)
+      → (entry : EntryPoint) (q : Req) (next : Req-Ans q → Prog Regs)
+      → c.status ≡ Status.running entry (Prog.ask q next)
+      → AsksOwn ours q
+  unfolding Config.isRam ProcessorEvent-isLocal
+  asks_own keeps entry (Req.load loc) next asking =
+      let none : Loc-Value loc = 0 # (8 * List.length loc) in
+      all_of ours.loads loc
+        (subst (Within ours.loads) (Loc-place_loc loc none)
+          (keeps _ _ (Processor-Step.answer {a = none} asking Processor-Answer.load)))
+  asks_own keeps entry (Req.fetch loc) next asking =
+      let (inside, some_) =
+        keeps _ _ (Processor-Step.answer {a = none} asking Processor-Answer.fetch) in
+      rw some_ (all_of ours.fetches loc inside)
+  asks_own keeps entry (Req.any _) next asking = tt
+  asks_own keeps entry (Req.choice _) next asking = tt
+  asks_own keeps entry (Req.translate _ _) next asking = tt
+  asks_own keeps entry (Req.translatePhysical _ _) next asking = tt
+  asks_own keeps entry (Req.store _ _) next asking = tt
+  asks_own keeps entry (Req.rmw _ _ _) next asking = tt
+  asks_own keeps entry (Req.fence _) next asking = tt
+  asks_own keeps entry (Req.persist _) next asking = tt
+  asks_own keeps entry (Req.changeTlb _) next asking = tt
+  asks_own keeps entry Req.readApic next asking = tt
+  asks_own keeps entry (Req.writeApic _) next asking = tt
+  asks_own keeps entry (Req.platform _) next asking = tt
+  asks_own keeps entry (Req.virt _) next asking = tt
+
+  same_there : (s : X86Machine n) {c : Processor}
+      → c ≡ P (Table.get s.processors k)
+      → Table.set (V s).processors one c ≡ (V s).processors
+  same_there s same =
+      ap (Table.set (V s).processors one) (same ∙ sym (the_same cfg k ours frozen s))
+      ∙ set_same (V s).processors one
+
+  -- What it reads ahead elsewhere
+  idles : {s : X86Machine n} {e : ProcessorEvent} {c : Processor} {m : Memory (Fin n)} {event : MemEvent}
+      → e ≡ ProcessorEvent.speculative event
+      → reads_only event ≡ true
+      → is_far ours e ≡ true
+      → P c ≡ P (Table.get s.processors k)
+      → Serve cfg.profile s.mem (Agent.processor k) event m
+      → Sees
+          (label_of k ours (Label.processor k e))
+          (V s)
+          (V (record s { mem = m; processors = Table.set s.processors k c }))
+  idles {s} {c} {m} _ reads far same served =
+      let drops = reads_any cfg.profile k ours fits frozen served reads in
+      rw (beq_self k) (
+        rw far (
+          subst⁻¹ (Sees Label.silent (V s))
+            (λ i. record (V s) {
+              processors =
+                  (processors_mine cfg k ours frozen s c
+                      ∙ same_there s same)
+                    i;
+              mem = drops.same i;
+            })
+            (inr (Forgets.forgets _ drops.fewer))))
+
+  stays_near : (e : MemEvent) → Stays ours e → is_far ours (ProcessorEvent.speculative e) ≡ false
+  stays_near (MemEvent.load bytes) inside = ap !◌ (all_of ours.loads (Bytes-loc bytes) inside)
+  stays_near (MemEvent.fetch loc _) (inside, some_) = rw some_ (ap !◌ (all_of ours.fetches loc inside))
+  stays_near (MemEvent.prefetch _) never = absurd never
+  stays_near (MemEvent.store _ _) _ = refl
+  stays_near (MemEvent.rmw _ _) _ = refl
+  stays_near (MemEvent.fence _) _ = refl
+  stays_near (MemEvent.walkRead _ _) _ = refl
+  stays_near (MemEvent.walkUpdate _) _ = refl
+
+  is_so : (b : Bool) → (! b) ≡ false → b ≡ true
+  is_so true h = refl
+  is_so false h = absurd (true≢false h)
+
+  not_empty : (loc : Loc) → (! List.isEmpty loc) ≡ true → List.isEmpty loc ≡ false
+  not_empty [] h = absurd (false≢true h)
+  not_empty (_ ∷ _) h = refl
+
+  near_stays : (e : MemEvent)
+      → reads_only e ≡ true
+      → is_far ours (ProcessorEvent.speculative e) ≡ false
+      → Stays ours e
+  near_stays (MemEvent.load bytes) _ near = from_all ours.loads (Bytes-loc bytes) (is_so _ near)
+  near_stays (MemEvent.fetch loc _) _ near =
+      let near = is_so _ near in
+      (from_all ours.fetches loc (and_right (! List.isEmpty loc) _ near),
+        not_empty loc (and_left _ (List.all loc ours.fetches) near))
+  near_stays (MemEvent.store _ _) never _ = absurd (false≢true never)
+  near_stays (MemEvent.rmw _ _) never _ = absurd (false≢true never)
+  near_stays (MemEvent.fence _) never _ = absurd (false≢true never)
+  near_stays (MemEvent.prefetch _) never _ = absurd (false≢true never)
+  near_stays (MemEvent.walkRead _ _) never _ = absurd (false≢true never)
+  near_stays (MemEvent.walkUpdate _) never _ = absurd (false≢true never)
+
+  accesses : {s : X86Machine n} {c : Processor} {m : Memory (Fin n)} (e : ProcessorEvent) {x : MemEvent}
+      → ProcessorEvent-access e ≡ some x
+      → Serve cfg.profile s.mem (Agent.processor k) x m
+      → Takes (P (Table.get s.processors k)) e (P c)
+      → IsConfined ours (P (Table.get s.processors k)) e (P c)
+      → Sees
+          (label_of k ours (Label.processor k e))
+          (V s)
+          (V (record s { mem = m; processors = Table.set s.processors k c }))
+  unfolding ProcessorEvent-access
+  accesses {s} {c} {m} (ProcessorEvent.memory e) {x} access served step keeps =
+      takes {s = s} {t = record s { mem = m }} step
+        (Machine-Serve.memory refl (
+          serve_mine cfg.profile k ours fits frozen
+            (subst (λ e. Serve cfg.profile s.mem (Agent.processor k) e m) (sym (some_inj access))
+              served)
+            keeps))
+        refl
+  accesses {s} {c} {m} (ProcessorEvent.speculative e) {x} access served step keeps = elim keeps [
+    | inl keeps ↦ near keeps
+    | inr (inl (a, copies, same)) ↦
+        subst⁻¹
+          (λ e.
+            Sees (label_of k ours (Label.processor k (ProcessorEvent.speculative e))) (V s)
+              (V (record s { mem = m; processors = Table.set s.processors k c })))
+          copies
+          (by_cases (ours.fetches a)
+            (λ here.
+              takes {s = s} {t = record s { mem = m }}
+                (subst
+                  (λ e.
+                    Takes (P (Table.get s.processors k)) (ProcessorEvent.speculative e) (P c))
+                  copies step)
+                (Machine-Serve.memory refl (
+                  copies_code cfg.profile k ours fits frozen a (subst Serving copies served') here))
+                (rw here refl))
+            λ far. rw (beq_self k) (
+              rw far (
+                nothing λ i. record (V s) {
+                  processors =
+                      (processors_mine cfg k ours frozen s c
+                          ∙ same_there s same)
+                        i;
+                  mem = far_copy cfg.profile k ours fits frozen a (subst Serving copies served') far i;
+                })))
+    | inr (inr reads) ↦
+        let only : reads_only e ≡ true =
+          ap reads_only reads.event ∙ read_event ours reads.read.bytes reads.read.code in
+        by_cases (is_far ours (ProcessorEvent.speculative e))
+          (λ far. idles {s = s} refl only far (reads_nothing reads far) served')
+          λ close. near (near_stays e only close)
+  ]
+    where
+      Serving : MemEvent → Type 0
+      Serving e = Serve cfg.profile s.mem (Agent.processor k) e m
+
+      served' : Serving e
+      served' = subst Serving (sym (some_inj access)) served
+
+      near : Stays ours e
+          → Sees (label_of k ours (Label.processor k (ProcessorEvent.speculative e))) (V s)
+              (V (record s { mem = m; processors = Table.set s.processors k c }))
+      near keeps =
+          takes {s = s} {t = record s { mem = m }} step
+            (Machine-Serve.memory refl (serve_mine cfg.profile k ours fits frozen served' keeps))
+            (stays_near e keeps)
+
+      reads_nothing : (it : OnlyReads (P (Table.get s.processors k)) e (P c))
+          → is_far ours (ProcessorEvent.speculative e) ≡ true
+          → P c ≡ P (Table.get s.processors k)
+      reads_nothing it far =
+          only_far ours {c = P (Table.get s.processors k)} it far (twice ours (Table.get s.processors k))
+  accesses ProcessorEvent.tau access served step keeps = absurd (never access)
+  accesses (ProcessorEvent.platform _ _) access served step keeps = absurd (never access)
+  accesses (ProcessorEvent.receive _) access served step keeps = absurd (never access)
+  accesses (ProcessorEvent.commit _ _) access served step keeps = absurd (never access)
+  accesses (ProcessorEvent.raise _) access served step keeps = absurd (never access)
+  accesses (ProcessorEvent.interrupt _) access served step keeps = absurd (never access)
+  accesses (ProcessorEvent.early _) access served step keeps = absurd (never access)
+  accesses ProcessorEvent.evict access served step keeps = absurd (never access)
+
+  own_private : (q : PlatformReq) → IsOwn ours q → is_private q ≡ true
+  own_private (PlatformReq.invlpgb _) own = absurd own
+  own_private (PlatformReq.writeMsr _ _) own = absurd own
+  own_private (PlatformReq.ipi _) own = refl
+  own_private PlatformReq.tlbsync own = refl
+  own_private (PlatformReq.readMsr _) own = refl
+  own_private (PlatformReq.eoi _) own = refl
+  own_private (PlatformReq.portIn _) own = refl
+  own_private (PlatformReq.portOut _ _) own = refl
+  own_private PlatformReq.random own = refl
+  own_private PlatformReq.clock own = refl
+
+  serves_step : {s t : X86Machine n} {e : ProcessorEvent} {c : Processor}
+      → s.platform.shootdowns ≡ []
+      → Machine-Serve cfg (x86Memory cfg.profile) s k e t
+      → Takes (P (Table.get s.processors k)) e (P c)
+      → IsConfined ours (P (Table.get s.processors k)) e (P c)
+      → Sees
+          (label_of k ours (Label.processor k e))
+          (V s)
+          (V (record t { processors = Table.set s.processors k c }))
+  unfolding ProcessorEvent-isLocal
+  serves_step {s} {e} calm (Machine-Serve.alone isLocal) step keeps =
+      takes {s = s} {t = s} step (Machine-Serve.alone isLocal) (is_close e isLocal)
+    where
+      is_close : (e : ProcessorEvent) → ProcessorEvent-isLocal e ≡ true → is_far ours e ≡ false
+      is_close ProcessorEvent.tau _ = refl
+      is_close (ProcessorEvent.commit _ _) _ = refl
+      is_close (ProcessorEvent.raise _) _ = refl
+      is_close (ProcessorEvent.interrupt _) _ = refl
+      is_close (ProcessorEvent.early _) _ = refl
+      is_close ProcessorEvent.evict _ = refl
+      is_close (ProcessorEvent.memory _) h = absurd (false≢true h)
+      is_close (ProcessorEvent.platform _ _) h = absurd (false≢true h)
+      is_close (ProcessorEvent.receive _) h = absurd (false≢true h)
+      is_close (ProcessorEvent.speculative _) h = absurd (false≢true h)
+  serves_step {s} {e} calm (Machine-Serve.memory access served) step keeps =
+      accesses {s = s} e access served step keeps
+  serves_step {s} calm (Machine-Serve.platform {q} {t} served) step keeps =
+      takes {s = s} {t = record s { platform = t }} step
+        (Machine-Serve.platform (platform_mine cfg k ours frozen served calm (own_private q keeps)))
+        refl
+  serves_step {s} {e} calm (Machine-Serve.receive before after {m} queued inTurn) step keeps =
+      takes {s = s} {t = record s { platform.inFlight = before ++ after }} step
+        (subst⁻¹
+          (λ signals.
+            Serves1 (V s) (ProcessorEvent.receive m)
+              (record (V s) { platform.inFlight = signals }))
+          (sent_append cfg k ours frozen before after)
+          (Machine-Serve.receive (sent_to k before) (sent_to k after)
+            (ap (sent_to k) queued
+              ∙ sent_append cfg k ours frozen before ((k, m) ∷ after)
+              ∙ ap (sent_to k before ++◌) (sent_mine cfg k ours frozen m after))
+            (may_arrive cfg k ours frozen before m inTurn)))
+        refl
+
+  idle_step : {s t : X86Machine n} {e : ProcessorEvent} {c : Processor}
+      → Machine-Serve cfg (x86Memory cfg.profile) s k e t
+      → IsIdle ours e (Table.get s.processors k) c
+      → Sees
+          (label_of k ours (Label.processor k e))
+          (V s)
+          (V (record t { processors = Table.set s.processors k c }))
+  unfolding ProcessorEvent-isLocal ProcessorEvent-access
+  idle_step {s} (Machine-Serve.memory {x} {m} access served) idle =
+      idles {s = s} idle.speculative idle.reads idle.far idle.same
+        (subst⁻¹ (λ x. Serve cfg.profile s.mem (Agent.processor k) x m)
+          (some_inj (ap ProcessorEvent-access (sym idle.speculative) ∙ access)) served)
+  idle_step (Machine-Serve.alone is_local) idle =
+      absurd (false≢true (ap ProcessorEvent-isLocal (sym idle.speculative) ∙ is_local))
+  idle_step (Machine-Serve.platform _) idle =
+      absurd (never (ap ProcessorEvent-access idle.speculative))
+  idle_step (Machine-Serve.receive _ _ _ _) idle =
+      absurd (never (ap ProcessorEvent-access idle.speculative))
+
+  steps_mine : {s t : X86Machine n} {e : ProcessorEvent} {c : Processor}
+      → s.platform.shootdowns ≡ []
+      → Takes (Table.get s.processors k) e c
+      → Machine-Serve cfg (x86Memory cfg.profile) s k e t
+      → Keeps (P (Table.get s.processors k))
+      → Sees
+          (label_of k ours (Label.processor k e))
+          (V s)
+          (V (record t { processors = Table.set s.processors k c }))
+  unfolding Config.isRam
+  steps_mine {s} {e} {c} calm step served keeps = elim (same_step ours step (asks_own keeps)) [
+    | inl step ↦ serves_step calm served step (keeps e (P c) step)
+    | inr idle ↦ idle_step served idle
+  ]
+
+  -- ## Those of others
+
+  -- It leaves the bytes as they are that this processor may load.
+  abbrev pub Preserves : X86Machine n → X86Machine n → Type 0
+  Preserves s t = (a : PAddr) → ours.loads a ≡ true → Table.get t.mem.contents a ≡ Table.get s.mem.contents a
+
+  -- It writes over none of the processor's code, and sends it no message.
+  abbrev pub SparesIt : ProcessorEvent → Type 0
+  SparesIt (ProcessorEvent.memory e) = Apart ours.fetches (Bytes-loc (written_at e))
+  SparesIt (ProcessorEvent.speculative e) = Apart ours.fetches (Bytes-loc (written_at e))
+  SparesIt (ProcessorEvent.platform (PlatformReq.ipi m) _) = sent_to k (Platform.targets cfg m) ≡ []
+  SparesIt (ProcessorEvent.platform q _) = is_private q ≡ true
+  SparesIt _ = Unit
+
+  append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+  append_nil [] = refl
+  append_nil (x ∷ xs) = ap (x ∷◌) (append_nil xs)
+
+  steps_other : {s t : X86Machine n} {i : Fin n} {e : ProcessorEvent} {c : Processor}
+      → (k == i) ≡ false
+      → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+      → Preserves s t
+      → SparesIt e
+      → V (record t { processors = Table.set s.processors i c }) ≡ V s
+  unfolding ProcessorEvent-access Platform.post
+  steps_other {s} {i} {c} other (Machine-Serve.alone _) _ spares =
+      λ j. record (V s) { processors = processors_other cfg k ours frozen s i c other j }
+  steps_other {s} {i} {e} {c} other (Machine-Serve.memory {x} {m} access served) same spares =
+      λ j. record (V s) {
+        processors = processors_other cfg k ours frozen s i c other j;
+        mem = serve_other cfg.profile k ours fits frozen (beq_other other) served same (untouched e access spares) j;
+      }
+    where
+      beq_other : (k == i) ≡ false → (Agent.processor k == Agent.processor i) ≡ false
+      beq_other other =
+          beq_false_of_ne _ _
+            λ same. false≢true (sym other ∙ ap (k ==◌) (sym (processor_inj same)) ∙ beq_self k)
+
+      untouched : (e : ProcessorEvent)
+          → ProcessorEvent-access e ≡ some x
+          → SparesIt e
+          → Apart ours.fetches (Bytes-loc (written_at x))
+      untouched (ProcessorEvent.memory e) access spares =
+          subst (λ e. Apart ours.fetches (Bytes-loc (written_at e))) (some_inj access) spares
+      untouched (ProcessorEvent.speculative e) access spares =
+          subst (λ e. Apart ours.fetches (Bytes-loc (written_at e))) (some_inj access) spares
+      untouched ProcessorEvent.tau access spares = absurd (never access)
+      untouched (ProcessorEvent.platform _ _) access spares = absurd (never access)
+      untouched (ProcessorEvent.receive _) access spares = absurd (never access)
+      untouched (ProcessorEvent.commit _ _) access spares = absurd (never access)
+      untouched (ProcessorEvent.raise _) access spares = absurd (never access)
+      untouched (ProcessorEvent.interrupt _) access spares = absurd (never access)
+      untouched (ProcessorEvent.early _) access spares = absurd (never access)
+      untouched ProcessorEvent.evict access spares = absurd (never access)
+  steps_other {s} {i} {c} other (Machine-Serve.platform served) _ spares = go served spares
+    where
+      same_platform : V (record s { processors = Table.set s.processors i c }) ≡ V s
+      same_platform j = record (V s) {
+        processors = processors_other cfg k ours frozen s i c other j;
+      }
+
+      go : {q : PlatformReq} {a : PlatformReq-Ans q} {t : Platform n}
+          → Platform-Serve cfg s.platform i q a t
+          → SparesIt (ProcessorEvent.platform q a)
+          → V (record s { platform = t; processors = Table.set s.processors i c }) ≡ V s
+      go Platform-Serve.invlpgb may = absurd (false≢true may)
+      go Platform-Serve.writeMsr may = absurd (false≢true may)
+      go (Platform-Serve.ipi {m}) may = λ j. record (V s) {
+        processors = processors_other cfg k ours frozen s i c other j;
+        platform =
+            (post_seen cfg k ours frozen s.platform m
+                ∙ (λ j. record (platform_of k s.platform) {
+                  inFlight =
+                      (ap (sent_to k s.platform.inFlight ++◌) (sym (same_targets cfg k m) ∙ may)
+                          ∙ append_nil (sent_to k s.platform.inFlight))
+                        j;
+                }))
+              j;
+      }
+      go Platform-Serve.tlbsync may = same_platform
+      go Platform-Serve.readMsr may = same_platform
+      go Platform-Serve.eoi may = same_platform
+      go Platform-Serve.portIn may = same_platform
+      go Platform-Serve.portOut may = same_platform
+      go Platform-Serve.random may = same_platform
+      go Platform-Serve.clock may = same_platform
+  steps_other {s} {i} {c} other (Machine-Serve.receive before after {m} queued inTurn) _ spares =
+      λ j. record (V s) {
+        processors = processors_other cfg k ours frozen s i c other j;
+        platform.inFlight =
+            (sent_append cfg k ours frozen before after
+                ∙ ap (sent_to k before ++◌)
+                    (sym (sent_other cfg k ours frozen i m after (beq_flip k i other)))
+                ∙ sym (sent_append cfg k ours frozen before ((i, m) ∷ after))
+                ∙ sym (ap (sent_to k) queued))
+              j;
+      }
+
+  -- **What another sends it is on its way to it from then on.**
+  pub told : {s : X86Machine n} {i : Fin n} {m : ApicMessage} {a : PlatformReq-Ans (PlatformReq.ipi m)} {t : Platform n}
+      (c : Processor)
+      → (k == i) ≡ false
+      → Platform-Serve cfg s.platform i (PlatformReq.ipi m) a t
+      → V (record s { platform = t; processors = Table.set s.processors i c })
+        ≡ record (V s) { platform.inFlight = (V s).platform.inFlight ++ sent_to k (Platform.targets cfg m) }
+  unfolding Platform.post
+  told {s} {i} {m} c other Platform-Serve.ipi = λ j. record (V s) {
+    processors = processors_other cfg k ours frozen s i c other j;
+    platform =
+        (post_seen cfg k ours frozen s.platform m
+            ∙ (λ j. record (platform_of k s.platform) {
+              inFlight = ap (sent_to k s.platform.inFlight ++◌) (sym (same_targets cfg k m)) j;
+            }))
+          j;
+  }
+
+  -- ## The rest of the machine
+
+  timer_mine : (s : X86Machine n) (which : TimerKind)
+      → V (Machine-timerStep s k which) ≡ Machine-timerStep (V s) one which
+  unfolding Machine-timerStep Platform.post Table.get Table.ofFn
+  timer_mine s which i = record {
+    processors = processors_mine cfg k ours frozen s (record c { apic = pulse.0 }) i;
+    mem = (V s).mem;
+    platform = record (V s).platform {
+      inFlight =
+          (sent_append cfg k ours frozen s.platform.inFlight _
+              ∙ ap (sent_to k s.platform.inFlight ++◌) (signals pulse.1))
+            i;
+    };
+  }
+    where
+      c : Processor
+      c = Table.get s.processors k
+
+      pulse : Apic × Option ApicSignal
+      pulse = Apic-pulse c.apic c.regs (Table.get s.platform.time k) which
+
+      signals : (sent : Option ApicSignal)
+          → sent_to k (List.map (λ signal. (k, signal)) (List.ofOption sent))
+            ≡ List.map (λ signal. (one, signal)) (List.ofOption sent)
+      signals none = refl
+      signals (some m) = sent_mine cfg k ours frozen m []
+
+  timer_other : (s : X86Machine n) (i : Fin n) (which : TimerKind)
+      → (k == i) ≡ false
+      → V (Machine-timerStep s i which) ≡ V s
+  unfolding Machine-timerStep Platform.post
+  timer_other s i which other j = record (V s) {
+    processors = processors_other cfg k ours frozen s i (record c { apic = pulse.0 }) other j;
+    platform.inFlight =
+        (sent_append cfg k ours frozen s.platform.inFlight
+              (List.map (λ signal. (i, signal)) (List.ofOption pulse.1))
+            ∙ ap (sent_to k s.platform.inFlight ++◌) (signals pulse.1)
+            ∙ append_nil (sent_to k s.platform.inFlight))
+          j;
+  }
+    where
+      c : Processor
+      c = Table.get s.processors i
+
+      pulse : Apic × Option ApicSignal
+      pulse = Apic-pulse c.apic c.regs (Table.get s.platform.time i) which
+
+      append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+      append_nil [] = refl
+      append_nil (x ∷ xs) = ap (x ∷◌) (append_nil xs)
+
+      signals : (sent : Option ApicSignal)
+          → sent_to k (List.map (λ signal. (i, signal)) (List.ofOption sent)) ≡ []
+      signals none = refl
+      signals (some m) = sent_other cfg k ours frozen i m [] (beq_flip k i other)
+
+  tick_mine : (s : X86Machine n)
+      → V (record s { platform = Platform.tick s.platform k })
+        ≡ record (V s) { platform = Platform.tick (V s).platform one }
+  unfolding Platform.tick Table.get Table.ofFn
+  tick_mine s j = record (V s) {
+    platform.time =
+        Table.ext
+          (Table.ofFn λ (_ : Fin 1).
+            Table.get (Table.set s.platform.time k (Table.get s.platform.time k + 1)) k)
+          (Table.set (V s).platform.time one (Table.get s.platform.time k + 1))
+          (λ i.
+            get_set_same s.platform.time k _
+            ∙ sym (get_set_same (V s).platform.time one _)
+            ∙ ap (Table.get (Table.set (V s).platform.time one _)) (sym (only_one i)))
+          j;
+  }
+
+  tick_other : (s : X86Machine n) (i : Fin n)
+      → (k == i) ≡ false
+      → V (record s { platform = Platform.tick s.platform i }) ≡ V s
+  unfolding Platform.tick Table.get Table.ofFn
+  tick_other s i other j = record (V s) {
+    platform.time =
+        Table.ext _ _
+          (λ _. get_set_other s.platform.time i k (Table.get s.platform.time i + 1) other) j;
+  }
+
+  -- What is on its way to memory from others is no code of the processor's.
+  pub record IsSpared (s : X86Machine n) : Type 0 where
+    pub no_shootdowns : s.platform.shootdowns ≡ []
+    pub no_devices : (d : ℕ) → Table.get s.mem.buffer (Agent.device d) ≡ []
+    pub stores : (i : Fin n) (entry : BufferEntry)
+        → (k == i) ≡ false
+        → entry ∈ Table.get s.mem.buffer (Agent.processor i)
+        → Apart ours.fetches (Bytes-loc (BufferEntry-bytes entry))
+
+  -- What a step does that is another's
+  abbrev pub is_others : Label n → Bool
+  is_others (Label.processor i _) = ! (k == i)
+  is_others (Label.memory (Agent.processor i)) = ! (k == i)
+  is_others _ = false
+
+  abbrev pub SparesNow : Label n → Type 0
+  SparesNow l = (i : Fin n) (e : ProcessorEvent) → l ≡ Label.processor i e → (k == i) ≡ false → SparesIt e
+
+  -- **Each step of the machine is one of the machine with just this processor**, if perhaps one that doesn't show.
+  pub moves : {s t : X86Machine n} {l : Label n}
+      → IsSpared s
+      → SparesNow l
+      → (is_others l ≡ true → Preserves s t)
+      → KeepsToItself ours (alone cfg k) (first 0) (the_processor (V s))
+      → closed cfg s l t
+      → quiet (alone cfg k) (V s) (label_of k ours l) (V t)
+  unfolding X86.Machine.Label.closed Table.get Table.ofFn
+  moves {s} spared spares same keeps (Machine-Step.processor {i} {e} {c} {t} step served, _) =
+      by_cases (k == i)
+        (λ same.
+          subst
+            (λ i.
+              Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg)
+                (Table.get s.processors i) e c
+              → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+              → Sees (label_of k ours (Label.processor i e)) (V s)
+                  (V (record t { processors = Table.set s.processors i c })))
+            (eq_of_beq k i same) (λ step served. steps_mine spared.no_shootdowns step served keeps) step
+            served)
+        λ other.
+          let kept = steps_other {t = t} {e = e} {c = c} other served (same (ap (λ b. ! b) other)) (spares i e refl other) in
+          rw (beq_flip k i other) (nothing kept)
+  moves {s} spared spares same keeps (Machine-Step.memory {a = Agent.processor i} {m} step, _) =
+      by_cases (k == i)
+        (λ same.
+          subst
+            (λ i.
+              Internal cfg.profile s.mem (Agent.processor i) m
+              → Sees (label_of k ours (Label.memory (Agent.processor i))) (V s)
+                  (V (record s { mem = m })))
+            (eq_of_beq k i same)
+            (λ step.
+              rw (beq_self k) (
+                inl (Machine-Step.memory (lands_mine cfg.profile k ours fits frozen step), refl)))
+            step)
+        λ other.
+          let seen : memory_of k ours frozen m ≡ memory_of k ours frozen s.mem =
+            lands_other cfg.profile k ours fits frozen
+              (beq_false_of_ne _ _ λ same.
+                false≢true (sym other ∙ ap (k ==◌) (sym (processor_inj same)) ∙ beq_self k))
+              step (same (ap (λ b. ! b) other)) (λ entry held. spared.stores i entry other held) in
+          rw (beq_flip k i other) (nothing λ j. record (V s) { mem = seen j })
+  moves {s} spared spares same keeps (Machine-Step.memory {a = Agent.device d} step, _) =
+      absurd (empty_stays step (spared.no_devices d))
+  moves spared spares same keeps (Machine-Step.device _, closed) = absurd (false≢true closed)
+  moves spared spares same keeps (Machine-Step.deviceInterrupt, closed) = absurd (false≢true closed)
+  moves {s} spared spares same keeps (Machine-Step.tick {i}, _) =
+      by_cases (k == i)
+        (λ same.
+          subst
+            (λ i.
+              Sees (label_of k ours (Label.tick i)) (V s)
+                (V (record s { platform = Platform.tick s.platform i })))
+            (eq_of_beq k i same)
+            (rw (beq_self k) (
+              subst⁻¹ (Sees (Label.tick one) (V s)) (tick_mine s) (inl (Machine-Step.tick, refl)))))
+        λ other. rw (beq_flip k i other) (nothing (tick_other s i other))
+  moves {s} spared spares same keeps (Machine-Step.timer {i} {which}, _) =
+      by_cases (k == i)
+        (λ same.
+          subst
+            (λ i.
+              Sees (label_of k ours (Label.timer i which)) (V s) (V (Machine-timerStep s i which)))
+            (eq_of_beq k i same)
+            (rw (beq_self k) (
+              subst⁻¹ (Sees (Label.timer one which) (V s)) (timer_mine s which)
+                (inl (Machine-Step.timer, refl)))))
+        λ other. rw (beq_flip k i other) (nothing (timer_other s i which other))
+  moves spared spares same keeps (Machine-Step.shootdown before after sent _ _ _ _, _) =
+      absurd (split_ne_nil before _ after (sym spared.no_shootdowns ∙ sent))
+  moves spared spares same keeps (Machine-Step.skipShootdown before after sent _ _ _, _) =
+      absurd (split_ne_nil before _ after (sym spared.no_shootdowns ∙ sent))
+  moves spared spares same keeps (Machine-Step.splitShootdown before after sent _ _ _, _) =
+      absurd (split_ne_nil before _ after (sym spared.no_shootdowns ∙ sent))

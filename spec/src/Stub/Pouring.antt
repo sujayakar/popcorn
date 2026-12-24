@@ -1,0 +1,291 @@
+-- `run` puts an image into the window, a byte at a time: its instructions, but for the two that move the byte.
+
+from Microkernel.Confined use beyond
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use Mem, lefts, rights
+from Microkernel.Stub.Framing use at_word
+from Microkernel.Stub.Known use trip_fixed
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Evaluates
+from Microkernel.Stub.Strides use Stride, piece_of
+from Microkernel.Stub.Window use put_word, word_from
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+use X86.Init
+from X86.Init use addBits, eqBits, subBits, ◌#◌, ◌>>>◌, ◌&&&◌, ◌==◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- The bytes of the kernel's buffer. The gate may use them while the kernel waits.
+abbrev pub is_lent : (buffer : ℕ) → PAddr → Bool
+is_lent buffer a = leb buffer a && ltb a (buffer + 0x4160)
+
+-- The words where a gate notes what it needs later
+abbrev pub is_noted : PAddr → Bool
+is_noted a = leb 0x10_5f80 a && ltb a 0x10_5fd0
+
+-- What stays as it is while a gate may use some memory outside its own
+abbrev pub all_but : (used : PAddr → Bool) → PAddr → Bool
+all_but used a = not (is_noted a) && (trip_fixed a && not (used a))
+
+-- Which way the image goes
+pub data Copying : Type 0 where
+  into : Copying
+  out_of : Copying
+
+-- On its way in, the gate only loads the kernel's buffer.
+abbrev pub shut : Copying → (buffer : ℕ) → PAddr → Bool
+shut Copying.into buffer = all_but (is_lent (buffer + beyond))
+shut Copying.out_of buffer = all_but (is_lent buffer)
+
+abbrev pub plus : {n : ℕ} → (a b : Bits n) → Bits n
+plus a b = X86.Init.◌+◌ a b
+
+abbrev pub minus : {n : ℕ} → (a b : Bits n) → Bits n
+minus a b = X86.Init.◌-◌ a b
+
+abbrev pub low_half : Bits 64 → Bits 32
+low_half v = Bits.zext 32 v
+
+abbrev pub wide : Bits 32 → Bits 64
+wide v = Bits.zext 64 v
+
+-- As the model reads and writes whole registers
+abbrev pub whole : Bits 64 → Bits 64
+whole v = Bits.zext 64 v
+
+abbrev pub stored : Bits 64 → Bits 64
+stored v = whole v >>> (8 * 0)
+
+-- What an exchange with a word stores
+abbrev pub swapped : Bits 64 → Bits 64
+swapped v = whole (whole v)
+
+-- Are there as many entries as the window has?
+abbrev pub asks : Stride
+asks = record {
+  n = 1;
+  from_ = 0x105000;
+  to_ = 0x105007;
+  first = λ r. r;
+  gpr = λ r _. r.gpr;
+  mem = λ _ m. m;
+  flag = λ r x _. record x { flags.zf = minus (whole (Table.get r.gpr Gpr.rsi)) (0x82c # 64) == 0 # 64 };
+}
+
+abbrev pub refuses : Stride
+refuses = record {
+  n = 1;
+  from_ = 0x105007;
+  to_ = 0x105059;
+  first = λ r. record r { flags.zf = false };
+  gpr = λ r _. r.gpr;
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub notes : Stride
+notes = record {
+  n = 5;
+  from_ = 0x105007;
+  to_ = 0x105021;
+  first = λ r. record r { flags.zf = true };
+  gpr = λ r _. Table.set (Table.set r.gpr Gpr.rbx (whole (whole (Table.get r.gpr Gpr.rdi)))) Gpr.rdi (0 # 64);
+  mem = λ r m. put_word 0x105f88 (stored (Table.get r.gpr Gpr.rbx))
+        (put_word 0x105f80 (stored (Table.get r.gpr Gpr.rcx)) m);
+  flag = λ _ x _. x;
+}
+
+-- Where the next byte is
+abbrev pub aims_in : Stride
+aims_in = record {
+  n = 4;
+  from_ = 0x105021;
+  to_ = 0x10502e;
+  first = λ r. r;
+  gpr = λ r _. 
+      let i = low_half (Table.get r.gpr Gpr.rdi) in
+      let x = low_half (wide (low_half (wide i) &&& 0x3ffc # 32)) in
+      Table.set r.gpr Gpr.rdx
+        (whole (plus (whole (wide (plus x i))) (whole (Table.get r.gpr Gpr.rbx))));
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+-- Where it goes
+abbrev pub aims_out : Stride
+aims_out = record {
+  n = 2;
+  from_ = 0x105031;
+  to_ = 0x105039;
+  first = λ r. r;
+  gpr = λ r _. 
+      Table.set r.gpr Gpr.rdx
+        (wide (plus (low_half (wide (low_half (Table.get r.gpr Gpr.rdi)))) (0x600000 # 32)));
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub counts : Stride
+counts = record {
+  n = 2;
+  from_ = 0x10503c;
+  to_ = 0x105045;
+  first = λ r. r;
+  gpr = λ r _. Table.set r.gpr Gpr.rdi (wide (plus (low_half (Table.get r.gpr Gpr.rdi)) (1 # 32)));
+  mem = λ _ m. m;
+  flag = λ r x _. 
+      let next = low_half (wide (plus (low_half (Table.get r.gpr Gpr.rdi)) (1 # 32))) in
+      record x { flags.zf = minus next (0x20b0 # 32) == 0 # 32 };
+}
+
+abbrev pub repeats : Stride
+repeats = record {
+  n = 1;
+  from_ = 0x105045;
+  to_ = 0x105021;
+  first = λ r. record r { flags.zf = false };
+  gpr = λ r _. r.gpr;
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+-- `enter` goes on at `back`.
+abbrev pub turns_to_enter : Stride
+turns_to_enter = record {
+  n = 2;
+  from_ = 0x105045;
+  to_ = 0x10504c;
+  first = λ r. record r { flags.zf = true };
+  gpr = λ r _. Table.set r.gpr Gpr.rcx (0x105080 # 64);
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+-- All that it stored is in memory before the process starts.
+abbrev pub drains_in : Stride
+drains_in = record {
+  n = 1;
+  from_ = 0x10504c;
+  to_ = 0x105054;
+  first = λ r. r;
+  gpr = λ r m. Table.set r.gpr Gpr.rdi (whole (word_from m 0x105fc8));
+  mem = λ r m. put_word 0x105fc8 (swapped (Table.get r.gpr Gpr.rdi)) m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub to_enter : Stride
+to_enter = record {
+  n = 1;
+  from_ = 0x105054;
+  to_ = 0x100e80;
+  first = λ r. r;
+  gpr = λ r _. r.gpr;
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub drains_refusal : Stride
+drains_refusal = record {
+  n = 1;
+  from_ = 0x105059;
+  to_ = 0x105061;
+  first = λ r. r;
+  gpr = λ r m. Table.set r.gpr Gpr.rdi (whole (word_from m 0x105f80));
+  mem = λ r m. put_word 0x105f80 (swapped (Table.get r.gpr Gpr.rdi)) m;
+  flag = λ _ x _. x;
+}
+
+abbrev pub refusal_leaves : Stride
+refusal_leaves = record {
+  n = 1;
+  from_ = 0x105061;
+  to_ = 0x1051a0;
+  first = λ r. r;
+  gpr = λ r _. r.gpr;
+  mem = λ _ m. m;
+  flag = λ _ x _. x;
+}
+
+
+mod _ (buffer : ℕ) (place : PAddr) where
+  abbrev pub Works : Care → Stride → Type 0
+  Works care s = Evaluates care (shut Copying.into buffer) 3 (piece_of s place)
+
+  pub asks_works : Works Care.any_way asks
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  asks_works cpu r m a o = refl
+
+  pub refuses_works : Works Care.any_way refuses
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  refuses_works cpu r m a o = refl
+
+  pub notes_works : Works Care.any_way notes
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  notes_works cpu r m a o = refl
+
+  pub aims_in_works : Works Care.any_way aims_in
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  aims_in_works cpu r m a o = refl
+
+  pub aims_out_works : Works Care.any_way aims_out
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  aims_out_works cpu r m a o = refl
+
+  pub counts_works : Works Care.any_way counts
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  counts_works cpu r m a o = refl
+
+  pub repeats_works : Works Care.any_way repeats
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  repeats_works cpu r m a o = refl
+
+  pub turns_to_enter_works : Works Care.any_way turns_to_enter
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  turns_to_enter_works cpu r m a o = refl
+
+  pub drains_in_works : Works Care.settling drains_in
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  drains_in_works cpu r m a o = refl
+
+  pub to_enter_works : Works Care.storeless to_enter
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  to_enter_works cpu r m a o = refl
+
+  pub drains_refusal_works : Works Care.settling drains_refusal
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  drains_refusal_works cpu r m a o = refl
+
+  pub refusal_leaves_works : Works Care.storeless refusal_leaves
+  unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.more_blocks
+      Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+      Microkernel.Stub.Code.block82 lefts rights
+  refusal_leaves_works cpu r m a o = refl

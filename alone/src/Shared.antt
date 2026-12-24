@@ -1,0 +1,233 @@
+-- A machine as those of its processors see it that run the same code. Of a processor that has left it for now, they
+-- see only the stores that it had yet to make then, and none of the signals to it.
+
+from X86.Config.Choice use Choice
+from X86.Machine.Step use Platform-Serve
+from X86.Machine.Request use PlatformReq
+from X86.Machine.Timers use Apic-pulse
+from X86.Proofs.Basics use and_right
+from X86.Proofs.Basics use and_left
+from X86.Machine.Timers use Machine-timerStep
+from Alone.Lists use all_filter
+from X86.State.Apic use ApicSignal-boots
+from Alone.Lists use filter_append
+from X86.Machine.Step use Machine-Serve
+from X86.Isa use x86Isa
+from X86.Machine.Step use Machine-Step
+from Alone.Crowd use lands_too
+from Alone.Crowd use land_keeps
+from Alone.Crowd use serves_too
+from Alone.Crowd use serve_keeps
+from X86.Proofs.Basics use get_set_other
+from X86.Proofs.Basics use get_set_same
+from X86.Proofs.Basics use eq_of_beq
+from X86.Proofs.Basics use by_cases
+from Alone.Crowd use out
+from X86.Config.Config use Config
+from std.Bool use false≢true
+from X86.Machine.Label use Label
+from X86.Machine.Processor use ProcessorEvent
+from X86.Config.Profile use Profile
+from std.Option use none
+from X86.Machine.Machine use X86Machine
+from X86.State.Apic use ApicSignal
+from X86.Base.Table use Table
+from X86.Init use some
+from std.Option use Option
+from X86.Init use Fin
+from Prim.Native.Nat use ℕ
+from X86.Init use eqBits, eqBool, eqFin, eqNat, ◌==◌, ◌!=◌, !◌
+from X86.Machine.Memory use eqAgent
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ap, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌
+use X86.Std.Option
+use X86.Std.List
+use X86.Base.Table
+use X86.Machine.Memory
+use X86.Config.Profile
+use X86.Machine.Platform
+from X86.Machine.Memory use Agent, BufferEntry, Internal, MemEvent, Memory, Serve, x86Memory
+
+mod _ {n : ℕ} (left : Fin n → Option (List BufferEntry)) where
+  abbrev pub stays : Fin n → Bool
+  stays k = Option.isNone (left k)
+
+  abbrev pub held : Option (List BufferEntry) → List BufferEntry → List BufferEntry
+  held none q = q
+  held (some pending) _ = pending
+
+  abbrev pub seen_of : (Agent (Fin n) → List BufferEntry) → Agent (Fin n) → List BufferEntry
+  seen_of t (Agent.processor k) = held (left k) (t (Agent.processor k))
+  seen_of t (Agent.device d) = t (Agent.device d)
+
+  abbrev pub buffers_of : Table (Agent (Fin n)) (List BufferEntry) → Table (Agent (Fin n)) (List BufferEntry)
+  buffers_of t = Table.ofFn (seen_of (Table.get t))
+
+  abbrev pub shared_memory : Memory (Fin n) → Memory (Fin n)
+  shared_memory m = record m { buffer = buffers_of m.buffer }
+
+  abbrev pub is_to_one : Fin n × ApicSignal → Bool
+  is_to_one x = stays x.0
+
+  abbrev pub shared : X86Machine n → X86Machine n
+  shared s = record s {
+    mem = shared_memory s.mem;
+    platform = record s.platform { inFlight = List.filter is_to_one s.platform.inFlight };
+  }
+
+  held_same : (k : Fin n) (q : List BufferEntry) → left k ≡ none → held (left k) q ≡ q
+  held_same k q here = ap (λ it. held it q) here
+
+  buffer_here : (m : Memory (Fin n)) (k : Fin n) → left k ≡ none
+      → Table.get (shared_memory m).buffer (Agent.processor k) ≡ Table.get m.buffer (Agent.processor k)
+  unfolding X86.Proofs.Unfold.all
+  buffer_here m k here = held_same k _ here
+
+  pub buffer_at : (m : Memory (Fin n)) (who : Agent (Fin n))
+      → Table.get (shared_memory m).buffer who ≡ seen_of (Table.get m.buffer) who
+  unfolding X86.Proofs.Unfold.all
+  buffer_at m who = refl
+
+  -- ## One that stays
+
+  mod _ (p : Profile) (m : Memory (Fin n)) (k : Fin n) (here : left k ≡ none) where
+    -- Only its own buffer has changed.
+    one_changed : (t : Memory (Fin n))
+        → ((who : Agent (Fin n)) → (who == Agent.processor k) ≡ false → Table.get t.buffer who ≡ Table.get m.buffer who)
+        → out p m (Agent.processor k) (shared_memory m).buffer (buffer_here m k here) t ≡ shared_memory t
+    unfolding Table.get Table.ofFn
+    one_changed t others = λ i. record t { buffer = Table.ext _ _ at i }
+      where
+        me : Agent (Fin n)
+        me = Agent.processor k
+
+        elsewhere : (who : Agent (Fin n)) → Table.get t.buffer who ≡ Table.get m.buffer who
+            → seen_of (Table.get m.buffer) who ≡ seen_of (Table.get t.buffer) who
+        elsewhere (Agent.processor j) same = ap (held (left j)) (sym same)
+        elsewhere (Agent.device _) same = sym same
+
+        at : (who : Agent (Fin n))
+            → Table.get (Table.set (shared_memory m).buffer me (Table.get t.buffer me)) who
+              ≡ seen_of (Table.get t.buffer) who
+        at who =
+            by_cases (who == me)
+              (λ mine.
+                let same : who ≡ me = eq_of_beq who me mine in
+                subst (λ who. Table.get (Table.set (shared_memory m).buffer me (Table.get t.buffer me)) who
+                    ≡ seen_of (Table.get t.buffer) who)
+                  (sym same)
+                  (get_set_same (shared_memory m).buffer me _ ∙ sym (held_same k _ here)))
+              λ differs. get_set_other (shared_memory m).buffer me who _ differs ∙ elsewhere who (others who differs)
+
+    pub serves_here : {e : MemEvent} {t : Memory (Fin n)} → Serve p m (Agent.processor k) e t
+        → Serve p (shared_memory m) (Agent.processor k) e (shared_memory t)
+    serves_here {e} {t} served =
+        subst (Serve p (shared_memory m) (Agent.processor k) e)
+          (one_changed t (serve_keeps p m (Agent.processor k) served))
+          (serves_too p m (Agent.processor k) (shared_memory m).buffer (buffer_here m k here) served)
+
+    pub lands_here : {t : Memory (Fin n)} → Internal p m (Agent.processor k) t
+        → Internal p (shared_memory m) (Agent.processor k) (shared_memory t)
+    lands_here {t} landing =
+        subst (Internal p (shared_memory m) (Agent.processor k))
+          (one_changed t (land_keeps p m (Agent.processor k) landing))
+          (lands_too p m (Agent.processor k) (shared_memory m).buffer (buffer_here m k here) landing)
+
+  -- ## Every step of theirs
+
+  -- Of the platform they ask for nothing but bytes through ports.
+  abbrev pub is_plain : ProcessorEvent → Bool
+  is_plain (ProcessorEvent.platform (PlatformReq.portIn _) _) = true
+  is_plain (ProcessorEvent.platform (PlatformReq.portOut _ _) _) = true
+  is_plain (ProcessorEvent.platform _ _) = false
+  is_plain _ = true
+
+  abbrev pub is_theirs : Label n → Bool
+  is_theirs (Label.processor k event) = stays k && is_plain event
+  is_theirs (Label.memory (Agent.processor k)) = stays k
+  is_theirs (Label.tick _) = true
+  is_theirs (Label.timer k _) = stays k
+  is_theirs _ = false
+
+  pub is_here : (k : Fin n) → stays k ≡ true → left k ≡ none
+  is_here k = go (left k)
+    where
+      go : (it : Option (List BufferEntry)) → Option.isNone it ≡ true → it ≡ none
+      go none _ = refl
+      go (some _) never = absurd (false≢true never)
+
+  mod _ (cfg : Config n) where
+    abbrev Moves : X86Machine n → Label n → X86Machine n → Type 0
+    Moves = Machine-Step x86Isa cfg (x86Memory cfg.profile)
+
+    serves_shared : {s : X86Machine n} {k : Fin n} {t : X86Machine n} {e : ProcessorEvent}
+        → stays k ≡ true
+        → is_plain e ≡ true
+        → Machine-Serve cfg (x86Memory cfg.profile) s k e t
+        → Machine-Serve cfg (x86Memory cfg.profile) (shared s) k e (shared t)
+    unfolding Platform.mayArrive
+    serves_shared _ _ (Machine-Serve.alone is_local) = Machine-Serve.alone is_local
+    serves_shared {s} {k = k} here _ (Machine-Serve.memory access served) =
+        Machine-Serve.memory access (serves_here cfg.profile s.mem k (is_here k here) served)
+    serves_shared _ _ (Machine-Serve.platform Platform-Serve.portIn) = Machine-Serve.platform Platform-Serve.portIn
+    serves_shared _ _ (Machine-Serve.platform Platform-Serve.portOut) = Machine-Serve.platform Platform-Serve.portOut
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.invlpgb) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.tlbsync) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.readMsr) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.writeMsr) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.ipi) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.eoi) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.random) = absurd (false≢true never)
+    serves_shared _ never (Machine-Serve.platform Platform-Serve.clock) = absurd (false≢true never)
+    serves_shared {s} {k = k} here _ (Machine-Serve.receive before after {m} sent in_turn) =
+        subst (Machine-Serve cfg (x86Memory cfg.profile) (shared s) k (ProcessorEvent.receive m))
+          (λ i. record (shared s) { platform.inFlight = sym (filter_append is_to_one before after) i })
+          (Machine-Serve.receive (List.filter is_to_one before) (List.filter is_to_one after)
+            (ap (List.filter is_to_one) sent
+              ∙ filter_append is_to_one before ((k, m) ∷ after)
+              ∙ ap (List.filter is_to_one before ++◌) (rw here refl))
+            (still_in_turn before in_turn))
+      where
+        still_in_turn : (before : List (Fin n × ApicSignal))
+            → Platform.mayArrive cfg before k m ≡ true
+            → Platform.mayArrive cfg (List.filter is_to_one before) k m ≡ true
+        still_in_turn before =
+            go (Profile.allows cfg.profile Choice.startupUnordered || ! ApicSignal-boots m)
+          where
+            go : (b : Bool) {q : Fin n × ApicSignal → Bool} → b || List.all before q ≡ true
+                → b || List.all (List.filter is_to_one before) q ≡ true
+            go true _ = refl
+            go false {q} all = all_filter is_to_one q before all
+
+    -- **What those do that stay, they do among themselves.**
+    pub moves_shared : {s t : X86Machine n} {l : Label n} → Moves s l t → is_theirs l ≡ true → Moves (shared s) l (shared t)
+    unfolding Machine-timerStep Platform.post Platform.tick
+    moves_shared {s} (Machine-Step.processor {i} {e} step served) may =
+        Machine-Step.processor step (serves_shared (and_left (stays i) (is_plain e) may) (and_right (stays i) (is_plain e) may) served)
+    moves_shared {s} (Machine-Step.memory {a = Agent.processor k} landing) here =
+        Machine-Step.memory (lands_here cfg.profile s.mem k (is_here k here) landing)
+    moves_shared (Machine-Step.memory {a = Agent.device _} _) never = absurd (false≢true never)
+    moves_shared (Machine-Step.device _) never = absurd (false≢true never)
+    moves_shared Machine-Step.deviceInterrupt never = absurd (false≢true never)
+    moves_shared Machine-Step.tick _ = Machine-Step.tick
+    moves_shared {s} (Machine-Step.timer {i} {which}) here =
+        subst (Moves (shared s) (Label.timer i which))
+          (λ j. record (Machine-timerStep (shared s) i which) { platform.inFlight = sent j })
+          Machine-Step.timer
+      where
+        signal : Option ApicSignal
+        signal = (Apic-pulse (Table.get s.processors i).apic (Table.get s.processors i).regs (Table.get s.platform.time i) which).1
+
+        own : (it : Option ApicSignal)
+            → List.filter is_to_one (List.map (λ m. (i, m)) (List.ofOption it)) ≡ List.map (λ m. (i, m)) (List.ofOption it)
+        own none = refl
+        own (some _) = rw here refl
+
+        sent : List.filter is_to_one s.platform.inFlight ++ List.map (λ m. (i, m)) (List.ofOption signal)
+            ≡ List.filter is_to_one (s.platform.inFlight ++ List.map (λ m. (i, m)) (List.ofOption signal))
+        sent = ap (List.filter is_to_one s.platform.inFlight ++◌) (sym (own signal))
+          ∙ sym (filter_append is_to_one s.platform.inFlight _)
+    moves_shared (Machine-Step.shootdown _ _ _ _ _ _ _) never = absurd (false≢true never)
+    moves_shared (Machine-Step.skipShootdown _ _ _ _ _ _) never = absurd (false≢true never)
+    moves_shared (Machine-Step.splitShootdown _ _ _ _ _ _) never = absurd (false≢true never)

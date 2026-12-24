@@ -1,0 +1,657 @@
+-- The instructions that move one byte whose address is in a register
+
+from Microkernel.Stub.Careful use Care, careful
+from Microkernel.Confined use may_load
+from Microkernel.Stub.Place use is_memory
+from Microkernel.Stub.Checks use Fixed, cycle, fast, within
+from Microkernel.Stub.Evaluate use Mem, evaluated, holds, is_low, lefts, overlay, rights, shown, tree
+from Microkernel.Stub.Good use Ends, Goes, Good, Next, None, is_good
+from Microkernel.Stub.Known use image
+from Microkernel.Stub.Same use Supports, is_fast
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Runs, after_map, is_host, is_plain
+from Microkernel.Stub.States use calm, host, plain
+from Microkernel.Stub.Jumps use settled
+from Microkernel.Stub.Low use canonical_low
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌/◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Address use Bytes, Loc, Loc-place, PAddr, Size32Up-wrap
+from X86.Base.Size use Size, Size16Up, Size32Down, Size32Up
+use X86.Base.Table
+from X86.Arith.Scalar use Sign-extend
+from X86.Config.Config use CpuModel, Vendor
+use X86.Init
+from X86.Base.Prelude use ◌≤ᵇ◌, compareNat
+from X86.Init use if◌then◌else◌, ◌#◌, ◌<<<◌, addBits
+use X86.Insn.General.Move
+from X86.Insn.ReadWrite use
+    AddrOrigin-value, RmwDest-modify, effectiveAddress, linearStart, locateLocked, locateMem,
+    memFlagsFirst, modifyMem, readGpr, readReg, writeGpr, writeReg, RegMem-rmwDest
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Memory use StoreKind
+from X86.Proofs.Monad use Prog-bind_assoc
+use X86.Proofs.Unfold
+use X86.Sem.Access
+from X86.Sem.Access use lockedRmw
+from X86.Sem.BusLock use crossesLine
+use X86.Sem.Physical
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Registers use setFlags
+from X86.Sem.Sem use Env, Sem, lift, ◌>>=◌, ◌>>◌
+from X86.State.Control use Cr0-ofBits
+from X86.State.Apic use Apic, idle
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+from X86.State.Translation use Access, AccessKind, Privilege
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use Move, Sign
+from X86.Syntax.Operand use AddrOrigin, Address, Reg, RegImm, RegMem, TwoOperands
+from native.Bool use leb-eq-true_iff, ltb-eq-true_iff
+from native.Bits use zero-bit_or
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use none, some
+
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+
+-- The places in the copy loops where an instruction has its address in a register, which can't all be evaluated:
+-- it loads a byte into rsi, or stores the lowest byte of rsi.
+pub data Site : Type 0 where
+  -- `run`, from the kernel's image to the window
+  give_out into_window : Site
+  -- And the way back
+  from_window give_back : Site
+  -- The zeros of a new stack
+  clear : Site
+
+abbrev pub Site-place : Site → ℕ
+Site-place Site.give_out = 0x10502e
+Site-place Site.into_window = 0x105039
+Site-place Site.from_window = 0x10508d
+Site-place Site.give_back = 0x10509d
+Site-place Site.clear = 0x105131
+
+abbrev pub is_load : Site → Bool
+is_load Site.give_out = true
+is_load Site.from_window = true
+is_load _ = false
+
+-- The address of the instruction after it
+abbrev pub Site-next : Site → ℕ
+Site-next s = Site-place s + 3
+
+abbrev pub byte_of : Address
+byte_of = record {
+  seg = Seg.ds;
+  origin = AddrOrigin.regs (some Gpr.rdx) none;
+  disp = 0 # 64;
+  addressSize = Size16Up.b64;
+}
+
+abbrev pub moves : (load : Bool) → Move
+moves true = Move.extend Sign.unsigned Size16Up.b32 Gpr.rsi Size32Down.b8 (RegMem.mem byte_of)
+moves false = Move.mov Size.b8 (TwoOperands.mem byte_of (RegImm.reg (Reg.low Gpr.rsi)))
+
+-- The registers when the instruction starts
+abbrev pub before_move : Site → Regs → (b0 b1 : Bool) → Regs
+before_move s r b0 b1 = record (settled (Site-next s) r) {
+  systemFlags.vif = b0;
+  systemFlags.vip = b1;
+}
+
+-- Where the byte is, as the instruction puts it together
+abbrev pub offset : Regs → Bits 64
+offset r = Bits.zext 64 (Bits.zext 64 (X86.Init.◌+◌ (X86.Init.◌+◌ (Table.get r.gpr Gpr.rdx) (0 # 64)) (0 # 64)))
+
+abbrev pub aim : Regs → Bits 64
+aim r = Size32Up-wrap Size32Up.b64 (X86.Init.◌+◌ (0 # 64) (offset r))
+
+pub aims : (r : Regs) → toNat (aim r) ≡ toNat (Table.get r.gpr Gpr.rdx)
+unfolding X86.Proofs.Unfold.all
+aims r = grind (X86.Std.BitVec.toNat_lt (Table.get r.gpr Gpr.rdx))
+
+abbrev pub at_move : Site → Regs → (b0 b1 : Bool) → Regs
+at_move s r b0 b1 = record (settled (Site-place s) r) { systemFlags.vif = b0; systemFlags.vip = b1 }
+
+mod _ (fixed : PAddr → Bool) (v : Vendor) (s : Site) (b0 b1 : Bool) (cpu : CpuModel) (r : Regs)
+    (m : Mem) where
+  -- What the instruction does, given `move` for its own part
+  abbrev pub Moves : (E : Exception → Ends) (K : Regs → Ends) (move : Move → Fixed) → Type 0
+  Moves E K move =
+      let r = at_move s r b0 b1 in
+      let env : Env = record { cpu = host v cpu; start = r } in
+      Goes calm plain fixed E K r (image m) (
+        careful Care.any_way
+          (Prog.bind (cycle (record (fast env) { move = move }) env r) λ x. Prog.ret x.1))
+
+abbrev SameMove : Vendor → Site → (b0 b1 : Bool) → Type 1
+SameMove v s b0 b1 =
+    (fixed : PAddr → Bool) (cpu : CpuModel) (r : Regs) (m : Mem) (E : Exception → Ends)
+    (K : Regs → Ends) (move : Move → Fixed)
+    → Moves fixed v s b0 b1 cpu r m E K move
+      ≡ Moves fixed v s b0 b1 cpu r m E K λ _ _. move (moves (is_load s)) (before_move s r b0 b1)
+
+same_move : (v : Vendor) (s : Site) (b0 b1 : Bool) → SameMove v s b0 b1
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.more_blocks Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+same_move Vendor.intel Site.give_out false false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_out false true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_out true false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_out true true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.into_window false false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.into_window false true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.into_window true false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.into_window true true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.from_window false false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.from_window false true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.from_window true false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.from_window true true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_back false false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_back false true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_back true false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.give_back true true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.clear false false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.clear false true fixed cpu r m E K move = refl
+same_move Vendor.intel Site.clear true false fixed cpu r m E K move = refl
+same_move Vendor.intel Site.clear true true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_out false false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_out false true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_out true false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_out true true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.into_window false false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.into_window false true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.into_window true false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.into_window true true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.from_window false false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.from_window false true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.from_window true false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.from_window true true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_back false false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_back false true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_back true false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.give_back true true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.clear false false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.clear false true fixed cpu r m E K move = refl
+same_move Vendor.amd Site.clear true false fixed cpu r m E K move = refl
+same_move Vendor.amd Site.clear true true fixed cpu r m E K move = refl
+
+-- ## Where the byte is
+
+is_canonical : (r : Regs) (la : Bits 64)
+    → toNat la < 0x1_0000_0000
+    → Segmentation.canonicalRange r la 1 ≡ true
+unfolding Segmentation.canonicalRange X86.Proofs.Unfold.all
+is_canonical r la l =
+    rw (canonical_low r la l,
+        canonical_low r (Segmentation.lastByte la 1) (grind (X86.Std.BitVec.toNat_lt la)))
+      refl
+
+in_page : (la : Bits 64) → min 1 (4096 - toNat la % 4096) ≡ 1
+unfolding X86.Proofs.Unfold.all
+in_page la = grind
+
+fits_line : (la : Bits 64) → (1 ≤ᵇ 64 - toNat la % 64) ≡ true
+unfolding X86.Proofs.Unfold.all
+fits_line la = grind
+
+located : (la : Bits 64) (acc : Access)
+    → Physical.locate la 1 acc ≡ Physical.locateInPage la 1 acc
+unfolding Physical.locate Physical.locateLines
+located la acc = rw (in_page la, fits_line la) refl
+
+-- A byte is never torn.
+in_word : (a : PAddr) → Physical.within 8 a 1 ≡ true
+unfolding X86.Proofs.Unfold.all
+in_word a = grind
+
+abbrev whole : PAddr → Physical.Piece
+whole a = record { offset = 0; loc = List.range' a 1 }
+
+in_one : (cpu : CpuModel) (is_store : Bool) (a : PAddr)
+    → Physical.split cpu Physical.Atomicity.ordinary is_store (whole a) ≡ Prog.ret [ whole a ]
+unfolding Physical.split Physical.tears Physical.tearing ◌>>=◌ X86.Machine.Prog.bind Prog.pure
+in_one cpu is_store a = rw (in_word a) refl
+
+-- ## What the instruction then does
+
+abbrev pub kind_of : (load : Bool) → AccessKind
+kind_of true = AccessKind.read
+kind_of false = AccessKind.write
+
+abbrev pub to_move : (load ac : Bool) → Access
+to_move load ac = record {
+  kind = kind_of load;
+  privilege = Privilege.supervisor ac;
+  width = Size32Up.b64;
+}
+
+-- The byte that a store takes
+abbrev pub source : Regs → Bits 8
+source r = Bits.zext 8 (Table.get r.gpr Gpr.rsi)
+
+abbrev pub finish : (load : Bool) → PAddr → Env → Regs → Prog (Unit × Regs)
+finish true a env x =
+    Prog.bind (Physical.loadPieces 8 [ whole a ])
+      λ v. writeGpr Size.b32 Gpr.rsi (Sign-extend 32 v Sign.unsigned) env x
+finish false a env x =
+    Prog.bind (Physical.storePieces StoreKind.plain (source x) [ whole a ]) λ _. Prog.ret (tt, x)
+
+-- With no checks of the address
+abbrev pub does : (load : Bool) (la : Bits 64) (env : Env) (x : Regs) → Prog (Unit × Regs)
+does load la env x =
+    Prog.bind (Physical.translate la (to_move load x.systemFlags.ac)) λ a. finish load a env x
+
+mod _ (r0 : Regs) (b0 b1 : Bool) (low : toNat (Table.get r0.gpr Gpr.rdx) < 0x1_0000_0000) (s : Site)
+    (env : Env) where
+  abbrev x : Regs
+  x = before_move s r0 b0 b1
+
+  abbrev kind : AccessKind
+  kind = kind_of (is_load s)
+
+  abbrev acc : Access
+  acc = to_move (is_load s) r0.systemFlags.ac
+
+  canonical_there : Segmentation.canonicalRange x (aim r0) 1 ≡ true
+  canonical_there = is_canonical x (aim r0) (omega (aims r0, low))
+
+  is_linear : (load : Bool)
+      → Segmentation.linear x Seg.ds (offset r0) 1 (kind_of load) ≡ Prog.ret (aim r0)
+  unfolding X86.Proofs.Unfold.all
+  is_linear true = ap (λ b. if b then Prog.ret (aim r0) else Segmentation.refuse Seg.ds) canonical_there
+  is_linear false = ap (λ b. if b then Prog.ret (aim r0) else Segmentation.refuse Seg.ds) canonical_there
+
+  addressed : (load : Bool)
+      → X86.Sem.Access.linearAddress Seg.ds (offset r0) 1 (kind_of load) env x
+        ≡ Prog.ret (aim r0, x)
+  unfolding X86.Sem.Access.linearAddress ◌>>=◌ X86.Machine.Prog.bind Sem.regs Sem.lift Sem.when
+      Sem.pure Access.checkLass Access.programAccess Sem.raiseIf Segmentation.lassViolation
+      X86.State.Control.Cr4-ofBits Bits.bit BitVec.getLsbD BitVec.toNat BitVec.◌>>>◌ BitVec.ofNat
+  addressed true = rw (is_linear true) refl
+  addressed false = rw (is_linear false) refl
+
+  aligned : (load : Bool)
+      → X86.Sem.Access.linearAligned Seg.ds (offset r0) 1 (kind_of load) env x
+        ≡ Prog.ret (aim r0, x)
+  unfolding X86.Sem.Access.linearAligned ◌>>=◌ X86.Machine.Prog.bind Sem.lift Sem.attempt
+      Sem.detach X86.Machine.Prog.attempt Access.checkAlignment Sem.regs Sem.when
+      Access.checksAlignment X86.State.Control.Cr0-ofBits Bits.bit BitVec.getLsbD BitVec.toNat
+      BitVec.◌>>>◌ BitVec.ofNat Sem.pure
+  aligned load = rw (addressed load) refl
+
+  abbrev finds : (load : Bool) → Prog (Loc × Regs)
+  finds load =
+      Prog.bind (Physical.translate (aim r0) (to_move load r0.systemFlags.ac))
+        λ a. Prog.ret (List.range' a 1, x)
+
+  accessed : (load : Bool)
+      → X86.Sem.Access.programAccess (kind_of load) env x
+        ≡ Prog.ret (to_move load r0.systemFlags.ac, x)
+  unfolding X86.Proofs.Unfold.all
+  accessed load = refl
+
+  paged : (load : Bool)
+      → X86.Sem.Access.locatePages (aim r0) 1 (kind_of load) env x ≡ finds load
+  unfolding ◌>>=◌ X86.Machine.Prog.bind Sem.lift Physical.locateInPage Prog.pure
+  paged load =
+      rw (accessed load, located (aim r0) (to_move load r0.systemFlags.ac)) (
+        Prog-bind_assoc (Physical.translate (aim r0) (to_move load r0.systemFlags.ac))
+          (λ a. Prog.ret (List.range' a 1)) (λ loc. Prog.ret (loc, x)))
+
+  placed : (load : Bool)
+      → X86.Sem.Access.locate Seg.ds (offset r0) 1 (kind_of load) env x ≡ finds load
+  unfolding X86.Sem.Access.locate ◌>>=◌ X86.Machine.Prog.bind
+  placed load =
+      ap (λ p. Prog.bind p λ y. X86.Sem.Access.locatePages y.0 1 (kind_of load) env y.1) (aligned load)
+      ∙ paged load
+
+  held : (load : Bool) → locateMem byte_of 1 (kind_of load) env x ≡ finds load
+  unfolding X86.Proofs.Unfold.all
+  held load = placed load
+
+  load_alone : (a : PAddr)
+      → X86.Sem.Access.load 8 (List.range' a 1) env x
+        ≡ Prog.bind (Physical.loadPieces 8 [ whole a ]) λ v. Prog.ret (v, x)
+  unfolding X86.Sem.Access.load X86.Sem.Access.loadAs Physical.load ◌>>=◌ X86.Machine.Prog.bind
+      Sem.lift Sem.cpu
+  load_alone a = rw (in_one env.cpu false a) refl
+
+  store_alone : (a : PAddr) (v : Bits 8)
+      → X86.Sem.Access.store (List.range' a 1) v env x
+        ≡ Prog.bind (Physical.storePieces StoreKind.plain v [ whole a ]) λ _. Prog.ret (tt, x)
+  unfolding X86.Sem.Access.store X86.Sem.Access.storeAs Physical.store ◌>>=◌ X86.Machine.Prog.bind
+      Sem.lift Sem.cpu
+  store_alone a v = rw (in_one env.cpu true a) refl
+
+  -- What to do with the place, once it is found
+  goes_on : (load : Bool) → Loc × Regs → Prog (Unit × Regs)
+  goes_on true y =
+      Prog.bind (X86.Sem.Access.load 8 y.0 env y.1)
+        λ z. writeGpr Size.b32 Gpr.rsi (Sign-extend 32 z.0 Sign.unsigned) env z.1
+  goes_on false y = X86.Sem.Access.store y.0 (source x) env y.1
+
+  as_run : (load : Bool)
+      → within env (Move.run (moves load)) x
+        ≡ Prog.bind (locateMem byte_of 1 (kind_of load) env x) (goes_on load)
+  unfolding X86.Proofs.Unfold.all goes_on
+  as_run true = Prog-bind_assoc (locateMem byte_of 1 AccessKind.read env x) _ _
+  as_run false = refl
+
+  after_place : (load : Bool) (a : PAddr) → goes_on load (List.range' a 1, x) ≡ finish load a env x
+  unfolding goes_on X86.Machine.Prog.bind
+  after_place true a =
+      ap
+        (λ p. Prog.bind p
+          λ z. writeGpr Size.b32 Gpr.rsi (Sign-extend 32 z.0 Sign.unsigned) env z.1)
+        (load_alone a)
+      ∙ Prog-bind_assoc (Physical.loadPieces 8 [ whole a ]) (λ v. Prog.ret (v, x))
+          (λ z. writeGpr Size.b32 Gpr.rsi (Sign-extend 32 z.0 Sign.unsigned) env z.1)
+  after_place false a = store_alone a (source x)
+
+  pub is_simple : (load : Bool) → within env (Move.run (moves load)) x ≡ does load (aim r0) env x
+  unfolding goes_on X86.Machine.Prog.bind
+  is_simple load =
+      as_run load
+      ∙ ap (λ p. Prog.bind p (goes_on load)) (held load)
+      ∙ Prog-bind_assoc (Physical.translate (aim r0) (to_move load r0.systemFlags.ac))
+          (λ a. Prog.ret (List.range' a 1, x)) (goes_on load)
+      ∙ λ i. Prog.bind (Physical.translate (aim r0) (to_move load r0.systemFlags.ac))
+          λ a. after_place load a i
+
+-- ## The rest of the cycle
+
+-- All else that the cycle does ends as if the instruction raised an exception, or goes on as it does.
+abbrev Alone : Vendor → Site → (b0 b1 : Bool) → Type 1
+Alone v s b0 b1 =
+    (fixed : PAddr → Bool) (cpu : CpuModel) (r : Regs) (m : Mem) (K never : Regs → Ends)
+    (la : Bits 64) (e : Exception)
+    → let x = before_move s r b0 b1 in
+      let env : Env = record { cpu = host v cpu; start = at_move s r b0 b1 } in
+      let own : Type 0 =
+        Goes calm plain fixed (λ _ _ _. ⊥) K (at_move s r b0 b1) (image m)
+          (careful Care.any_way (Prog.bind (does (is_load s) la env x) λ x. Prog.ret x.1)) in
+      Moves fixed v s b0 b1 cpu r m (λ _ _ _. ⊥) K (λ _ _. does (is_load s) la env x)
+      ≡ Moves fixed v s b0 b1 cpu r m (λ _ _ _. own) never λ _ _. Prog.exit (Exit.raise e)
+
+alone : (v : Vendor) (s : Site) (b0 b1 : Bool) → Alone v s b0 b1
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.more_blocks Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+alone Vendor.intel Site.give_out false false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_out false true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_out true false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_out true true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.into_window false false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.into_window false true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.into_window true false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.into_window true true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.from_window false false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.from_window false true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.from_window true false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.from_window true true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_back false false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_back false true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_back true false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.give_back true true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.clear false false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.clear false true fixed cpu r m K never la e = refl
+alone Vendor.intel Site.clear true false fixed cpu r m K never la e = refl
+alone Vendor.intel Site.clear true true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_out false false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_out false true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_out true false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_out true true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.into_window false false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.into_window false true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.into_window true false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.into_window true true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.from_window false false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.from_window false true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.from_window true false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.from_window true true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_back false false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_back false true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_back true false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.give_back true true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.clear false false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.clear false true fixed cpu r m K never la e = refl
+alone Vendor.amd Site.clear true false fixed cpu r m K never la e = refl
+alone Vendor.amd Site.clear true true fixed cpu r m K never la e = refl
+
+abbrev Raises : Vendor → Site → (b0 b1 : Bool) → Type 0
+Raises v s b0 b1 =
+    (fixed : PAddr → Bool) (cpu : CpuModel) (r : Regs) (m : Mem) (e : Exception) (a : Apic)
+    (o : ℕ → ℕ)
+    → let r = at_move s r b0 b1 in
+      let env : Env = record { cpu = host v cpu; start = r } in
+      let c =
+        tree calm plain fixed a (λ _ _ _ _. holds) (λ _ _ _. none) o r (image m)
+          (careful Care.any_way (
+            Prog.bind
+              (cycle (record (fast env) { move = λ _ _. Prog.exit (Exit.raise e) }) env r)
+              λ x. Prog.ret x.1)) in
+      lefts c ≡ rights c
+
+raises : (v : Vendor) (s : Site) (b0 b1 : Bool) → Raises v s b0 b1
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.more_blocks Microkernel.Stub.Code.block80 Microkernel.Stub.Code.block81
+    lefts rights
+raises Vendor.intel Site.give_out false false fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_out false true fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_out true false fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_out true true fixed cpu r m e a o = refl
+raises Vendor.intel Site.into_window false false fixed cpu r m e a o = refl
+raises Vendor.intel Site.into_window false true fixed cpu r m e a o = refl
+raises Vendor.intel Site.into_window true false fixed cpu r m e a o = refl
+raises Vendor.intel Site.into_window true true fixed cpu r m e a o = refl
+raises Vendor.intel Site.from_window false false fixed cpu r m e a o = refl
+raises Vendor.intel Site.from_window false true fixed cpu r m e a o = refl
+raises Vendor.intel Site.from_window true false fixed cpu r m e a o = refl
+raises Vendor.intel Site.from_window true true fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_back false false fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_back false true fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_back true false fixed cpu r m e a o = refl
+raises Vendor.intel Site.give_back true true fixed cpu r m e a o = refl
+raises Vendor.intel Site.clear false false fixed cpu r m e a o = refl
+raises Vendor.intel Site.clear false true fixed cpu r m e a o = refl
+raises Vendor.intel Site.clear true false fixed cpu r m e a o = refl
+raises Vendor.intel Site.clear true true fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_out false false fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_out false true fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_out true false fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_out true true fixed cpu r m e a o = refl
+raises Vendor.amd Site.into_window false false fixed cpu r m e a o = refl
+raises Vendor.amd Site.into_window false true fixed cpu r m e a o = refl
+raises Vendor.amd Site.into_window true false fixed cpu r m e a o = refl
+raises Vendor.amd Site.into_window true true fixed cpu r m e a o = refl
+raises Vendor.amd Site.from_window false false fixed cpu r m e a o = refl
+raises Vendor.amd Site.from_window false true fixed cpu r m e a o = refl
+raises Vendor.amd Site.from_window true false fixed cpu r m e a o = refl
+raises Vendor.amd Site.from_window true true fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_back false false fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_back false true fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_back true false fixed cpu r m e a o = refl
+raises Vendor.amd Site.give_back true true fixed cpu r m e a o = refl
+raises Vendor.amd Site.clear false false fixed cpu r m e a o = refl
+raises Vendor.amd Site.clear false true fixed cpu r m e a o = refl
+raises Vendor.amd Site.clear true false fixed cpu r m e a o = refl
+raises Vendor.amd Site.clear true true fixed cpu r m e a o = refl
+
+-- ## Together
+
+mod _ (fixed : PAddr → Bool) (v : Vendor) (s : Site) (b0 b1 : Bool) (cpu : CpuModel) (r : Regs)
+    (m : Mem) (K : Regs → Ends) where
+  abbrev start : Regs
+  start = at_move s r b0 b1
+
+  abbrev env : Env
+  env = record { cpu = host v cpu; start = start }
+
+  abbrev Own : (la : Bits 64) → Type 0
+  Own la =
+      Goes calm plain fixed (λ _ _ _. ⊥) K start (image m)
+        (careful Care.any_way
+          (Prog.bind (does (is_load s) la env (before_move s r b0 b1)) λ x. Prog.ret x.1))
+
+  mod _ (low : toNat (Table.get r.gpr Gpr.rdx) < 0x1_0000_0000) where
+    abbrev raising : Exception → Prog Regs
+    raising e = careful Care.any_way (
+        Prog.bind
+          (cycle (record (fast env) { move = λ _ _. Prog.exit (Exit.raise e) }) env start)
+          λ x. Prog.ret x.1)
+
+    cycles : Own (aim r) → Moves fixed v s b0 b1 cpu r m (λ _ _ _. ⊥) K (fast env).move
+    cycles own =
+        let la = aim r in
+        let e = Exception.invalidOpcode in
+        subst (λ T. T)
+          (sym (
+            same_move v s b0 b1 fixed cpu r m (λ _ _ _. ⊥) K (fast env).move
+            ∙ ap (λ p. Moves fixed v s b0 b1 cpu r m (λ _ _ _. ⊥) K λ _ _. p)
+                (is_simple r b0 b1 low s env (is_load s))
+            ∙ alone v s b0 b1 fixed cpu r m K (λ x r _. Next calm plain fixed r x × ⊥) la e))
+          (is_good calm plain fixed (λ _ _ _ _ _. holds) (λ _ _ _ _. none) (λ _ _ _. Own la)
+            (λ _ _. ⊥) (λ _ _ _ _. own) (λ x m _ h. absurd (h idle λ i. i)) (raising e) start
+            (image m)
+            λ a o.
+              evaluated
+                (tree calm plain fixed a (λ _ _ _ _. holds) (λ _ _ _. none) o start (image m)
+                  (raising e))
+                (raises v s b0 b1 fixed cpu r m e a o))
+
+-- ## Afterwards
+
+-- What a register has that a byte was loaded into
+abbrev pub in_register : Bits 8 → Bits 64
+in_register b = Bits.zext 64 b
+
+abbrev pub after_load : Site → Regs → Bits 8 → Regs
+after_load s r b = record (settled (Site-next s) r) { gpr = Table.set r.gpr Gpr.rsi (in_register b) }
+
+-- What a site leaves, given what the byte at rdx was
+abbrev pub Moved : (load : Bool) → Site → Regs → Mem → Ends
+Moved true s r m x m' =
+    (after_load s r (m (toNat (Table.get r.gpr Gpr.rdx))) ≡ x) × (m' ≡ m)
+Moved false s r m x m' =
+    (settled (Site-next s) r ≡ x) × (m' ≡ overlay [ (toNat (Table.get r.gpr Gpr.rdx), source r) ] m)
+
+-- The value as the model puts it together
+abbrev raw_load : Mem → PAddr → Bits 64
+raw_load m a =
+    Bits.zext 64 (
+      Sign-extend 32
+        (List.foldl X86.Init.◌|||◌ (0 # 8)
+          [ X86.Init.◌<<<◌ (Bits.zext 8 (shown m (List.range' a 1))) (8 * 0) ])
+        Sign.unsigned)
+
+raw_loaded : (m : Mem) (a : PAddr) → raw_load m a ≡ in_register (m a)
+unfolding X86.Proofs.Unfold.all
+raw_loaded m a = X86.Std.BitVec.ext _ _ (grind (X86.Std.BitVec.toNat_lt (m a), zero-bit_or))
+
+abbrev raw_store : Regs → PAddr → Bytes
+raw_store r a = Loc-place (List.range' a 1) (X86.Init.◌>>>◌ (source r) (8 * 0))
+
+raw_stored : (r : Regs) (a : PAddr) → raw_store r a ≡ [ (a, source r) ]
+unfolding X86.Proofs.Unfold.all
+raw_stored r a = ap (λ b. [ (a, b) ]) (X86.Std.BitVec.ext _ (source r) grind)
+
+mod _ (fixed : PAddr → Bool) (c : CpuModel) (r : Regs) (m : Mem)
+    (low : toNat (Table.get r.gpr Gpr.rdx) < 0x1_0000_0000)
+    (there : is_low (Table.get r.gpr Gpr.rdx) ≡ true) where
+  -- As the model has it, which is still what is in rdx
+  abbrev la : Bits 64
+  la = Size32Up-wrap Size32Up.b64 (aim r)
+
+  abbrev pub place : PAddr
+  place = toNat la
+
+  pub is_place : place ≡ toNat (Table.get r.gpr Gpr.rdx)
+  unfolding X86.Proofs.Unfold.all
+  is_place = grind (X86.Std.BitVec.toNat_lt (Table.get r.gpr Gpr.rdx))
+
+  abbrev RawBy : (load : Bool) → Site → Ends
+  RawBy true s x m' = (record (settled (Site-next s) r) {
+      gpr = Table.set r.gpr Gpr.rsi (raw_load (image m) place)
+    } ≡ x) × (m' ≡ image m)
+  RawBy false s x m' = (settled (Site-next s) r ≡ x) × (m' ≡ overlay (raw_store r place) (image m))
+
+  abbrev Raw : Site → Ends
+  Raw s = RawBy (is_load s) s
+
+  in_range : is_low la ≡ true
+  in_range = ap is_memory is_place ∙ there
+
+  -- Where the byte is, only what is not fixed may change, and that may be loaded as well.
+  abbrev pub IsFree : (load : Bool) → Type 0
+  IsFree true = may_load fixed place ≡ true
+  IsFree false = fixed place ≡ false
+
+  own_part : (s : Site)
+      → IsFree (is_load s)
+      → Own fixed c.vendor s r.systemFlags.vif r.systemFlags.vip c r m
+          (λ x r m. Next calm plain fixed r x × Raw s x m)
+          (aim r)
+  unfolding X86.Proofs.Unfold.all
+  own_part Site.give_out free = (in_range, (rw free refl, ((refl, refl), (refl, refl))))
+  own_part Site.from_window free = (in_range, (rw free refl, ((refl, refl), (refl, refl))))
+  own_part Site.into_window free = (in_range, (rw free refl, ((refl, refl), (refl, refl))))
+  own_part Site.give_back free = (in_range, (rw free refl, ((refl, refl), (refl, refl))))
+  own_part Site.clear free = (in_range, (rw free refl, ((refl, refl), (refl, refl))))
+
+  calm_there : (s : Site) → calm (settled (Site-place s) r) ≡ settled (Site-place s) r
+  unfolding Cr0-ofBits Bits.bit X86.Std.BitVec.getLsbD X86.Std.BitVec.toNat X86.Init.◌>>>◌
+      X86.Std.BitVec.ofNat
+  calm_there s = refl
+
+  tidied : (load : Bool) (s : Site) (x : Regs) (m' : Mem)
+      → image m ≡ m
+      → RawBy load s x m'
+      → Moved load s r m x m'
+  tidied true s x m' code (regs, mem) =
+      let value : raw_load (image m) place ≡ in_register (m (toNat (Table.get r.gpr Gpr.rdx))) =
+        raw_loaded (image m) place
+        ∙ ap (λ m. in_register (m place)) code
+        ∙ ap (λ a. in_register (m a)) is_place in
+      (subst
+        (λ v. record (settled (Site-next s) r) { gpr = Table.set r.gpr Gpr.rsi v } ≡ x) value regs,
+        mem ∙ code)
+  tidied false s x m' code (regs, mem) = (regs,
+      mem ∙ ap (λ bytes. overlay bytes (image m)) (raw_stored r place)
+      ∙ ap (λ a. overlay [ (a, source r) ] (image m)) is_place
+      ∙ ap (overlay [ (toNat (Table.get r.gpr Gpr.rdx), source r) ]) code)
+
+  -- **One instruction moves the byte.**
+  pub moves_byte : (runs : Runs c) (s : Site)
+      → settled (Site-place s) r ≡ r
+      → image m ≡ m
+      → IsFree (is_load s)
+      → Stages.After Care.any_way fixed c runs (Moved (is_load s) s r m) 1 r m
+  moves_byte runs s here code free =
+      let at_it : Regs = settled (Site-place s) r in
+      after_map Care.any_way fixed c runs {P = Raw s} {Q = Moved (is_load s) s r m}
+        (λ x m' h. tidied (is_load s) s x m' code h) 1 r m (
+          subst
+            (λ x.
+              (calm x ≡ x)
+              × Good calm plain fixed (None calm plain fixed) (Raw s) x m
+                  (careful Care.any_way (x86Isa c x EntryPoint.instruction)))
+            here (calm_there s,
+              subst
+                (λ m0.
+                  Good calm plain fixed (None calm plain fixed) (Raw s) at_it m0
+                    (careful Care.any_way (x86Isa c at_it EntryPoint.instruction)))
+                code
+                (subst
+                  (λ p.
+                    Good calm plain fixed (None calm plain fixed) (Raw s) at_it (image m)
+                      (careful Care.any_way p))
+                  (sym (
+                      is_fast (host c.vendor c) at_it
+                        (subst Supports (sym (is_host c runs)) runs.supports)
+                        (is_plain at_it (calm_there s)))
+                    ∙ ap (λ c. x86Isa c at_it EntryPoint.instruction) (is_host c runs))
+                  (cycles fixed c.vendor s r.systemFlags.vif r.systemFlags.vip c r m
+                    (λ x r m. Next calm plain fixed r x × Raw s x m) low (own_part s free)))))

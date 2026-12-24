@@ -1,0 +1,367 @@
+-- **What a processor does that is away goes unseen**, as long as it stores only to memory that the kernel doesn't have.
+
+use Rattle.bare.specs.Lemmas.Setting
+use Rattle.bare.specs.Lemmas.Machine
+use Rattle.bare.specs.Lemmas.Numbered
+use X86.Base.Table
+use X86.Machine.Platform
+use X86.Std.List
+from std.Option use none
+from X86.Machine.Timers use Machine-timerStep
+from Microkernel.Stub.Handler use others
+from X86User.Proofs.Basics use mem_right
+from X86User.Proofs.Basics use mem_left
+from X86.Machine.Step use Platform-Serve
+from X86.Machine.Platform use Platform
+from X86.Machine.Request use PlatformReq-Ans
+from X86.Machine.Request use PlatformReq
+from X86.Machine.Step use Machine-Serve
+from X86.Init use eqFin, eqNat
+from X86.Machine.Memory use Internal, x86Memory, eqAgent
+from Rattle.x86_processor.specs.Lemmas.User.Memory use image_is_unqueued
+from X86.Init use inr
+from X86.Base.Table use Table
+from std.List use not-mem-nil, append_assoc
+from Rattle.world.specs.Lemmas.Untouched use land_others, land_copies, serve_adds
+from Rattle.world.specs.Lemmas.Untouched use Adds
+from Alone.Serves use written_at
+from Rattle.world.specs.Lemmas.Untouched use serve_copies
+from Rattle.world.specs.Lemmas.Untouched use serve_leaves
+from X86.Proofs.Bytes use land_contents, codeView_free
+from RattleX86Process.Proofs.Memory use get-write_unwritten, get-view_unwritten
+from Rattle.world.specs.Lemmas.Foreign use same_place
+from X86.Proofs.Bytes use Unqueued
+from RattleLanguage.Options use is_some
+from X86.Init use ◌∷◌, [], ◌==◌
+from Alone.Reach use IsOwn, Reach, Within
+from std.List use ◌++◌
+from Rattle.world.specs.Lemmas.Foreign use IsUnseen
+from X86.State.Translation use AccessKind
+from X86.Proofs.Basics use beq_self, beq_false_of_ne, get_set_same, get_set_other, mem_of_filter
+from Rattle.world.specs.Lemmas.Around use is_timer_there
+from Rattle.world.specs.Lemmas.Services use Serves
+from Rattle.world.specs.Lemmas.Around use tables_from
+from Rattle.world.specs.Lemmas.Carries use runs_still
+from std.Bool use true≢false, false≢true
+from Rattle.x86_processor.specs.Lemmas.User.Matches use IsCurrent, BufferMatches
+from std.Path use ◌∙◌
+from X86.Base.Bits use toNat
+from X86.Base.Address use Loc, Bytes-loc, Contents
+from Rattle.x86_processor.specs.Lemmas.User.Matches use MemoryMatches
+from RattleThreads.Buffers use Buffered
+from Rattle.x86_processor.specs.Lemmas.User.Matches use place_of
+from X86.Std.List use ◌∈◌
+from X86.State.Apic use TimerKind, ApicMessage, ApicSignal
+from RattleX86Process.Memory use AllPrefetched
+from Rattle.world.specs.Lemmas.Around use is_kernels
+from X86.Base.Address use PAddr
+from std.Path use ◌≡◌
+from X86.Machine.Machine use X86Machine
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages
+from Rattle.bare.specs.Lemmas.Numbered use internal_steps, serves, same_buffer, same_buffers, same_prefetched, same_contents, numbered
+from X86.Machine.Memory use Serve, MemEvent, codeView, view, BufferEntry-bytes, Agent, Memory, BufferEntry
+from Rattle.world.specs.Lemmas.Staying use kernel, seated_at, seat, cores_at
+from Rattle.world.specs.Lemmas.Staying use setup_at
+from Rattle.world.specs.Lemmas.Staying use Time
+from Rattle.bare.specs.Lemmas.Machine use IsRunning, Cores
+from Rattle.bare.specs.Lemmas.Setting use pages_in, Setup
+from RattleLanguage.Bytes use Range
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Image
+from X86.Machine.Processor use ProcessorEvent, Processor
+from Rattle.x86_processor.specs.Processor use Abi
+from Alone.Calm use Rules
+from Alone.Stub use is_constant, region_of, Terms
+from X86.Init use false, some, inl, true, List, Option, Bool, Fin
+from X86.Config.Config use Config
+from std.Path use subst, sym, subst⁻¹, ap, refl
+from Rattle.bare.specs.Lemmas.Relation use processor_of
+from RattleThreads.Machine use leaves, code_bytes, Process, Host as Executable
+from Rattle.world.specs.Lemmas.Setups use chip
+from Alone.View use alone
+from Alone.Host use IsHost
+from Alone.Lists use kept_by, passes_by
+from Alone.Shared use held, buffer_at, is_to_one, shared, shared_memory, stays
+from Alone.Contained use IsContained, at_once, stored_at
+from Alone.Leaving use Own, buffers_stay
+from Alone.Lists use in_either, just_one
+
+-- What `k` has yet to store: what it had when it left, and then its own
+pub record HasYet (k : Fin 4) (pending : List BufferEntry) (stores : PAddr → Bool) (m : Memory (Fin 4)) : Type 0 where
+  pub own : List BufferEntry
+  pub holds : Table.get m.buffer (Agent.processor k) ≡ pending ++ own
+  pub inside : (entry : BufferEntry) → entry ∈ own → Within stores (Bytes-loc (BufferEntry-bytes entry))
+
+mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
+    (rules : (k : Fin 4) → Rules (alone cfg k) (region_of k.val) (terms k)) (abi : Abi) (image : Image)
+    (is_loaded is_loaded_writable : ℕ → Bool) (stack_room : Range) where
+  abbrev T : Type 0
+  T = Time cfg host terms rules abi image is_loaded is_loaded_writable stack_room
+
+  abbrev P : T → Pages
+  P it = pages_in (setup_at cfg host terms rules abi image is_loaded is_loaded_writable stack_room it)
+
+  -- `touched` is what those that stay may find changed.
+  mod _ (it : T) (left : Fin 4 → Option (List BufferEntry)) (touched : PAddr → Bool) where
+    abbrev Unseen : X86Machine 4 → X86Machine 4 → Type 0
+    Unseen = IsUnseen cfg host terms rules abi image is_loaded is_loaded_writable stack_room it left touched
+
+    -- Memory that those don't see that stay
+    pub record IsApart (stores : PAddr → Bool) : Type 0 where
+      pub absent : (a : PAddr) → stores a ≡ true → (P it).is_present a ≡ true → touched a ≡ true
+      pub no_code : (a : PAddr) → stores a ≡ true → is_some (code_bytes (P it).image a) ≡ true → ⊥
+      pub no_table : (a : PAddr) → stores a ≡ true
+          → (j : Fin 4) → stays left j ≡ true → is_constant (region_of j.val) a ≡ true → ⊥
+
+    mod _ (k : Fin 4) (pending : List BufferEntry) (gone : left k ≡ some pending) (stores : PAddr → Bool)
+        (apart : IsApart stores) where
+      abbrev who : Agent (Fin 4)
+      who = Agent.processor k
+
+      abbrev Has : Memory (Fin 4) → Type 0
+      Has = HasYet k pending stores
+
+      is_gone : (j : Fin 4) → stays left j ≡ true → (j == k) ≡ false
+      is_gone j here = beq_false_of_ne j k λ same.
+          false≢true (sym (ap (λ (o : Option (List BufferEntry)). stays (λ _. o) j) gone)
+            ∙ sym (ap (stays left) same) ∙ here)
+
+      not_there : {s : X86Machine 4} {c : Processor} (j : Fin 4) → stays left j ≡ true
+          → Table.get (Table.set s.processors k c) j ≡ Table.get s.processors j
+      not_there {s} {c} j here = get_set_other s.processors k j c (is_gone j here)
+
+      unwritten : {written : Loc} (s t : Contents)
+          → ((a : PAddr) → ¬ (a ∈ written) → Table.get t a ≡ Table.get s a)
+          → Within stores written
+          → (a : PAddr) → (stores a ≡ true → ⊥)
+          → Table.get t a ≡ Table.get s a
+      unwritten s t keeps within a away = keeps a λ listed. away (within a listed)
+
+      mod _ {s : X86Machine 4} {middle : Buffered}
+          (matches : MemoryMatches (P it) seat (numbered (shared_memory left s.mem)) middle)
+          (has : Has s.mem) where
+        abbrev there : Agent ℕ
+        there = Agent.processor k.val
+
+        -- What it is yet to store is no code of the kernel's.
+        unqueued : (address : ℕ) → is_some (code_bytes (P it).image address) ≡ true
+            → Unqueued (numbered s.mem) there (place_of (P it) address)
+        unqueued address in_image entry listed inside =
+            elim (in_either pending has.own (subst (entry ∈◌) (same_buffer s.mem who ∙ has.holds) listed)) [
+              | inl old ↦
+                  image_is_unqueued it.are_valid matches there address in_image entry
+                    (subst⁻¹ (entry ∈◌)
+                      (same_buffer (shared_memory left s.mem) who ∙ buffer_at left s.mem who
+                        ∙ ap (λ (o : Option (List BufferEntry)). held left o (Table.get s.mem.buffer who)) gone)
+                      old)
+                    inside
+              | inr own ↦
+                  let place = same_place cfg host terms rules abi image is_loaded is_loaded_writable stack_room it left address in
+                  apart.no_code address
+                    (subst (λ a. stores a ≡ true) place (has.inside entry own _ inside))
+                    in_image
+            ]
+
+        in_view : (a : PAddr) → IsCurrent (P it) (a, Table.get (view (numbered s.mem) there) a)
+        in_view a address byte found here =
+            sym (ap (λ a. toNat (Table.get (view (numbered s.mem) there) a)) here)
+            ∙ ap toNat (get-view_unwritten (numbered s.mem) there _ (unqueued address (ap is_some found)))
+            ∙ ap (λ (m : Contents). toNat (Table.get m (place_of (P it) address)))
+                (same_contents s.mem ∙ sym (same_contents (shared_memory left s.mem)))
+            ∙ matches.ram address (it.are_valid.image_is_constant address (ap is_some found)).0
+            ∙ matches.has_image address byte found
+
+        in_code : (a : PAddr) → IsCurrent (P it) (a, Table.get (codeView (numbered s.mem) there) a)
+        in_code a address byte found here =
+            ap toNat (codeView_free (numbered s.mem) there a
+              (subst (Unqueued (numbered s.mem) there) here (unqueued address (ap is_some found))))
+            ∙ in_view a address byte found here
+
+        others_there : (new : List BufferEntry) (agent : Agent (Fin 4)) → (agent == who) ≡ false
+            → Table.get (Table.set s.mem.buffer who new) agent ≡ Table.get s.mem.buffer agent
+        others_there new agent other = get_set_other s.mem.buffer who agent new other
+
+        unseen_access : {x : MemEvent} {after : Memory (Fin 4)} {c : Processor}
+            → Serve cfg.profile s.mem who x after
+            → Within stores (Bytes-loc (stored_at x))
+            → Unseen s (record s { mem = after; processors = Table.set s.processors k c }) × Has after
+        unfolding BufferEntry-bytes Bytes-loc
+        unseen_access {x} {after} {c} served within =
+            (record {
+              processors = λ j here. not_there {s = s} {c = c} j here;
+              contents = λ a present off. unwritten s.mem.contents after.contents (serve_leaves served) writes a
+                  λ is. false≢true (sym off ∙ apart.absent a is present);
+              tables = λ j here a constant. unwritten s.mem.contents after.contents (serve_leaves served) writes a
+                  λ is. apart.no_table a is j here constant;
+              copies = λ all. serve_copies (IsCurrent (P it)) all in_code in_view (serves served);
+              buffers = buffers_stay left k pending gone s.mem after (kept added);
+              shootdowns = refl;
+              messages = λ _ _ _ listed. listed;
+            }, had added)
+          where
+            writes : Within stores (Bytes-loc (written_at x))
+            writes a listed = within a (at_once x a listed)
+
+            added : Adds {p = cfg.profile} {m = s.mem} {who = who} x after
+            added = serve_adds served
+
+            kept : Adds {p = cfg.profile} {m = s.mem} {who = who} x after → (agent : Agent (Fin 4)) → (agent == who) ≡ false
+                → Table.get after.buffer agent ≡ Table.get s.mem.buffer agent
+            kept (Adds.nothing same) agent _ = ap (λ (t : Table (Agent (Fin 4)) (List BufferEntry)). Table.get t agent) same
+            kept (Adds.store _ _ _ same) agent other =
+                ap (λ (t : Table (Agent (Fin 4)) (List BufferEntry)). Table.get t agent) same ∙ others_there _ agent other
+            kept (Adds.fence _ same) agent other =
+                ap (λ (t : Table (Agent (Fin 4)) (List BufferEntry)). Table.get t agent) same ∙ others_there _ agent other
+
+            one_more : (entry : BufferEntry)
+                → after.buffer ≡ Table.set s.mem.buffer who (Table.get s.mem.buffer who ++ [ entry ])
+                → Within stores (Bytes-loc (BufferEntry-bytes entry))
+                → Has after
+            one_more entry same fits = record {
+              own = has.own ++ [ entry ];
+              holds = ap (λ (t : Table (Agent (Fin 4)) (List BufferEntry)). Table.get t who) same
+                  ∙ get_set_same s.mem.buffer who _ ∙ ap (◌++ [ entry ]) has.holds
+                  ∙ append_assoc pending has.own [ entry ];
+              inside = λ e listed. elim (in_either has.own [ entry ] listed) [
+                | inl old ↦ has.inside e old
+                | inr new ↦ subst⁻¹ (λ e. Within stores (Bytes-loc (BufferEntry-bytes e))) (just_one new) fits
+              ];
+            }
+
+            had : Adds {p = cfg.profile} {m = s.mem} {who = who} x after → Has after
+            had (Adds.nothing same) = record {
+              own = has.own;
+              holds = ap (λ (t : Table (Agent (Fin 4)) (List BufferEntry)). Table.get t who) same ∙ has.holds;
+              inside = has.inside;
+            }
+            had (Adds.store kind bytes is same) =
+                one_more (BufferEntry.write kind bytes) same (subst (λ x. Within stores (Bytes-loc (stored_at x))) is within)
+            had (Adds.fence which same) = one_more (BufferEntry.fence which) same λ _ never. elim never [ ]
+
+        -- ## Any event of its own
+
+        abbrev Aims : Reach → Type 0
+        Aims ours = (m : ApicMessage) (rest : List ApicMessage) → ours.sends ≡ m ∷ rest
+            → (j : Fin 4) (signal : ApicSignal) → (j, signal) ∈ Platform.targets cfg m → stays left j ≡ false
+
+        -- **Its own events change nothing for those that stay.** It may send a message to another that is away.
+        pub unseen_event : {t : X86Machine 4} {e : ProcessorEvent} {c : Processor} (ours : Reach)
+            → ((a : PAddr) → ours.stores a ≡ true → stores a ≡ true)
+            → Aims ours
+            → IsContained ours e
+            → Machine-Serve cfg (x86Memory cfg.profile) s k e t
+            → Unseen s (record t { processors = Table.set s.processors k c }) × Has t.mem
+        unfolding Platform.post
+        unseen_event {c = c} ours fits aims contained (Machine-Serve.alone _) =
+            (record {
+              processors = λ j here. not_there {s = s} {c = c} j here;
+              contents = λ _ _ _. refl;
+              tables = λ _ _ _ _. refl;
+              copies = λ all. all;
+              buffers = refl;
+              shootdowns = refl;
+              messages = λ _ _ _ listed. listed;
+            }, has)
+        unseen_event {c = c} ours fits aims contained (Machine-Serve.memory {x} access served) =
+            unseen_access {c = c} served λ a listed. fits a (contained.stores x access a listed)
+        unseen_event {c = c} ours fits aims contained (Machine-Serve.platform {q} {a} {t} served) =
+            (record {
+              processors = λ j here. not_there {s = s} {c = c} j here;
+              contents = λ _ _ _. refl;
+              tables = λ _ _ _ _. refl;
+              copies = λ all. all;
+              buffers = refl;
+              shootdowns = (by_platform served (contained.asks q a refl)).0;
+              messages = λ j signal here listed. (by_platform served (contained.asks q a refl)).1 j signal here listed;
+            }, has)
+          where
+            by_platform : {q : PlatformReq} {a : PlatformReq-Ans q} {t : Platform 4}
+                → Platform-Serve cfg s.platform k q a t
+                → IsOwn ours q
+                → (t.shootdowns ≡ s.platform.shootdowns)
+                  × ((j : Fin 4) (signal : ApicSignal) → stays left j ≡ true
+                    → (j, signal) ∈ t.inFlight → (j, signal) ∈ s.platform.inFlight)
+            by_platform Platform-Serve.invlpgb own = absurd own
+            by_platform Platform-Serve.writeMsr own = absurd own
+            by_platform (Platform-Serve.ipi {m}) own =
+                (refl, λ j signal here listed.
+                  elim (in_either s.platform.inFlight (Platform.targets cfg m) listed) [
+                    | inl before ↦ before
+                    | inr sent ↦ absurd (true≢false (sym here ∙ aims m own.0 own.1 j signal sent))
+                  ])
+            by_platform Platform-Serve.tlbsync own = (refl, λ _ _ _ listed. listed)
+            by_platform Platform-Serve.readMsr own = (refl, λ _ _ _ listed. listed)
+            by_platform Platform-Serve.eoi own = (refl, λ _ _ _ listed. listed)
+            by_platform Platform-Serve.portIn own = (refl, λ _ _ _ listed. listed)
+            by_platform Platform-Serve.portOut own = (refl, λ _ _ _ listed. listed)
+            by_platform Platform-Serve.random own = (refl, λ _ _ _ listed. listed)
+            by_platform Platform-Serve.clock own = (refl, λ _ _ _ listed. listed)
+        unseen_event {c = c} ours fits aims contained (Machine-Serve.receive before after {m} queued _) =
+            (record {
+              processors = λ j here. not_there {s = s} {c = c} j here;
+              contents = λ _ _ _. refl;
+              tables = λ _ _ _ _. refl;
+              copies = λ all. all;
+              buffers = refl;
+              shootdowns = refl;
+              messages = λ j signal _ listed.
+                  subst⁻¹ ((j, signal) ∈◌) queued
+                    (elim (in_either before after listed) [
+                      | inl early ↦ mem_left _ early
+                      | inr late ↦ mem_right before (◌∈◌.tail late)
+                    ]);
+            }, has)
+
+        -- ## A store of its own lands
+
+        pub unseen_landing : {t : Memory (Fin 4)}
+            → Internal cfg.profile s.mem who t
+            → Own left k pending gone cfg.profile s.mem has.own has.holds t
+            → Unseen s (record s { mem = t }) × Has t
+        unseen_landing {t} step landed =
+            (record {
+              processors = λ _ _. refl;
+              contents = λ a present off. unwritten s.mem.contents t.contents landed_leaves writes a λ is. false≢true (sym off ∙ apart.absent a is present);
+              tables = λ j here a constant. unwritten s.mem.contents t.contents landed_leaves writes a
+                  λ is. apart.no_table a is j here constant;
+              copies = λ all. land_copies (IsCurrent (P it)) all (internal_steps step);
+              buffers = buffers_stay left k pending gone s.mem t (land_others step);
+              shootdowns = refl;
+              messages = λ _ _ _ listed. listed;
+            }, record {
+              own = landed.rest;
+              holds = landed.buffer;
+              inside = λ entry listed. has.inside entry (landed.fewer entry listed);
+            })
+          where
+            landed_leaves : (a : PAddr) → ¬ (a ∈ Bytes-loc (BufferEntry-bytes landed.entry))
+                → Table.get t.contents a ≡ Table.get s.mem.contents a
+            landed_leaves a away =
+                ap (λ (m : Memory (Fin 4)). Table.get m.contents a) landed.same
+                ∙ ap (λ (m : Contents). Table.get m a) (land_contents s.mem true (BufferEntry-bytes landed.entry))
+                ∙ get-write_unwritten s.mem.contents (BufferEntry-bytes landed.entry) a away
+
+            writes : Within stores (Bytes-loc (BufferEntry-bytes landed.entry))
+            writes = has.inside landed.entry landed.is_own
+
+        pub unseen_timer : (which : TimerKind) → Unseen s (Machine-timerStep s k which) × Has s.mem
+        unfolding Machine-timerStep Platform.post
+        unseen_timer which =
+            (record {
+              processors = λ j here. not_there {s = s} {c = _} j here;
+              contents = λ _ _ _. refl;
+              tables = λ _ _ _ _. refl;
+              copies = λ all. all;
+              buffers = refl;
+              shootdowns = refl;
+              messages = λ j signal here listed.
+                  elim (in_either s.platform.inFlight _ listed) [
+                    | inl before ↦ before
+                    | inr sent ↦ absurd (false≢true (sym (is_gone j here) ∙ to_it _ j signal sent))
+                  ];
+            }, has)
+          where
+            to_it : (sent : Option ApicSignal) (j : Fin 4) (signal : ApicSignal)
+                → ◌∈◌ {A = Fin 4 × ApicSignal} (j, signal) (List.map (λ m. (k, m)) (List.ofOption sent)) → (j == k) ≡ true
+            to_it none _ _ never = elim never [ ]
+            to_it (some m) j signal listed = subst⁻¹ (λ (x : Fin 4 × ApicSignal). (x.0 == k) ≡ true) (just_one listed) (beq_self k)

@@ -1,0 +1,112 @@
+-- How to write down what a process or a channel is.
+
+from PopcornModel.Tables use Table
+from Prim.Native.Nat use ℕ
+from Rattle.system.specs.Channel use Waiting
+from Rattle.system.specs.Process use Process
+from Rattle.system.types use channel-End as End, channel-Message as Message, channel-Side as Side
+from RattleDescriptions.Io.Codec use Codec
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub numbers : Codec ℕ
+numbers = record { to_model = number; from_model = number_of; round_trip = λ _. refl }
+
+abbrev pub flags : Codec Bool
+flags = record {
+  to_model = λ it. number (cond it 1 0);
+  from_model = λ m. eqb (number_of m) 1;
+  round_trip = elim [ true ↦ refl | false ↦ refl ];
+}
+
+abbrev pub both : {A C : Type 0} → Codec A → Codec C → Codec (A × C)
+both a c = record {
+  to_model = λ it. pair (a.to_model it.0) (c.to_model it.1);
+  from_model = λ m. (a.from_model (left_of m), c.from_model (right_of m));
+  round_trip = λ it i. (a.round_trip it.0 i, c.round_trip it.1 i);
+}
+
+mod _ {A : Type 0} (a : Codec A) where
+  unfoldable pub option_to : Option A → Model
+  option_to none = nil
+  option_to (some it) = pair (a.to_model it) nil
+
+  unfoldable pub option_from : Model → Option A
+  option_from (number _) = none
+  option_from (pair it _) = some (a.from_model it)
+
+  pub option_again : (it : Option A) → option_from (option_to it) ≡ it
+  unfolding option_from option_to
+  option_again none = refl
+  option_again (some it) = ap some (a.round_trip it)
+
+  abbrev pub optional : Codec (Option A)
+  optional = record { to_model = option_to; from_model = option_from; round_trip = option_again }
+
+  unfoldable pub list_to : List A → Model
+  list_to [] = nil
+  list_to (it ∷ rest) = pair (a.to_model it) (list_to rest)
+
+  unfoldable pub list_from : Model → List A
+  list_from (number _) = []
+  list_from (pair it rest) = a.from_model it ∷ list_from rest
+
+  pub list_again : (all : List A) → list_from (list_to all) ≡ all
+  unfolding list_from list_to
+  list_again [] = refl
+  list_again (it ∷ rest) = λ i. a.round_trip it i ∷ list_again rest i
+
+  abbrev pub lists : Codec (List A)
+  lists = record { to_model = list_to; from_model = list_from; round_trip = list_again }
+
+abbrev pub through : {A C : Type 0}
+    → Codec C → (to : A → C) (back : C → A) → ((a : A) → back (to a) ≡ a) → Codec A
+through c to back e = record {
+  to_model = λ a. c.to_model (to a);
+  from_model = λ m. back (c.from_model m);
+  round_trip = λ a. ap back (c.round_trip (to a)) ∙ e a;
+}
+
+abbrev pub sides : Codec Side
+sides =
+    through {A = Side} flags (elim [ Side.Sending ↦ true | Side.Receiving ↦ false ])
+      (λ it. cond it Side.Sending Side.Receiving) (elim [ Side.Sending ↦ refl | Side.Receiving ↦ refl ])
+
+abbrev pub ends : Codec End
+ends =
+    through {A = End} (both sides numbers) (λ it. (it.side, it.channel))
+      (λ it. record { side = it.0; channel = it.1 }) λ _. refl
+
+abbrev pub messages : Codec Message
+messages =
+    through {A = Message} (both (lists numbers) (optional numbers)) (λ it. (it.words, it.passed))
+      (λ it. record { words = it.0; passed = it.1 }) λ _. refl
+
+abbrev pub channels : Codec Waiting
+channels =
+    through {A = Waiting} (both (lists messages) (both flags flags))
+      (λ it. (it.messages, (it.has_sender, it.has_receiver)))
+      (λ it. record { messages = it.0; has_sender = (it.1).0; has_receiver = (it.1).1 }) λ _. refl
+
+abbrev Parts : Type 0
+Parts = ((Table End × Table ℕ) × (ℕ × ℕ)) × (Bool × List End)
+
+abbrev pub processes : Codec Process
+processes =
+    through {A = Process} {C = Parts}
+      (both (both (both (lists (optional ends)) (lists (optional numbers))) (both numbers numbers))
+        (both flags (lists ends)))
+      (λ it.
+        (((it.handles, it.children), (it.budget.pages, it.budget.slots)), (it.is_running, it.closing)))
+      (λ it. record {
+        handles = (it.0.0).0;
+        children = (it.0.0).1;
+        budget = record { pages = (it.0.1).0; slots = (it.0.1).1 };
+        is_running = (it.1).0;
+        closing = (it.1).1;
+      })
+      λ _. refl

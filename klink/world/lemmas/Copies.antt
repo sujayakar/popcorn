@@ -1,0 +1,193 @@
+-- The copies of code that a processor holds, of code that nothing writes to: they stay the same as memory.
+
+use X86.Machine.Memory
+from Rattle.world.specs.Lemmas.Untouched use serve_leaves
+from std.Path use ◌∙◌
+from X86User.Proofs.Basics use forall_mem_cons, forall_mem_map
+from X86.Proofs.Basics use by_cases, get_set_same
+from X86.Proofs.Bytes use land_prefetched, codeView_free
+from RattleX86Process.Memory use AllBytes
+from X86.Base.Table use Table
+from X86.Base.Address use overlap, Contents
+from X86.Machine.Memory use Prefetched-bytes, Prefetched-miss, Prefetched-note, pending
+from RattleX86Process.Proofs.Memory use byteAfter_unwritten
+from X86.Base.Address use byteAfter
+use X86.Base.Table
+use X86.Std.List
+from X86.Init use Bool, true, ◌==◌
+from std.Bool use ◌&&◌
+from X86.Init use eqFin, eqNat
+from X86.Machine.Memory use eqAgent
+from std.Bool use false
+from X86.Machine.Memory use RmwKind, RmwKind-noticed, eqRmwKind, Agent-isProcessor
+from std.Option use Option
+from RattleX86Process.Memory use AllPrefetched
+from X86.Proofs.Basics use get_set_other, mem_of_filter, mem_split
+from X86.Proofs.Bytes use fetch_kept, Unqueued
+from RattleX86Words.Proofs.Lists use not-mem-nil
+from std.List use ◌++◌
+from RattleX86Process.Proofs.Memory use AllPrefetched-addPrefetched, AllPrefetched-land, AllPrefetched-noteWrites, AllPrefetched-set, get-write_unwritten
+from std.Path use sym, subst, ap, ◌≡◌
+from Alone.Serves use written_at
+from X86.Std.List use ◌∷◌, List, [], ◌∈◌
+from X86.Machine.Memory use BufferedFence
+from X86.Base.Bits use Byte
+from X86.Config.Profile use Profile
+from X86.Base.Address use newBytes, Loc, Bytes, Bytes-loc, PAddr
+from Prim.Native.Nat use ℕ
+from X86.Std.Fin use Fin
+from std.Path use subst⁻¹, refl
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, Internal, MemEvent, Memory, Prefetched, Serve, StoreKind, addPrefetched,
+    afterFetch, codeView, dropRewritten, enqueue, land, noteWrites, overwrite, setBuffer, setPrefetched, view
+
+unwritten : (entries : List BufferEntry) (a : PAddr) (old : Byte)
+    → ((entry : BufferEntry) → entry ∈ entries → ¬ (a ∈ Bytes-loc (BufferEntry-bytes entry)))
+    → List.foldl (byteAfter a) old (List.map BufferEntry-bytes entries) ≡ old
+unwritten [] _ _ _ = refl
+unwritten (entry ∷ rest) a old free =
+    ap (λ b. List.foldl (byteAfter a) b (List.map BufferEntry-bytes rest))
+      (byteAfter_unwritten (BufferEntry-bytes entry) a old (free entry ◌∈◌.head))
+    ∙ unwritten rest a old λ e listed. free e (◌∈◌.tail listed)
+
+pub view_free : {n : ℕ} (m : Memory (Fin n)) (who : Agent (Fin n)) (a : PAddr) → Unqueued m who a
+    → Table.get (view m who) a ≡ Table.get m.contents a
+unfolding view pending Table.get Table.ofFn
+view_free m who a free = unwritten (Table.get m.buffer who) a (Table.get m.contents a) free
+
+mod _ {n : ℕ} (mine : PAddr → Bool) (Fact : PAddr × Byte → Type 0) (it : Agent (Fin n)) where
+  abbrev Good : Prefetched → Type 0
+  Good copy = mine copy.addr ≡ true → AllBytes Fact copy
+
+  abbrev Knows : Table (Agent (Fin n)) (List Prefetched) → Type 0
+  Knows table = (copy : Prefetched) → copy ∈ Table.get table it → Good copy
+
+  knows_set : (table : Table (Agent (Fin n)) (List Prefetched)) (who : Agent (Fin n)) (new : List Prefetched)
+      → Knows table
+      → ((it == who) ≡ true → (copy : Prefetched) → copy ∈ new → Good copy)
+      → Knows (Table.set table who new)
+  knows_set table who new old fresh copy listed =
+      by_cases (it == who)
+        (λ same. fresh same copy (subst (copy ∈◌)
+          (ap (Table.get (Table.set table who new)) (eqAgent.eq_of_beq it who same) ∙ get_set_same table who new) listed))
+        λ other. old copy (subst (copy ∈◌) (get_set_other table who it new other) listed)
+
+  mod _ (m : Memory (Fin n)) (all : Knows m.prefetched) where
+    knows_land : (noticed : Bool) (bytes : Bytes) → Knows (land m noticed bytes).prefetched
+    unfolding Prefetched-bytes Prefetched-miss
+    knows_land noticed bytes copy listed =
+        forall_mem_map Good (λ x. Prefetched-miss x _) (Table.get m.prefetched it) all copy
+          (subst (copy ∈◌) (land_prefetched m noticed bytes it) listed)
+
+    knows_note : (who : Agent (Fin n)) (kind : StoreKind) (written : Loc) → Knows (noteWrites m who kind written).prefetched
+    unfolding Prefetched-bytes Prefetched-note noteWrites setPrefetched
+    knows_note who kind written =
+        knows_set m.prefetched who _ all λ same.
+          forall_mem_map Good (λ copy. Prefetched-note copy kind written) _
+            λ copy held own.
+              let here = all copy (subst⁻¹ (λ who. copy ∈ Table.get m.prefetched who) (eqAgent.eq_of_beq it who same) held) own in
+              by_cases (overlap written (Bytes-loc copy.below))
+                (λ hit. rw hit (forall_mem_cons (here _ ◌∈◌.head) λ _ never. elim never [ ]))
+                λ missed. rw missed here
+
+    knows_more : (who : Agent (Fin n)) (a : PAddr)
+        → ((it == who) ≡ true
+            → Fact (a, Table.get (codeView m who) a) × ((below : PAddr) → Fact (below, Table.get (view m who) below)))
+        → Knows (addPrefetched m who a).prefetched
+    unfolding Prefetched-bytes addPrefetched setPrefetched
+    knows_more who a sees =
+        knows_set m.prefetched who _ all λ same.
+          let (here, below) = sees same in
+          forall_mem_cons {P = Good}
+            (λ _. forall_mem_cons here (forall_mem_map Fact _ _ λ _ _. below _))
+            λ copy held. all copy (subst⁻¹ (λ who. copy ∈ Table.get m.prefetched who) (eqAgent.eq_of_beq it who same) held)
+
+  mod _ {p : Profile} {m : Memory (Fin n)} {who : Agent (Fin n)} (all : Knows m.prefetched)
+      (sees : (it == who) ≡ true → (a : PAddr)
+        → Fact (a, Table.get (codeView m who) a) × Fact (a, Table.get (view m who) a)) where
+    fewer : (kept : List Prefetched) → ((copy : Prefetched) → copy ∈ kept → copy ∈ Table.get m.prefetched who)
+        → Knows (Table.set m.prefetched who kept)
+    fewer kept from_there =
+        knows_set m.prefetched who kept all λ same copy listed.
+          all copy (subst⁻¹ (λ who. copy ∈ Table.get m.prefetched who) (eqAgent.eq_of_beq it who same) (from_there copy listed))
+
+    kept_all : {loc : Loc} {bytes : Option (List Byte)} {after : Memory (Fin n)}
+        → Serve p m who (MemEvent.fetch loc bytes) after
+        → Knows after.prefetched
+    unfolding setPrefetched
+    kept_all served =
+        let (kept, from_there, same) = fetch_kept m who served in
+        subst⁻¹ (λ (it : Memory (Fin n)). Knows it.prefetched) same (is_set kept from_there)
+      where
+        is_set : (kept : List Prefetched) → ((copy : Prefetched) → copy ∈ kept → copy ∈ Table.get m.prefetched who)
+            → Knows (setPrefetched m who kept).prefetched
+        is_set kept from_there = fewer kept from_there
+
+    knows_served : {x : MemEvent} {after : Memory (Fin n)} → Serve p m who x after → Knows after.prefetched
+    unfolding noteWrites land overwrite setPrefetched enqueue dropRewritten setBuffer
+    knows_served (Serve.load _ _ _) = all
+    knows_served (Serve.store kind bytes) =
+        knows_note (enqueue m who (BufferEntry.write kind bytes)) all who kind (Bytes-loc bytes)
+    knows_served (Serve.rmw kind changes _ _) =
+        let noticed = Agent-isProcessor who && kind == RmwKind.lock in
+        knows_note (land m noticed (newBytes changes)) (knows_land m all noticed _) who
+          StoreKind.plain (RmwKind-noticed changes kind)
+    knows_served (Serve.buffered _) = all
+    knows_served (Serve.lfence _) = all
+    knows_served (Serve.drain _) = all
+    knows_served Serve.discardPrefetch = fewer [] λ _ never. elim never [ ]
+    knows_served Serve.discardRewritten = fewer _ λ _ listed. mem_of_filter _ _ listed
+    knows_served (Serve.fetch a0) = kept_all (Serve.fetch a0)
+    knows_served (Serve.fetchEarly a0 a1 a2 a3 a4 a5 a6) = kept_all (Serve.fetchEarly a0 a1 a2 a3 a4 a5 a6)
+    knows_served (Serve.fetchKeeping a0 a1) = kept_all (Serve.fetchKeeping a0 a1)
+    knows_served (Serve.fetchPatched a0 a1 a2) = kept_all (Serve.fetchPatched a0 a1 a2)
+    knows_served (Serve.fetchRewritten a0 a1 a2) = kept_all (Serve.fetchRewritten a0 a1 a2)
+    knows_served (Serve.fetchUnsettled a0 a1 a2) = kept_all (Serve.fetchUnsettled a0 a1 a2)
+    knows_served (Serve.prefetch a) = knows_more m all who a λ same. ((sees same a).0, λ b. (sees same b).1)
+    knows_served (Serve.walkRead _ _) = all
+    knows_served (Serve.walkReadPastBuffer _ _ _) = all
+    knows_served (Serve.walkUpdate _ _ _) = knows_land m all false _
+
+    knows_landed : {after : Memory (Fin n)} → Internal p m who after → Knows after.prefetched
+    unfolding setBuffer
+    knows_landed (Internal.propagate _ _ _ _ _) = knows_land m all _ _
+    knows_landed (Internal.repeatStore _ _ _ _ _ _ _) = knows_land m all _ _
+
+-- What `it` has fetched early of what is `near` is what memory has there.
+mod _ {n : ℕ} (mine : PAddr → Bool) (near : PAddr → Type 0) (it : Agent (Fin n)) where
+  abbrev pub HasCopies : Memory (Fin n) → Type 0
+  HasCopies m = (copy : Prefetched) → copy ∈ Table.get m.prefetched it → mine copy.addr ≡ true
+      → (byte : PAddr × Byte) → byte ∈ Prefetched-bytes copy → near byte.0 → byte.1 ≡ Table.get m.contents byte.0
+
+  abbrev Fact : Contents → PAddr × Byte → Type 0
+  Fact contents byte = near byte.0 → byte.1 ≡ Table.get contents byte.0
+
+  mod _ {p : Profile} {m : Memory (Fin n)} {who : Agent (Fin n)} (all : HasCopies m)
+      (nothing_waits : (it == who) ≡ true → (entry : BufferEntry) → entry ∈ Table.get m.buffer who
+        → (a : PAddr) → near a → a ∈ Bytes-loc (BufferEntry-bytes entry) → ⊥) where
+    sees : (it == who) ≡ true → (a : PAddr)
+        → Fact m.contents (a, Table.get (codeView m who) a) × Fact m.contents (a, Table.get (view m who) a)
+    sees same a =
+        (λ is. codeView_free m who a (free is) ∙ view_free m who a (free is), λ is. view_free m who a (free is))
+      where
+        free : near a → Unqueued m who a
+        free is entry listed inside = nothing_waits same entry listed a is inside
+
+    pub copies_served : {x : MemEvent} {after : Memory (Fin n)} → Serve p m who x after
+        → ((a : PAddr) → near a → a ∈ Bytes-loc (written_at x) → ⊥)
+        → HasCopies after
+    copies_served served apart copy listed own byte inside is =
+        knows_served mine (Fact m.contents) it all sees served copy listed own byte inside is
+        ∙ sym (serve_leaves served byte.0 (apart byte.0 is))
+
+    pub copies_kept : {x : MemEvent} {after : Memory (Fin n)} → Serve p m who x after
+        → ((a : PAddr) → near a → Table.get after.contents a ≡ Table.get m.contents a)
+        → HasCopies after
+    copies_kept served same copy listed own byte inside is =
+        knows_served mine (Fact m.contents) it all sees served copy listed own byte inside is ∙ sym (same byte.0 is)
+
+    pub copies_landed : {after : Memory (Fin n)} → Internal p m who after
+        → ((a : PAddr) → near a → Table.get after.contents a ≡ Table.get m.contents a)
+        → HasCopies after
+    copies_landed landed same copy listed own byte inside is =
+        knows_landed mine (Fact m.contents) it all sees landed copy listed own byte inside is ∙ sym (same byte.0 is)

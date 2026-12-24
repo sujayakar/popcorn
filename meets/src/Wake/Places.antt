@@ -1,0 +1,119 @@
+-- Where a processor finds the code that it wakes up to, and what it may touch until it is where a loader would leave it.
+-- Another processor writes a few instructions to a page below 1 MiB, where a processor can wake up, and sends it there
+-- by two messages.
+
+from Prim.Native.Nat use zero
+from X86.Proofs.Basics use and_right
+from std.Path use sym
+from std.Path use ap
+from X86.Proofs.Basics use and_left
+from native.Bool use eqb-eq-true_iff
+from native.List use length
+from Prim.Native.Nat use ◌<◌
+from native.Nat use mod-eq_of_lt
+from std.Path use ◌∙◌
+from std.Path use ◌≡◌
+from Prim.Native.Nat use ◌^◌
+from Alone.Stub use in_range, is_door, page_of
+from StubMeets.Terms use its_core
+from StubMeets.Wake.Goes use Part
+from Microkernel.Stub.Code use block15
+from Microkernel.Stub.Evaluate use Mem, is_start, is_task
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌
+from X86.Base.Address use PAddr
+from X86.Base.Bits use Bits, toNat
+from X86.Init use ◌#◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- The page
+abbrev pub its_page : ℕ
+its_page = page_of its_core
+
+-- What the message calls it
+abbrev pub its_signal : Bits 8
+its_signal = (7 + its_core) # 8
+
+abbrev pub is_wake : PAddr → Bool
+is_wake a = in_range its_page 0x20 a
+
+abbrev pub byte : ℕ → ℕ → ℕ
+byte n i = n / 256 ^ i % 256
+
+-- What is there. `boot.S` has the source.
+abbrev pub wake_bytes : List ℕ
+wake_bytes = [
+  0x66, 0x0f, 0x01, 0x16, 0x1a, byte its_page 1, 0x66, 0xb8, 0x11, 0x00, 0x00, 0x00, 0x66, 0x89, 0xc4, 0x0f,
+  0x22, 0xc0, 0x66, 0xea,
+  byte 0x10_0fc0 0, byte 0x10_0fc0 1, byte 0x10_0fc0 2, byte 0x10_0fc0 3,
+  0x08, 0x00, 0x1f, 0x00,
+  byte 0x10_0fe0 0, byte 0x10_0fe0 1, byte 0x10_0fe0 2, byte 0x10_0fe0 3
+]
+
+abbrev pub holds_from : ℕ → List ℕ → Mem → Bool
+holds_from a [] m = true
+holds_from a (b ∷ rest) m = eqb (toNat (m a)) b && holds_from (suc a) rest m
+
+abbrev pub byte_of : List ℕ → ℕ → ℕ
+byte_of block i = elim (get_elem? block i) [ none ↦ 0 | some b ↦ b ]
+
+-- Where its descriptors are, one of which the processor marks as in use
+abbrev pub is_descriptors : PAddr → Bool
+is_descriptors a = leb 0x10_0fe0 a && ltb a 0x10_1000
+
+abbrev pub is_mark : PAddr → Bool
+is_mark a = leb 0x10_0ff8 a && ltb a 0x10_1000
+
+abbrev pub is_rising_code : PAddr → Bool
+is_rising_code a = leb 0x10_0f00 a && ltb a 0x10_0fe0
+
+-- It may have copies of code from before until it drops them, so what is known of them is only what is nobody's to
+-- write. It sends nothing.
+abbrev pub its_part : Part
+its_part = record {
+  reads = λ a. is_wake a || (leb 0x10_0000 a && ltb a 0x10_6000);
+  writes = λ _ a. is_mark a;
+  runs = λ dropped a. dropped && (is_wake a || is_rising_code a);
+  same = λ dropped a.
+      is_door a
+      || (leb 0x10_0000 a && (dropped || ltb a 0x10_5f80) && not (is_task a) && not (is_start a))
+      || (dropped && (is_wake a || is_rising_code a));
+  allows = λ _ _ _. false;
+}
+
+-- Nothing, 32-bit code, data, and a task
+abbrev pub descriptors : List ℕ
+descriptors = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0,
+  0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0,
+  0x65, 0, 0x5c, 1, byte 0x10_0000 2, 0x89, 0, byte 0x10_0000 3
+]
+
+-- The code that another wrote is there, and so is its own.
+abbrev pub rising_code : Mem → Mem
+rising_code m a =
+    cond (is_wake a) (byte_of wake_bytes (a - its_page) # 8)
+      (cond (is_rising_code a) (byte_of block15 (a - 0x10_0f00) # 8)
+        (cond (is_descriptors a) (byte_of descriptors (a - 0x10_0fe0) # 8) (m a)))
+
+-- ## A byte of a list
+
+own_byte : (x : Bits 8) → toNat x # 8 ≡ x
+own_byte x =
+    X86.Std.BitVec.ext _ _
+      (X86.Std.BitVec.toNat_ofNat 8 (toNat x) ∙ mod-eq_of_lt (X86.Std.BitVec.toNat_lt x))
+
+pub at_offset : (base : ℕ) (bytes : List ℕ) (m : Mem)
+    → holds_from base bytes m ≡ true
+    → (i : ℕ) → i < length bytes
+    → byte_of bytes i # 8 ≡ m (base + i)
+at_offset base [] m h i l = absurd omega
+at_offset base (b ∷ rest) m h zero l =
+    let first : toNat (m base) ≡ b =
+      (eqb-eq-true_iff _ _).0 (and_left (eqb (toNat (m base)) b) _ h) in
+    ap (λ n. n # 8) (sym first) ∙ own_byte (m base) ∙ ap m omega
+at_offset base (b ∷ rest) m h (suc i) l =
+    at_offset (suc base) rest m (and_right (eqb (toNat (m base)) b) _ h) i omega ∙ ap m omega

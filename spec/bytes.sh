@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Writes the boot stub, a file of five pages, as src/Stub/Bytes.antt.
+# Writes the boot stub, a file of six pages, as src/Stub/Bytes.antt.
 set -euo pipefail
 
 cat <<'HEAD'
--- `boot.bin`, by pages. ../../bytes.sh wrote this, and `bazel test //spec:bytes_test` compares it with
+-- `boot0.bin`, by pages. ../../bytes.sh wrote this, and `bazel test //spec:bytes_test` compares it with
 -- the file that klink puts in the image.
 
 from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌
 HEAD
-for page in 0 1 2 3 4; do
+for page in 0 1 2 3 4 5; do
     echo
     echo "unfoldable pub page$page : List ℕ"
     echo "page$page ="

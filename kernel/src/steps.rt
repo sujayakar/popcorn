@@ -1,0 +1,202 @@
+//! The turns in which the kernel does something for a process: the next thing that the process has asked for, or what
+//! is left to do once it has ended.
+//!
+//! What a turn needs beside the process is a line, another slot or neither. There is a function here for each. It
+//! looks again at what the process needs, so it doesn't matter how the caller has picked the thing. If that is the
+//! wrong one, nothing happens, and the result is `false`.
+
+use crate::kept::Kept;
+use crate::registers::Registers;
+use crate::shared::Shared;
+use system::asking::{Answer, Ask};
+use system::channel::{Channel, End, Side};
+
+ghost { from Rattle.ledger.specs.Held use line, nothing, slot };
+
+/// What a process needs for its next turn.
+pub enum Need {
+    Nothing,
+    Line(usize),
+    FreeLine,
+    Slot(usize),
+    FreeSlot,
+}
+
+impl Kept {
+    /// Whether it goes on in ring 3 on its next turn.
+    pub fn can_run(&self) -> bool
+        ensures { result ≡ true → specs.CanRun self.now }
+    {
+        self.process.next_to_close().is_none() && self.process.is_running() && !self.registers.has_stopped()
+    }
+
+    pub fn needs(&self) -> Need {
+        if let Some(end) = self.process.next_to_close() {
+            return Need::Line(end.channel as usize);
+        }
+        if !self.process.is_running() {
+            return match self.process.first_child() {
+                Some((_, at)) => Need::Slot(at as usize),
+                None => Need::Nothing,
+            };
+        }
+        match self.registers.ask() {
+            Ask::Send { handle, .. } | Ask::Receive { handle } => match self.process.look(handle) {
+                Some(end) => Need::Line(end.channel as usize),
+                None => Need::Nothing,
+            },
+            Ask::Connect => Need::FreeLine,
+            Ask::Spawn { .. } => Need::FreeSlot,
+            Ask::Wait { child } => match self.process.child(child) {
+                Some(at) => Need::Slot(at as usize),
+                None => Need::Nothing,
+            },
+            _ => Need::Nothing,
+        }
+    }
+
+    /// What it asks for, if it is its turn to.
+    fn asks(&self) -> Option<Ask<Registers>>
+        ensures { specs.Asks self.now result }
+    {
+        if self.process.next_to_close().is_some() || !self.process.is_running() || !self.registers.has_stopped() {
+            return None;
+        }
+        Some(self.registers.ask())
+    }
+
+    /// A turn that needs nothing else. A page isn't the model's business until a process has it, so the free ones
+    /// come and go here.
+    pub fn alone(&mut self, shared: &Shared) -> bool
+        requires { specs.Fits self.old nothing }
+        ensures { specs.IsTurn result self.old nothing self.new nothing }
+    {
+        let Some(ask) = self.asks() else { return false };
+        match ask {
+            Ask::Send { handle, .. } => {
+                if let Some(End { side: Side::Sending, .. }) = self.process.look(handle) {
+                    return false;
+                }
+                self.reply(Some(Answer::Refused));
+            }
+            Ask::Receive { handle } => {
+                if let Some(End { side: Side::Receiving, .. }) = self.process.look(handle) {
+                    return false;
+                }
+                self.reply(Some(Answer::Refused));
+            }
+            Ask::Wait { child } => {
+                if self.process.child(child).is_some() {
+                    return false;
+                }
+                self.reply(Some(Answer::Refused));
+            }
+            Ask::Close { handle } => self.close(handle),
+            Ask::Allocate { place } => {
+                let Some(page) = shared.free_page() else { return false };
+                if let Some(page) = self.allocate(place, page) {
+                    shared.give_page(page);
+                }
+            }
+            Ask::Free { place } => {
+                if let Some(page) = self.free(place) {
+                    shared.give_page(page);
+                }
+            }
+            Ask::Exit => {
+                let mut pages = self.exit();
+                for place in 0..pages.places() {
+                    if let Some(page) = pages.take(place) {
+                        shared.give_page(page);
+                    }
+                }
+            }
+            Ask::Connect | Ask::Spawn { .. } => return false,
+        }
+        true
+    }
+
+    /// A turn with the line at this place.
+    pub fn on_line(&mut self, at: usize, body: &mut Option<Channel>) -> bool
+        requires { at < 64 }
+        requires { specs.Fits self.old nothing }
+        ensures { specs.IsTurn result self.old (line at body.old) self.new (line at body.new) }
+    {
+        if let Some(end) = self.process.next_to_close() {
+            let Some(channel) = body else { return false };
+            if end.channel as usize != at {
+                return false;
+            }
+            if !self.close_next(channel) {
+                *body = None;
+            }
+            return true;
+        }
+        let Some(ask) = self.asks() else { return false };
+        match (ask, body) {
+            (Ask::Send { handle, words, passed }, Some(channel)) => {
+                let Some(End { side: Side::Sending, channel: there }) = self.process.look(handle) else {
+                    return false;
+                };
+                if there as usize != at {
+                    return false;
+                }
+                self.send(channel, words, passed);
+                true
+            }
+            (Ask::Receive { handle }, Some(channel)) => {
+                let Some(End { side: Side::Receiving, channel: there }) = self.process.look(handle) else {
+                    return false;
+                };
+                if there as usize != at {
+                    return false;
+                }
+                self.receive(channel);
+                true
+            }
+            (Ask::Connect, body @ None) => {
+                *body = self.connect(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A turn with the slot at this place, which isn't its own.
+    pub fn on_slot(&mut self, at: usize, body: &mut Option<Kept>) -> bool
+        requires { at < 64 }
+        requires { specs.Fits self.old (slot at body.old) }
+        ensures { specs.IsTurn result self.old (slot at body.old) self.new (slot at body.new) }
+    {
+        if self.process.next_to_close().is_none() && !self.process.is_running() {
+            let Some((child, there)) = self.process.first_child() else { return false };
+            let Some(other) = body else { return false };
+            if there as usize != at {
+                return false;
+            }
+            if self.take_back(child, other, None) {
+                *body = None;
+            }
+            return true;
+        }
+        let Some(ask) = self.asks() else { return false };
+        match (ask, body) {
+            (Ask::Spawn { registers, estate }, body @ None) => {
+                *body = self.spawn(registers, estate, at);
+                true
+            }
+            (Ask::Wait { child }, body @ Some(_)) => {
+                let Some(there) = self.process.child(child) else { return false };
+                let Some(other) = body else { return false };
+                if there as usize != at {
+                    return false;
+                }
+                if self.take_back(child, other, Some(Answer::Done)) {
+                    *body = None;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}

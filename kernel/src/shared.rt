@@ -1,0 +1,125 @@
+//! The locks. There is one for each process, for each channel and for each free page, and none for the whole kernel.
+//! A core never waits for a lock: if another core has it, this one does something else.
+
+use crate::kept::Page;
+use crate::objects::{Core, Fault, Line, Slot};
+use core::array::from_fn;
+use core::sync::SetOnce;
+use os::baton::Baton;
+
+pub const SLOTS: usize = 64;
+pub const LINES: usize = 64;
+pub const FRAMES: usize = 256;
+pub const CORES: usize = 4;
+
+pub struct Shared {
+    /// All but the first, which only the first core runs.
+    pub slots: [Baton<Slot>; SLOTS],
+    pub lines: [Baton<Line>; LINES],
+    /// The free pages. A process has its own by itself, so they need no lock.
+    pub pages: [Baton<Page>; FRAMES],
+    /// Each core has one of these while it works.
+    pub cores: [Baton<Core>; CORES],
+    /// What the first process to end on a fault has ended on.
+    pub fault: Baton<Option<Fault>>,
+}
+
+/// The first core makes the locks, and then all cores have them.
+pub static SHARED: SetOnce<Shared> = SetOnce::new();
+
+impl Shared {
+    /// Nothing is there yet.
+    pub fn new() -> Shared {
+        Shared {
+            slots: from_fn(|_: usize| Baton::new()),
+            lines: from_fn(|_: usize| Baton::new()),
+            pages: from_fn(|_: usize| Baton::new()),
+            cores: from_fn(|_: usize| Baton::new()),
+            fault: Baton::new(),
+        }
+    }
+
+    pub fn slot(&self, at: usize) -> Option<&'static mut Slot> {
+        self.slots.get(at)?.take()
+    }
+
+    pub fn line(&self, at: usize) -> Option<&'static mut Line> {
+        self.lines.get(at)?.take()
+    }
+
+    /// One that has no process.
+    pub fn free_slot(&self) -> Option<&'static mut Slot> {
+        for baton in &self.slots {
+            if let Some(slot) = baton.take() {
+                if slot.body.is_none() {
+                    return Some(slot);
+                }
+                baton.give(slot);
+            }
+        }
+        None
+    }
+
+    /// One that has no channel.
+    pub fn free_line(&self) -> Option<&'static mut Line> {
+        for baton in &self.lines {
+            if let Some(line) = baton.take() {
+                if line.channel.is_none() {
+                    return Some(line);
+                }
+                baton.give(line);
+            }
+        }
+        None
+    }
+
+    pub fn free_page(&self) -> Option<&'static mut Page> {
+        for baton in &self.pages {
+            if let Some(page) = baton.take() {
+                return Some(page);
+            }
+        }
+        None
+    }
+
+    pub fn give_slot(&self, slot: &'static mut Slot) {
+        self.slots[slot.at].give(slot);
+    }
+
+    pub fn give_line(&self, line: &'static mut Line) {
+        self.lines[line.at].give(line);
+    }
+
+    pub fn give_page(&self, page: &'static mut Page) {
+        self.pages[page.frame].give(page);
+    }
+    pub fn core(&self) -> Option<&'static mut Core> {
+        for baton in &self.cores {
+            if let Some(core) = baton.take() {
+                return Some(core);
+            }
+        }
+        None
+    }
+
+    pub fn give_core(&self, core: &'static mut Core) {
+        self.cores[core.at].give(core);
+    }
+
+    /// Keeps the first one that there is.
+    pub fn note(&self, it: Fault) {
+        if let Some(fault) = self.fault.take() {
+            if fault.is_none() {
+                *fault = Some(it);
+            }
+            self.fault.give(fault);
+        }
+    }
+
+    pub fn first_fault(&self) -> Option<Fault> {
+        let fault = self.fault.take()?;
+        let it = *fault;
+        self.fault.give(fault);
+        it
+    }
+}

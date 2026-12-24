@@ -1,6 +1,9 @@
 -- What the kernel knows of its interrupt controller, whatever the timer and the other signals do to that
 -- meanwhile.
 
+from std.List use []
+from X86.State.Apic use ApicMessage
+from std.List use List
 from Microkernel.Stub.Stages use set_same
 use X86.Base.Bits
 from X86.Base.Bits use Bits
@@ -40,6 +43,8 @@ pub record Setting : Type 0 where
   pub counts : Counts
   -- An interrupt of the timer has been taken, and the controller hasn't been told that it was dealt with.
   pub serving : Bool
+  -- The messages that it has still to send to other processors, in this order. It sends no others.
+  pub posts : List ApicMessage
 
 -- As the kernel wants it, but for whether an interrupt of the timer is being served
 abbrev pub ready : (bsp serving : Bool) → Setting
@@ -53,11 +58,12 @@ ready bsp serving = record {
   aimed = true;
   counts = Counts.running;
   serving = serving;
+  posts = [];
 }
 
 -- `PERIOD` in `boot.S`
 abbrev pub period : Bits 32
-period = 10000000 # 32
+period = 50000000 # 32
 
 -- Vector 32 alone
 abbrev pub ticks : VectorSet
@@ -137,8 +143,8 @@ counts_of (Countdown.counting p first now) =
     cond (first == period) (cond (p && not (now == 0 # 32)) Counts.running (Counts.counting p))
       (Counts.counting p)
 
-abbrev pub read : Apic → Setting
-read a = record {
+abbrev pub read : (posts : List ApicMessage) → Apic → Setting
+read posts a = record {
   bsp = a.bsp;
   x2 = a.x2Mode;
   on = a.enabled;
@@ -148,6 +154,7 @@ read a = record {
   aimed = a.timer.vector == vector;
   counts = counts_of a.timer.countdown;
   serving = cond (a.isr == 0 # 256) false true;
+  posts = posts;
 }
 
 -- Of the table of local interrupts, only the entry for errors matters.
@@ -286,7 +293,7 @@ form_fits s a = λ i. record (form s a) {
     table false = refl
     table true = set_same (without_errors a.lvt) LvtSource.error _ (λ x y. eq_of_beq x y) refl
 
--- A setting written as a controller, so that claims can compare it
+-- A setting, but for its messages, written as a controller, so that claims can compare it
 abbrev pub code : Setting → Apic
 code s = record blank {
   bsp = s.bsp;
@@ -304,8 +311,9 @@ code s = record blank {
   ];
 }
 
-decoded : Apic → Setting
-decoded a = record {
+decoded : List ApicMessage → Apic → Setting
+decoded posts a = record {
+  posts = posts;
   bsp = a.bsp;
   x2 = a.x2Mode;
   on = a.enabled;
@@ -320,14 +328,14 @@ decoded a = record {
   ];
 }
 
-decodes : (s : Setting) → decoded (code s) ≡ s
+decodes : (s : Setting) → decoded s.posts (code s) ≡ s
 unfolding decoded X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
 decodes s = λ i. record s { counts = go s.counts i }
   where
-    go : (c : Counts) → (decoded (code (record s { counts = c }))).counts ≡ c
+    go : (c : Counts) → (decoded [] (code (record s { counts = c }))).counts ≡ c
     go Counts.deadline = refl
     go (Counts.counting p) = refl
     go Counts.running = refl
 
-pub same_setting : (s s' : Setting) → code s ≡ code s' → s ≡ s'
-same_setting s s' h = sym (decodes s) ∙ ap decoded h ∙ decodes s'
+pub same_setting : (s s' : Setting) → s.posts ≡ s'.posts → code s ≡ code s' → s ≡ s'
+same_setting s s' posts h = sym (decodes s) ∙ (λ i. decoded (posts i) (h i)) ∙ decodes s'

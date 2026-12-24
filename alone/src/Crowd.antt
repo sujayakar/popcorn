@@ -1,0 +1,200 @@
+-- A machine as those of its processors see it that run the same code. Of a processor that has left it for now, they
+-- see only the stores that it had yet to make then.
+
+use X86.Machine.Memory
+from X86.Proofs.Basics use set_same
+from X86.Base.Address use newBytes
+from X86.Base.Address use Contents-holds
+from X86.Base.Address use Bytes-loc
+from std.Path use subst⁻¹
+from X86.Machine.Memory use RmwKind
+from X86.Base.Address use Loc
+from X86.Proofs.Basics use get_set_same
+from X86.Proofs.Basics use get_set_other
+from X86.Base.Table use Table
+from X86.Init use Fin
+from X86.Config.Profile use Profile
+from Prim.Native.Nat use ℕ
+from X86.Init use eqBits, eqBool, eqFin, eqNat, ◌==◌, ◌!=◌, !◌
+from X86.Machine.Memory use eqAgent, eqRmwKind
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ap, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌
+use X86.Std.Option
+use X86.Std.List
+use X86.Base.Table
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferEntry-passes, Fence, Internal, MemEvent, Memory, Serve,
+    StoreKind, canLoad, canRmw, canWalkUpdate, codeView, drained, enqueue, fenced, fetched, land, noteWrites,
+    setBuffer, setPrefetched, stale, unsettled, x86Memory
+
+-- ## Memory with other buffers
+
+mod _ {n : ℕ} (p : Profile) (m : Memory (Fin n)) (i : Agent (Fin n)) where
+  -- Memory serves an agent by its own buffer only.
+  mod _ (b : Table (Agent (Fin n)) (List BufferEntry)) (same : Table.get b i ≡ Table.get m.buffer i) where
+    abbrev pub other : Memory (Fin n)
+    other = record m { buffer = b }
+
+    abbrev pub out : Memory (Fin n) → Memory (Fin n)
+    out t = record t { buffer = Table.set b i (Table.get t.buffer i) }
+
+    -- Memory with one buffer for all
+    abbrev W : List BufferEntry → Memory (Fin n)
+    W q = record m { buffer = Table.const q }
+
+    stays_so : out m ≡ other
+    stays_so = λ j. record m { buffer = (ap (Table.set b i) (sym same) ∙ set_same b i) j }
+
+    grown : (f : List BufferEntry → List BufferEntry)
+        → Table.set b i (f (Table.get b i)) ≡ Table.set b i (Table.get (Table.set m.buffer i (f (Table.get m.buffer i))) i)
+    grown f = ap (Table.set b i) (ap f same ∙ sym (get_set_same m.buffer i _))
+
+    as_loads : (loc : Loc) → canLoad p other i loc ≡ canLoad p m i loc
+    unfolding X86.Proofs.Unfold.all
+    as_loads loc = ap (λ q. canLoad p (W q) i loc) same
+
+    as_views : Memory.view other i ≡ Memory.view m i
+    unfolding X86.Proofs.Unfold.all
+    as_views = ap (λ q. Memory.view (W q) i) same
+
+    as_codes : codeView other i ≡ codeView m i
+    unfolding X86.Proofs.Unfold.all
+    as_codes = ap (λ q. codeView (W q) i) same
+
+    as_rmws : (loc : Loc) (who : RmwKind) → canRmw p other i loc who ≡ canRmw p m i loc who
+    unfolding X86.Proofs.Unfold.all
+    as_rmws loc who = ap (λ q. canRmw p (W q) i loc who) same
+
+    as_walks : (loc : Loc) → canWalkUpdate p other i loc ≡ canWalkUpdate p m i loc
+    unfolding X86.Proofs.Unfold.all
+    as_walks loc = ap (λ q. canWalkUpdate p (W q) i loc) same
+
+    as_fenced : fenced other i ≡ fenced m i
+    unfolding X86.Proofs.Unfold.all
+    as_fenced = ap (λ q. fenced (W q) i) same
+
+    as_drained : drained other i ≡ drained m i
+    unfolding X86.Proofs.Unfold.all
+    as_drained = ap (λ q. drained (W q) i) same
+
+    as_unsettled : (loc : Loc) → unsettled other i loc ≡ unsettled m i loc
+    unfolding X86.Proofs.Unfold.all
+    as_unsettled loc = ap (λ q. unsettled (W q) i loc) same
+
+    as_stale : (loc : Loc) → List.flatMap (stale other i) loc ≡ List.flatMap (stale m i) loc
+    unfolding X86.Proofs.Unfold.all
+    as_stale loc = ap (λ q. List.flatMap (stale (W q) i) loc) same
+
+    as_fetched : (loc : Loc) → fetched other i loc ≡ fetched m i loc
+    unfolding X86.Proofs.Unfold.all
+    as_fetched loc = ap (λ q. fetched (W q) i loc) same
+
+    unmoved : {e : MemEvent} → Serve p other i e other → Serve p other i e (out m)
+    unmoved {e} = subst⁻¹ (Serve p other i e) stays_so
+
+    -- A fetch leaves the buffer as it is.
+    dropping : {e : MemEvent} (copies : List _)
+        → Serve p other i e (setPrefetched other i copies)
+        → Serve p other i e (out (setPrefetched m i copies))
+    unfolding X86.Proofs.Unfold.all
+    dropping {e} copies =
+        subst⁻¹ (Serve p other i e) λ j. record (setPrefetched m i copies) { buffer = (stays_so j).buffer }
+
+    pub serves_too : {e : MemEvent} {t : Memory (Fin n)} → Serve p m i e t → Serve p other i e (out t)
+    unfolding X86.Proofs.Unfold.all
+    serves_too (Serve.load bytes ready current) =
+        unmoved (Serve.load bytes (as_loads (Bytes-loc bytes) ∙ ready)
+          (ap (λ v. Contents-holds v bytes) as_views ∙ current))
+    serves_too (Serve.store kind bytes) =
+        subst (Serve p other i (MemEvent.store kind bytes))
+          (λ j. record (noteWrites (enqueue m i (BufferEntry.write kind bytes)) i kind (Bytes-loc bytes)) {
+            buffer = grown (◌++ [ BufferEntry.write kind bytes ]) j;
+          })
+          (Serve.store kind bytes)
+    serves_too (Serve.rmw who changes ready current) =
+        subst (Serve p other i (MemEvent.rmw who changes))
+          (λ j. record (out (Memory.noteWrites (land m (Memory.Agent-isProcessor i && who == RmwKind.lock) (newBytes changes)) i StoreKind.plain (Memory.RmwKind-noticed changes who))) {
+            buffer = sym (λ j. (stays_so j).buffer) j;
+          })
+          (Serve.rmw who changes (as_rmws _ who ∙ ready) current)
+    serves_too (Serve.buffered kind) =
+        subst (Serve p other i (MemEvent.fence (Fence.buffered kind)))
+          (λ j. record m { buffer = grown (◌++ [ BufferEntry.fence kind ]) j })
+          (Serve.buffered kind)
+    serves_too (Serve.lfence ready) = unmoved (Serve.lfence (as_fenced ∙ ready))
+    serves_too (Serve.drain ready) = unmoved (Serve.drain (as_drained ∙ ready))
+    serves_too Serve.discardPrefetch = dropping _ Serve.discardPrefetch
+    serves_too Serve.discardRewritten = dropping _ Serve.discardRewritten
+    serves_too (Serve.fetch loc) =
+        subst (λ v. Serve p other i (MemEvent.fetch loc v) (out (Memory.afterFetch m i [] (Table.get m.prefetched i))))
+          (as_fetched loc) (dropping _ (Serve.fetch loc))
+    serves_too (Serve.fetchEarly newer x older bytes held fresh is_first) =
+        dropping _ (Serve.fetchEarly newer x older bytes held fresh is_first)
+    serves_too (Serve.fetchKeeping loc allowed) =
+        subst (λ v. Serve p other i (MemEvent.fetch loc v) (out m)) (as_fetched loc)
+          (unmoved (Serve.fetchKeeping loc allowed))
+    serves_too (Serve.fetchPatched loc allowed kept) =
+        unmoved (Serve.fetchPatched loc allowed (ap (λ copies. List.any copies λ x. ! x.rewritten) (as_stale loc) ∙ kept))
+    serves_too (Serve.fetchRewritten loc allowed kept) =
+        unmoved (Serve.fetchRewritten loc allowed (ap (λ copies. List.any copies λ x. x.rewritten) (as_stale loc) ∙ kept))
+    serves_too (Serve.fetchUnsettled loc allowed kept) =
+        unmoved (Serve.fetchUnsettled loc allowed (
+          (λ j. as_unsettled loc j || List.any (as_stale loc j) λ x. x.streamed) ∙ kept))
+    serves_too (Serve.prefetch a) =
+        subst (Serve p other i (MemEvent.prefetch a))
+          (ap (λ q. record (Memory.addPrefetched (W q) i a) { buffer = b }) same
+            ∙ λ j. record (Memory.addPrefetched m i a) { buffer = sym (λ j. (stays_so j).buffer) j })
+          (Serve.prefetch a)
+    serves_too (Serve.walkRead bytes current) =
+        unmoved (Serve.walkRead bytes (ap (λ v. Contents-holds v bytes) as_views ∙ current))
+    serves_too (Serve.walkReadPastBuffer bytes allowed current) =
+        unmoved (Serve.walkReadPastBuffer bytes allowed current)
+    serves_too (Serve.walkUpdate changes ready current) =
+        subst (Serve p other i (MemEvent.walkUpdate changes))
+          (λ j. record (out (land m false (newBytes changes))) { buffer = sym (λ j. (stays_so j).buffer) j })
+          (Serve.walkUpdate changes (as_walks _ ∙ ready) current)
+
+    pub lands_too : {t : Memory (Fin n)} → Internal p m i t → Internal p other i (out t)
+    unfolding X86.Proofs.Unfold.all
+    lands_too (Internal.propagate older e newer held ready) =
+        subst (Internal p other i)
+          (λ j. record (land m (Memory.Agent-isProcessor i) (BufferEntry-bytes e)) {
+            buffer = Table.set b i (sym (get_set_same m.buffer i (older ++ newer)) j);
+          })
+          (Internal.propagate older e newer (same ∙ held) ready)
+    lands_too (Internal.repeatStore older e newer held ready allowed string) =
+        subst (Internal p other i)
+          (λ j. record (land m (Memory.Agent-isProcessor i) (BufferEntry-bytes e)) {
+            buffer = sym (λ j. (stays_so j).buffer) j;
+          })
+          (Internal.repeatStore older e newer (same ∙ held) ready allowed string)
+
+  -- The other buffers stay as they are.
+  pub serve_keeps : {e : MemEvent} {t : Memory (Fin n)} → Serve p m i e t
+      → (who : Agent (Fin n)) → (who == i) ≡ false → Table.get t.buffer who ≡ Table.get m.buffer who
+  unfolding X86.Proofs.Unfold.all
+  serve_keeps (Serve.store kind bytes) who h = get_set_other m.buffer i who _ h
+  serve_keeps (Serve.buffered kind) who h = get_set_other m.buffer i who _ h
+  serve_keeps (Serve.load _ _ _) _ _ = refl
+  serve_keeps (Serve.rmw _ _ _ _) _ _ = refl
+  serve_keeps (Serve.lfence _) _ _ = refl
+  serve_keeps (Serve.drain _) _ _ = refl
+  serve_keeps Serve.discardPrefetch _ _ = refl
+  serve_keeps Serve.discardRewritten _ _ = refl
+  serve_keeps (Serve.fetch _) _ _ = refl
+  serve_keeps (Serve.fetchEarly _ _ _ _ _ _ _) _ _ = refl
+  serve_keeps (Serve.fetchKeeping _ _) _ _ = refl
+  serve_keeps (Serve.fetchPatched _ _ _) _ _ = refl
+  serve_keeps (Serve.fetchRewritten _ _ _) _ _ = refl
+  serve_keeps (Serve.fetchUnsettled _ _ _) _ _ = refl
+  serve_keeps (Serve.prefetch _) _ _ = refl
+  serve_keeps (Serve.walkRead _ _) _ _ = refl
+  serve_keeps (Serve.walkReadPastBuffer _ _ _) _ _ = refl
+  serve_keeps (Serve.walkUpdate _ _ _) _ _ = refl
+
+  pub land_keeps : {t : Memory (Fin n)} → Internal p m i t
+      → (who : Agent (Fin n)) → (who == i) ≡ false → Table.get t.buffer who ≡ Table.get m.buffer who
+  unfolding X86.Proofs.Unfold.all
+  land_keeps (Internal.propagate _ _ _ _ _) who h = get_set_other m.buffer i who _ h
+  land_keeps (Internal.repeatStore _ _ _ _ _ _ _) _ _ = refl

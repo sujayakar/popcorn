@@ -1,0 +1,297 @@
+-- What each processor caches and is sent while it runs the kernel, as the compiler's theorem asks for it.
+
+use Rattle.bare.specs.Lemmas.Setting
+use X86.Base.Bits
+use X86.Base.Table
+use X86.Config.Config
+use X86.Machine.Mmu
+from Rattle.x86_processor.specs.Lemmas.User.Thread use pages_of
+from Rattle.world.specs.Lemmas.Setups use is_mode, setup_of, chip
+from X86.Base.Table use Table
+from X86.Config.Config use Config
+from RattleThreads.Kernel use Service
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌≢◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from native.Bool use ltb-eq-true_iff, leb-eq-true_iff, leb, ltb
+from X86User.Machine.UserConfig use idtBase
+from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
+from X86.State.Translation use Access, Access-isUser, AccessKind, Lookup, Translation
+from X86.State.Regs use Regs
+from X86.State.Mode use Regs-paging
+from X86.State.Apic use Apic, ApicSignal
+from X86.Proofs.Basics use and_left, by_cases, and_right, eq_of_beq
+from X86.Machine.ReadAhead use ReadAhead
+from X86.Machine.Processor use Status, Status-accepts
+from X86.Machine.Mmu use Mmu
+from X86.Machine.Memory use MemEvent
+from X86.Machine.Accept use Accepted
+from X86.Base.Bits use Bits
+from X86.Base.Address use Contents, PAddr
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌*◌, ◌%◌
+from Microkernel.Stub.Tables use field_is
+from Alone.View use alone
+from RattleThreads.Machine use Host as Executable
+from X86.Init use eqNat
+from Rattle.bare.specs.Lemmas.Setting use
+    HasControl, is_port, IsRight, IsShown, IsShownIfAny, MayTranslate, Setup, Surroundings, count_of,
+    only_reads, pages_in
+from Rattle.x86_processor.specs.Instruction use ReadsGate, control_state
+from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid, Pages, has_right, place_of
+from X86.Std.Fin use Fin
+from X86.Std.BitVec use toNat, toNat_lt
+from Alone.Calm use blanked, Rules, Shows, is_ordinary
+from Alone.Host use IsHost
+from Alone.Stub use in_door, is_door, Terms, is_constant, region_of
+
+-- ## Whose memory it is
+
+-- The kernel's image, and a stack for each processor. The rest of a processor's 8 MiB is its own copy of the boot stub,
+-- and what it has of a process.
+abbrev pub is_kernels : PAddr → Bool
+is_kernels a =
+    leb 0x10_6000 a && ltb a 0x200_0000
+    && (ltb a 0x40_0000 || (leb 0x40_0000 (a % 0x80_0000) && ltb (a % 0x80_0000) 0x5f_0000))
+
+-- The stubs' code and tables, and what each has counted
+abbrev pub is_fixed : PAddr → Bool
+is_fixed a = leb 0x10_0000 (a % 0x80_0000) && ltb (a % 0x80_0000) 0x10_5fa0 && ltb a 0x200_0000
+
+pub is_apart : (a : PAddr) → is_kernels a ≡ true → is_fixed a ≡ false
+is_apart a there = by_cases (is_fixed a) (λ fixed. absurd (never fixed)) λ free. free
+  where
+    never : is_fixed a ≡ true → ⊥
+    never fixed = grind_qf only (there, fixed)
+
+-- What only the processor itself ever changes there, and only behind a door
+abbrev pub is_steady : (region : ℕ) → PAddr → Bool
+is_steady region a = (leb (0x10_0000 + region) a && ltb a (0x10_5fa0 + region)) || is_door a
+
+pub constant_is_steady : (region : ℕ) (a : PAddr) → is_constant region a ≡ true → is_steady region a ≡ true
+constant_is_steady region a there = grind_qf only there
+
+pub steady_is_fixed : (k : Fin 4) (a : PAddr) → is_steady (region_of k.val) a ≡ true → is_fixed a ≡ true
+steady_is_fixed k a there = go (is_door a) refl
+  where
+    is_in : (0x10_0000 ≤ a % 0x80_0000) × (a % 0x80_0000 < 0x10_5fa0) × (a < 0x200_0000) → is_fixed a ≡ true
+    is_in (above, below, low) =
+        rw ((leb-eq-true_iff 0x10_0000 (a % 0x80_0000)).1 above, (ltb-eq-true_iff (a % 0x80_0000) 0x10_5fa0).1 below,
+            (ltb-eq-true_iff a 0x200_0000).1 low)
+          refl
+
+    left_is : {b c : Bool} → c ≡ false → (b || c) ≡ true → b ≡ true
+    left_is {b = true} _ _ = refl
+    left_is {b = false} off here = absurd (false≢true (sym off ∙ here))
+
+    go : (b : Bool) → is_door a ≡ b → is_fixed a ≡ true
+    go true door = let (above, below) = in_door a door in is_in (omega (above, below), omega (above, below), omega below)
+    go false off =
+        let own : (leb (0x10_0000 + region_of k.val) a && ltb a (0x10_5fa0 + region_of k.val)) ≡ true = left_is off there in
+        let above : 0x10_0000 + k.val * 0x80_0000 ≤ a =
+          (leb-eq-true_iff (0x10_0000 + region_of k.val) a).0 (and_left _ _ own) in
+        let below : a < 0x10_5fa0 + k.val * 0x80_0000 =
+          (ltb-eq-true_iff a (0x10_5fa0 + region_of k.val)).0 (and_right (leb (0x10_0000 + region_of k.val) a) _ own) in
+        let less : k.val < 4 = k.isLt in
+        is_in (omega, omega, omega)
+
+pub constant_is_fixed : (k : Fin 4) (a : PAddr) → is_constant (region_of k.val) a ≡ true → is_fixed a ≡ true
+constant_is_fixed k a there = steady_is_fixed k a (constant_is_steady (region_of k.val) a there)
+
+shows : (contents : Contents) (event : MemEvent) → IsShown contents event → Shows contents event
+shows contents (MemEvent.fetch _ _) _ = tt
+shows contents (MemEvent.load _) shown = shown
+shows contents (MemEvent.walkRead _ _) shown = shown
+shows contents (MemEvent.walkUpdate _) shown = shown
+shows contents (MemEvent.store _ _) _ = tt
+shows contents (MemEvent.rmw _ _) _ = tt
+shows contents (MemEvent.fence _) _ = tt
+shows contents (MemEvent.prefetch _) _ = tt
+
+shows_any : (contents : Contents) {event : Option MemEvent}
+    → IsShownIfAny contents event
+    → (it : MemEvent) → event ≡ some it
+    → Shows contents it
+shows_any contents {event = some shown_event} shown it same =
+    shows contents it (subst (IsShown contents) (cc only same) shown)
+shows_any contents {event = none} _ it never = absurd (cc only never)
+
+is_ordinary_access : (pages : Pages) (access : Access) (address : ℕ)
+    → Access-isUser access ≡ false
+    → has_right pages access.kind address ≡ true
+    → is_ordinary access ≡ true
+unfolding Access-isUser
+is_ordinary_access pages access address never_user right = grind_qf only (never_user, right)
+
+only_read : (event : MemEvent) → Alone.Calm.is_read event ≡ true → Rattle.bare.specs.Lemmas.Setting.is_read event ≡ true
+only_read (MemEvent.load _) _ = refl
+only_read (MemEvent.walkRead _ _) _ = refl
+only_read (MemEvent.fetch _ _) _ = refl
+only_read (MemEvent.store _ _) never = never
+only_read (MemEvent.walkUpdate _) never = never
+only_read (MemEvent.rmw _ _) never = never
+only_read (MemEvent.fence _) never = never
+only_read (MemEvent.prefetch _) never = never
+
+only_reads_too : (event : Option MemEvent) → Alone.Calm.only_reads event ≡ true → only_reads event ≡ true
+only_reads_too none _ = refl
+only_reads_too (some event) read = only_read event read
+
+gate_is_high : {address : Bits 64} {access : Access} → ReadsGate address access → Bits.field address 39 9 ≢ 0
+unfolding readsBreakpointGate inBreakpointGate idtBase
+gate_is_high {address} reads never =
+    let there : toNat address / 16 ≡ 0xffff_fe00_0000_0000 / 16 + 3 =
+      eq_of_beq _ _ (and_right _ _ reads.0) in
+    omega (there, field_is address 39 9 omega, never)
+
+-- What a processor accepts while it runs, it would accept between two instructions.
+pub accepts_ready : (status : Status) (it : Accepted)
+    → Status-accepts status it ≡ true
+    → ((stop : _) → status ≢ Status.stopped stop)
+    → Status-accepts Status.ready it ≡ true
+unfolding Status-accepts
+accepts_ready Status.ready _ admitted _ = admitted
+accepts_ready (Status.running _ _) _ never _ = absurd (false≢true never)
+accepts_ready (Status.stopped stop) _ _ never_stops = absurd (never_stops stop refl)
+
+pub blank : {r boot : Regs} → control_state r ≡ control_state boot → blanked r ≡ blanked boot
+unfolding control_state blanked
+blank same = same
+
+pub unblank : {r boot : Regs} → blanked r ≡ blanked boot → control_state r ≡ control_state boot
+unfolding control_state blanked
+unblank same = same
+
+mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
+    (rules : (k : Fin 4) → Rules (alone cfg k) (region_of k.val) (terms k)) (abi : Abi)
+    (executable : Executable (x86 (chip cfg host) abi)) (Serves : Service → Type 0) where
+  -- The registers of each processor when it last went on with the kernel, and what is mapped by now
+  pub record Epoch : Type 0 where
+    pub mapped : ℕ → Bool
+    pub boot : Fin 4 → Regs
+    pub is_set : (k : Fin 4) → (terms k).IsSet (boot k)
+    -- Compiled code stays in the kernel's memory.
+    pub stays_inside : (kind : AccessKind) (address : ℕ)
+        → has_right (pages_of (chip cfg host) abi executable (λ page. page) (λ _. false) mapped) kind address ≡ true
+        → is_kernels address ≡ true
+    pub are_valid : AreValid (pages_of (chip cfg host) abi executable (λ page. page) (λ _. false) mapped)
+
+  abbrev pub setup_in : Epoch → Setup
+  setup_in it =
+      setup_of cfg host abi executable Serves it.mapped it.boot
+        (λ k. is_mode cfg host ((rules k).is_kernels (it.is_set k)))
+        λ k. ((rules k).is_kernels (it.is_set k)).plainly
+
+  mod _ (it : Epoch) (stays : Fin 4 → Bool) (k : Fin 4) where
+    abbrev setup : Setup
+    setup = setup_in it
+
+    -- A processor has tables of its own. While it stays with the kernel, they are there.
+    abbrev pub HasAll : Contents → Type 0
+    HasAll contents = (terms k).IsReady contents × ((j : Fin 4) → stays j ≡ true → (terms j).IsReady contents)
+
+    pub keeps_all : (old new : Contents)
+        → ((a : PAddr) → is_fixed a ≡ true → Table.get new a ≡ Table.get old a)
+        → HasAll old
+        → HasAll new
+    keeps_all old new same (own, others) =
+        ((rules k).stays_ready (λ a there. same a (constant_is_fixed k a there)) own,
+          λ j here. (rules j).stays_ready (λ a there. same a (constant_is_fixed j a there)) (others j here))
+
+    stays_put : (address : ℕ) → place_of (pages_in setup) address ≡ address
+    stays_put address = omega
+
+    in_range_too : (address : ℕ) → is_kernels address ≡ true
+        → (0x10_0000 ≤ address) × (address < 0x200_0000) × (address / 0x20_0000 % 4 < 3)
+    in_range_too address inside = grind_qf only inside
+
+    translates :
+        {seen : Contents} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+        {address : Bits 64} {access : Access} {event : Option MemEvent} {found : Translation}
+        → HasAll seen
+        → (rules k).IsCalm (it.boot k) mmu ahead apic
+        → Mmu.Translate cfg.profile (cfg.cpu k) (Config.isRam cfg) (Regs-paging (it.boot k)) mmu
+            (Lookup.linear address access)
+            event found after
+        → MayTranslate setup address access
+        → IsShownIfAny seen event
+        → (only_reads event ≡ true)
+          × (rules k).IsCalm (it.boot k) after ahead apic
+          × IsRight setup address access found
+    unfolding Config.isRam
+    translates {address} {access} {event} tables calm looked_up (inl (never_user, _, right)) shown =
+        let inside = in_range_too (toNat address) (it.stays_inside access.kind (toNat address) right) in
+        let (reads, calm, finds) =
+          (rules k).finds (it.is_set k) calm tables.0 looked_up (shows_any _ shown) inside.0 inside.1 inside.2
+            (is_ordinary_access (pages_in setup) access _ never_user right) in
+        (only_reads_too event reads, calm, (λ _. finds ∙ ap Translation.ok (sym (stays_put (toNat address))),
+          λ never. absurd (cc only (finds, never)),
+          λ gate. absurd (gate_is_high gate (let (_, below, _) = inside in field_is address 39 9 omega ∙ omega below))))
+    translates {address} {access} {event} tables calm looked_up (inr gate) shown =
+        let (reads, calm, (cause, faults)) =
+          (rules k).refuses (it.is_set k) calm tables.0 looked_up (shows_any _ shown) (gate_is_high gate) in
+        (only_reads_too event reads, calm,
+          (λ right. absurd (
+            gate_is_high gate
+              let inside = in_range_too (toNat address) (it.stays_inside access.kind (toNat address) right) in
+              let (_, below, _) = inside in field_is address 39 9 omega ∙ omega below),
+          λ never. absurd (cc only (faults, never)), λ _. (cause, faults)))
+
+    pub surroundings : Surroundings setup k
+    unfolding Config.isRam
+    surroundings = record {
+      is_table = is_fixed;
+      HasTables = HasAll;
+      is_apart = λ address writable.
+          rw (stays_put address) (is_apart address (it.stays_inside AccessKind.write address writable));
+      keeps_tables = keeps_all;
+      IsCalm = (rules k).IsCalm (it.boot k);
+      translates = translates;
+      flushes = λ calm. (rules k).drops_failed (it.is_set k) calm;
+      answers = λ request calm. (rules k).answered request calm;
+      never_early = λ request calm. (rules k).never_early request calm;
+      walks = λ {event = event} tables calm fill shown.
+          let (reads, calm) = (rules k).walks (it.is_set k) calm tables.0 fill (shows _ _ shown) in
+          (only_read event reads, calm);
+      marks_nothing = λ tables calm marked _. (rules k).never_marks (it.is_set k) calm tables.0 marked;
+      reads_ahead = λ {event = event} tables calm step _ shown.
+          let (reads, calm) = (rules k).reads_ahead (it.is_set k) calm tables.0 step (shows _ _ shown) in
+          (only_read event reads, calm);
+      evicts = λ calm evicted. (rules k).evicts (it.is_set k) calm evicted;
+      MayArrive = λ signal. signal ≡ ApicSignal.timer;
+      no_startup = λ page never. absurd (cc only never);
+      arrives = λ calm same. rw same ((rules k).hears_timer calm);
+      pulses = λ {r = r} time which _ calm. (rules k).ticks r time which calm;
+      no_interrupt = λ c e kept calm admitted never_stops accepted.
+          (rules k).left_alone (it.is_set k) (blank kept) calm (accepts_ready c.status e admitted never_stops)
+            accepted;
+    }
+
+    pub is_calm_there : {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+        → (rules k).IsCalm (it.boot k) mmu ahead apic
+        → surroundings.IsCalm mmu ahead apic
+    unfolding surroundings
+    is_calm_there calm = calm
+
+    pub calm_from : {mmu : Mmu} {ahead : Option ReadAhead} {apic : Apic}
+        → surroundings.IsCalm mmu ahead apic
+        → (rules k).IsCalm (it.boot k) mmu ahead apic
+    unfolding surroundings
+    calm_from calm = calm
+
+    pub has_tables_there : {contents : Contents} → HasAll contents → surroundings.HasTables contents
+    unfolding surroundings
+    has_tables_there tables = tables
+
+    pub tables_from : {contents : Contents} → surroundings.HasTables contents → HasAll contents
+    unfolding surroundings
+    tables_from tables = tables
+
+    pub timer_there : {signal : ApicSignal} → signal ≡ ApicSignal.timer → surroundings.MayArrive signal
+    unfolding surroundings
+    timer_there same = same
+
+    pub is_timer_there : {signal : ApicSignal} → surroundings.MayArrive signal → signal ≡ ApicSignal.timer
+    unfolding surroundings
+    is_timer_there same = same

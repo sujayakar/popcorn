@@ -1,0 +1,325 @@
+-- While the kernel of the process model has the bytes of a call, no other thread writes to them.
+
+from std.Logic use inr
+from std.Bool use ◌||◌
+from std.Logic use inl
+from RattleThreads.Buffers use assigned
+from std.List use ◌++◌
+from RattleThreads.Buffers use Store
+from Rattle.x86_processor.specs.Lemmas.User.Memory use assigned_other
+from RattleThreads.Buffers use CanAct
+from RattleThreads.Buffers use lets_write
+from RattleThreads.Buffers use after_action
+from RattleThreads.Buffers use IsPlain
+from RattleThreads.Buffers use Action
+from RattleThreads.Buffers use Log
+from RattleThreads.Buffers use patched
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Patch
+from std.List use ◌∷◌
+from RattleLanguage.Options use any
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Permits, Holds
+from std.Path use ap, ◌∙◌
+from Prim.Native.Nat use ◌<◌
+from std.Logic use ◌≢◌
+from Rattle.bare.specs.Lemmas.Acting use AllBy
+from std.List use [], List
+from RattleThreads.Kernel use whole_pages, wakes
+from RattleThreads.Kernel use claims_stack
+from native.Bool use eqb
+from X86.Proofs.Basics use by_cases
+from Prim.Native.Nat use ℕ
+from std.Option use Option, none, some
+from std.Path use sym, subst, ◌≡◌
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use remaps
+
+from std.Bool use false≢true, cond, true
+from std.Bool use false
+from std.Bool use Bool
+from RattleThreads.Kernel use found_in, Service
+from std.Path use refl
+from RattleThreads.Runs use is_update, MayWrite, is_pinned, IsSound, ProcessSteps, service_of
+from RattleFunction.Processor use Rights, Processor
+from RattleThreads.Machine use MayRetire, MayBeAlone, ProcessStep, woken_up, KernelStep, Phase, UserStep, Label, with_task, Task, Process, Host
+
+-- These move pages or wake threads. The microkernel asks for none of them.
+abbrev pub is_calm : Service → Bool
+is_calm (remaps _ _) = false
+is_calm (claims_stack _) = false
+is_calm (wakes _ _) = false
+is_calm _ = true
+
+mod _ {processor : Processor} (host : Host processor) where
+  abbrev pub AreCalm : Process processor → Type 0
+  AreCalm now = (id : ThreadId) → is_calm (service_of (now.tasks id)) ≡ true
+
+  abbrev pub AsksCalmly : Type 0
+  AsksCalmly =
+      (registers : processor.Registers) (service : Service) → host.kernel.service_at registers ≡ some service
+      → (bytes : ℕ → ℕ) → is_calm (found_in bytes service) ≡ true
+
+  pub one_more : (now : Process processor) → AreCalm now → (id : ThreadId) (task : Task processor)
+      → is_calm (service_of task) ≡ true
+      → AreCalm (with_task now id task)
+  one_more now calm id task is other =
+      by_cases (eqb other id) (λ same. rw same is) λ differs. rw differs (calm other)
+
+  mod _ {now : Process processor} {id : ThreadId} (asks : AsksCalmly) (calm : AreCalm now) where
+    pub user_calm : {task : Task processor} {label : Label} {after : Process processor}
+        → now.tasks id ≡ task
+        → UserStep host now id task label after
+        → AreCalm after
+    user_calm _ (UserStep.begins _) = one_more now calm id _ refl
+    user_calm _ (UserStep.acts _ _ _) = one_more now calm id _ refl
+    user_calm _ (UserStep.retires _ _ _ _) = one_more now calm id _ refl
+    user_calm _ (UserStep.enters is) = one_more now calm id _ (asks _ _ is _)
+    user_calm _ (UserStep.resumes _) = one_more now calm id _ refl
+    user_calm _ UserStep.leaves = one_more now calm id _ refl
+
+    pub kernel_calm : {registers : processor.Registers} {service : Service} {phase next : Phase}
+        {after : Process processor}
+        → now.tasks id ≡ Task.in_kernel registers service phase
+        → KernelStep host now id registers service phase next after
+        → AreCalm (with_task after id (Task.in_kernel registers service next))
+    kernel_calm {registers} {service} {next} {after} is step = one_more after (all step) id (Task.in_kernel registers service next) mine
+      where
+        mine : is_calm service ≡ true
+        mine = subst (λ task. is_calm (service_of task) ≡ true) is (calm id)
+
+        woken : (b : Bool) (task : Task processor) → is_calm (service_of task) ≡ true
+            → is_calm (service_of (cond b (woken_up task) task)) ≡ true
+        woken false _ calm = calm
+        woken true (Task.ready _) calm = calm
+        woken true (Task.executing _ _) calm = calm
+        woken true (Task.in_kernel _ _ _) calm = calm
+        woken true Task.absent calm = calm
+
+        all : {service : Service} {phase next : Phase} {after : Process processor}
+            → KernelStep host now id registers service phase next after
+            → AreCalm after
+        all KernelStep.reserves_pages = calm
+        all (KernelStep.grants_pages _ _ _ _ _) = calm
+        all (KernelStep.refuses_pages _) = calm
+        all (KernelStep.removes_pages _ _) = calm
+        all (KernelStep.keeps_pages _ _) = calm
+        all (KernelStep.moves_pages _ _ _ _ _) = calm
+        all (KernelStep.refuses_move _) = calm
+        all KernelStep.takes_advice = calm
+        all (KernelStep.has_advised _) = calm
+        all (KernelStep.starts_discard _) = calm
+        all (KernelStep.has_discarded _) = calm
+        all (KernelStep.grants_thread _ _ _ _) = one_more now calm now.task_count _ refl
+        all (KernelStep.refuses_thread _) = calm
+        all KernelStep.set_up = calm
+        all (KernelStep.has_set_up _) = calm
+        all (KernelStep.tells_size _ _) = calm
+        all (KernelStep.has_told _) = calm
+        all (KernelStep.grants_stack _ _) = calm
+        all KernelStep.refuses_stack = calm
+        all KernelStep.ends = calm
+        all (KernelStep.sleeps _ _) = calm
+        all KernelStep.retries = calm
+        all KernelStep.settles = calm
+        all (KernelStep.skips_sleep _) = calm
+        all (KernelStep.stops_sleeping _) = calm
+        all (KernelStep.has_yielded _) = calm
+        all (KernelStep.wakes_some {address = address} is_woken _ _ _ _) = λ other. woken (is_woken other) (now.tasks other) (calm other)
+        all KernelStep.gathers = calm
+        all (KernelStep.uses_stack _ _ _) = calm
+        all KernelStep.sends = calm
+        all (KernelStep.replies _ _ _ _ _ _ _ _ _) = calm
+        all (KernelStep.copies _ _ _) = calm
+        all (KernelStep.has_copied _) = calm
+        all KernelStep.abandons = calm
+        all (KernelStep.clobbers _ _ _) = calm
+        all KernelStep.withdraws = calm
+        all (KernelStep.clobbers_early _ _ _) = calm
+
+    pub step_calm : {label : Label} {after : Process processor} → ProcessStep host now id label after → AreCalm after
+    step_calm (ProcessStep.by_user is step) = user_calm is step
+    step_calm (ProcessStep.by_kernel is step) = kernel_calm is step
+    step_calm (ProcessStep.flushes _ _ _) = calm
+    step_calm (ProcessStep.flushes_early _ _ _ _ _ _) = calm
+
+  pub steps_calm : {now later : Process processor} {labels : List Label} → AsksCalmly → AreCalm now
+      → ProcessSteps host now labels later → AreCalm later
+  steps_calm _ calm ProcessSteps.stays = calm
+  steps_calm asks calm (ProcessSteps.then_steps _ _ step rest) = steps_calm asks (step_calm asks calm step) rest
+
+  -- ## A step of another thread
+  mod _ {now : Process processor} {id j : ThreadId} {a : ℕ} (calm : AreCalm now)
+      (sound : (who : ThreadId) → IsSound host now who) (differs : id ≢ j)
+      (pinned : is_pinned (now.tasks j) a ≡ true) (counted : j < now.task_count) where
+    abbrev pub Keeps : Process processor → Type 0
+    Keeps after =
+        (after.memory.ram a ≡ now.memory.ram a) × (after.tasks j ≡ now.tasks j) × (j < after.task_count)
+
+    not_mine : ¬ (MayWrite host now id a)
+    not_mine may = differs (sym (may.no_race j pinned))
+
+    unwritten : (patch : Patch) → (is_some (patch a) ≡ true → ⊥) → patched patch now.memory.ram a ≡ now.memory.ram a
+    unwritten patch never = go (patch a) refl
+      where
+        go : (it : Option ℕ) → patch a ≡ it → patched patch now.memory.ram a ≡ now.memory.ram a
+        go none same = rw same refl
+        go (some _) same = absurd (never (rw same refl))
+
+    same_there : (patch : Patch) → Holds now.memory.ram patch → patched patch now.memory.ram a ≡ now.memory.ram a
+    same_there patch holds = go (patch a) refl
+      where
+        go : (it : Option ℕ) → patch a ≡ it → patched patch now.memory.ram a ≡ now.memory.ram a
+        go none same = rw same refl
+        go (some n) same = rw same (sym (holds a n same))
+
+    acts_elsewhere : {start : processor.Registers} {log : Log} (action : Action)
+        → now.tasks id ≡ Task.executing start log
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → MayBeAlone host (now.stable id) start log rights bytes
+            → IsPlain rights × Permits rights action)
+        → (after_action now.memory id action).ram a ≡ now.memory.ram a
+    acts_elsewhere (Action.loads _) _ _ = refl
+    acts_elsewhere (Action.stores _) _ _ = refl
+    acts_elsewhere {start} {log} (Action.locks old new) is plain =
+        let (rights, bytes, alone, _, writes, _, _) = (sound id).instruction start log is in
+        unwritten new (go rights (plain rights bytes alone) writes)
+      where
+        go : (rights : Rights)
+            → IsPlain rights × Permits rights (Action.locks old new)
+            → ((address : ℕ) → lets_write rights address ≡ true → is_update rights ≡ false → MayWrite host now id address)
+            → is_some (new a) ≡ true → ⊥
+        go (Rights.plain _ _) (_, (_, within)) writes is = not_mine (writes a (within a is) refl)
+        go (Rights.atomic _) (never, _) _ _ = never
+
+    retires_elsewhere : {start registers : processor.Registers} {log : Log} (last : Action)
+        → now.tasks id ≡ Task.executing start log
+        → CanAct now.memory id last
+        → MayRetire host (now.stable id) start log last registers
+        → (after_action now.memory id last).ram a ≡ now.memory.ram a
+    retires_elsewhere (Action.loads _) _ _ _ = refl
+    retires_elsewhere (Action.stores _) _ _ _ = refl
+    retires_elsewhere {start} {registers} {log} (Action.locks old new) is can may =
+        go (new a) refl
+      where
+        go : (it : Option ℕ) → new a ≡ it → patched new now.memory.ram a ≡ now.memory.ram a
+        go none same = rw same refl
+        go (some n) same = elim ((sound id).update start registers log old new is can may j a (rw (same, pinned) refl)) [
+          | inl never ↦ absurd (differs (sym never))
+          | inr holds ↦ same_there new holds
+        ]
+
+    is_old : (start size : ℕ)
+        → ((address : ℕ)
+            → in_range (whole_pages (range start size)) address ≡ true
+            → host.is_loaded address || now.mapped address || now.leaving address ≡ false)
+        → in_range (whole_pages (range start size)) a ≡ false
+    is_old start size fresh = by_cases (in_range (whole_pages (range start size)) a)
+        (λ inside. absurd (clash (host.is_loaded a) (now.mapped a) ((sound j).pins a pinned).is_mapped (fresh a inside)))
+        λ outside. outside
+      where
+        clash : (b c : Bool) {d : Bool} → b || c ≡ true → b || c || d ≡ false → ⊥
+        clash true _ _ never = false≢true (sym never)
+        clash false true _ never = false≢true (sym never)
+        clash false false never _ = false≢true never
+
+    kernel_keeps : {registers : processor.Registers} {service : Service} {phase next : Phase}
+        {after : Process processor}
+        → now.tasks id ≡ Task.in_kernel registers service phase
+        → KernelStep host now id registers service phase next after
+        → Keeps after
+    kernel_keeps {registers} is step = all step (subst (λ task. is_calm (service_of task) ≡ true) is (calm id))
+      where
+        all : {service : Service} {phase next : Phase} {after : Process processor}
+            → KernelStep host now id registers service phase next after
+            → is_calm service ≡ true
+            → Keeps after
+        all KernelStep.reserves_pages _ = (refl, refl, counted)
+        all (KernelStep.grants_pages {size = size} start _ _ _ fresh) _ = 
+            let old : in_range (whole_pages (range start size)) a ≡ false = is_old start size fresh in
+            (ap (λ b. cond b 0 (now.memory.ram a)) old, refl, counted)
+        all (KernelStep.refuses_pages _) _ = (refl, refl, counted)
+        all (KernelStep.removes_pages _ _) _ = (refl, refl, counted)
+        all (KernelStep.keeps_pages _ _) _ = (refl, refl, counted)
+        all (KernelStep.moves_pages _ _ _ _ _) never = absurd (false≢true never)
+        all (KernelStep.refuses_move _) _ = (refl, refl, counted)
+        all KernelStep.takes_advice _ = (refl, refl, counted)
+        all (KernelStep.has_advised _) _ = (refl, refl, counted)
+        all (KernelStep.starts_discard _) _ = (refl, refl, counted)
+        all (KernelStep.has_discarded _) _ = (refl, refl, counted)
+        all (KernelStep.grants_thread child _ _ _) _ = (refl, assigned_other now.tasks now.task_count (Task.ready child) j (λ same. omega (same, counted)), omega counted)
+        all (KernelStep.refuses_thread _) _ = (refl, refl, counted)
+        all KernelStep.set_up _ = (refl, refl, counted)
+        all (KernelStep.has_set_up _) _ = (refl, refl, counted)
+        all (KernelStep.tells_size _ _) _ = (refl, refl, counted)
+        all (KernelStep.has_told _) _ = (refl, refl, counted)
+        all (KernelStep.grants_stack _ _) never = absurd (false≢true never)
+        all KernelStep.refuses_stack _ = (refl, refl, counted)
+        all KernelStep.ends _ = (refl, refl, counted)
+        all (KernelStep.sleeps _ _) _ = (refl, refl, counted)
+        all KernelStep.retries _ = (refl, refl, counted)
+        all KernelStep.settles _ = (refl, refl, counted)
+        all (KernelStep.skips_sleep _) _ = (refl, refl, counted)
+        all (KernelStep.stops_sleeping _) _ = (refl, refl, counted)
+        all (KernelStep.has_yielded _) _ = (refl, refl, counted)
+        all (KernelStep.wakes_some _ _ _ _ _) never = absurd (false≢true never)
+        all KernelStep.gathers _ = (refl, refl, counted)
+        all (KernelStep.uses_stack _ _ _) _ = (refl, refl, counted)
+        all KernelStep.sends _ = (refl, refl, counted)
+        all (KernelStep.replies _ _ _ _ _ _ _ _ _) _ = (refl, refl, counted)
+        all (KernelStep.copies _ _ _) _ = (refl, refl, counted)
+        all (KernelStep.has_copied _) _ = (refl, refl, counted)
+        all KernelStep.abandons _ = (refl, refl, counted)
+        all (KernelStep.clobbers _ _ _) _ = (refl, refl, counted)
+        all KernelStep.withdraws _ = (refl, refl, counted)
+        all (KernelStep.clobbers_early _ _ _) _ = (refl, refl, counted)
+
+    is_late : (older : List Store) (patch : Patch) (newer : List Store) → is_some (patch a) ≡ true
+        → any (λ (it : Store). is_some (it.patch a)) (older ++ record { patch = patch; is_unordered = true } ∷ newer) ≡ true
+    is_late [] patch newer is = rw is refl
+    is_late (first ∷ older) patch newer is =
+        by_cases (is_some (first.patch a)) (λ it. rw it refl) λ it. rw it (is_late older patch newer is)
+
+    pub step_keeps : {label : Label} {after : Process processor} → ProcessStep host now id label after → Keeps after
+    step_keeps (ProcessStep.by_user is step) = by_user is step
+      where
+        others : (task : Task processor) → assigned now.tasks id task j ≡ now.tasks j
+        others task = assigned_other now.tasks id task j λ same. differs (sym same)
+
+        by_user : {task : Task processor} {label : Label} {after : Process processor}
+            → now.tasks id ≡ task → UserStep host now id task label after → Keeps after
+        by_user is (UserStep.begins _) = (refl, others _, counted)
+        by_user is (UserStep.acts action _ plain) = (acts_elsewhere action is plain, others _, counted)
+        by_user is (UserStep.retires last _ can may) = (retires_elsewhere last is can may, others _, counted)
+        by_user is (UserStep.enters _) = (refl, others _, counted)
+        by_user is (UserStep.resumes _) = (refl, others _, counted)
+        by_user is UserStep.leaves = (refl, others _, counted)
+    step_keeps (ProcessStep.by_kernel {registers} {service} {next} {after} is step) =
+        let (ram, task, count) = kernel_keeps is step in
+        (ram,
+          assigned_other after.tasks id (Task.in_kernel registers service next) j (λ same. differs (sym same)) ∙ task,
+          count)
+    step_keeps (ProcessStep.flushes oldest rest held) =
+        (unwritten oldest.patch (λ is. not_mine ((sound id).buffer a (rw held (rw is refl)))), refl, counted)
+    step_keeps (ProcessStep.flushes_early older patch newer _ held _) =
+        (unwritten patch (λ is. not_mine ((sound id).buffer a (rw held (is_late older patch newer is)))), refl, counted)
+
+  -- **Whatever other threads do, the bytes stay.**
+  pub steps_keep : {now later : Process processor} {id j : ThreadId} {a : ℕ} {labels : List Label}
+      → AsksCalmly
+      → AreCalm now
+      → ((labels : List Label) (then : Process processor) → ProcessSteps host now labels then → then.ended ≡ none
+          → (who : ThreadId) → IsSound host then who)
+      → id ≢ j
+      → is_pinned (now.tasks j) a ≡ true
+      → j < now.task_count
+      → (steps : ProcessSteps host now labels later) → AllBy id steps
+      → (later.memory.ram a ≡ now.memory.ram a) × (later.tasks j ≡ now.tasks j)
+  steps_keep _ _ _ _ _ _ ProcessSteps.stays _ = (refl, refl)
+  steps_keep {a = a} asks calm sound differs pinned counted (ProcessSteps.then_steps own goes step rest) (same, others) =
+      let (ram, task, count) =
+        step_keeps calm (sound [] _ ProcessSteps.stays goes) (λ is. differs (sym same ∙ is)) pinned counted step in
+      let (more, still) =
+        steps_keep asks (step_calm asks calm step) (λ labels then steps. sound (_ ∷ labels) then (ProcessSteps.then_steps own goes step steps))
+          differs (subst (λ task. is_pinned task a ≡ true) (sym task) pinned) count rest others in
+      (more ∙ ram, still ∙ task)

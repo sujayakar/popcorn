@@ -1,0 +1,191 @@
+-- A few instructions of a gate that `antt` evaluates at once, and all that they change.
+
+from Microkernel.Stub.Careful use Care
+from Microkernel.Stub.Evaluate use Claims, Hold, Mem, at, claim, holds, same_at
+from Microkernel.Stub.Good use Ends, hold_claim, later_all
+from Microkernel.Stub.Jumps use settled
+from Microkernel.Stub.Known use image
+use Microkernel.Stub.Stages
+from Microkernel.Stub.Stages use Evaluates, Piece, Runs, after_map
+from Microkernel.Stub.States use calm, plain
+from Microkernel.Stub.Words use byte_eq
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.State.Apic use Apic, idle
+from X86.State.Regs use Gpr, Regs
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+
+from Microkernel.Stub.Each use same_mem
+from Microkernel.Stub.Stages use fits
+from Microkernel.Stub.Starting use cleared
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- From `from` to `to`, in `n` instructions. `first` puts what is known at the start into the registers, and `flag` what
+-- the last comparison says of them.
+pub record Stride : Type 0 where
+  pub n : ℕ
+  pub from_ : ℕ
+  pub to_ : ℕ
+  pub first : Regs → Regs
+  pub gpr : Regs → Mem → Table Gpr (Bits 64)
+  pub mem : Regs → Mem → Mem
+  pub flag : (r x : Regs) → Mem → Regs
+
+-- But for the registers and flags of a program, the kernel's stay as they are.
+abbrev pub walked : (to_ : ℕ) (gpr : Table Gpr (Bits 64)) (r x : Regs) → Regs
+walked to_ gpr r x = record (settled to_ r) {
+  gpr = gpr;
+  flags = record x.flags { df = r.flags.df };
+}
+
+abbrev pub reg_claim : (g : Gpr) (t : Table Gpr (Bits 64)) (x : Regs) (a : Apic) → Claims → Claims
+reg_claim g t x a rest =
+    claim (record x { rip = Table.get t g }, a) (record x { rip = Table.get x.gpr g }, a) rest
+
+abbrev pub all_gprs : List Gpr
+all_gprs = [ Gpr.rax, Gpr.rcx, Gpr.rdx, Gpr.rbx, Gpr.rsp, Gpr.rbp, Gpr.rsi, Gpr.rdi, Gpr.r8, Gpr.r9,
+    Gpr.r10, Gpr.r11, Gpr.r12, Gpr.r13, Gpr.r14, Gpr.r15, Gpr.r16, Gpr.r17, Gpr.r18, Gpr.r19, Gpr.r20, Gpr.r21, Gpr.r22, Gpr.r23, Gpr.r24, Gpr.r25, Gpr.r26, Gpr.r27, Gpr.r28, Gpr.r29, Gpr.r30, Gpr.r31 ]
+
+abbrev pub reg_claims : List Gpr → (t : Table Gpr (Bits 64)) (x : Regs) (a : Apic) → Claims → Claims
+reg_claims [] t x a rest = rest
+reg_claims (g ∷ gs) t x a rest = reg_claim g t x a (reg_claims gs t x a rest)
+
+abbrev pub says : Stride → PAddr → (r : Regs) (m : Mem) (a : Apic) → Regs → Mem → Claims
+says s place r m a x m' =
+    claim (walked s.to_ x.gpr r x, a) (x, a)
+      (claim (s.flag r x (image m), a) (x, a)
+        (reg_claims all_gprs (s.gpr r (image m)) x a (same_at place (s.mem r (image m)) m' x a holds)))
+
+abbrev pub piece_of : Stride → PAddr → Piece
+piece_of s place = record {
+  n = s.n;
+  start = λ bits r. record (s.first (settled s.from_ r)) {
+    systemFlags.vif = at bits 0;
+    systemFlags.vip = at bits 1;
+    systemFlags.rf = at bits 2;
+  };
+  on = λ _ c. c;
+  last = says s place;
+}
+
+-- What it leaves
+pub record Strode (s : Stride) (r : Regs) (m : Mem) (x : Regs) (m' : Mem) : Type 0 where
+  pub regs : walked s.to_ (s.gpr r m) r x ≡ x
+  pub flags : s.flag r x m ≡ x
+  pub mem : m' ≡ s.mem r m
+
+-- ## Reading the claims about the registers
+
+mod _ (t : Table Gpr (Bits 64)) (x : Regs) where
+  abbrev Agree : List Gpr → Type 0
+  Agree [] = Unit
+  Agree (g ∷ gs) = (Table.get t g ≡ Table.get x.gpr g) × Agree gs
+
+  reads : (gs : List Gpr) (rest : Apic → Claims)
+      → ((a : Apic) → Hold (reg_claims gs t x a (rest a)))
+      → Agree gs × ((a : Apic) → Hold (rest a))
+  reads [] rest h = (tt, h)
+  reads (g ∷ gs) rest h =
+      let here : (a : Apic) → ((record x { rip = Table.get t g }, a) ≡ (record x { rip = Table.get x.gpr g }, a))
+            × Hold (reg_claims gs t x a (rest a)) =
+        λ a. hold_claim (record x { rip = Table.get t g }, a) (record x { rip = Table.get x.gpr g }, a)
+          (reg_claims gs t x a (rest a)) (h a) in
+      let (all, more) = reads gs rest λ a. (here a).1 in
+      ((ap (λ p. p.0.rip) (here idle).0, all), more)
+
+  pick : (g : Gpr) → Agree all_gprs → Table.get t g ≡ Table.get x.gpr g
+  pick Gpr.rax k = k.0
+  pick Gpr.rcx k = k.1.0
+  pick Gpr.rdx k = k.1.1.0
+  pick Gpr.rbx k = k.1.1.1.0
+  pick Gpr.rsp k = k.1.1.1.1.0
+  pick Gpr.rbp k = k.1.1.1.1.1.0
+  pick Gpr.rsi k = k.1.1.1.1.1.1.0
+  pick Gpr.rdi k = k.1.1.1.1.1.1.1.0
+  pick Gpr.r8 k = k.1.1.1.1.1.1.1.1.0
+  pick Gpr.r9 k = k.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r10 k = k.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r11 k = k.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r12 k = k.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r13 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r14 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r15 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r16 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r17 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r18 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r19 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r20 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r21 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r22 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r23 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r24 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r25 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r26 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r27 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r28 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r29 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r30 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+  pick Gpr.r31 k = k.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0
+
+-- As the claims about one controller say
+pub claimed_gprs : (t : Table Gpr (Bits 64)) (x : Regs) (a : Apic) (rest : Claims)
+    → Hold (reg_claims all_gprs t x a rest)
+    → t ≡ x.gpr
+claimed_gprs t x a rest h = Table.ext t x.gpr λ g. pick t x g (go all_gprs h)
+  where
+    go : (gs : List Gpr) → Hold (reg_claims gs t x a rest) → Agree t x gs
+    go [] h = tt
+    go (g ∷ gs) h =
+        let (here, more) =
+          hold_claim (record x { rip = Table.get t g }, a) (record x { rip = Table.get x.gpr g }, a)
+            (reg_claims gs t x a rest) h in
+        (ap (λ p. p.0.rip) here, go gs more)
+
+mod _ (s : Stride) (r : Regs) (m : Mem) (x : Regs) (m' : Mem) where
+  strode : image m ≡ m
+      → ((place : PAddr) (a : Apic) → Hold (says s place r m a x m'))
+      → Strode s r m x m'
+  strode code h =
+      let t = s.gpr r (image m) in
+      let mem : PAddr → Apic → Claims = λ place a. same_at place (s.mem r (image m)) m' x a holds in
+      let regs : PAddr → Apic → Claims = λ place a. reg_claims all_gprs t x a (mem place a) in
+      let flag : PAddr → Apic → Claims = λ place a. claim (s.flag r x (image m), a) (x, a) (regs place a) in
+      let one : (place : PAddr) → (walked s.to_ x.gpr r x ≡ x) × ((a : Apic) → Hold (flag place a)) =
+        λ place. fits (walked s.to_ x.gpr r x) x (flag place) (h place) in
+      let two : (place : PAddr) → (s.flag r x (image m) ≡ x) × ((a : Apic) → Hold (regs place a)) =
+        λ place. fits (s.flag r x (image m)) x (regs place) (one place).1 in
+      let three : (place : PAddr) → Agree t x all_gprs × ((a : Apic) → Hold (mem place a)) =
+        λ place. reads t x all_gprs (mem place) (two place).1 in
+      let same : t ≡ x.gpr = Table.ext t x.gpr λ g. pick t x g (three 0).0 in
+      record {
+        regs = subst (λ m. walked s.to_ (s.gpr r m) r x ≡ x) code
+            (subst (λ t. walked s.to_ t r x ≡ x) (sym same) (one 0).0);
+        flags = subst (λ m. s.flag r x m ≡ x) code (two 0).0;
+        mem = subst (λ m. m' ≡ s.mem r m) code
+            (same_mem x (s.mem r (image m)) m' λ place. (three place).1 idle);
+      }
+
+pub strides : (s : Stride) (care : Care) (fixed : PAddr → Bool) (c : CpuModel) (runs : Runs c)
+    → ((place : PAddr) → Evaluates care fixed 3 (piece_of s place))
+    → (r : Regs) (m : Mem)
+    → s.first (settled s.from_ r) ≡ cleared r
+    → image m ≡ m
+    → Stages.After care fixed c runs (Strode s r m) s.n r m
+strides s care fixed c runs works r m starts code =
+    after_map care fixed c runs (λ x m' h. strode s r m x m' code h) s.n r m
+      (later_all calm plain fixed (Stages.isa care fixed c runs) 0
+        (λ place x m'. (a : Apic) → Hold (says s place r m a x m')) s.n r m
+        λ place. Stages.stage care fixed c runs (piece_of s place)
+          [ r.systemFlags.vif, r.systemFlags.vip, r.systemFlags.rf ] (works place) r m
+          (λ i. record (starts i) {
+            systemFlags.vif = r.systemFlags.vif;
+            systemFlags.vip = r.systemFlags.vip;
+            systemFlags.rf = r.systemFlags.rf;
+          })
+          refl code)

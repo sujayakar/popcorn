@@ -1,0 +1,450 @@
+-- **What the kernel's theorem asks of the boot stub of one processor**, in the machine with that processor alone.
+-- Each processor has a copy of the stub, in memory of its own, and `../../spec` proves this of each of them.
+
+use X86.Std.List
+use X86.Base.Bits
+use X86.Base.Table
+use X86.Machine.Memory
+from X86.Proofs.Basics use and_right
+from native.Bool use ltb-eq-true_iff
+from X86.Proofs.Basics use and_left
+from native.Bool use leb-eq-true_iff
+from std.Bool use not
+from X86.Config.Config use CpuModel-apicId
+from Prim.Native.Nat use ◌^◌
+from X86.Machine.Memory use Prefetched-bytes
+from X86.Base.Bits use Byte
+from X86.Machine.Memory use Prefetched
+from X86.Init use ◌==◌
+from X86.Base.Address use Bytes-loc
+from Prim.Native.Nat use ◌<◌
+from X86.Machine.Memory use BufferEntry, BufferEntry-bytes
+from X86.State.Regs use Gpr, eqGpr
+from std.Bool use ◌&&◌
+from X86.Base.Table use Table
+from native.Bool use ltb
+from std.List use all
+from native.List use length
+from X86.State.Apic use Destination
+from X86.Machine.Processor use Status
+from X86.Machine.Memory use Memory
+from std.Bool use ◌||◌
+from native.Bool use leb
+from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use ◌≤◌
+from std.Option use some
+from native.List use get_elem?
+from Prim.Native.Nat use ◌+◌
+from Prim.Native.Nat use ◌*◌
+from X86.Init use ◌#◌
+from Alone.Journey use Journey
+from X86.State.Apic use ApicMessage
+from Alone.Reach use Reach
+from X86.Config.Config use Config
+from X86.Std.List use ◌∈◌
+from X86.State.Apic use ApicSignal
+from Alone.Machine use the_processor
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Processor
+from X86.Std.Fin use first
+from X86.Init use Fin, eqFin
+from X86.Machine.Memory use Agent, eqAgent
+from X86.State.Regs use Regs
+from std.List use ◌∷◌
+from X86.Base.Bits use toNat
+from std.List use []
+from std.List use List
+from X86.Base.Bits use Bits
+from std.Bool use true
+from std.Bool use false
+from std.Path use ◌≡◌
+from X86.Base.Address use Contents
+from std.Bool use Bool
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use PAddr
+
+-- ## Memory
+
+-- Two parts of a processor's 8 MiB are its own: its copy of the stub, and what a process has or leaves behind. The
+-- stack between them is the kernel's.
+abbrev pub is_region : (region : ℕ) → PAddr → Bool
+is_region region a =
+    (leb (0x10_0000 + region) a && ltb a (0x10_6000 + region))
+    || (leb (0x5f_ffc0 + region) a && ltb a (0x80_0000 + region))
+
+-- Where the kernel's code goes for a gate. The doors are in the first copy, for all processors.
+abbrev pub first_copy : ℕ
+first_copy = 0x10_0000
+
+-- A door, by how far on in that copy it is
+abbrev pub door_at : ℕ → ℕ
+door_at offset = first_copy + offset
+
+abbrev pub is_door : PAddr → Bool
+is_door a = leb 0x10_5f00 a && ltb a 0x10_5f80
+
+pub in_door : (a : PAddr) → is_door a ≡ true → (0x10_5f00 ≤ a) × (a < 0x10_5f80)
+in_door a h =
+    ((leb-eq-true_iff 0x10_5f00 a).0 (and_left _ _ h), (ltb-eq-true_iff a 0x10_5f80).0 (and_right (leb 0x10_5f00 a) _ h))
+
+-- Nothing writes to the stub's code and tables once the processor is up.
+abbrev pub is_constant : (region : ℕ) → PAddr → Bool
+is_constant region a = (leb (0x10_0000 + region) a && ltb a (0x10_5f80 + region)) || is_door a
+
+-- Its first words are the processor's notes for itself.
+abbrev pub is_scratch : (region : ℕ) → PAddr → Bool
+is_scratch region a =
+    (leb (0x10_5f80 + region) a && ltb a (0x10_5f90 + region))
+    || (leb (0x10_5fc8 + region) a && ltb a (0x10_5fd0 + region))
+    || (leb (0x5f_ffc0 + region) a && ltb a (0x80_0000 + region))
+
+abbrev pub SameBut : (used : PAddr → Bool) → (before after : Contents) → Type 0
+SameBut used before after = (a : PAddr) → used a ≡ false → Table.get after a ≡ Table.get before a
+
+abbrev pub SameAt : (kept : PAddr → Bool) → (before after : Contents) → Type 0
+SameAt kept before after = (a : PAddr) → kept a ≡ true → Table.get after a ≡ Table.get before a
+
+abbrev pub either : (one other : PAddr → Bool) → PAddr → Bool
+either one other a = one a || other a
+
+abbrev pub nothing : PAddr → Bool
+nothing _ = false
+
+abbrev pub word_of : Contents → PAddr → Bits 64
+word_of contents a = Bits.zext 64 (Bits.ofBytes 64 (List.map (Table.get contents) (List.range' a 8)))
+
+abbrev pub in_range : (start size : ℕ) → PAddr → Bool
+in_range start size a = leb start a && ltb a (start + size)
+
+abbrev pub bytes_from : (contents : Contents) (start size : ℕ) → List ℕ
+bytes_from _ _ zero = []
+bytes_from contents start (suc size) = toNat (Table.get contents start) ∷ bytes_from contents (suc start) size
+
+-- What a gate may use, if the kernel has lent it this to load, and this to store to
+abbrev pub ours : (region : ℕ) (loads stores : PAddr → Bool) → Reach
+ours region loads stores = record {
+  loads = λ a. is_region region a || is_door a || loads a || stores a;
+  stores = λ a. (is_region region a && not (is_door a)) || stores a;
+  fetches = λ a. is_region region a || is_door a;
+  sends = [];
+}
+
+-- ## Registers
+
+-- An interrupt may have left this flag, and it changes nothing.
+abbrev pub cleared : Regs → Regs
+cleared r = record r { systemFlags.rf = false }
+
+-- Where a jump to this address leads
+abbrev pub landing : Bits 64 → Bits 64
+landing target = Bits.zext 64 (Bits.zext 64 target)
+
+-- A gate goes back to the address in `rcx`. It keeps what a function has to keep.
+pub record GoesBack (r y : Regs) : Type 0 where
+  pub rip : y.rip ≡ landing (Table.get r.gpr Gpr.rcx)
+  pub rsp : Table.get y.gpr Gpr.rsp ≡ Table.get r.gpr Gpr.rsp
+  pub rbx : Table.get y.gpr Gpr.rbx ≡ Table.get r.gpr Gpr.rbx
+  pub rbp : Table.get y.gpr Gpr.rbp ≡ Table.get r.gpr Gpr.rbp
+  pub r12 : Table.get y.gpr Gpr.r12 ≡ Table.get r.gpr Gpr.r12
+  pub r13 : Table.get y.gpr Gpr.r13 ≡ Table.get r.gpr Gpr.r13
+  pub r14 : Table.get y.gpr Gpr.r14 ≡ Table.get r.gpr Gpr.r14
+  pub r15 : Table.get y.gpr Gpr.r15 ≡ Table.get r.gpr Gpr.r15
+
+-- ## Where a journey begins and ends
+
+abbrev pub me : Agent (Fin 1)
+me = Agent.processor (first 0)
+
+-- What the stub itself has to say of a processor and its memory
+pub record Terms : Type 1 where
+  -- The registers are set up for the kernel.
+  pub IsSet : Regs → Type 0
+  -- The processor caches nothing that the stub's tables don't say, and has no interrupt to take.
+  pub Rested : Processor → Type 0
+  -- The stub's code and tables are there.
+  pub IsReady : Contents → Type 0
+  -- Where that is
+  pub Pinned : PAddr → Type 0
+
+mod _ (terms : Terms) where
+
+  -- What it finds in memory is `seen`, its own stores included, and nothing changes what is pinned.
+  pub record Sees (seen : Contents) (m : Memory (Fin 1)) : Type 0 where
+    pub same : Memory.view m me ≡ seen
+    pub spares : (entry : BufferEntry) → entry ∈ Table.get m.buffer me
+        → (a : PAddr) → terms.Pinned a → ¬ (a ∈ Bytes-loc (BufferEntry-bytes entry))
+    pub quiet : (who : Agent (Fin 1)) → (who == me) ≡ false → Table.get m.buffer who ≡ []
+    pub copies : (who : Agent (Fin 1)) (copy : Prefetched) → copy ∈ Table.get m.prefetched who
+        → (byte : PAddr × Byte) → byte ∈ Prefetched-bytes copy
+        → terms.Pinned byte.0
+        → byte.1 ≡ Table.get seen byte.0
+
+  -- It is between two instructions of the kernel, with the registers `r`, and nothing is under way.
+  pub record Stands (r : Regs) (seen : Contents) (s : X86Machine 1) : Type 0 where
+    pub is_ready : (the_processor s).status ≡ Status.ready
+    pub regs : cleared (the_processor s).regs ≡ r
+    pub is_set : terms.IsSet r
+    pub rests : terms.Rested (the_processor s)
+    pub sees : Sees seen s.mem
+    pub ready : terms.IsReady seen
+    pub messages : (x : Fin 1 × ApicSignal) → x ∈ s.platform.inFlight → x.1 ≡ ApicSignal.timer
+    pub no_shootdowns : s.platform.shootdowns ≡ []
+
+  -- It is back, and all that it has stored is in memory.
+  pub record Home (Ends-in : Regs → Contents → Type 0) (s : X86Machine 1) : Type 0 where
+    pub r : Regs
+    pub seen : Contents
+    pub stands : Stands r seen s
+    pub ended : Ends-in r seen
+    pub is_empty : Table.get s.mem.buffer me ≡ []
+
+-- A processor that has set off, and has these messages to send
+pub record Visit (cfg : Config 1) (reach : Reach) (posts : List ApicMessage) (End : X86Machine 1 → Type 0)
+    (s : X86Machine 1) : Type 1 where
+  pub journey : Journey cfg reach End
+  pub on : journey.way.On s
+  pub sends : journey.way.posts s on ≡ posts
+
+-- ## What each gate does
+
+-- It answers `v`.
+pub record Answers (region : ℕ) (r : Regs) (v : Bits 64) (used : PAddr → Bool) (before : Contents) (y : Regs)
+    (after : Contents) : Type 0 where
+  pub back : GoesBack r y
+  pub rax : Table.get y.gpr Gpr.rax ≡ v
+  pub others : SameBut (either (is_scratch region) used) before after
+
+-- What it answers if it refuses
+abbrev pub NO : Bits 64
+NO = 0xffff_ffff_ffff_fff5 # 64
+
+abbrev pub region_of : (core : ℕ) → ℕ
+region_of core = core * 0x80_0000
+
+-- The stack of each processor
+abbrev pub stack_of : (core : ℕ) → PAddr
+stack_of core = 0x40_0000 + region_of core
+
+abbrev pub stack_size : ℕ
+stack_size = 0x1f_0000
+
+-- What a processor finds that has been given a thread: the registers for that, and the code that it wakes up to
+abbrev pub note : (core i : ℕ) → PAddr
+note core i = 0x10_5fa0 + 8 * i + region_of core
+
+abbrev pub page_of : (core : ℕ) → PAddr
+page_of core = 0x7000 + core * 0x1000
+
+abbrev pub is_handed : (core : ℕ) → PAddr → Bool
+is_handed core a = in_range (note core 0) 40 a || in_range (page_of core) 0x20 a
+
+abbrev pub is_counter : PAddr → Bool
+is_counter a = in_range 0x10_5f90 16 a
+
+abbrev pub number_at : Contents → PAddr → ℕ
+number_at contents a =
+    toNat (Table.get contents a)
+    + 256
+      * (toNat (Table.get contents (a + 1))
+        + 256 * (toNat (Table.get contents (a + 2)) + 256 * toNat (Table.get contents (a + 3))))
+
+-- In numbers of four bytes. The third one differs in what is above it.
+abbrev pub wake_code : (core : ℕ) → List ℕ
+wake_code core =
+    [ 0x1601_0f66, 0xb866_001a + page_of core, 0x11, 0x0fc4_8966, 0xea66_c022, 0x10_0fc0 + region_of core,
+      0x1f_0008, 0x10_0fe0 + region_of core ]
+
+pub record HasThread (core : ℕ) (r : Regs) (contents : Contents) : Type 0 where
+  pub rcx : word_of contents (note core 0) ≡ Table.get r.gpr Gpr.rcx
+  pub rdx : word_of contents (note core 1) ≡ Table.get r.gpr Gpr.rdx
+  pub r8 : word_of contents (note core 2) ≡ Table.get r.gpr Gpr.r8
+  pub r9 : word_of contents (note core 3) ≡ Table.get r.gpr Gpr.r9
+  pub rsi : word_of contents (note core 4) ≡ Table.get r.gpr Gpr.rsi
+  pub code : (i n : ℕ) → get_elem? (wake_code core) i ≡ some n → number_at contents (page_of core + 4 * i) ≡ n
+
+-- INIT, and then the message that has it start in that page
+abbrev pub wakes : (core : ℕ) → List ApicMessage
+wakes core =
+    [ record { signal = ApicSignal.init; dest = Destination.one (core # 32) },
+      record { signal = ApicSignal.sipi ((7 + core) # 8); dest = Destination.one (core # 32) } ]
+
+-- An image that the kernel has for a process, with half a word in each word
+abbrev pub image_size : ℕ
+image_size = 0x4160
+
+pub record IsLent (buffer : ℕ) : Type 0 where
+  pub above : 0x10_6000 ≤ buffer
+  pub low : buffer + image_size ≤ 0x200_0000
+  pub apart : (a core : ℕ) → in_range buffer image_size a ≡ true → is_region (region_of core) a ≡ true → ⊥
+
+-- The process that is in an image. Each of its words is in two entries of 8 bytes, its lower half first, and only 4
+-- bytes of an entry count.
+abbrev pub words_from : (contents : Contents) (start count : ℕ) → List ℕ
+words_from contents start zero = []
+words_from contents start (suc count) =
+    (number_at contents start + 2 ^ 32 * number_at contents (start + 8))
+      ∷ words_from contents (start + 16) count
+
+abbrev pub image_at : Contents → (start : ℕ) → List ℕ
+image_at contents start = words_from contents start 1046
+
+abbrev pub first_argument : Regs → ℕ
+first_argument r = toNat (Table.get r.gpr Gpr.rdi)
+
+abbrev pub is_image : Regs → PAddr → Bool
+is_image r = in_range (first_argument r) image_size
+
+-- Nothing is at these addresses, which no memory has. The proof about the gate uses them to say what it may load.
+abbrev pub is_shadow : Regs → PAddr → Bool
+is_shadow r = in_range (first_argument r + 0x1_0000_0000_0000_0000) image_size
+
+abbrev pub is_low : Bits 64 → Type 0
+is_low target = toNat (landing target) < 0x1_0000_0000
+
+-- Which processor gets the next stack, and which the next thread
+abbrev pub next_stack : PAddr
+next_stack = 0x10_5f90
+
+abbrev pub next_thread : PAddr
+next_thread = 0x10_5f98
+
+-- It gives the processor `core` a stack of zeros.
+pub record Gives (region core : ℕ) (r : Regs) (before : Contents) (y : Regs) (after : Contents) : Type 0 where
+  pub answers : Answers region r (stack_of core # 64)
+      (either (in_range (stack_of core) stack_size) (in_range next_stack 4)) before y after
+  pub zeros : (a : PAddr) → in_range (stack_of core) stack_size a ≡ true → Table.get after a ≡ 0 # 8
+  pub counted : number_at after next_stack ≡ suc core
+
+-- The registers with which it goes on, if it is to go back to an address that it keeps elsewhere
+abbrev pub returning : Regs → Regs
+returning r = record r { gpr = Table.set r.gpr Gpr.rcx (Table.get r.gpr Gpr.r10) }
+
+-- The register of the interrupt controller that messages go to
+abbrev pub channel : Bits 64
+channel = 0x830 # 64
+
+abbrev pub messages_from : (core : ℕ) → ℕ
+messages_from core = 0x10_523f + core * 0xb6
+
+-- It hands a thread to the processor `core`, and is about to send the messages that wake that.
+pub record Launches (region core : ℕ) (r : Regs) (before : Contents) (y : Regs) (after : Contents) : Type 0 where
+  pub place : y.rip ≡ messages_from core # 64
+  pub to_channel : Table.get y.gpr Gpr.rcx ≡ channel
+  pub back : GoesBack r (record y { rip = landing (Table.get y.gpr Gpr.r10) })
+  pub others : SameBut (either (is_scratch region) (either (is_handed core) (in_range next_thread 4))) before after
+  pub hands : HasThread core r after
+  pub counted : number_at after next_thread ≡ suc core
+
+-- The thread's first instruction, with the registers that it was given
+pub record Adopts (region core : ℕ) (r : Regs) (before : Contents) (y : Regs) (after : Contents) : Type 0 where
+  pub back : GoesBack (record r { gpr = Table.set r.gpr Gpr.rcx (word_of before (note core 0)) }) y
+  pub rax : Table.get y.gpr Gpr.rax ≡ 0 # 64
+  pub rdx : Table.get y.gpr Gpr.rdx ≡ word_of before (note core 1)
+  pub r8 : Table.get y.gpr Gpr.r8 ≡ word_of before (note core 2)
+  pub r9 : Table.get y.gpr Gpr.r9 ≡ word_of before (note core 3)
+  pub rsi : Table.get y.gpr Gpr.rsi ≡ word_of before (note core 4)
+  pub others : SameBut (is_scratch region) before after
+
+-- The way back from a process. It says nothing of `rax`.
+pub record GivesBack (region : ℕ) (r : Regs) (before : Contents) (y : Regs) (after : Contents) : Type 0 where
+  pub back : GoesBack r y
+  pub others : SameBut (is_scratch region) before after
+
+mod _ (cfg : Config 1) (core : ℕ) (terms : Terms)
+    -- What the processor can make of an image
+    (Real : (before after : List ℕ) → Type 0)
+    -- For the call with these registers, the process is about to be entered.
+    (Entering : Regs → (before : Contents) → X86Machine 1 → Type 0)
+    -- It has stopped, and memory will be the last of these.
+    (Paused : Regs → (before after : Contents) → X86Machine 1 → Type 0) where
+  abbrev region : ℕ
+  region = region_of core
+
+  -- It is about to run the first instruction of a door, or of a gate.
+  abbrev pub Leaves : (place : ℕ) → Regs → Contents → X86Machine 1 → Type 0
+  Leaves place r seen s = Stands terms r seen s × (r.rip ≡ place # 64)
+
+  abbrev pub Sets-off : (loads stores : PAddr → Bool) (posts : List ApicMessage)
+      → (Ends-in : Regs → Contents → Type 0) → X86Machine 1 → Type 1
+  Sets-off loads stores posts Ends-in = Visit cfg (ours region loads stores) posts (Home terms Ends-in)
+
+  pub record HasRun (r : Regs) (before : Contents) (s : X86Machine 1) : Type 0 where
+    pub after : Contents
+    pub others : SameBut (is_image r) before after
+    pub is_real : Real (image_at before (first_argument r)) (image_at after (first_argument r))
+    pub paused : Paused r before after s
+    pub is_empty : Table.get s.mem.buffer me ≡ []
+
+  -- **The gates**
+  pub record HasGates : Type 1 where
+    pub release : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (door_at 0x5f20) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → Sets-off nothing nothing [] (Answers region r (0 # 64) nothing seen) s
+    pub reserve_too_much : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (door_at 0x5f10) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → stack_size < toNat (Table.get r.gpr Gpr.rsi)
+        → Sets-off nothing nothing [] (Answers region r NO nothing seen) s
+    pub reserve_none_left : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (door_at 0x5f10) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → toNat (Table.get r.gpr Gpr.rsi) ≤ stack_size
+        → number_at seen (next_stack + region) ≡ 4
+        → Sets-off nothing nothing [] (Answers region r NO nothing seen) s
+    pub reserve : {r : Regs} {seen : Contents} {s : X86Machine 1} (other : ℕ)
+        → core ≡ 0 → 0 < other → other < 4
+        → Leaves (door_at 0x5f10) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → toNat (Table.get r.gpr Gpr.rsi) ≤ stack_size
+        → number_at seen next_stack ≡ other
+        → Sets-off nothing (in_range (stack_of other) stack_size) [] (Gives region other r seen) s
+    pub launch_nobody : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (door_at 0x5f40) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → number_at seen (next_stack + region) ≡ number_at seen (next_thread + region)
+        → Sets-off nothing nothing [] (Answers region r NO nothing seen) s
+    pub launch : {r : Regs} {seen : Contents} {s : X86Machine 1} (other : ℕ)
+        → core ≡ 0 → 0 < other → other < 4
+        → Leaves (door_at 0x5f40) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → number_at seen next_thread ≡ other
+        → other < number_at seen next_stack
+        → number_at seen next_stack ≤ 4
+        → Sets-off nothing (is_handed other) [] (Launches region other r seen) s
+    pub tells : {r : Regs} {seen : Contents} {s : X86Machine 1} (other : ℕ)
+        → core ≡ 0 → 0 < other → other < 4
+        → toNat (CpuModel-apicId (cfg.cpu (first 0))) ≡ 0
+        → Leaves (messages_from other) r seen s
+        → Table.get r.gpr Gpr.rcx ≡ channel
+        → is_low (Table.get r.gpr Gpr.r10)
+        → Table.get s.mem.buffer me ≡ []
+        → Sets-off nothing nothing (wakes other) (Answers region (returning r) (other # 64) nothing seen) s
+    pub adopt : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (0x10_5200 + region) r seen s
+        → is_low (word_of seen (note core 0))
+        → Sets-off nothing nothing [] (Adopts region core r seen) s
+    pub run_refuses : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (door_at 0x5f00) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → IsLent (first_argument r)
+        → (toNat (Table.get r.gpr Gpr.rsi) ≡ 0x82c → ⊥)
+        → Sets-off (is_image r) (is_shadow r) [] (GivesBack region r seen) s
+    -- The stub sets up the process,
+    pub run : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Leaves (door_at 0x5f00) r seen s
+        → is_low (Table.get r.gpr Gpr.rcx)
+        → IsLent (first_argument r)
+        → toNat (Table.get r.gpr Gpr.rsi) ≡ 0x82c
+        → Visit cfg (ours region (is_image r) (is_shadow r)) [] (Entering r seen) s
+    pub is_drained : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Entering r seen s
+        → Table.get s.mem.buffer me ≡ []
+    -- it has the processor, and memory outside is as it was.
+    pub proceeds : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Entering r seen s
+        → Visit cfg (ours region (is_image r) (is_shadow r)) [] (HasRun r seen) s
+    -- Then its image goes back.
+    pub comes_back : {r : Regs} {before after : Contents} {s : X86Machine 1}
+        → Paused r before after s
+        → Sets-off (is_shadow r) (is_image r) [] (GivesBack region r after) s

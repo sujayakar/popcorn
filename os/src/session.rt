@@ -1,0 +1,144 @@
+//! A kernel's system calls. Many cores make them at once, so each belongs to a session, and only the session's
+//! owner can add to it.
+
+use core::marker::Owns;
+
+/// Some of the kernel's calls, in order. Who has this knows what they were, whatever the other cores do.
+///
+/// The console is the one that `main` starts first. Every other one is for a core to run processes with.
+#[derive(Drop)]
+pub struct Session {}
+
+unsafe impl Owns for Session {
+    ghost Value = { specs.sessions.Session };
+    ghost decode = { specs.sessions.decode };
+    ghost definition = { specs.sessions.definition };
+}
+
+/// How many bytes the image of a process takes: 1046 words, with 4 bytes of a word in every 8.
+pub const IMAGE: usize = 16736;
+
+/// This makes no system call, but it counts among `main`'s own, to number the session.
+pub fn start() -> Session
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    always io { specs.sessions.Keeps {0} io.log }
+    ensures io { specs.sessions.Starts this-call.ends io.old io.new result }
+{
+    Session {}
+}
+
+impl Session {
+    /// Writes a byte to an IO port.
+    ///
+    /// # Safety
+    ///
+    /// The device there may do anything that it can, such as write to memory.
+    pub unsafe fn outb(&mut self, port: u16, value: u8)
+        requires may_write { specs.ports.may_write port ≡ true }
+        requires allowed { specs.sessions.MayAsk self.old (specs.ports.writing port value) }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.ports.calls_only specs.ports.out_name) this-clauses run }
+        ensures { specs.sessions.Asked self.old self.new (specs.ports.writing port value) (λ _. ⊤) }
+    {
+        unsafe { raw_outb(port as u32, value as u32) };
+    }
+
+    /// Reads a byte from an IO port.
+    pub fn inb(&mut self, port: u16) -> u8
+        requires allowed { specs.sessions.MayAsk self.old (specs.ports.reading port) }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _ _. specs.ports.calls_only specs.ports.in_name) this-clauses run }
+        ensures {
+            specs.sessions.Asked self.old self.new (specs.ports.reading port)
+                (λ call. specs.ports.byte_in call.result ≡ result)
+        }
+    {
+        let answer = self.ask_for_byte(port);
+        // The machine gives no other answer.
+        if 0 <= answer && answer < 256 { answer as u8 } else { 0 }
+    }
+
+    fn ask_for_byte(&mut self, port: u16) -> isize
+        requires allowed { specs.sessions.MayAsk self.old (specs.ports.reading port) }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _ _. specs.ports.calls_only specs.ports.in_name) this-clauses run }
+        ensures {
+            specs.sessions.Asked self.old self.new (specs.ports.reading port)
+                (λ call. call.result ≡ result)
+        }
+    {
+        unsafe { raw_inb(port as u32) }
+    }
+
+    /// Reads a port again and again, until it shows one of these bits.
+    ///
+    /// That ends, since a claim that a program ends supposes that it isn't kept waiting for ever.
+    pub fn wait_for(&mut self, port: u16, bits: u8)
+        requires allowed { specs.sessions.MayAwait self.old port bits }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.ports.calls_only specs.ports.in_name) this-clauses run }
+        ensures {
+            (self.new.run ≡ self.old.run) × (self.new.id ≡ self.old.id)
+            × specs.ports.HasAwaited port bits self.old.calls self.new.calls
+            × specs.sessions.HasMade self.new
+        }
+    {
+        loop {
+            let answer = unsafe { raw_inb(port as u32) };
+            if shows(answer, bits) {
+                return;
+            }
+        }
+    }
+
+    /// Runs a process in ring 3, until it traps. The image has it before, and then has what it left.
+    pub fn run(&mut self, image: &mut [u8; IMAGE])
+        requires not_the_console { self.old.id ≢ 1 }
+        requires is_padded { specs.sessions.IsPadded image.old }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _ _. specs.ports.calls_only specs.ports.run_name) this-clauses run }
+        ensures same_owner { (self.new.run ≡ self.old.run) × (self.new.id ≡ self.old.id) }
+        ensures was_made {
+            specs.sessions.WasMade this-call.ends
+                (specs.sessions.image_in image.old) (specs.sessions.image_in image.new)
+        }
+    {
+        unsafe { raw_run(&raw mut *image as *mut u8, 2092, 0) };
+    }
+
+    /// Gives the session up. So the calls that it has made are all that it ever makes.
+    pub fn end(self)
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        ensures { specs.sessions.HasEnded self }
+    {
+        let Session {} = self;
+    }
+}
+
+/// Whether the answer to a reading call shows one of these bits.
+fn shows(answer: isize, bits: u8) -> bool
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    ensures { result ≡ specs.ports.shows bits answer }
+{
+    let byte = if 0 <= answer && answer < 256 { answer as u8 } else { 0 };
+    byte & bits != 0
+}
+
+// `../../calls/src/Rows.antt` says why these names are Linux's.
+#[system_call = "fchmod"]
+unsafe fn raw_outb(port: u32, value: u32) -> isize;
+
+#[system_call = "getsid"]
+unsafe fn raw_inb(port: u32) -> isize;
+
+#[system_call = "poll"]
+unsafe fn raw_run(image: *mut u8, entries: u32, nothing: u32) -> isize;

@@ -1,119 +1,146 @@
 -- What a kernel's calls say of the processes that it has run.
 
-from KernelCalls.Rows use enter_name, peek_name, poke_name
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌^◌
+from KernelCalls.Rows use run_name
+from PopcornModel.X86 use listed, number_in
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
 from RattleDenotation.Platform use Exchange, SystemRequest
-from RattleIntegers.Integer use negsuc, pos, ℤ
-from native.Bool use ltb
-from native.List use length
-from std.Bool use cond
-from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from RattleDescriptions.Io.Known use HasMade, MayBe, Run, Session
+from RattleDescriptions.Io.Sessions use Log, all_calls, history, is_start, no_calls, then_call
+from native.Bool use eqb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
 
-
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-
-abbrev pub poking : (index value : ℕ) → SystemRequest
-poking index value = record { name = poke_name; arguments = [ index, value ]; sent = [] }
-
-abbrev pub peeking : (index nothing : ℕ) → SystemRequest
-peeking index nothing = record { name = peek_name; arguments = [ index, nothing ]; sent = [] }
-
-abbrev pub entering : SystemRequest
-entering = record { name = enter_name; arguments = []; sent = [] }
-
--- The answer is signed.
-abbrev pub word_in : (answer : ℤ) → ℕ
-word_in (pos word) = word
-word_in (negsuc n) = 2 ^ 64 - suc n
-
--- The words of an image: a page of code, a page of memory, and 22 registers. In the window, the registers are at
--- the end.
+-- The words of an image: a page of code, a page of memory, and 22 registers.
 abbrev pub image_words : ℕ
 image_words = 1046
 
-abbrev pub in_window : (i : ℕ) → ℕ
-in_window i = cond (ltb i 1024) i (i + 261098)
+-- A call takes each word in two entries of 8 bytes, its lower half first. Only 4 bytes of an entry count,
+-- and the others are zeros.
+abbrev pub entries : ℕ
+entries = 2092
 
--- These calls put the words there, one after another.
-abbrev pub Pokes : (at : ℕ) (words : List ℕ) → List Exchange → Type 0
-Pokes _ [] [] = Unit
-Pokes at (word ∷ words) (call ∷ calls) =
-    (call.request ≡ poking (in_window at) word) × Pokes (suc at) words calls
-Pokes _ _ _ = ⊥
+abbrev pub running : (sent : List ℕ) → SystemRequest
+running sent = record { name = run_name; arguments = [ entries, 0 ]; sent = [ sent ] }
 
--- And these find them there.
-abbrev pub Peeks : (at : ℕ) (words : List ℕ) → List Exchange → Type 0
-Peeks _ [] [] = Unit
-Peeks at (word ∷ words) (call ∷ calls) =
-    (call.request ≡ peeking (in_window at) 0)
-    × (word_in call.result ≡ word)
-    × Peeks (suc at) words calls
-Peeks _ _ _ = ⊥
+abbrev pub half_in : (bytes : List ℕ) (entry : ℕ) → ℕ
+half_in bytes entry = number_in (listed 4 λ i. get_or bytes (8 * entry + i) 0)
 
--- With these calls, a process has taken the image `before` to `after`.
-pub record WasRun (calls : List Exchange) (before after : List ℕ) : Type 0 where
-  pub earlier : List Exchange
-  pub pokes : List Exchange
-  pub enter : Exchange
-  pub peeks : List Exchange
-  pub later : List Exchange
-  pub whole : earlier ++ (pokes ++ enter ∷ (peeks ++ later)) ≡ calls
-  pub puts : Pokes 0 before pokes
-  pub is_all : length before ≡ image_words
-  pub enters : enter.request ≡ entering
-  pub gets : Peeks 0 after peeks
-  pub is_whole : length after ≡ image_words
+abbrev pub word_in : (bytes : List ℕ) (i : ℕ) → ℕ
+word_in bytes i = half_in bytes (2 * i) + 2 ^ 32 * half_in bytes (2 * i + 1)
 
-pub was_already : (early late : List Exchange) {before after : List ℕ}
+abbrev pub image_in : (bytes : List ℕ) → List ℕ
+image_in bytes = listed image_words (word_in bytes)
+
+-- What is there once a call has filled the start of it.
+abbrev pub filled : (old got : List ℕ) → List ℕ
+filled old got = got ++ drop (length got) old
+
+abbrev pub received_first : Exchange → List ℕ
+received_first call = get_or call.received 0 []
+
+-- With this call, a process has taken the image `before` to `after`.
+pub record Took (call : Exchange) (before after : List ℕ) : Type 0 where
+  pub sent : List ℕ
+  pub is_run : call.request ≡ running sent
+  pub starts : before ≡ image_in sent
+  pub ends : after ≡ image_in (filled sent (received_first call))
+
+-- One of these calls was that.
+pub data WasRun : (calls : List Exchange) (before after : List ℕ) → Type 0 where
+  at_first : {call : Exchange} {later : List Exchange} {before after : List ℕ}
+      → Took call before after
+      → WasRun (call ∷ later) before after
+  later_on : {call : Exchange} {later : List Exchange} {before after : List ℕ}
+      → WasRun later before after
+      → WasRun (call ∷ later) before after
+
+pub was_already : {early : List Exchange} (late : List Exchange) {before after : List ℕ}
     → WasRun early before after
     → WasRun (early ++ late) before after
-was_already early late it = record {
-  earlier = it.earlier;
-  pokes = it.pokes;
-  peeks = it.peeks;
-  later = it.later ++ late;
-  enter = it.enter;
-  whole =
-      ap (λ rest. it.earlier ++ (it.pokes ++ it.enter ∷ rest))
-        (sym (append_assoc it.peeks it.later late))
-      ∙ ap (λ rest. it.earlier ++ rest)
-          (sym (append_assoc it.pokes (it.enter ∷ (it.peeks ++ it.later)) late))
-      ∙ sym (append_assoc it.earlier (it.pokes ++ it.enter ∷ (it.peeks ++ it.later)) late)
-      ∙ ap (λ calls. calls ++ late) it.whole;
-  puts = it.puts;
-  is_all = it.is_all;
-  enters = it.enters;
-  gets = it.gets;
-  is_whole = it.is_whole;
-}
+was_already _ (at_first it) = at_first it
+was_already late (later_on it) = later_on (was_already late it)
 
-further : (at more : ℕ) → suc at + more ≡ at + suc more
-further at more = omega
+pub was_later : (early : List Exchange) {late : List Exchange} {before after : List ℕ}
+    → WasRun late before after
+    → WasRun (early ++ late) before after
+was_later [] it = it
+was_later (_ ∷ early) it = later_on (was_later early it)
 
-here : (at : ℕ) → at + 0 ≡ at
-here at = omega
+pub either_part : (early late : List Exchange) {before after : List ℕ}
+    → WasRun (early ++ late) before after
+    → WasRun early before after ⊎ WasRun late before after
+either_part [] _ it = inr it
+either_part (_ ∷ _) _ (at_first it) = inl (at_first it)
+either_part (_ ∷ early) late (later_on it) = elim (either_part early late it) [
+  | inl it ↦ inl (later_on it)
+  | inr it ↦ inr it
+]
 
-pub one_more_poke : (at : ℕ) (words : List ℕ) (calls : List Exchange) (word : ℕ) (call : Exchange)
-    → Pokes at words calls
-    → call.request ≡ poking (in_window (at + length words)) word
-    → Pokes at (words ++ [ word ]) (calls ++ [ call ])
-one_more_poke at [] [] word call _ is = (is ∙ ap (λ i. poking (in_window i) word) (here at), tt)
-one_more_poke _ [] (_ ∷ _) _ _ never _ = elim never [ ]
-one_more_poke _ (_ ∷ _) [] _ _ never _ = elim never [ ]
-one_more_poke at (_ ∷ words) (_ ∷ calls) word call (first, rest) is = (first,
-    one_more_poke (suc at) words calls word call rest
-      (is ∙ ap (λ i. poking (in_window i) word) (sym (further at (length words)))))
+-- ## Runs in the whole program's log
 
-pub one_more_peek : (at : ℕ) (words : List ℕ) (calls : List Exchange) (word : ℕ) (call : Exchange)
-    → Peeks at words calls
-    → call.request ≡ peeking (in_window (at + length words)) 0
-    → word_in call.result ≡ word
-    → Peeks at (words ++ [ word ]) (calls ++ [ call ])
-one_more_peek at [] [] word call _ is result =
-    (is ∙ ap (λ i. peeking (in_window i) 0) (here at), result, tt)
-one_more_peek _ [] (_ ∷ _) _ _ never _ _ = elim never [ ]
-one_more_peek _ (_ ∷ _) [] _ _ never _ _ = elim never [ ]
-one_more_peek at (_ ∷ words) (_ ∷ calls) word call (first, answers, rest) is result = (first,
-    answers,
-    one_more_peek (suc at) words calls word call rest
-      (is ∙ ap (λ i. peeking (in_window i) 0) (sym (further at (length words)))) result)
+-- One core's session made that call, for good. So all the cores can rely on it, and each knows it as
+-- soon as it has made the call.
+pub record WasMade (run : Run) (before after : List ℕ) : Type 0 where
+  pub session : ℕ
+  pub calls : List Exchange
+  pub is_made : HasMade (record { run = run; id = session; calls = calls })
+  pub was : WasRun calls before after
+
+either_way : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+either_way true if_so _ = if_so refl
+either_way false _ if_not = if_not refl
+
+is_real : {call : Exchange} {before after : List ℕ} → Took call before after → is_start call ≡ false
+is_real {call} it = ap (λ (request : SystemRequest). is_start (record call { request = request })) it.is_run
+
+-- A session's runs are among the calls of the whole program.
+pub in_the_log : (session : ℕ) (log : Log) {before after : List ℕ}
+    → WasRun (history session log) before after
+    → WasRun (all_calls log) before after
+in_the_log _ no_calls it = it
+in_the_log session (then_call earlier own call) {before} {after} was =
+    either_way {A = Was (history session (then_call earlier own call)) → Was (all_calls (then_call earlier own call))}
+      (eqb session own)
+      (λ same it.
+        elim (either_part (history session earlier) [ call ] (subst Was (with_if same) it)) [
+          | inl it ↦ stays (in_the_log session earlier it)
+          | inr (at_first it) ↦ subst Was (sym (ap added (is_added it))) (was_later (all_calls earlier) (at_first it))
+          | inr (later_on never) ↦ elim never [ ]
+        ])
+      (λ other it. stays (in_the_log session earlier (subst Was (with_if other) it)))
+      was
+  where
+    Was : List Exchange → Type 0
+    Was calls = WasRun calls before after
+
+    with_if : {b : Bool}
+        → eqb session own ≡ b
+        → history session (then_call earlier own call)
+          ≡ cond b (history session earlier ++ [ call ]) (history session earlier)
+    with_if = ap λ b. cond b (history session earlier ++ [ call ]) (history session earlier)
+
+    has_begun : Bool
+    has_begun = not (eqb (length (history own earlier)) 0)
+
+    added : Bool → List Exchange
+    added b = cond b (all_calls earlier ++ [ call ]) (all_calls earlier)
+
+    is_added : Took call before after → ((eqb own 0 || not (is_start call)) || has_begun) ≡ true
+    is_added it = let real = is_real it in grind only real
+
+    stays : WasRun (all_calls earlier) before after → Was (all_calls (then_call earlier own call))
+    stays it = either_way ((eqb own 0 || not (is_start call)) || has_begun)
+      (λ e. subst Was (sym (ap added e)) (was_already [ call ] it))
+      λ e. subst Was (sym (ap added e)) it
+
+pub was_real : {run : Run} {before after : List ℕ}
+    → WasMade run before after
+    → (now : Log) → MayBe run now
+    → WasRun (all_calls now) before after
+was_real {before} {after} it now may =
+    let (later, whole) = it.is_made now may in
+    in_the_log it.session now
+      (subst (λ calls. WasRun calls before after) whole (was_already later it.was))

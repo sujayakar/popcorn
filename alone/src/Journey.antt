@@ -1,0 +1,358 @@
+-- Where a processor goes that has left the kernel, from the kernel's call to where the kernel goes on. A journey
+-- may have several parts, one after the other.
+
+from std.List use append_assoc
+from std.Path use refl, sym, ap, ◌∙◌
+use X86.Config.Config
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Machine.Processor use Processor
+from X86.Machine.Memory use MemEvent
+from X86.Machine.Request use PlatformReq
+from std.Path use ap
+from std.List use ◌++◌
+from std.Path use sym
+from X86.Isa use x86Isa
+from std.Path use subst
+from std.List use []
+from std.List use ◌∷◌
+from X86.State.Apic use ApicMessage
+from std.List use List
+from Alone.Reach use IsConfined, IsOwn, Stays
+from Alone.Machine use only_one, Forgets
+from X86.Machine.Step use Machine-Step, Processor-Step
+from Alone.Machine use
+    Falls, IsBeyond, IsFair, IsFine, TurnEnds, Unseen, event_of, in_a_process, is_trap, quiet,
+    the_processor
+from Alone.Reach use KeepsToItself, Reach
+from Alone.Ending use Stands, gets_there, trap_nears
+from Alone.Ending use further
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
+from X86.Base.Lts use Run
+from X86.Config.Config use Config
+from X86.Init use Fin
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use ProcessorEvent, Status
+from X86.State.Interrupt use Exception
+from X86.State.Segment use ring3
+from X86.Std.Fin use first
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- What is left to send after an event. A message leaves only when it is the next one. The processor may also find
+-- that it won't send some that it might have.
+abbrev pub Posted : ProcessorEvent → (before after : List ApicMessage) → Type 0
+Posted (ProcessorEvent.platform (PlatformReq.ipi m) _) before after =
+    (unsent : List ApicMessage) × (before ≡ m ∷ (unsent ++ after))
+Posted _ before after = (unsent : List ApicMessage) × (before ≡ unsent ++ after)
+
+abbrev pub sending : Reach → List ApicMessage → Reach
+sending ours messages = record ours { sends = messages }
+
+mod _ (cfg : Config 1) where
+  -- What is known of a processor that is under way
+  pub record Way : Type 1 where
+    pub On : X86Machine 1 → Type 0
+    -- How far it is
+    pub far : (s : X86Machine 1) → On s → ℕ
+    -- The messages that it has still to send, in this order
+    pub posts : (s : X86Machine 1) → On s → List ApicMessage
+    -- May it take for ever? It may wait for another processor to wake it, or be one that does nothing any more.
+    pub Idles : Type 0
+
+  -- After a step, before which there were `left` to go: it is still under way, or at its end
+  pub data Next (Home : X86Machine 1 → Type 0) (way : Way) (left : ℕ) (posts : List ApicMessage)
+      (e : ProcessorEvent) (t : X86Machine 1) : Type 0 where
+    away :
+        (still : way.On t) (falls : Falls left e (way.far t still) ⊎ way.Idles)
+        (posted : Posted e posts (way.posts t still))
+        → Next Home way left posts e t
+    home_again : Home t → (posted : Posted e posts []) → Next Home way left posts e t
+
+  pub record Goes (Home : X86Machine 1 → Type 0) (way : Way) (left : ℕ) (posts : List ApicMessage)
+      (s t : X86Machine 1) (l : Label 1) : Type 0 where
+    pub unseen : Unseen l
+    pub traps : (i : Fin 1) (x : Exception)
+        → l ≡ Label.processor i (ProcessorEvent.raise x)
+        → (the_processor s).regs.system.cpl ≡ ring3
+    pub next : Next Home way left posts (event_of l) t
+
+  -- Or a process has the processor. Then its turn ends.
+  abbrev pub Ticks : (run : Run (quiet cfg)) (now : ℕ) → Type 0
+  Ticks run now =
+      (later : ℕ) × now ≤ later
+      × ((is_trap (event_of (run.label later)) ≡ true) ⊎ IsBeyond (run.state later))
+
+  -- `way.On` says that the processor is under way, and `Home` that it is at its end. It uses only what is `ours`.
+  pub record Journey (ours : Reach) (Home : X86Machine 1 → Type 0) : Type 1 where
+    pub way : Way
+    pub fine : {s : X86Machine 1} → way.On s → IsFine (the_processor s)
+    pub confined : {s : X86Machine 1} (on : way.On s)
+        → KeepsToItself (sending ours (way.posts s on)) cfg (first 0) (the_processor s)
+    -- **Any step of the machine leads on, or home.**
+    pub next : {s t : X86Machine 1} {l : Label 1}
+        → quiet cfg s l t
+        → (on : way.On s) → Goes Home way (way.far s on) (way.posts s on) s t l
+    pub stands : (run : Run (quiet cfg)) → IsFair run
+        → (now : ℕ) (on : way.On (run.state now))
+        → Stands (run.state now) (way.far (run.state now) on) ⊎ Ticks run now ⊎ way.Idles
+    -- **Whatever a process does, its turn ends.**
+    pub turn_ends : {s : X86Machine 1}
+        → way.On s
+        → (the_processor s).status ≡ Status.ready
+        → in_a_process s
+        → (run : Run (quiet cfg)) → run.state 0 ≡ s
+        → IsFair run
+        → TurnEnds run
+
+  -- A processor that may send nothing doesn't.
+  pub posts_nothing : {ours : Reach} {s t : X86Machine 1} {l : Label 1}
+      → KeepsToItself (sending ours []) cfg (first 0) (the_processor s)
+      → quiet cfg s l t
+      → Posted (event_of l) [] []
+  posts_nothing {ours} {s} keeps (inl (Machine-Step.processor {i} {e} {c} step served, _)) =
+      go e (
+        subst
+          (λ i.
+            Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) (Table.get s.processors i) e c
+            → IsConfined (sending ours []) (the_processor s) e c)
+          (sym (only_one i)) (keeps e c) step)
+    where
+      go : (e : ProcessorEvent) → IsConfined (sending ours []) (the_processor s) e c → Posted e [] []
+      go (ProcessorEvent.platform (PlatformReq.ipi m) _) (rest, never) = absurd cc
+      go (ProcessorEvent.platform (PlatformReq.invlpgb _) _) own = ([], refl)
+      go (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) own = ([], refl)
+      go (ProcessorEvent.platform PlatformReq.tlbsync _) own = ([], refl)
+      go (ProcessorEvent.platform (PlatformReq.readMsr _) _) own = ([], refl)
+      go (ProcessorEvent.platform (PlatformReq.eoi _) _) own = ([], refl)
+      go (ProcessorEvent.platform (PlatformReq.portIn _) _) own = ([], refl)
+      go (ProcessorEvent.platform (PlatformReq.portOut _ _) _) own = ([], refl)
+      go (ProcessorEvent.platform PlatformReq.random _) own = ([], refl)
+      go (ProcessorEvent.platform PlatformReq.clock _) own = ([], refl)
+      go ProcessorEvent.tau own = ([], refl)
+      go (ProcessorEvent.memory _) own = ([], refl)
+      go (ProcessorEvent.receive _) own = ([], refl)
+      go (ProcessorEvent.commit _ _) own = ([], refl)
+      go (ProcessorEvent.raise _) own = ([], refl)
+      go (ProcessorEvent.interrupt _) own = ([], refl)
+      go (ProcessorEvent.speculative _) own = ([], refl)
+      go (ProcessorEvent.early _) own = ([], refl)
+      go ProcessorEvent.evict own = ([], refl)
+  posts_nothing _ (inl (Machine-Step.memory _, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.device _, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.deviceInterrupt, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.tick, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.timer, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.shootdown _ _ _ _ _ _ _, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.skipShootdown _ _ _ _ _ _, _)) = ([], refl)
+  posts_nothing _ (inl (Machine-Step.splitShootdown _ _ _ _ _ _, _)) = ([], refl)
+  posts_nothing _ (inr (Forgets.forgets _ _)) = ([], refl)
+
+  -- ## One after the other
+
+  still_more : (later : List ApicMessage) {before after : List ApicMessage}
+      → ((unsent : List ApicMessage) × (before ≡ unsent ++ after))
+      → (unsent : List ApicMessage) × (before ++ later ≡ unsent ++ (after ++ later))
+  still_more later {after} (unsent, h) = (unsent, ap (◌++ later) h ∙ append_assoc unsent after later)
+
+  -- The messages of the second journey come after those of the first.
+  posted_more : (later : List ApicMessage) (e : ProcessorEvent) {before after : List ApicMessage}
+      → Posted e before after
+      → Posted e (before ++ later) (after ++ later)
+  posted_more later (ProcessorEvent.platform (PlatformReq.ipi m) _) {before} {after} (unsent, h) =
+      (unsent, ap (◌++ later) h ∙ ap (m ∷◌) (append_assoc unsent after later))
+  posted_more later (ProcessorEvent.platform (PlatformReq.invlpgb _) _) h = still_more later h
+  posted_more later (ProcessorEvent.platform (PlatformReq.writeMsr _ _) _) h = still_more later h
+  posted_more later (ProcessorEvent.platform PlatformReq.tlbsync _) h = still_more later h
+  posted_more later (ProcessorEvent.platform (PlatformReq.readMsr _) _) h = still_more later h
+  posted_more later (ProcessorEvent.platform (PlatformReq.eoi _) _) h = still_more later h
+  posted_more later (ProcessorEvent.platform (PlatformReq.portIn _) _) h = still_more later h
+  posted_more later (ProcessorEvent.platform (PlatformReq.portOut _ _) _) h = still_more later h
+  posted_more later (ProcessorEvent.platform PlatformReq.random _) h = still_more later h
+  posted_more later (ProcessorEvent.platform PlatformReq.clock _) h = still_more later h
+  posted_more later ProcessorEvent.tau h = still_more later h
+  posted_more later (ProcessorEvent.memory _) h = still_more later h
+  posted_more later (ProcessorEvent.receive _) h = still_more later h
+  posted_more later (ProcessorEvent.commit _ _) h = still_more later h
+  posted_more later (ProcessorEvent.raise _) h = still_more later h
+  posted_more later (ProcessorEvent.interrupt _) h = still_more later h
+  posted_more later (ProcessorEvent.speculative _) h = still_more later h
+  posted_more later (ProcessorEvent.early _) h = still_more later h
+  posted_more later ProcessorEvent.evict h = still_more later h
+
+  own_more : {ours : Reach} {messages : List ApicMessage} (later : List ApicMessage) (q : PlatformReq)
+      → IsOwn (sending ours messages) q
+      → IsOwn (sending ours (messages ++ later)) q
+  own_more later (PlatformReq.ipi m) (rest, is) = (rest ++ later, ap (◌++ later) is)
+  own_more later (PlatformReq.invlpgb _) own = own
+  own_more later (PlatformReq.writeMsr _ _) own = own
+  own_more later PlatformReq.tlbsync own = own
+  own_more later (PlatformReq.readMsr _) own = own
+  own_more later (PlatformReq.eoi _) own = own
+  own_more later (PlatformReq.portIn _) own = own
+  own_more later (PlatformReq.portOut _ _) own = own
+  own_more later PlatformReq.random own = own
+  own_more later PlatformReq.clock own = own
+
+  stays_more : {ours : Reach} {messages : List ApicMessage} (later : List ApicMessage) (e : MemEvent)
+      → Stays (sending ours messages) e
+      → Stays (sending ours (messages ++ later)) e
+  stays_more later (MemEvent.load _) own = own
+  stays_more later (MemEvent.fetch _ _) own = own
+  stays_more later (MemEvent.walkRead _ _) own = own
+  stays_more later (MemEvent.store _ _) own = own
+  stays_more later (MemEvent.rmw _ _) own = own
+  stays_more later (MemEvent.walkUpdate _) own = own
+  stays_more later (MemEvent.fence _) own = own
+  stays_more later (MemEvent.prefetch _) own = own
+
+  confined_more : {ours : Reach} {messages : List ApicMessage} (later : List ApicMessage)
+      (c : Processor) (e : ProcessorEvent) (c' : Processor)
+      → IsConfined (sending ours messages) c e c'
+      → IsConfined (sending ours (messages ++ later)) c e c'
+  confined_more {ours} {messages} later c (ProcessorEvent.platform q _) c' own =
+      own_more {ours = ours} {messages = messages} later q own
+  confined_more {ours} {messages} later c (ProcessorEvent.memory e) c' own =
+      stays_more {ours = ours} {messages = messages} later e own
+  confined_more {ours} {messages} later c (ProcessorEvent.speculative e) c' own = elim own [
+    | inl stays ↦ inl (stays_more {ours = ours} {messages = messages} later e stays)
+    | inr other ↦ inr other
+  ]
+  confined_more later c ProcessorEvent.tau c' own = own
+  confined_more later c (ProcessorEvent.receive _) c' own = own
+  confined_more later c (ProcessorEvent.commit _ _) c' own = own
+  confined_more later c (ProcessorEvent.raise _) c' own = own
+  confined_more later c (ProcessorEvent.interrupt _) c' own = own
+  confined_more later c (ProcessorEvent.early _) c' own = own
+  confined_more later c ProcessorEvent.evict c' own = own
+
+  mod _ {ours : Reach} {Between Home : X86Machine 1 → Type 0} (one : Journey ours Between)
+      (other : Journey ours Home) (most : ℕ) (messages : List ApicMessage)
+      (sets_off : (s : X86Machine 1) → Between s
+        → (on : other.way.On s) × (other.way.far s on ≤ most) × (other.way.posts s on ≡ messages)) where
+    pub data Either (s : X86Machine 1) : Type 0 where
+      on_one : one.way.On s → Either s
+      on_other : other.way.On s → Either s
+
+    abbrev pub both_ways : Way
+    both_ways = record {
+      On = Either;
+      far = λ s on. elim on [
+        | Either.on_one on ↦ suc most + suc most + one.way.far s on
+        | Either.on_other on ↦ other.way.far s on
+      ];
+      posts = λ s on. elim on [
+        | Either.on_one on ↦ one.way.posts s on ++ messages
+        | Either.on_other on ↦ other.way.posts s on
+      ];
+      Idles = one.way.Idles ⊎ other.way.Idles;
+    }
+
+    both_next : {s t : X86Machine 1} {l : Label 1}
+        → quiet cfg s l t
+        → (on : Either s) → Goes Home both_ways (both_ways.far s on) (both_ways.posts s on) s t l
+    both_next {s} {t} {l} step (Either.on_one on) =
+        let went = one.next step on in
+        record { unseen = went.unseen; traps = went.traps; next = go went.next }
+      where
+        go : Next Between one.way (one.way.far s on) (one.way.posts s on) (event_of l) t
+            → Next Home both_ways (suc most + suc most + one.way.far s on) (one.way.posts s on ++ messages)
+                (event_of l) t
+        go (Next.away still falls posted) =
+            Next.away (Either.on_one still)
+              (elim falls [
+                | inl (less, drops) ↦ inl (omega less, λ traps. omega (drops traps))
+                | inr may ↦ inr (inl may)
+              ])
+              (posted_more messages (event_of l) posted)
+        go (Next.home_again there posted) =
+            let (on', few, these) = sets_off t there in
+            Next.away (Either.on_other on') (inl (omega few, λ _. omega few))
+              (subst (Posted (event_of l) (one.way.posts s on ++ messages)) (sym these)
+                (posted_more messages (event_of l) posted))
+    both_next {s} {t} {l} step (Either.on_other on) =
+        let went = other.next step on in
+        record { unseen = went.unseen; traps = went.traps; next = go went.next }
+      where
+        go : Next Home other.way (other.way.far s on) (other.way.posts s on) (event_of l) t
+            → Next Home both_ways (other.way.far s on) (other.way.posts s on) (event_of l) t
+        go (Next.away still falls posted) =
+            Next.away (Either.on_other still) (elim falls [ | inl falls ↦ inl falls | inr may ↦ inr (inr may) ]) posted
+        go (Next.home_again there posted) = Next.home_again there posted
+
+    both_stand : (run : Run (quiet cfg)) → IsFair run
+        → (now : ℕ) (on : Either (run.state now))
+        → Stands (run.state now) (both_ways.far (run.state now) on) ⊎ Ticks run now ⊎ both_ways.Idles
+    both_stand run fair now (Either.on_one on) = elim (one.stands run fair now on) [
+      | inl it ↦ inl (record {
+        paced = further (suc most) it.paced;
+        no_leases = it.no_leases;
+        no_shootdowns = it.no_shootdowns;
+        fine = it.fine;
+      })
+      | inr (inl ticks) ↦ inr (inl ticks)
+      | inr (inr may) ↦ inr (inr (inl may))
+    ]
+    both_stand run fair now (Either.on_other on) = elim (other.stands run fair now on) [
+      | inl it ↦ inl it
+      | inr (inl ticks) ↦ inr (inl ticks)
+      | inr (inr may) ↦ inr (inr (inr may))
+    ]
+
+    both_confined : {s : X86Machine 1} (on : Either s)
+        → KeepsToItself (sending ours (both_ways.posts s on)) cfg (first 0) (the_processor s)
+    both_confined {s} (Either.on_one on) = λ e c' step.
+        confined_more {ours = ours} {messages = one.way.posts s on} messages (the_processor s) e c'
+          (one.confined on e c' step)
+    both_confined (Either.on_other on) = other.confined on
+
+    pub then_on : Journey ours Home
+    then_on = record {
+      way = both_ways;
+      fine = λ on. elim on [ Either.on_one on ↦ one.fine on | Either.on_other on ↦ other.fine on ];
+      confined = both_confined;
+      next = both_next;
+      stands = both_stand;
+      turn_ends = λ on. elim on [
+        | Either.on_one on ↦ one.turn_ends on
+        | Either.on_other on ↦ other.turn_ends on
+      ];
+    }
+
+    -- Where it sets off
+    pub on_one_way : {s : X86Machine 1} (on : one.way.On s)
+        → (all : then_on.way.On s) × (then_on.way.posts s all ≡ one.way.posts s on ++ messages)
+    unfolding then_on
+    on_one_way on = (Either.on_one on, refl)
+
+  -- ## The way home
+
+  mod _ {ours : Reach} {Home : X86Machine 1 → Type 0} (journey : Journey ours Home) (busy : journey.way.Idles → ⊥)
+      (run : Run (quiet cfg)) (fair : IsFair run)
+      -- When it is under way, and what is known once it is back
+      {OnTrip Back : ℕ → Type 0} (away : (now : ℕ) → OnTrip now → journey.way.On (run.state now))
+      (onward : (now : ℕ) (way : OnTrip now)
+        → ((next : OnTrip (suc now)) × Falls
+              (journey.way.far (run.state now) (away now way))
+              (event_of (run.label now))
+              (journey.way.far (run.state (suc now)) (away (suc now) next)))
+          ⊎ Back (suc now)) where
+    abbrev distance : (now : ℕ) → OnTrip now → ℕ
+    distance now way = journey.way.far (run.state now) (away now way)
+
+    -- **The processor always comes back to the kernel.**
+    pub comes_home : (now : ℕ)
+        → OnTrip now
+        → (later : ℕ) × now ≤ later × (Back later ⊎ IsBeyond (run.state later))
+    comes_home now way =
+        gets_there run fair.fair {Done = Back} distance onward
+          (λ now way. elim (journey.stands run fair now (away now way)) [
+            | inl it ↦ inl it
+            | inr (inl (later, after, inl traps)) ↦
+                inr (trap_nears run fair.fair {Done = Back} distance onward now way later after traps)
+            | inr (inl (later, after, inr beyond)) ↦ inr (inl (later, after, inr beyond))
+            | inr (inr may) ↦ absurd (busy may)
+          ])
+          now way

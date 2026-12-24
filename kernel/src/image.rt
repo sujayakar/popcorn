@@ -3,7 +3,13 @@
 //!
 //! `../../boot/boot.S` has the other side of this.
 
+use crate::kept::{Kept, PAGE};
 use core::array::from_fn;
+use core::cell::Seen;
+use ledger::Part;
+use os::session::{IMAGE, Session};
+
+ghost { from Rattle.ledger.specs.Held use kept_of, nothing, slot };
 
 /// The registers, in the order in which they are in memory.
 pub const REGISTERS: usize = 22;
@@ -24,34 +30,129 @@ pub const RSP: usize = 20;
 /// Where a process has its code, and then its memory.
 pub const START: u64 = 0x800_0000;
 
-pub const WORDS: usize = 1046;
 /// Where these two start in an image. The code is at its start.
 pub const MEMORY: usize = 512;
 pub const FRAME: usize = 1024;
 
-/// Runs the process until it traps, or its time is up.
-pub fn run(image: &[u64; WORDS]) -> [u64; WORDS]
-    requires io { specs.IsRunning io.old }
-    always io { specs.Own specs.IsCourse io.log }
-    ensures io { specs.RunsOn io.old io.new × specs.WasRun io.new image.now result }
-{
-    for i in 0..WORDS {
-        os::poke(in_window(i), image[i] as usize);
+impl Kept {
+    /// Runs the process until it traps, or its time is up. That is a turn of its own.
+    pub fn run(&mut self, part: &mut Part, session: &mut Session)
+        ghost at: { ℕ }
+        requires ready { specs.CanRun self.old }
+        requires is_mine { part.old ≡ slot at (Some self.old) }
+        requires not_the_console { session.old.id ≢ 1 }
+        ensures { part.new ≡ slot at (Some self.new) }
+        ensures same_code { self.new.code ≡ self.old.code }
+        ensures { session.new.id ≡ session.old.id }
+    {
+        let old = Seen::of(self);
+        let mut image = self.image();
+        let before = Seen::of(&image);
+        session.run(&mut image);
+        self.take(&image);
+        commit_run(part, &old, self, &before, &image);
     }
-    os::enter();
-    let mut after = [0; WORDS];
-    for i in 0..WORDS {
-        after[i] = os::peek(in_window(i));
+
+    fn image(&self) -> [u8; IMAGE]
+        ensures is_image { specs.image_in result ≡ specs.image_held self.now }
+        ensures is_padded { specs.IsPadded result }
+    {
+        from_fn(|at: usize| -> u8
+            requires { at < 16736 }
+            ensures { result ≡ specs.byte_of (specs.word_at self.now) at }
+            ensures { specs.word_at self.now (at / 16) < 2 ^ 64 }
+            ensures is_whole { length (specs.image_held self.now) ≡ 1046 }
+        {
+            self.byte(at)
+        })
     }
-    after
+
+    /// The system call takes words that are below 2^32. So each word of the process is in two, its lower half
+    /// first, and four zeros after each.
+    fn byte(&self, at: usize) -> u8
+        requires { at < 16736 }
+        ensures { result ≡ specs.byte_of (specs.word_at self.now) at }
+        ensures { specs.word_at self.now (at / 16) < 2 ^ 64 }
+        ensures is_whole { length (specs.image_held self.now) ≡ 1046 }
+    {
+        let word = self.word(at / 16);
+        if at % 8 < 4 { ((word >> (8 * (at % 8) + 32 * (at / 8 % 2))) % 0x100) as u8 } else { 0 }
+    }
+
+    fn word(&self, i: usize) -> u64
+        requires { i < 1046 }
+        ensures { result ≡ specs.word_at self.now i }
+        ensures is_whole { length (specs.image_held self.now) ≡ 1046 }
+    {
+        if i < MEMORY {
+            self.registers.word_of_code(i)
+        } else if i < FRAME {
+            self.word_of_memory(i - MEMORY)
+        } else {
+            self.registers.word(i - FRAME)
+        }
+    }
+
+    /// What isn't there is blank.
+    fn word_of_memory(&self, i: usize) -> u64
+        ensures { result ≡ specs.flat (specs.memory self.now) i }
+    {
+        match self.pages.get(i / PAGE) {
+            Some(page) => page.words[i % PAGE],
+            None => 0,
+        }
+    }
+
+    /// The process goes on from here. What it wrote where it has no page is lost.
+    fn take(&mut self, image: &[u8; IMAGE])
+        ensures { kept_of self.new ≡ specs.after_run (kept_of self.old) (specs.image_in image.now) }
+    {
+        for place in 0..self.pages.places() {
+            if let Some(page) = self.pages.get_mut(place) {
+                page.words = words_from(image, MEMORY + PAGE * place);
+            }
+        }
+        self.registers.words = words_from(image, FRAME);
+    }
 }
 
-/// Where ring 3 has that word of the image. The registers are at the end of the window.
-fn in_window(i: usize) -> u32
-    requires { i < 1046 }
-    ensures { result ≡ specs.in_window i }
+fn words_from<const N: usize>(image: &[u8; IMAGE], start: usize) -> [u64; N]
+    requires { start + N ≤ 1046 }
+    ensures { result ≡ specs.listed N (λ i. specs.word_in image.now (start + i)) }
 {
-    if i < FRAME { i as u32 } else { (i + 261098) as u32 }
+    from_fn(|i: usize| -> u64
+        requires { i < N }
+        requires { start.now + N ≤ 1046 }
+        ensures { result ≡ specs.word_in image.now (start.now + i) }
+    {
+        word_in(image, start + i)
+    })
+}
+
+fn word_in(image: &[u8; IMAGE], i: usize) -> u64
+    requires { i < 1046 }
+    ensures { result ≡ specs.word_in image.now i }
+{
+    half_in(image, 2 * i) + 0x1_0000_0000 * half_in(image, 2 * i + 1)
+}
+
+fn half_in(image: &[u8; IMAGE], entry: usize) -> u64
+    requires { entry < 2092 }
+    ensures { result ≡ specs.half_in image.now entry }
+    ensures { result < 2 ^ 32 }
+{
+    let at = 8 * entry;
+    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]]) as u64
+}
+
+fn commit_run(part: &mut Part, old: &Seen<Kept>, now: &Kept, before: &Seen<[u8; IMAGE]>, after: &[u8; IMAGE])
+    ghost at: { ℕ }
+    requires is_mine { part.old ≡ slot at (Some old.now.1) }
+    requires was_made { specs.WasMade this-call.ends (specs.image_in before.now.1) (specs.image_in after.now) }
+    requires takes { specs.TakesRun old.now.1 (specs.image_in before.now.1) (specs.image_in after.now) now.now }
+    ensures { part.new ≡ slot at (Some now.now) }
+{
+    part.commit(&mut Part::nothing());
 }
 
 /// Eight bytes make a word, the lowest first.

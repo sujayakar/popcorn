@@ -1,68 +1,36 @@
--- Which memory a processor uses. Each processor has a region of its own, and whatever it does next stays
--- there. So processors with regions that don't overlap can't disturb each other.
+-- Which memory a processor uses, whatever it does next. `ours` is what it may use for now: a region of its
+-- own, and what the kernel has lent it, some of it only to load. So processors that own different memory can't disturb each other.
 
-from Microkernel.Stub.Place use is_from, lowest
-from X86.Base.Address use Bytes-loc, Loc, PAddr, newBytes
-from X86.Isa use x86Isa
-from X86.Machine.Memory use MemEvent
-from X86.Machine.Processor use Processor, ProcessorEvent
-from X86.Machine.Request use PlatformReq
-from X86.Machine.Step use Processor-Step
+from std.List use []
+from Alone.Reach use Reach
+from Alone.Stub use is_door
+from Prim.Native.Nat use ℕ, ◌+◌
+from X86.Base.Address use PAddr
 use X86.Config.Config
-from X86.Config.Config use Config
 use X86.Std.List
-from X86.Std.List use ◌∈◌
 from native.Bool use leb, ltb
-from std.Bool use Bool, false, true, ◌&&◌
-from X86.Init use Fin
+from std.Bool use Bool, not, ◌&&◌, ◌||◌
 
-from std.Logic use ◌⊎◌
-
-from std.Path use ◌≡◌
-
--- All the memory that this processor uses, which is the kernel's and its processes'
+-- What only this processor uses: its copy of the stub with its tables, and the process that it runs. The kernel and
+-- its stacks lie between. All processors have the doors, so nothing writes there.
 abbrev pub is_mine : PAddr → Bool
-is_mine a = leb 0x10_0000 a && ltb a 0x80_0000
+is_mine a = (leb 0x10_0000 a && ltb a 0x10_6000) || (leb 0x5f_ffc0 a && ltb a 0x80_0000) || is_door a
 
--- What it may read ahead is all that its tables map.
-abbrev pub is_near : PAddr → Bool
-is_near a = is_from lowest 0x80_0000 a
+abbrev pub is_private : PAddr → Bool
+is_private a = is_mine a && not (is_door a)
 
-abbrev pub Within : (PAddr → Bool) → Loc → Type 0
-Within region loc = (a : PAddr) → a ∈ loc → region a ≡ true
+-- `fixed` says what stays as it is while some code runs, and so where that stores nothing. So that it can also say
+-- what else the code may load, an address stands there for its byte, and the same one beyond all of memory for the
+-- right to load that. The code may use what isn't `fixed`.
+abbrev pub beyond : ℕ
+beyond = 0x1_0000_0000_0000_0000
 
-abbrev pub Stays : MemEvent → Type 0
-Stays (MemEvent.load bytes) = Within is_near (Bytes-loc bytes)
-Stays (MemEvent.fetch loc _) = Within is_near loc × (List.isEmpty loc ≡ false)
-Stays (MemEvent.walkRead _ bytes) = Within is_near (Bytes-loc bytes)
-Stays (MemEvent.store _ bytes) = Within is_mine (Bytes-loc bytes)
-Stays (MemEvent.rmw _ changes) = Within is_mine (Bytes-loc (newBytes changes))
-Stays (MemEvent.walkUpdate changes) = Within is_mine (Bytes-loc (newBytes changes))
-Stays (MemEvent.fence _) = Unit
-Stays (MemEvent.prefetch _) = ⊥
+abbrev pub is_let : (fixed : PAddr → Bool) → PAddr → Bool
+is_let fixed a = not (fixed a) || not (fixed (a + beyond))
 
--- The model lets a processor copy any byte before it is needed as code. A copy has no effect until a fetch
--- uses it.
-abbrev pub OnlyCopies : Processor → MemEvent → Processor → Type 0
-OnlyCopies c e c' = (a : PAddr) × (e ≡ MemEvent.prefetch a) × (c' ≡ c)
+abbrev pub may_load : (fixed : PAddr → Bool) → PAddr → Bool
+may_load fixed a = is_mine a || is_let fixed a
 
--- It sends no message to another processor, and changes no setting that they share.
-abbrev pub is_own : PlatformReq → Bool
-is_own (PlatformReq.invlpgb _) = false
-is_own (PlatformReq.writeMsr _ _) = false
-is_own (PlatformReq.ipi _) = false
-is_own _ = true
+abbrev pub only_mine : Reach
+only_mine = record { loads = is_mine; stores = is_private; fetches = is_mine; sends = [] }
 
--- A step from `c` to `c'`
-abbrev pub IsConfined : Processor → ProcessorEvent → Processor → Type 0
-IsConfined _ (ProcessorEvent.memory e) _ = Stays e
-IsConfined c (ProcessorEvent.speculative e) c' = Stays e ⊎ OnlyCopies c e c'
-IsConfined _ (ProcessorEvent.platform q _) _ = is_own q ≡ true
-IsConfined _ _ _ = Unit
-
--- Whatever it reads next
-abbrev pub KeepsToItself : (cfg : Config 1) → Fin 1 → Processor → Type 0
-KeepsToItself cfg i c =
-    (e : ProcessorEvent) (c' : Processor)
-    → Processor-Step x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) c e c'
-    → IsConfined c e c'

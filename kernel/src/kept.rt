@@ -1,0 +1,208 @@
+//! What the kernel keeps of a process, and what the kernel does for one.
+//!
+//! Each of these is one step of the model. Whoever does one has the process to itself, and also the one thing that
+//! the step is about, if there is such a thing.
+
+use crate::image::{FRAME, MEMORY};
+use crate::programs::FIRST;
+use crate::registers::{Registers, TYPED};
+use core::marker::Model;
+use system::asking::{Answer, Ask};
+use system::channel::Channel;
+use system::passing::{PLACES, Received, Sent};
+use system::process::{Budget, Estate, Process};
+use system::table::Table;
+
+ghost { from PopcornModel.Tables use is_empty_at, look };
+ghost { from Rattle.ledger.specs.Held use Held, first_held, kept_of };
+
+/// How many words a page has.
+pub const PAGE: usize = 32;
+
+#[derive(Drop)]
+pub struct Page {
+    /// Where it goes once it is free.
+    pub frame: usize,
+    pub words: [u64; PAGE],
+    ghost fits: { frame < 256 },
+}
+
+#[derive(Drop)]
+pub struct Kept {
+    pub process: Process,
+    pub registers: Registers,
+    /// Nobody else can reach these, so they need no lock.
+    pub pages: Table<&'static mut Page, PLACES>,
+}
+
+impl Model for Kept {
+    ghost Value = { Held };
+    ghost Kept = { λ process registers pages. specs.held process registers pages };
+}
+
+impl Kept {
+    /// The first process, before its first turn.
+    pub fn first(code: [u64; TYPED]) -> Kept
+        ensures { result ≡ first_held (specs.code_with code) }
+    {
+        Kept {
+            process: Process::first(Budget { pages: 256, slots: 63 }),
+            registers: Registers::starting_at(code, FIRST),
+            pages: Table::new(),
+        }
+    }
+
+    /// One that has to wait gets no answer yet, and asks again on its next turn.
+    pub fn reply(&mut self, answer: Option<Answer>)
+        ensures { kept_of self.new ≡ specs.with_reply answer (kept_of self.old) }
+    {
+        if let Some(answer) = answer {
+            self.registers.answer(answer);
+        }
+    }
+
+    pub fn send(&mut self, channel: &mut Channel, words: [u64; 4], passed: Option<usize>)
+        requires { specs.is_ready (Held.process self.old) }
+        ensures { (kept_of self.new, Some channel.new) ≡ specs.sent (kept_of self.old) words passed channel.old }
+    {
+        let reply = match self.process.send(channel, words, passed) {
+            Sent::Done => Some(Answer::Done),
+            Sent::Refused => Some(Answer::Refused),
+            Sent::Closed => Some(Answer::Closed),
+            Sent::Full => None,
+        };
+        self.reply(reply);
+    }
+
+    pub fn receive(&mut self, channel: &mut Channel)
+        requires { specs.is_ready (Held.process self.old) }
+        ensures { (kept_of self.new, Some channel.new) ≡ specs.received (kept_of self.old) channel.old }
+    {
+        let reply = match self.process.receive(channel) {
+            Received::Done(words, passed) => Some(Answer::Received { words, passed }),
+            Received::Refused => Some(Answer::Refused),
+            Received::Closed => Some(Answer::Closed),
+            Received::Empty => None,
+        };
+        self.reply(reply);
+    }
+
+    pub fn close(&mut self, handle: usize)
+        requires { specs.is_ready (Held.process self.old) }
+        ensures { kept_of self.new ≡ specs.closed (kept_of self.old) handle }
+    {
+        let reply = if self.process.close(handle) { Answer::Done } else { Answer::Refused };
+        self.reply(Some(reply));
+    }
+
+    /// Opens a channel at this place, unless the process has no room for it or can't afford it.
+    pub fn connect(&mut self, at: usize) -> Option<Channel>
+        requires { specs.is_ready (Held.process self.old) }
+        requires { at < 64 }
+        ensures { (kept_of self.new, result) ≡ specs.connected (kept_of self.old) at }
+    {
+        match self.process.connect(at as u32) {
+            Some((sender, receiver)) => {
+                self.reply(Some(Answer::Opened { sender, receiver }));
+                Some(Channel::open())
+            }
+            None => {
+                self.reply(Some(Answer::Refused));
+                None
+            }
+        }
+    }
+
+    /// Closes the next end that there is to close. The channel is gone once both ends are.
+    pub fn close_next(&mut self, channel: &mut Channel) -> bool
+        requires { specs.has_room_for_slot (Held.process self.old) }
+        ensures {
+            (kept_of self.new, specs.if_so result channel.new)
+            ≡ specs.closed_one (kept_of self.old) channel.old
+        }
+    {
+        self.process.close_next(channel);
+        channel.is_open()
+    }
+
+    /// Makes a process at this place. The pages that it gets go from one to the other.
+    pub fn spawn(&mut self, registers: Registers, estate: Estate, at: usize) -> Option<Kept>
+        requires { specs.is_ready (Held.process self.old) }
+        requires { at < 64 }
+        ensures {
+            (kept_of self.new, specs.on_some kept_of result)
+            ≡ specs.spawned (kept_of self.old) (specs.seen registers) estate at
+        }
+    {
+        match self.process.spawn(estate, at as u32) {
+            Some((child, process)) => {
+                let pages = self.pages.give(estate.pages);
+                self.reply(Some(Answer::Spawned { child }));
+                Some(Kept { process, registers, pages })
+            }
+            None => {
+                self.reply(Some(Answer::Refused));
+                None
+            }
+        }
+    }
+
+    /// If the child is over, this one takes back what it had.
+    pub fn take_back(&mut self, child: usize, other: &Kept, answer: Option<Answer>) -> bool
+        requires { specs.HasRoomFor self.old other.now }
+        ensures {
+            (kept_of self.new, specs.if_so (not result) (kept_of other.now))
+            ≡ specs.taken_back answer (kept_of self.old) child (kept_of other.now)
+        }
+    {
+        let Some(budget) = other.process.is_over() else { return false };
+        self.process.take_back(child, budget);
+        self.reply(answer);
+        true
+    }
+
+    /// Gets this page at this place, blank, whatever another process may have left there. If it may not, that is the
+    /// result.
+    pub fn allocate(&mut self, place: usize, page: &'static mut Page) -> Option<&'static mut Page>
+        ensures { kept_of self.new ≡ specs.allocated_at (kept_of self.old) place }
+    {
+        page.words = [0; PAGE];
+        if !self.process.may_have_page() {
+            self.reply(Some(Answer::Refused));
+            return Some(page);
+        }
+        if let Some(page) = self.pages.put(place, page) {
+            self.reply(Some(Answer::Refused));
+            return Some(page);
+        }
+        self.process.pay_page();
+        self.reply(Some(Answer::Done));
+        None
+    }
+
+    /// Gives up the page at this place, if there is one.
+    pub fn free(&mut self, place: usize) -> Option<&'static mut Page>
+        requires { specs.has_room_for_pages (Held.process self.old) 1 }
+        ensures { kept_of self.new ≡ specs.freed_at (kept_of self.old) place }
+    {
+        let page = self.pages.take(place);
+        match page {
+            Some(_) => {
+                self.process.regain_page();
+                self.reply(Some(Answer::Done));
+            }
+            None => self.reply(Some(Answer::Refused)),
+        }
+        page
+    }
+
+    /// The process is over, and this is what it had.
+    pub fn exit(&mut self) -> Table<&'static mut Page, PLACES>
+        requires { specs.is_ready (Held.process self.old) }
+        requires { specs.has_room_for_pages (Held.process self.old) (specs.pages_held self.old) }
+        ensures { kept_of self.new ≡ specs.exited (kept_of self.old) }
+    {
+        self.process.end(self.pages.count());
+        self.pages.take_all()
+    }
+}

@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from `compiler/backend/runtime/theory/lemmas/Routines/Regions.antt` in Rattle's repository. A thread's
+-- region and its processor both come from the boot stub's doors, and no region is used twice.
+
+use RattleThreads.Stubs
+from Prim use grind_qf, omega
+from Prim.Native.Nat use suc, ℕ
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use Rdi, Rdx, Rsi
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.linked.specs.Lemmas.Asking use
+    IsPassing, IsWaiting, IsWired, asks, asks_reading, doors_there, in_the_child, on_launched, on_passed
+from Rattle.linked.specs.Lemmas.Spawning use GivesUp, IsReserving, IsStarting, runs_spawn
+from Rattle.linked.specs.Lemmas.Threads use child_begins, defaults, releases, same_pages, stack_fits, stack_of
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Regions use HasLocalsOnTop
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, Returning
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.world.specs.Lemmas.Services use Door
+from Rattle.x64_refinement.specs.Convention use in_word
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Host, Registers
+from RattleDenotation.Operations use Invocation, call
+from RattleFunction.Processor use Cpu, Routine
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Syntax use Ty, u64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Pointer, Value, bool, int, ptr, to_function
+from RattleThreads.Build use ArePages, Build, IsRegion, Region, region_in
+from RattleThreads.Kernel use Service
+from RattleThreads.Stubs use DoesSpawn, HasImage, Knowledge, MakesRoom, OnResult, Releases, StartsThread
+from std.Bool use false, true, ◌||◌
+from std.List use ◌∷◌, [], List
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The routine that starts a thread.
+
+mod _ {host : Host} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))}
+    (wired : IsWired host interface linked build) (region : Region) (known : Knowledge build)
+    (start : Cpu Registers) (is_region : IsRegion build region) where
+  from Rattle.linked.specs.Lemmas.Calling wired region known start is_region use
+      IsCalledAs, chip, first, gives_bool, has_pointer, has_room, has_u64, scratch, starts
+
+  -- What the routine does with one answer of a door.
+  on_this : {door : Door} {service : Service} {Next : (answer : ℤ) → Goal} {cpu : Cpu Registers}
+      (Done : Stubs.Condition build)
+      → IsWaiting wired (IsPassing build.host.image scratch door service Next) cpu
+      → (result : ℤ)
+      → ((pc : ℕ) (s : Core) → Next result pc s → At chip Done pc s)
+      → OnResult build scratch result Done cpu
+  on_this {Next} Done waiting result afterwards after resumes same_bytes =
+      on_passed wired (λ answer cpu. answer ≡ result → Done cpu) waiting
+        (λ _ pc s next registers shows is_it.
+          afterwards pc s (subst (λ answer. Next answer pc s) is_it next) registers shows)
+        result after resumes same_bytes refl
+
+  makes_room : {pc : ℕ} {s : Core} (Done : Stubs.Condition build)
+      → ((end : ℕ) (last : Core)
+          → Returning build.host.image scratch first (λ word. word ≡ 0) end last
+          → At chip Done end last)
+      → GivesUp build.host.image linked (defaults wired) scratch first pc s
+      → At chip (Releases build scratch 0 (Releases build scratch 1 Done)) pc s
+  makes_room {pc} {s} Done afterwards =
+      releases wired _ (releases wired Done afterwards 1 omega) 0 omega pc s
+
+  mod _ (callee : Callee) (origin : ℕ) (argument : Pointer) (asked : ℕ) where
+    abbrev arguments : List Value
+    arguments = [ ptr (record { address = origin; provenance = to_function origin callee }),
+        ptr argument, int u64 (pos asked) ]
+
+    abbrev invocation : Invocation
+    invocation = call callee [ ptr argument ] (scalar Ty.unit)
+
+    mod _ (is_called : IsCalledAs Routine.spawn arguments) where
+      gives_up : {pc : ℕ} {s : Core}
+          → GivesUp build.host.image linked (defaults wired) scratch first pc s
+          → At chip (MakesRoom build region known Routine.spawn arguments start (bool false)) pc s
+      gives_up = makes_room _ λ _ _. gives_bool [ in_word, in_word, in_word ] false
+
+      starts_thread_on : (new : Range)
+          → ArePages build new
+          → (pc : ℕ) (s : Core)
+          → Runs build.host.image scratch scratch
+              (IsStarting build.host.image linked (defaults wired) scratch first
+                (stack_of wired (region_in build new)))
+              pc s
+          → At chip
+              (StartsThread build region known Routine.spawn arguments start invocation new)
+              pc s
+      starts_thread_on new is_new _ _ launches =
+          let (has_origin, is_function) = has_pointer Rdi is_called.1.has_arguments.0 in
+          let (has_argument, is_public) = has_pointer Rsi is_called.1.has_arguments.1.0 in
+          asks wired (λ _ _ registers shows request. doors_there wired registers shows request.passing) _
+            launches
+            λ cpu launching.
+              (λ number.
+                  on_this _ (on_launched wired launching) (pos (suc number)) λ _ _ after.
+                    gives_bool [ in_word, in_word, in_word ] true (after.succeeded number refl),
+                λ error.
+                  on_this _ (on_launched wired launching) (negsuc error) λ _ _ after.
+                    asks wired
+                      (λ _ _ registers shows request.
+                        doors_there wired registers shows request
+                        ∙ ap some (same_pages wired new is_new new.size refl))
+                      _ (after.failed error refl)
+                      λ _ unmapping result. on_this _ unmapping result λ _ _. gives_up,
+                λ n after child forks still_knows.
+                  child_begins wired n new is_new after callee origin argument child
+                    (still_knows (to_function origin callee) is_function)
+                    (still_knows argument.provenance is_public)
+                    (rw (← has_origin, ← has_argument) (in_the_child wired launching child forks)))
+
+      pub does_spawn : DoesSpawn build region known Routine.spawn arguments start invocation asked
+      does_spawn = inl (
+          asks_reading wired (λ _ _ registers shows request. doors_there wired registers shows request) _
+            (λ address. scratch address || (defaults wired).constant address)
+            (λ _ wanted. grind_qf only wanted) reserves
+            (λ _ reserving.
+              (λ error. on_this _ reserving (negsuc error) λ _ _ after. gives_up (after.failed error refl),
+                λ address is_new.
+                  on_this _ reserving (pos address) λ pc s after.
+                    let new = range address (build.region_size asked) in
+                    let sizes = stack_fits wired new is_new in
+                    starts_thread_on new is_new pc s (
+                      after.succeeded address (end_of (region_in build new).stack)
+                        (region_in build new).first_local refl sizes.1 sizes.0.0 (on_top new))))
+            start.registers (shows_itself wired.follows start))
+        where
+          on_top : (new : Range) → HasLocalsOnTop linked (stack_of wired (region_in build new))
+          on_top _ = (rw wired.has_align.0, wired.has_align.1)
+
+          reserves : HasImage build start.bytes
+              → Runs build.host.image
+                  (λ address. scratch address || (defaults wired).constant address)
+                  scratch
+                  (IsReserving build.host.image linked (defaults wired) scratch first
+                    (build.region_size asked))
+                  (chip.program_counter start.registers)
+                  first
+          reserves has_image =
+              let are_words = wired.follows.are_words start.registers in
+              let same : linked.address (Symbols.Runtime Runtime.Spawn)
+                  ≡ chip.program_counter start.registers =
+                cc only (is_called.0, wired.entry Routine.spawn refl) in
+              rw same at (
+                (runs_spawn (site_of build.host.image wired.has_code wired.spawn) wired.has_locals.1
+                    (defaults wired) (has_room is_called.1 refl) (build.region_size asked)
+                    (are_words Rdi, are_words Rsi)
+                    (rw (has_u64 Rdx is_called.1.has_arguments.1.1.0) (sym (wired.region_size asked)))
+                    (wired.has_default_size.1 start.bytes has_image)).from
+                  wired.spawn.meets)

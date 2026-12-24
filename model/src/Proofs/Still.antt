@@ -1,0 +1,236 @@
+-- What no turn changes about the registers of the first process, such as x86's code.
+
+from PopcornModel.Names use Name, is_same, put
+from PopcornModel.Proofs.Lists use put_here, put_past
+use PopcornModel.System as Model
+from PopcornModel.System use
+    Answer, Call, Channel, Effect, End, Message, Move, Process, Processor, Side, System, Turn, alone,
+    on_channel, on_child
+from PopcornModel.Tables use Table, add, first_in, is_empty_at, look, set
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (cpu : Processor) {A : Type 0} (code_of : cpu.Registers → A)
+    (resumes : (registers : cpu.Registers) (it : Answer cpu.Words)
+      → code_of (cpu.resume registers it) ≡ code_of registers)
+    (goes_on : (choice : cpu.Choice) (registers : cpu.Registers) (memory : Table cpu.Page)
+      (after : cpu.Registers) (writes : ℕ → cpu.Page)
+      → cpu.next choice registers memory ≡ Move.compute after writes
+      → code_of after ≡ code_of registers) where
+  mod _ (self : Name) (me : Process cpu) where
+    abbrev it_after : Effect cpu → Process cpu
+    it_after (alone it) = it
+    it_after (on_channel it _ _) = it
+    it_after (on_child it _ _) = it
+
+    record Same (effect : Effect cpu) : Type 0 where
+      same : code_of (it_after effect).registers ≡ code_of me.registers
+
+    answers : {effect : Effect cpu} (it : Answer cpu.Words)
+        → code_of (it_after effect).registers ≡ code_of (cpu.resume me.registers it)
+        → Same effect
+    answers it is = record { same = is ∙ resumes me.registers it }
+
+    nothing : {effect : Effect cpu}
+        → code_of (it_after effect).registers ≡ code_of me.registers
+        → Same effect
+    nothing is = record { same = is }
+
+    by_test : (test : Bool) (one other : Effect cpu) → Same one → Same other → Same (cond test one other)
+    by_test true _ _ same _ = same
+    by_test false _ _ _ same = same
+
+    refuses : Same (Model.refuse cpu me)
+    unfolding Model.refuse Model.answer
+    refuses = answers _ refl
+
+    sends_end : (name : Name) (old : Channel cpu.Words) (words : cpu.Words) (place : ℕ) (it : Option End)
+        → Same (Model.send_end cpu me name old words place it)
+    unfolding Model.send_end Model.answer
+    sends_end _ _ _ _ (some (record { side = Side.sending; channel = _ })) = answers _ refl
+    sends_end _ _ _ _ (some (record { side = Side.receiving; channel = _ })) = refuses
+    sends_end _ _ _ _ none = refuses
+
+    sends_some : (name : Name) (old : Channel cpu.Words) (words : cpu.Words) (passed : Option ℕ)
+        → Same (Model.send_some cpu me name old words passed)
+    unfolding Model.send_some Model.answer
+    sends_some _ _ _ none = answers _ refl
+    sends_some name old words (some place) = sends_end name old words place (look place me.handles)
+
+    sends : (channels : Name → Channel cpu.Words) (words : cpu.Words) (passed : Option ℕ) (it : Option End)
+        → Same (Model.send_to cpu me channels words passed it)
+    unfolding Model.send_to Model.answer
+    sends channels words passed (some (record { side = Side.sending; channel = name })) =
+        by_test (channels name).has_receiver
+          (cond (leb cpu.capacity (length (channels name).queue)) (alone me)
+            (Model.send_some cpu me name (channels name) words passed))
+          (alone (Model.answer cpu me Answer.closed))
+          (by_test (leb cpu.capacity (length (channels name).queue)) (alone me)
+            (Model.send_some cpu me name (channels name) words passed) (nothing refl)
+            (sends_some name (channels name) words passed))
+          (answers _ refl)
+    sends _ _ _ (some (record { side = Side.receiving; channel = _ })) = refuses
+    sends _ _ _ none = refuses
+
+    takes_end : (name : Name) (left : Channel cpu.Words) (words : cpu.Words) (room : Option (ℕ × Table End))
+        → Same (Model.take_end cpu me name left words room)
+    unfolding Model.take_end Model.answer
+    takes_end _ _ _ none = refuses
+    takes_end _ _ _ (some _) = answers _ refl
+
+    takes_first : (name : Name) (old : Channel cpu.Words) (queue : List (Message cpu.Words))
+        → Same (Model.take_first cpu me name old queue)
+    unfolding Model.take_first Model.answer
+    takes_first _ old [] =
+        by_test old.has_sender (alone me) (alone (Model.answer cpu me Answer.closed)) (nothing refl) (answers _ refl)
+    takes_first _ _ (record { words = _; passed = none } ∷ _) = answers _ refl
+    takes_first name old (record { words = words; passed = some passed } ∷ rest) =
+        takes_end name (record old { queue = rest }) words (add (Model.sender_of passed) me.handles)
+
+    receives : (channels : Name → Channel cpu.Words) (it : Option End)
+        → Same (Model.receive_from cpu me channels it)
+    unfolding Model.receive_from
+    receives channels (some (record { side = Side.receiving; channel = name })) =
+        takes_first name (channels name) (channels name).queue
+    receives _ (some (record { side = Side.sending; channel = _ })) = refuses
+    receives _ none = refuses
+
+    closes : (place : ℕ) (it : Option End) → Same (Model.close_at cpu me place it)
+    unfolding Model.close_at Model.answer
+    closes _ none = refuses
+    closes _ (some _) = answers _ refl
+
+    opens_with : (name : Name) (sender : ℕ) (room : Option (ℕ × Table End))
+        → Same (Model.open_with cpu me name sender room)
+    unfolding Model.open_with Model.answer
+    opens_with _ _ none = refuses
+    opens_with _ _ (some _) = answers _ refl
+
+    opens : (name : Name) (room : Option (ℕ × Table End)) → Same (Model.open_one cpu me name room)
+    unfolding Model.open_one
+    opens _ none = refuses
+    opens name (some (sender, handles)) = opens_with name sender (add _ handles)
+
+    spawns : (estate : Model.Estate cpu.Registers) (room : Option (ℕ × Table ℕ))
+        → Same (Model.spawn_at cpu me estate room)
+    unfolding Model.spawn_at Model.left_after Model.answer
+    spawns _ none = refuses
+    spawns _ (some _) = answers _ refl
+
+    waits : (place : ℕ) (children : ℕ → Process cpu) (it : Option ℕ)
+        → Same (Model.wait_for cpu me place children it)
+    unfolding Model.wait_for Model.take_back Model.answer
+    waits _ _ none = refuses
+    waits place children (some child) =
+        by_test (Model.has_ended cpu (children child))
+          (alone (Model.answer cpu (Model.take_back cpu me place (children child)) Answer.done)) (alone me)
+          (answers _ refl) (nothing refl)
+
+    ends : Same (Model.end_it cpu me)
+    unfolding Model.end_it
+    ends = nothing refl
+
+    frees : (place : ℕ) (it : Option cpu.Page) → Same (Model.free_at cpu me place it)
+    unfolding Model.free_at Model.answer
+    frees _ none = refuses
+    frees _ (some _) = answers _ refl
+
+    calls : (channels : Name → Channel cpu.Words) (children : ℕ → Process cpu)
+        (it : Call cpu.Registers cpu.Words)
+        → Same (Model.on_call cpu self me channels children it)
+    unfolding Model.on_call Model.open_new Model.spawn_new Model.allocate_at Model.answer
+    calls channels _ (Call.send handle words passed) = sends channels words passed (look handle me.handles)
+    calls channels _ (Call.receive handle) = receives channels (look handle me.handles)
+    calls _ _ (Call.close handle) = closes handle (look handle me.handles)
+    calls _ _ Call.connect = 
+        by_test (leb 1 (me.budget Model.Resource.slot))
+          (Model.open_one cpu me (me.made ∷ self) (add (Model.sender_of (me.made ∷ self)) me.handles))
+          (Model.refuse cpu me)
+          (opens (me.made ∷ self) (add (Model.sender_of (me.made ∷ self)) me.handles)) refuses
+    calls _ _ (Call.spawn estate) = 
+        by_test
+          (leb (estate.budget Model.Resource.page) (me.budget Model.Resource.page)
+            && leb (estate.budget Model.Resource.slot + 1) (me.budget Model.Resource.slot))
+          (Model.spawn_at cpu me estate (add me.made me.children)) (Model.refuse cpu me)
+          (spawns estate (add me.made me.children)) refuses
+    calls _ children (Call.wait place) = waits place children (look place me.children)
+    calls _ _ (Call.allocate place) =
+        by_test (leb 1 (me.budget Model.Resource.page) && is_empty_at place me.memory)
+          (alone (record (Model.answer cpu me Answer.done) {
+            memory = set place (some cpu.blank) me.memory;
+            budget = Model.pays cpu Model.Resource.page 1 me.budget;
+          }))
+          (Model.refuse cpu me) (answers _ refl) refuses
+    calls _ _ (Call.free place) = frees place (look place me.memory)
+    calls _ _ Call.exit = ends
+
+    moves : (choice : cpu.Choice) (channels : Name → Channel cpu.Words) (children : ℕ → Process cpu)
+        (it : Move cpu.Registers cpu.Page cpu.Words)
+        → cpu.next choice me.registers me.memory ≡ it
+        → Same (Model.on_move cpu self me channels children it)
+    unfolding Model.on_move
+    moves choice _ _ (Move.compute after writes) is = 
+        nothing (goes_on choice me.registers me.memory after writes is)
+    moves _ channels children (Move.call it) _ = calls channels children it
+    moves _ _ _ Move.fault _ = ends
+
+    looks_back : (children : ℕ → Process cpu) (it : Option (ℕ × ℕ)) → Same (Model.on_end cpu me children it)
+    unfolding Model.on_end Model.take_back
+    looks_back _ none = nothing refl
+    looks_back children (some (place, child)) =
+        by_test (Model.has_ended cpu (children child))
+          (alone (Model.take_back cpu me place (children child))) (alone me) (nothing refl) (nothing refl)
+
+    closes_one : (channels : Name → Channel cpu.Words) (it : End) (rest : List End)
+        → Same (Model.close_one cpu me channels it rest)
+    unfolding Model.close_one Model.close_to
+    closes_one _ (record { side = Side.sending; channel = _ }) _ = nothing refl
+    closes_one _ (record { side = Side.receiving; channel = _ }) _ = nothing refl
+
+    one_turn : (choice : cpu.Choice) (channels : Name → Channel cpu.Words) (children : ℕ → Process cpu)
+        (closing : List End)
+        → Same (Model.on_turn cpu choice self me channels children closing)
+    unfolding Model.on_turn
+    one_turn choice channels children [] =
+        by_test me.is_running
+          (Model.on_move cpu self me channels children (cpu.next choice me.registers me.memory))
+          (Model.on_end cpu me children (first_in me.children)) (moves choice channels children _ refl)
+          (looks_back children (first_in me.children))
+    one_turn _ channels _ (it ∷ rest) = closes_one channels it rest
+
+  abbrev first_code : System cpu → A
+  first_code it = code_of (it.processes []).registers
+
+  puts : (self : Name) (me : Process cpu) (old : System cpu)
+      → code_of me.registers ≡ code_of (old.processes self).registers
+      → code_of (put self me old.processes []).registers ≡ first_code old
+  unfolding is_same
+  puts [] me old same = ap (λ it. code_of it.registers) (put_here [] me old.processes) ∙ same
+  puts (number ∷ maker) me old _ =
+      ap (λ it. code_of it.registers) (put_past (number ∷ maker) me old.processes [] refl)
+
+  applied : (self : Name) (effect : Effect cpu) (old : System cpu)
+      → Same self (old.processes self) effect
+      → first_code (Model.apply cpu self effect old) ≡ first_code old
+  unfolding Model.apply is_same
+  applied self (alone me) old same = puts self me old same.same
+  applied self (on_channel me _ _) old same = puts self me old same.same
+  applied [] (on_child me child it) old same =
+      ap (λ it. code_of it.registers) (put_here [] me (put (child ∷ []) it old.processes)) ∙ same.same
+  applied (number ∷ maker) (on_child me child it) old _ =
+      ap (λ it. code_of it.registers) (
+        put_past (number ∷ maker) me (put (child ∷ (number ∷ maker)) it old.processes) [] refl
+        ∙ put_past (child ∷ (number ∷ maker)) it old.processes [] refl)
+
+  pub stays : (order : List (Turn cpu)) (start : System cpu)
+      → first_code (Model.run cpu order start) ≡ first_code start
+  unfolding Model.run Model.turn
+  stays [] _ = refl
+  stays ((self, choice) ∷ later) start =
+      stays later (Model.turn cpu choice self start)
+      ∙ applied self _ start (one_turn self (start.processes self) choice start.channels _ _)

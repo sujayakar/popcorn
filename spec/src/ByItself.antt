@@ -1,0 +1,350 @@
+-- A process by itself: a plain program for x86-64, in ring 3, with two pages of memory. This is what
+-- `Real` in `Session.antt` stands for. It runs by the model's own instructions, one request after the
+-- other, and nothing here speaks of the kernel or of another process. So nothing of theirs can show in
+-- what it does, but for when the timer stops it, and what a clock or a random number generator answers.
+
+from Microkernel.Stub.Place use is_big
+from Microkernel.Stub.Evaluate use Mem, all_of, overlay, shown
+from Microkernel.Stub.Arrives use flags_saved
+from Microkernel.Stub.Blanks use vectors
+from Microkernel.Stub.Entering use user_data, user_system
+from Microkernel.Stub.Framing use user_code
+from Microkernel.Stub.Starting use allowed
+from Microkernel.Stub.Known use image as image_of
+from Microkernel.Stub.Setting use IsTuned, Setting
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from PopcornModel.X86 use word_at
+from X86.Base.Address use Bytes, Bytes-loc, Loc, Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.Init use ◌#◌, ◌+++◌
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint, Status, Status-accepts
+from X86.Machine.Accept use Accepted
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, Req, Req-Ans, VirtReq, VirtReq-Ans
+from X86.State.Interrupt use Exception, Exception-vector, Interrupt
+from X86.State.Control use Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known, Flags-ofBits
+from X86.State.Mode use Regs-in64BitMode
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, HiddenRegs-initial, Regs, eqGpr
+use X86.State.Segment
+from X86.State.Segment use Selector-ofBits, ring3
+use X86.State.Virt
+use X86.State.X87
+from X86.Base.Size use Size16To32
+from X86.State.Translation use Access, AccessKind, Privilege, Translation
+from X86.Std.List use range', ◌∈◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+
+
+from std.Path use ◌≡◌
+
+-- ## Its memory
+
+-- Where its two pages are in physical memory. It finds them at 0x800_0000 and 0x800_1000.
+abbrev pub place : PAddr
+place = 0x60_0000
+
+abbrev pub is_own : PAddr → Bool
+is_own a = leb place a && ltb a (place + 0x2000)
+
+-- The only other memory that it can learn of. The processor itself looks there, when the process loads a
+-- segment or asks for an interrupt. There is the code of `../../boot/boot.S`, and no data but the
+-- processor's tables.
+abbrev pub is_shared : PAddr → Bool
+is_shared a = eqb (a / 4096) (0x10_0000 / 4096)
+
+-- To a shadow stack, which no one has here
+abbrev pub is_odd : Access → Bool
+is_odd acc = elim acc.kind [
+  | AccessKind.shadowRead ↦ true
+  | AccessKind.shadowWrite ↦ true
+  | _ ↦ false
+]
+
+abbrev pub is_user : Access → Bool
+is_user acc = elim acc.privilege [ Privilege.user ↦ true | _ ↦ false ]
+
+-- Where an address leads, if anywhere, given the number of its page. An access by the processor itself
+-- may also reach other memory.
+abbrev pub reaches : (odd user : Bool) (page offset : ℕ) → Option PAddr
+reaches odd user page offset = cond odd none (
+    cond (leb 0x8000 page && ltb page 0x8002) (some (place + (page - 0x8000) * 4096 + offset))
+      (cond (not user && is_big (page / 512)) (some (page * 4096 + offset)) none))
+
+abbrev pub leads_to : Access → ℕ → Option PAddr
+leads_to acc la = reaches (is_odd acc) (is_user acc) (la / 4096 % 2 ^ 36) (la % 4096)
+
+pub record Process : Type 0 where
+  -- The instruction that it is in, if any
+  pub status : Status
+  pub regs : Regs
+  pub memory : Mem
+  -- What it has written since it began
+  pub written : Bytes
+
+-- `start` is memory as it began. The processor may have fetched code early, so what it runs may be what
+-- was there at some time since then.
+abbrev pub Was : (start : Mem) → Process → PAddr → Bits 8 → Type 0
+Was start p a b = (b ≡ start a) ⊎ ((a, b) ∈ p.written)
+
+-- Each of the bytes is one that `May` allows at its address.
+abbrev pub Were : (May : PAddr → Bits 8 → Type 0) → Loc → List (Bits 8) → Type 0
+Were May [] [] = Unit
+Were May (a ∷ loc) (b ∷ bytes) = May a b × Were May loc bytes
+Were May _ _ = ⊥
+
+-- What the rest of the computer may answer
+abbrev pub is_question : PlatformReq → Bool
+is_question PlatformReq.tlbsync = true
+is_question (PlatformReq.readMsr _) = true
+is_question PlatformReq.random = true
+is_question PlatformReq.clock = true
+is_question _ = false
+
+-- What the processor says of itself as a host of virtual machines. There are none.
+abbrev pub Says : (q : VirtReq) → VirtReq-Ans q → Type 0
+Says (VirtReq.notify _) _ = Unit
+Says (VirtReq.isRam a) b = (leb 0x10_0000 a && ltb a 0x80_0000) ≡ true → b ≡ true
+Says VirtReq.unflushed b = b ≡ false
+Says (VirtReq.caches _) b = b ≡ false
+Says VirtReq.logged pages = pages ≡ []
+
+-- ## What its instructions ask for
+
+abbrev pub writes : Bytes → Process → Process
+writes bytes p = record p { memory = overlay bytes p.memory; written = bytes ++ p.written }
+
+-- `p` gets an answer, and is then another. What isn't here can't happen.
+pub data Answers (start : Mem) (p : Process) : (q : Req) → Req-Ans q → Process → Type 0 where
+  any : {bound v : ℕ} (within : v ≤ bound) → Answers start p (Req.any bound) v p
+  choice : {d : _} {b : Bool} → Answers start p (Req.choice d) b p
+  translate : {la : Bits 64} {acc : Access} {a : PAddr} (leads : leads_to acc (toNat la) ≡ some a)
+      → Answers start p (Req.translate la acc) (Translation.ok a) p
+  faults : {la : Bits 64} {acc : Access} {cause : _} (nowhere : leads_to acc (toNat la) ≡ none)
+      → Answers start p (Req.translate la acc) (Translation.pageFault cause) p
+  -- The processor itself may ask for an address where there is no memory. The model doesn't say what
+  -- happens.
+  nowhere_near :
+      {la : Bits 64} {acc : Access} {a : PAddr} (leads : leads_to acc (toNat la) ≡ some a)
+      (outside : (leb 0x10_0000 a && ltb a 0x80_0000) ≡ false)
+      → Answers start p (Req.translate la acc) Translation.unmodelled p
+  fetch :
+      {loc : Loc} {bytes : List (Bits 8)} (own : all_of is_own loc ≡ true)
+      (were : Were (Was start p) loc bytes)
+      → Answers start p (Req.fetch loc) (some bytes) p
+  -- It has changed its own code, and the model doesn't say what happens.
+  outdated :
+      {loc : Loc} {a : PAddr} (own : all_of is_own loc ≡ true) (inside : a ∈ loc)
+      (changed : a ∈ Bytes-loc p.written)
+      → Answers start p (Req.fetch loc) none p
+  load : {loc : Loc} (there : all_of (λ a. is_own a || is_shared a) loc ≡ true)
+      → Answers start p (Req.load loc) (shown p.memory loc) p
+  store : {kind : _} {bytes : Bytes} (own : all_of is_own (Bytes-loc bytes) ≡ true)
+      → Answers start p (Req.store kind bytes) tt (writes bytes p)
+  rmw : {who : _} {loc : Loc} {f : _} (own : all_of is_own loc ≡ true)
+      → Answers start p
+          (Req.rmw who loc f)
+          (shown p.memory loc)
+          (writes (Loc-place loc (f (shown p.memory loc))) p)
+  fence : {f : _} → Answers start p (Req.fence f) tt p
+  persist : {f : Regs → Regs} → Answers start p (Req.persist f) tt (record p { regs = f p.regs })
+  changeTlb : {v : _} → Answers start p (Req.changeTlb v) tt p
+  -- Nothing but the timer has asked for the processor.
+  readApic : {tune : Setting} {a : _} (silent : IsTuned tune a) → Answers start p Req.readApic a p
+  platform :
+      {q : PlatformReq} {a : _} (asks : is_question q ≡ true) → Answers start p (Req.platform q) a p
+  virt : {q : VirtReq} {a : VirtReq-Ans q} (says : Says q a) → Answers start p (Req.virt q) a p
+
+-- ## Its steps
+
+pub data Step (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 where
+  starts : (ready : p.status ≡ Status.ready)
+      → Step cpu start p (record p {
+        status = Status.running EntryPoint.instruction (x86Isa cpu p.regs EntryPoint.instruction);
+      })
+  asks :
+      {entry : EntryPoint} {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q} {p' : Process}
+      (asking : p.status ≡ Status.running entry (Prog.ask q k)) (answers : Answers start p q a p')
+      → Step cpu start p (record p' { status = Status.running entry (k a) })
+  commits : {entry : EntryPoint} {r : Regs} (done : p.status ≡ Status.running entry (Prog.ret r))
+      → Step cpu start p (record p { status = Status.ready; regs = r })
+  goes_on : {entry : EntryPoint} (done : p.status ≡ Status.running entry (Prog.exit Exit.resume))
+      → Step cpu start p (record p { status = Status.ready })
+  -- A wait may end at any time.
+  waits :
+      {entry : EntryPoint} {masked : Bool}
+      (done : p.status ≡ Status.running entry (Prog.exit (Exit.stop (Stop.waiting masked))))
+      → Step cpu start p (record p { status = Status.stopped (Stop.waiting masked) })
+  wakes : {masked : Bool} (waiting : p.status ≡ Status.stopped (Stop.waiting masked))
+      → Step cpu start p (record p { status = Status.ready })
+
+pub data Steps (cpu : CpuModel) (start : Mem) (p : Process) : Process → Type 0 where
+  none : Steps cpu start p p
+  more : {q r : Process} (before : Steps cpu start p q) (step : Step cpu start q r)
+      → Steps cpu start p r
+
+-- ## How it begins and how it stops
+
+abbrev pub at_first : Regs → Mem → Process
+at_first r m = record { status = Status.ready; regs = r; memory = m; written = [] }
+
+-- The number of an exception, as the kernel finds it. A debug exception is not one that the kernel lets a
+-- process have, so it finds a general protection fault instead.
+abbrev pub recorded : Exception → ℕ
+recorded (Exception.debug _) = 13
+recorded e = toNat (Exception-vector e)
+
+-- Where a double fault happened isn't known.
+abbrev pub is_lost : Exception → Bool
+is_lost Exception.doubleFault = true
+is_lost _ = false
+
+-- Why it can go no further. The timer's number is 32.
+pub data Stops (s : Status) : (vector : ℕ) (lost : Bool) → Type 0 where
+  faults :
+      {entry : EntryPoint} (e : Exception)
+      (raises : s ≡ Status.running entry (Prog.exit (Exit.raise e)))
+      → Stops s (recorded e) (is_lost e)
+  timer : (may : Status-accepts s (Accepted.deliver (Interrupt.external (32 # 8))) ≡ true)
+      → Stops s 32 false
+
+-- ## Its image
+
+-- An image has the 1024 words of the two pages, and then 22 registers in the order of the kernel's frame.
+abbrev pub page_word : ℕ → PAddr
+page_word i = place + 8 * i
+
+abbrev pub word_in : Mem → PAddr → Bits 64
+word_in m a = shown m (range' a 8)
+
+abbrev pub Pages : (image : List ℕ) (m : Mem) → Type 0
+Pages image m = (i : ℕ) → i < 1024 → toNat (word_in m (page_word i)) ≡ word_at image i
+
+-- What is the same whenever a process begins. The rest of `r` is left open here, for the reader of `Real` to
+-- see: the selectors of ds, es, fs and gs, the registers that only AVX-512 and AMX have, which are turned
+-- off, and settings of the processor that ring 3 cannot change.
+abbrev pub standard : Regs → Regs
+standard r = record r {
+  cs = user_code;
+  ss = user_data;
+  systemFlags = user_system;
+  cpl = ring3;
+  mxcsr = Mxcsr.ofBits (0x1f80 # 32);
+  x87 = record X87.initial { reg = r.x87.reg };
+  cr0 = Cr0-ofBits (0x8001003b # 64);
+  cr2 = 0 # 64;
+  cr3 = Cr3-ofBits (0x101000 # 64);
+  cr4 = Cr4-ofBits (0x40620 # 64);
+  efer = Efer-known (0x500 # 64);
+  xcr0 = vectors;
+  pat = 0x7040600070406 # 64;
+  debug.dr7.enables = 0 # 8;
+  debug.debugCtl.btf = false;
+  debug.debugCtl.bld = false;
+  virt = Virt.initial;
+  gdtr = record { base = 0x100108 # 64; limit = 0x37 # 16 };
+  idtr = record { base = 0x100600 # 64; limit = 0x20f # 16 };
+  tr.selector = Selector-ofBits (0x28 # 16);
+  tr.table.base = 0x10015c # 64;
+  tr.table.limit = 0x65 # 32;
+  tr.size = Size16To32.b32;
+  hidden = record HiddenRegs-initial { xrstorInfo = r.xrstorInfo; monitored = r.monitored };
+}
+
+pub record Begins (image : List ℕ) (r : Regs) (m : Mem) : Type 0 where
+  -- A word has 64 bits.
+  pub sizes : (i : ℕ) → i < 1046 → word_at image i < 2 ^ 64
+  pub pages : Pages image m
+  -- The kernel's first page is there, with the processor's tables.
+  pub stub : image_of m ≡ m
+  pub is_standard : standard r ≡ r
+  pub rip : r.rip ≡ (word_at image (1024 + 17) % 2 ^ 32) # 64
+  pub flags : r.flags ≡ Flags-ofBits (allowed (word_at image (1024 + 19) # 32))
+  pub rsp : Table.get r.gpr Gpr.rsp ≡ word_at image (1024 + 20) # 64
+  pub r15 : Table.get r.gpr Gpr.r15 ≡ word_at image (1024 + 0) # 64
+  pub r14 : Table.get r.gpr Gpr.r14 ≡ word_at image (1024 + 1) # 64
+  pub r13 : Table.get r.gpr Gpr.r13 ≡ word_at image (1024 + 2) # 64
+  pub r12 : Table.get r.gpr Gpr.r12 ≡ word_at image (1024 + 3) # 64
+  pub r11 : Table.get r.gpr Gpr.r11 ≡ word_at image (1024 + 4) # 64
+  pub r10 : Table.get r.gpr Gpr.r10 ≡ word_at image (1024 + 5) # 64
+  pub r9 : Table.get r.gpr Gpr.r9 ≡ word_at image (1024 + 6) # 64
+  pub r8 : Table.get r.gpr Gpr.r8 ≡ word_at image (1024 + 7) # 64
+  pub rbp : Table.get r.gpr Gpr.rbp ≡ word_at image (1024 + 8) # 64
+  pub rdi : Table.get r.gpr Gpr.rdi ≡ word_at image (1024 + 9) # 64
+  pub rsi : Table.get r.gpr Gpr.rsi ≡ word_at image (1024 + 10) # 64
+  pub rdx : Table.get r.gpr Gpr.rdx ≡ word_at image (1024 + 11) # 64
+  pub rcx : Table.get r.gpr Gpr.rcx ≡ word_at image (1024 + 12) # 64
+  pub rbx : Table.get r.gpr Gpr.rbx ≡ word_at image (1024 + 13) # 64
+  pub rax : Table.get r.gpr Gpr.rax ≡ word_at image (1024 + 14) # 64
+  -- What an earlier process had here is gone.
+  pub vectors_clear : (n : ℕ) → n < 16 → Bits.slice (Table.get r.vec (n # 5)) 0 256 ≡ 0 # 256
+  pub mmx_clear : (i : Bits 3) → Table.get r.x87.reg i ≡ Bits.allOnes 16 +++ (0 # 64)
+
+-- The registers whose upper halves only 64-bit code has
+abbrev pub is_old : Gpr → Bool
+is_old Gpr.r8 = false
+is_old Gpr.r9 = false
+is_old Gpr.r10 = false
+is_old Gpr.r11 = false
+is_old Gpr.r12 = false
+is_old Gpr.r13 = false
+is_old Gpr.r14 = false
+is_old Gpr.r15 = false
+is_old _ = true
+
+-- `new` is what is left of the registers `old` after a trap. 64-bit code loses nothing. After other code the
+-- upper half of an old register may be anything.
+pub record Left (wide : Bool) (old new : Table Gpr (Bits 64)) : Type 0 where
+  pub whole : wide ≡ true → new ≡ old
+  pub low : (g : Gpr) → Bits.zext 32 (Table.get new g) ≡ Bits.zext 32 (Table.get old g)
+  pub others : (g : Gpr) → is_old g ≡ false → Table.get new g ≡ Table.get old g
+
+-- What the kernel finds of a process that stopped. Nothing is said of the error code and of the two segments
+-- that the frame has too.
+pub record Finds (image : List ℕ) (vector : ℕ) (lost : Bool) (p : Process) : Type 0 where
+  pub pages : Pages image p.memory
+  pub left : Table Gpr (Bits 64)
+  -- The processor may or may not set this flag for the kernel to see.
+  pub resume : Bool
+  pub is_left : Left (Regs-in64BitMode p.regs) p.regs.gpr left
+  pub stopped_for : word_at image (1024 + 15) ≡ toNat (vector # 64)
+  pub rip : lost ≡ false → word_at image (1024 + 17) ≡ toNat p.regs.rip
+  pub flags : word_at image (1024 + 19) ≡ toNat (flags_saved resume p.regs)
+  pub rsp : word_at image (1024 + 20) ≡ toNat (Table.get left Gpr.rsp)
+  pub r15 : word_at image (1024 + 0) ≡ toNat (Table.get left Gpr.r15)
+  pub r14 : word_at image (1024 + 1) ≡ toNat (Table.get left Gpr.r14)
+  pub r13 : word_at image (1024 + 2) ≡ toNat (Table.get left Gpr.r13)
+  pub r12 : word_at image (1024 + 3) ≡ toNat (Table.get left Gpr.r12)
+  pub r11 : word_at image (1024 + 4) ≡ toNat (Table.get left Gpr.r11)
+  pub r10 : word_at image (1024 + 5) ≡ toNat (Table.get left Gpr.r10)
+  pub r9 : word_at image (1024 + 6) ≡ toNat (Table.get left Gpr.r9)
+  pub r8 : word_at image (1024 + 7) ≡ toNat (Table.get left Gpr.r8)
+  pub rbp : word_at image (1024 + 8) ≡ toNat (Table.get left Gpr.rbp)
+  pub rdi : word_at image (1024 + 9) ≡ toNat (Table.get left Gpr.rdi)
+  pub rsi : word_at image (1024 + 10) ≡ toNat (Table.get left Gpr.rsi)
+  pub rdx : word_at image (1024 + 11) ≡ toNat (Table.get left Gpr.rdx)
+  pub rcx : word_at image (1024 + 12) ≡ toNat (Table.get left Gpr.rcx)
+  pub rbx : word_at image (1024 + 13) ≡ toNat (Table.get left Gpr.rbx)
+  pub rax : word_at image (1024 + 14) ≡ toNat (Table.get left Gpr.rax)
+
+-- **What a processor can make of a process's image**: it begins as one image says, runs by itself, and
+-- stops with what the other says.
+pub record Real (cpu : CpuModel) (before after : List ℕ) : Type 0 where
+  pub regs : Regs
+  pub memory : Mem
+  pub begins : Begins before regs memory
+  pub last : Process
+  pub steps : Steps cpu memory (at_first regs memory) last
+  pub vector : ℕ
+  pub lost : Bool
+  pub stops : Stops last.status vector lost
+  pub finds : Finds after vector lost last

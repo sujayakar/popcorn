@@ -1,0 +1,159 @@
+-- What one step of a processor leaves alone: the bytes that it doesn't write, and what others have yet to store.
+
+use X86.Base.Table
+use X86.Std.List
+from X86.Init use ◌==◌
+from std.Bool use ◌&&◌
+from X86.Init use eqFin, eqNat
+from X86.Machine.Memory use eqAgent
+from std.Bool use false
+from X86.Machine.Memory use RmwKind, RmwKind-noticed, eqRmwKind, Agent-isProcessor
+from std.Option use Option
+from RattleX86Process.Memory use AllPrefetched
+from X86.Proofs.Basics use get_set_other, mem_of_filter, mem_split
+from X86.Proofs.Bytes use fetch_kept, Unqueued
+from RattleX86Words.Proofs.Lists use not-mem-nil
+from std.List use ◌++◌
+from RattleX86Process.Proofs.Memory use AllPrefetched-addPrefetched, AllPrefetched-land, AllPrefetched-noteWrites, AllPrefetched-set, get-write_unwritten
+from std.Path use ◌≡◌
+from Alone.Serves use written_at
+from X86.Std.List use ◌∷◌, List, [], ◌∈◌
+from X86.Machine.Memory use BufferedFence
+from X86.Base.Bits use Byte
+from X86.Config.Profile use Profile
+from X86.Base.Address use newBytes, Loc, Bytes, Bytes-loc, PAddr
+from Prim.Native.Nat use ℕ
+from X86.Std.Fin use Fin
+from std.Path use subst⁻¹, refl
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, Internal, MemEvent, Memory, Prefetched, Serve, StoreKind, addPrefetched,
+    afterFetch, codeView, dropRewritten, enqueue, land, noteWrites, overwrite, setBuffer, setPrefetched, view
+
+mod _ {n : ℕ} {p : Profile} {m : Memory (Fin n)} {who : Agent (Fin n)} where
+  -- ## Memory
+
+  pub serve_leaves : {x : MemEvent} {after : Memory (Fin n)} → Serve p m who x after
+      → (a : PAddr) → ¬ (a ∈ Bytes-loc (written_at x))
+      → Table.get after.contents a ≡ Table.get m.contents a
+  unfolding noteWrites land overwrite setPrefetched enqueue dropRewritten afterFetch addPrefetched setBuffer
+  serve_leaves (Serve.load _ _ _) _ _ = refl
+  serve_leaves (Serve.store _ _) _ _ = refl
+  serve_leaves (Serve.rmw _ _ _ _) a apart = get-write_unwritten _ _ a apart
+  serve_leaves (Serve.buffered _) _ _ = refl
+  serve_leaves (Serve.lfence _) _ _ = refl
+  serve_leaves (Serve.drain _) _ _ = refl
+  serve_leaves Serve.discardPrefetch _ _ = refl
+  serve_leaves Serve.discardRewritten _ _ = refl
+  serve_leaves (Serve.fetch _) _ _ = refl
+  serve_leaves (Serve.fetchEarly _ _ _ _ _ _ _) _ _ = refl
+  serve_leaves (Serve.fetchKeeping _ _) _ _ = refl
+  serve_leaves (Serve.fetchPatched _ _ _) _ _ = refl
+  serve_leaves (Serve.fetchRewritten _ _ _) _ _ = refl
+  serve_leaves (Serve.fetchUnsettled _ _ _) _ _ = refl
+  serve_leaves (Serve.prefetch _) _ _ = refl
+  serve_leaves (Serve.walkRead _ _) _ _ = refl
+  serve_leaves (Serve.walkReadPastBuffer _ _ _) _ _ = refl
+  serve_leaves (Serve.walkUpdate _ _ _) a apart = get-write_unwritten _ _ a apart
+
+  -- ## Buffers
+
+  -- What it has yet to store: all that it had, and perhaps one more
+  pub data Adds (x : MemEvent) (after : Memory (Fin n)) : Type 0 where
+    nothing : after.buffer ≡ m.buffer → Adds x after
+    store : (kind : StoreKind) (bytes : Bytes) → x ≡ MemEvent.store kind bytes
+        → after.buffer ≡ Table.set m.buffer who (Table.get m.buffer who ++ [ BufferEntry.write kind bytes ])
+        → Adds x after
+    fence : (which : BufferedFence)
+        → after.buffer ≡ Table.set m.buffer who (Table.get m.buffer who ++ [ BufferEntry.fence which ])
+        → Adds x after
+
+  pub serve_adds : {x : MemEvent} {after : Memory (Fin n)} → Serve p m who x after → Adds x after
+  unfolding noteWrites land overwrite setPrefetched enqueue dropRewritten afterFetch addPrefetched setBuffer
+  serve_adds (Serve.load _ _ _) = Adds.nothing refl
+  serve_adds (Serve.store kind bytes) = Adds.store kind bytes refl refl
+  serve_adds (Serve.rmw _ _ _ _) = Adds.nothing refl
+  serve_adds (Serve.buffered which) = Adds.fence which refl
+  serve_adds (Serve.lfence _) = Adds.nothing refl
+  serve_adds (Serve.drain _) = Adds.nothing refl
+  serve_adds Serve.discardPrefetch = Adds.nothing refl
+  serve_adds Serve.discardRewritten = Adds.nothing refl
+  serve_adds (Serve.fetch _) = Adds.nothing refl
+  serve_adds (Serve.fetchEarly _ _ _ _ _ _ _) = Adds.nothing refl
+  serve_adds (Serve.fetchKeeping _ _) = Adds.nothing refl
+  serve_adds (Serve.fetchPatched _ _ _) = Adds.nothing refl
+  serve_adds (Serve.fetchRewritten _ _ _) = Adds.nothing refl
+  serve_adds (Serve.fetchUnsettled _ _ _) = Adds.nothing refl
+  serve_adds (Serve.prefetch _) = Adds.nothing refl
+  serve_adds (Serve.walkRead _ _) = Adds.nothing refl
+  serve_adds (Serve.walkReadPastBuffer _ _ _) = Adds.nothing refl
+  serve_adds (Serve.walkUpdate _ _ _) = Adds.nothing refl
+
+  -- ## A store reaches memory
+
+  pub land_leaves : {after : Memory (Fin n)} → Internal p m who after
+      → (a : PAddr) → Unqueued m who a
+      → Table.get after.contents a ≡ Table.get m.contents a
+  unfolding setBuffer land overwrite
+  land_leaves (Internal.propagate older entry newer held _) a unqueued =
+      get-write_unwritten _ _ a (unqueued entry (subst⁻¹ (entry ∈◌) held (mem_split older newer)))
+  land_leaves (Internal.repeatStore older entry newer held _ _ _) a unqueued =
+      get-write_unwritten _ _ a (unqueued entry (subst⁻¹ (entry ∈◌) held (mem_split older newer)))
+
+  pub land_others : {after : Memory (Fin n)} → Internal p m who after
+      → (agent : Agent (Fin n)) → (agent == who) ≡ false
+      → Table.get after.buffer agent ≡ Table.get m.buffer agent
+  unfolding setBuffer land overwrite
+  land_others (Internal.propagate _ _ _ _ _) agent other = get_set_other m.buffer who agent _ other
+  land_others (Internal.repeatStore _ _ _ _ _ _ _) agent other = refl
+
+-- ## Copies of code
+
+-- What is known of each byte of them stays known if it holds of the bytes that the processor sees.
+mod _ (Fact : PAddr × Byte → Type 0) {p : Profile} {m : Memory ℕ} {who : Agent ℕ}
+    (all : AllPrefetched Fact m.prefetched) where
+  mod _ (in_code : (a : PAddr) → Fact (a, Table.get (codeView m who) a))
+      (in_view : (a : PAddr) → Fact (a, Table.get (view m who) a)) where
+    fewer : (kept : List Prefetched) → ((copy : Prefetched) → copy ∈ kept → copy ∈ Table.get m.prefetched who)
+        → AllPrefetched Fact (Table.set m.prefetched who kept)
+    fewer kept from_there = AllPrefetched-set Fact m.prefetched who kept all λ copy listed. all who copy (from_there copy listed)
+
+    kept_all : {loc : Loc} {bytes : Option (List Byte)} {after : Memory ℕ} → Serve p m who (MemEvent.fetch loc bytes) after
+        → AllPrefetched Fact after.prefetched
+    unfolding setPrefetched
+    kept_all served =
+        let (kept, from_there, same) = fetch_kept m who served in
+        subst⁻¹ (λ (it : Memory ℕ). AllPrefetched Fact it.prefetched) same (is_set kept from_there)
+      where
+        is_set : (kept : List Prefetched) → ((copy : Prefetched) → copy ∈ kept → copy ∈ Table.get m.prefetched who)
+            → AllPrefetched Fact (setPrefetched m who kept).prefetched
+        is_set kept from_there = fewer kept from_there
+
+    pub serve_copies : {x : MemEvent} {after : Memory ℕ} → Serve p m who x after → AllPrefetched Fact after.prefetched
+    unfolding noteWrites land overwrite setPrefetched enqueue dropRewritten setBuffer
+    serve_copies (Serve.load _ _ _) = all
+    serve_copies (Serve.store kind bytes) =
+        AllPrefetched-noteWrites Fact (enqueue m who (BufferEntry.write kind bytes)) all who kind (Bytes-loc bytes)
+    serve_copies (Serve.rmw kind changes _ _) =
+        let noticed = Agent-isProcessor who && kind == RmwKind.lock in
+        AllPrefetched-noteWrites Fact (land m noticed (newBytes changes)) (AllPrefetched-land Fact m all noticed _) who
+          StoreKind.plain (RmwKind-noticed changes kind)
+    serve_copies (Serve.buffered _) = all
+    serve_copies (Serve.lfence _) = all
+    serve_copies (Serve.drain _) = all
+    serve_copies Serve.discardPrefetch = fewer [] λ _ never. absurd (not-mem-nil never)
+    serve_copies Serve.discardRewritten = fewer _ λ _ listed. mem_of_filter _ _ listed
+    serve_copies (Serve.fetch a0) = kept_all (Serve.fetch a0)
+    serve_copies (Serve.fetchEarly a0 a1 a2 a3 a4 a5 a6) = kept_all (Serve.fetchEarly a0 a1 a2 a3 a4 a5 a6)
+    serve_copies (Serve.fetchKeeping a0 a1) = kept_all (Serve.fetchKeeping a0 a1)
+    serve_copies (Serve.fetchPatched a0 a1 a2) = kept_all (Serve.fetchPatched a0 a1 a2)
+    serve_copies (Serve.fetchRewritten a0 a1 a2) = kept_all (Serve.fetchRewritten a0 a1 a2)
+    serve_copies (Serve.fetchUnsettled a0 a1 a2) = kept_all (Serve.fetchUnsettled a0 a1 a2)
+    serve_copies (Serve.prefetch a) = AllPrefetched-addPrefetched Fact m all who a (in_code a) in_view
+    serve_copies (Serve.walkRead _ _) = all
+    serve_copies (Serve.walkReadPastBuffer _ _ _) = all
+    serve_copies (Serve.walkUpdate _ _ _) = AllPrefetched-land Fact m all false _
+
+  pub land_copies : {after : Memory ℕ} → Internal p m who after → AllPrefetched Fact after.prefetched
+  unfolding setBuffer
+  land_copies (Internal.propagate _ _ _ _ _) = AllPrefetched-land Fact m all _ _
+  land_copies (Internal.repeatStore _ _ _ _ _ _ _) = AllPrefetched-land Fact m all _ _

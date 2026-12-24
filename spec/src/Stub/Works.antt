@@ -1,29 +1,35 @@
 -- One step of a processor in ring 0 that `Good` covers: it goes on as the code asks, whatever memory and the
 -- caches do, and what it stores is what the code says.
 
+from X86.Machine.Request use PlatformReq
+from X86.State.Apic use ApicMessage
+from X86.Init use eqBits
+from X86.Init use eqNat
+from Alone.Machine use is_trap, quiet
 from Microkernel.Stub.Ahead use IsSettled, answered as ahead_answered, no_answer, step_settled
 from Microkernel.Stub.Caches use
     IsTidy, change_tidy, evict_tidy, fill_tidy, no_marks, save_tidy, translate_tidy
-use Microkernel.Stub.Evaluate
 from Microkernel.Stub.Emptied use asks_store, fills_none, fills_nothing, is_store
+use Microkernel.Stub.Evaluate
 from Microkernel.Stub.Evaluate use Mem, is_low, is_ordinary, none_of, overlay, shown
+from Microkernel.Stub.Place use memory_is_big
 from Microkernel.Stub.Roams use Expected, Sees, read_never_marks, spares_marks
-from Microkernel.Stub.Sight use sight, code_pinned
 from Microkernel.Stub.Setting use IsTuned, Setting, ready
+from Microkernel.Stub.Sight use code_pinned, sight
 from Microkernel.Stub.States use calm, plain
 from Microkernel.Stub.Steady use receives
 from Microkernel.Stub.Tables use HasTables
 from Microkernel.Stub.Translates use HasRam, IsLow, ShowsEntry
 from Microkernel.Stub.Tuned use EndsWith, GoodWith
-from Prim.Native.Nat use ◌*◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ◌*◌
 from X86.Base.Address use
-    Bytes, Bytes-loc, Contents, Contents-write, Loc, Loc-change, Loc-place, PAddr, byteAfter, newBytes
+    Bytes, Contents, Contents-write, Loc, Loc-change, Loc-place, PAddr, byteAfter, newBytes
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
 from X86.Config.Config use CpuModel
 from X86.Config.Profile use Profile
-from X86.Init use DecidableEq, eqBits, eqNat, ◌==◌
+from X86.Init use DecidableEq
 from X86.Machine.ApicRules use Apic-receive
 from X86.Machine.Memory use Agent, Fence, MemEvent
 use X86.Machine.Mmu
@@ -37,21 +43,16 @@ from X86.Machine.Request use Req, Req-Ans
 from X86.Machine.Step use Processor-Answer, Processor-Step
 from X86.Proofs.Bare use useLease_none
 from X86.Proofs.Basics use and_left, and_right
-from X86.Proofs.Bytes use
-    Contents-get_write, Contents-holds_place, Loc-newBytes_change, Loc-oldBytes_change
+from X86.Proofs.Bytes use Contents-get_write, Contents-holds_place, Loc-newBytes_change, Loc-oldBytes_change
 from X86.State.Interrupt use Exception
 from X86.State.Mode use Regs-paging
 from X86.State.Regs use Regs
 from X86.State.Translation use Lookup
 use X86.Std.List
-from X86.Std.List use ◌∈◌
 use X86.Std.Option
-from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
-from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.Bool use Bool, false, false≢true, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-
-
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 some_inj : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
@@ -83,16 +84,12 @@ stored (ProcessorEvent.memory e) = Microkernel.Stub.Shown.writes e
 stored (ProcessorEvent.speculative e) = Microkernel.Stub.Shown.writes e
 stored _ = []
 
--- The event is no access to a port or to another part of the platform.
-abbrev pub keeps_quiet : ProcessorEvent → Bool
-keeps_quiet (ProcessorEvent.platform _ _) = false
-keeps_quiet _ = true
-
--- An exception or an interrupt: the processor drops what it was doing, and goes to a handler.
-abbrev pub is_trap : ProcessorEvent → Bool
-is_trap (ProcessorEvent.raise _) = true
-is_trap (ProcessorEvent.interrupt _) = true
-is_trap _ = false
+-- The event is no access to a port or to another part of the platform. It may be the next message of those that are
+-- still to be sent, which are `before` until then, and `after` from then on.
+abbrev pub Quiet : ProcessorEvent → (before after : List ApicMessage) → Type 0
+Quiet (ProcessorEvent.platform (PlatformReq.ipi message) _) before after = before ≡ message ∷ after
+Quiet (ProcessorEvent.platform _ _) _ _ = ⊥
+Quiet _ before after = after ≡ before
 
 pub translation_traps_not : (e : Option MemEvent) → is_trap (ProcessorEvent-ofTranslation e) ≡ false
 unfolding ProcessorEvent-ofTranslation
@@ -145,8 +142,7 @@ read_fills_nothing (MemEvent.prefetch _) h = refl
 
 low_enough : (la : Bits 64) → is_low la ≡ true → IsLow la
 low_enough la h =
-    ((leb-eq-true_iff 0x10_0000 (toNat la)).0 (and_left _ (ltb (toNat la) 0x80_0000) h),
-      (ltb-eq-true_iff (toNat la) 0x80_0000).0 (and_right (leb 0x10_0000 (toNat la)) _ h))
+    (h, omega (memory_is_big {a = toNat la} h).0)
 
 pub loaded : (seen : Contents) (loc : Loc) (v : Bits (8 * List.length loc))
     → X86.Base.Address.Contents-holds seen (Loc-place loc v) ≡ true
@@ -192,12 +188,12 @@ mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) 
           (caught : E e tune c'.regs m')
           → Becomes entry tune c' m' (ProcessorEvent.raise e)
 
-    record Answered (q : Req) (rest : Prog Regs) (e : ProcessorEvent) (c : Processor) : Type 0 where
+    record Answered (was : Setting) (q : Req) (rest : Prog Regs) (e : ProcessorEvent) (c : Processor) : Type 0 where
       tune : Setting
       plainly : plain c.regs ≡ c.regs
       tidy : IsTidy c.regs c.mmu
       silent : IsTuned tune c.apic
-      quiet : keeps_quiet e ≡ true
+      quiet : Quiet e was.posts tune.posts
       marks : spares_marks e ≡ true
       spared : none_of fixed (stored e) ≡ true
       fills : is_store q ≡ false → fills_none e ≡ true
@@ -220,7 +216,7 @@ mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) 
         → Rests tune c
         → Sees me seen e
         → good E Q tune c.regs (mem_of seen) (Prog.ask q k)
-        → Answered q (k a) e c'
+        → Answered tune q (k a) e c'
     unfolding ProcessorEvent-ofTranslation Processor.changeTlb
     answered c tune (Processor-Answer.any {v} within) now sees h = record {
       tune = tune;
@@ -257,7 +253,7 @@ mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) 
           tidy = subst (IsTidy c.regs) (sym same) now.tidy;
           silent = now.silent;
           quiet =
-              subst (λ e. keeps_quiet (ProcessorEvent-ofTranslation e) ≡ true) (sym nothing) refl;
+              subst (λ e. Quiet (ProcessorEvent-ofTranslation e) tune.posts tune.posts) (sym nothing) refl;
           fills = λ _.
               subst (λ e. fills_none (ProcessorEvent-ofTranslation e) ≡ true) (sym nothing) refl;
           marks =
@@ -395,24 +391,43 @@ mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) 
       fills = λ _. refl;
       goes_on = h c.apic now.silent;
     }
-    answered c tune (Processor-Answer.writeApic {f}) now sees (next, fits, h) = record {
+    answered c tune (Processor-Answer.writeApic {f}) now sees (next, posts, fits, h) = record {
       tune = next;
       plainly = now.plainly;
       tidy = now.tidy;
       silent = fits c.apic now.silent;
-      quiet = refl;
+      quiet = posts;
       marks = refl;
       spared = refl;
       fills = λ _. refl;
       goes_on = h;
     }
-    answered c tune Processor-Answer.platform now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.ipi _}) now sees (posts, is, h) = record {
+      tune = record tune { posts = posts };
+      plainly = now.plainly;
+      tidy = now.tidy;
+      silent = now.silent;
+      quiet = is;
+      marks = refl;
+      spared = refl;
+      fills = λ _. refl;
+      goes_on = h;
+    }
+    answered c tune (Processor-Answer.platform {q = PlatformReq.invlpgb _}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.tlbsync}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.readMsr _}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.writeMsr _ _}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.eoi _}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.portIn _}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.portOut _ _}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.random}) now sees h = absurd h
+    answered c tune (Processor-Answer.platform {q = PlatformReq.clock}) now sees h = absurd h
     answered c tune Processor-Answer.virt now sees h = absurd h
 
-    pub record Stepped (s : Status) (entry : EntryPoint) (c' : Processor) (e : ProcessorEvent)
+    pub record Stepped (was : Setting) (s : Status) (entry : EntryPoint) (c' : Processor) (e : ProcessorEvent)
         : Type 0 where
       pub tune : Setting
-      pub quiet : keeps_quiet e ≡ true
+      pub quiet : Quiet e was.posts tune.posts
       pub marks : spares_marks e ≡ true
       pub fills : asks_store s ≡ false → fills_none e ≡ true
       pub spared : none_of fixed (stored e) ≡ true
@@ -465,7 +480,7 @@ mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) 
           → c'.regs ≡ c.regs
           → Microkernel.Stub.Translates.is_read e ≡ true
           → Rests tune c'
-          → Stepped c.status entry c' (ProcessorEvent.speculative e)
+          → Stepped tune c.status entry c' (ProcessorEvent.speculative e)
       reads_only c' e status regs reads rests =
           let none_ : stored (ProcessorEvent.speculative e) ≡ [] = read_stores_nothing e reads in
           record {
@@ -490,7 +505,7 @@ mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (seen : Contents) 
           → Processor-Step isa p cpu isRam c e c'
           → Sees me seen e
           → Expected e
-          → Stepped c.status entry c' e
+          → Stepped tune c.status entry c' e
       unfolding Processor.enter Left Processor.Status-accepts
       works (Processor-Step.start ready) sees expected = absurd (left ready)
       works (Processor-Step.answer {entry = there} {q} {k} {a} {e} {c'} asking answer) sees

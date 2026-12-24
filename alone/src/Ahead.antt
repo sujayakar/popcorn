@@ -1,0 +1,610 @@
+-- **What a processor does next, it also does if it never reads ahead of memory that isn't its own.** Such bytes have
+-- no effect until it asks for them, and it never does.
+
+from Alone.Reach use OnlyReads
+from Alone.Lists use filter_twice
+from X86.Init use if◌then◌else◌
+from std.Logic use inr
+from std.Logic use inl
+from std.Logic use ◌⊎◌
+from Alone.Reach use reads_only
+from X86.Init use eqList
+from X86.Machine.Request use PlatformReq
+use X86.Machine.ReadAhead
+use X86.Machine.Processor
+from X86.Machine.Request use PlatformReq
+from X86.Machine.Memory use BufferedFence
+from X86.Machine.Memory use Fence
+from X86.Machine.Request use VirtReq
+from X86.Machine.Memory use RmwKind
+from X86.Machine.Processor use Status
+from X86.Std.List use ◌∈◌
+from X86.Proofs.Bare use useLease_none
+from X86.Machine.Processor use ProcessorEvent-isWalkUpdate
+from X86.State.Mode use Regs-paging
+from X86.State.Regs use Regs
+from X86.Machine.Prog use Prog
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Step use Processor-Step
+from X86.Machine.Processor use Isa
+from X86.Machine.Step use Processor-Answer
+from std.Path use subst⁻¹
+from X86.Machine.Mmu use Mmu
+from X86.State.Translation use Access
+from X86.Base.Bits use Bits
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from Alone.Lists use filter_append
+from Prim.Native.Nat use ℕ
+from X86.Machine.PageEntry use PageEntry
+from X86.Machine.Memory use MemEvent
+from X86.Machine.Request use Req-Ans
+from std.Option use none
+from X86.Proofs.Basics use eq_of_beq
+from std.Option use Option
+from std.Option use some
+from X86.Machine.Request use Req
+from X86.State.Paging use Paging
+from Alone.Lists use filter_map
+from X86.Base.Address use ByteUpdate
+from X86.Base.Address use byteAfter
+from Alone.View use is_kept
+from X86.Machine.ReadAhead use EarlyRead
+from X86.Machine.ReadAhead use EarlyRead-forward
+from Alone.View use processor_of
+from X86.Machine.Processor use Processor
+from Alone.View use only_kept
+from X86.Machine.ReadAhead use ReadAhead
+from X86.Base.Bits use Byte
+from Alone.Masks use map_reverse
+from X86.Base.Address use Bytes
+from std.List use reverse-cons
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Basics use and_right
+from X86.Proofs.Basics use and_left
+from X86.Base.Address use Loc
+from X86.Base.Address use PAddr
+from std.Bool use false≢true
+from std.Bool use true≢false
+from X86.Base.Address use Bytes-loc
+from Alone.View use is_own_loc
+from X86.Machine.Processor use ProcessorEvent
+from X86.Init use eqBits, eqBool, eqFin, eqNat, ◌==◌, ◌!=◌, !◌
+from X86.Machine.Memory use eqAgent
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ap, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌
+use X86.Std.Option
+use X86.Std.List
+use X86.Base.Table
+from Alone.Reach use Reach, Stays, Within
+
+-- Which accesses that nobody asked for are to memory of others
+abbrev pub is_far : Reach → ProcessorEvent → Bool
+is_far ours (ProcessorEvent.speculative (MemEvent.prefetch a)) = ! ours.fetches a
+is_far ours (ProcessorEvent.speculative (MemEvent.load bytes)) = ! is_own_loc ours false (Bytes-loc bytes)
+is_far ours (ProcessorEvent.speculative (MemEvent.fetch loc _)) = ! is_own_loc ours true loc
+is_far _ _ = false
+
+not_not : (b : Bool) → (! b) ≡ false → b ≡ true
+not_not true h = refl
+not_not false h = absurd (true≢false h)
+
+is_not : (b : Bool) → (! b) ≡ true → b ≡ false
+is_not false h = refl
+is_not true h = absurd (false≢true h)
+
+pub all_of : (f : PAddr → Bool) (loc : Loc) → Within f loc → List.all loc f ≡ true
+all_of f [] inside = refl
+all_of f (a ∷ rest) inside = rw (inside a ◌∈◌.head) (all_of f rest λ a listed. inside a (◌∈◌.tail listed))
+
+pub from_all : (f : PAddr → Bool) (loc : Loc) → List.all loc f ≡ true → Within f loc
+from_all f [] h a listed = elim listed [ ]
+from_all f (x ∷ rest) h _ ◌∈◌.head = and_left (f x) _ h
+from_all f (x ∷ rest) h a (◌∈◌.tail listed) = from_all f rest (and_right (f x) _ h) a listed
+
+all_append : (f : PAddr → Bool) (xs ys : Loc)
+    → List.all (xs ++ ys) f ≡ (List.all xs f && List.all ys f)
+all_append f [] ys = refl
+all_append f (x ∷ xs) ys = by_cases (f x) (λ is. rw is (all_append f xs ys)) λ isnt. rw isnt refl
+
+all_reversed : (f : PAddr → Bool) (loc : Loc) → List.all (List.reverse loc) f ≡ List.all loc f
+all_reversed f [] = refl
+all_reversed f (x ∷ rest) =
+    ap (λ loc. List.all loc f) (reverse-cons x rest)
+    ∙ all_append f (List.reverse rest) [ x ]
+    ∙ ap (◌&& (f x && true)) (all_reversed f rest)
+    ∙ swap (List.all rest f) (f x)
+  where
+    swap : (a b : Bool) → (a && (b && true)) ≡ (b && a)
+    swap true true = refl
+    swap true false = refl
+    swap false true = refl
+    swap false false = refl
+
+empty_reversed : (loc : Loc) → List.isEmpty (List.reverse loc) ≡ List.isEmpty loc
+empty_reversed [] = refl
+empty_reversed (x ∷ rest) = ap List.isEmpty (reverse-cons x rest) ∙ never (List.reverse rest)
+  where
+    never : (xs : Loc) → List.isEmpty (xs ++ [ x ]) ≡ false
+    never [] = refl
+    never (_ ∷ _) = refl
+
+pub own_reversed : (ours : Reach) (loc : Loc) → is_own_loc ours true (List.reverse loc) ≡ is_own_loc ours true loc
+own_reversed ours loc i = ! empty_reversed loc i && all_reversed ours.fetches loc i
+
+pub reversed_loc : (bytes : Bytes) → Bytes-loc (List.reverse bytes) ≡ List.reverse (Bytes-loc bytes)
+unfolding Bytes-loc
+reversed_loc bytes = sym (map_reverse (λ y. y.0) bytes)
+
+same_places : (f : (PAddr × Byte) → Byte) (bytes : Bytes)
+    → Bytes-loc (List.map {B = PAddr × Byte} (λ y. (y.0, f y)) bytes) ≡ Bytes-loc bytes
+unfolding Bytes-loc
+same_places f [] = refl
+same_places f (y ∷ rest) = ap (y.0 ∷◌) (same_places f rest)
+
+mod _ (ours : Reach) where
+  abbrev K : ReadAhead → ReadAhead
+  K = only_kept ours
+
+  abbrev P : Processor → Processor
+  P = processor_of ours
+
+  -- ## What it has read
+
+  forward_kept : (bytes : Bytes) (y : EarlyRead)
+      → is_kept ours (EarlyRead-forward y bytes) ≡ is_kept ours y
+  unfolding EarlyRead-forward
+  forward_kept bytes y = ap (is_own_loc ours y.code) (same_places (λ y. byteAfter y.0 y.1 bytes) y.bytes)
+
+  unmark_kept : (y : EarlyRead) (missed : List ByteUpdate)
+      → is_kept ours (record y { bytes = ReadAhead.Bytes-unmark y.bytes missed }) ≡ is_kept ours y
+  unfolding ReadAhead.Bytes-unmark
+  unmark_kept y missed = ap (is_own_loc ours y.code) (same_places _ y.bytes)
+
+  keeps_mapped : (x : ReadAhead) (f : EarlyRead → EarlyRead)
+      → ((y : EarlyRead) → is_kept ours (f y) ≡ is_kept ours y)
+      → K (record x { reads = List.map f x.reads }) ≡ record (K x) { reads = List.map f (K x).reads }
+  keeps_mapped x f same i = record x { reads = filter_map (is_kept ours) f x.reads same i }
+
+  after_answer : (x : ReadAhead) (r : Paging) (marks : Bool) (q : Req)
+      → Option.map K (ReadAhead.after x r marks q) ≡ ReadAhead.after (K x) r marks q
+  unfolding ReadAhead.after ReadAhead.EarlyRead-claim ReadAhead.EarlyRead-claimControl
+  after_answer x r true (Req.translate la acc) = refl
+  after_answer x r false (Req.translate la acc) = ap some (keeps_mapped x _ λ y. refl)
+  after_answer x r marks (Req.store _ bytes) =
+      ap some (keeps_mapped (ReadAhead.wrote x (Bytes-loc bytes)) _ (forward_kept bytes))
+  after_answer x r marks (Req.rmw RmwKind.lock loc _) = refl
+  after_answer x r marks (Req.rmw RmwKind.implicit loc _) = refl
+  after_answer x r marks (Req.load []) = refl
+  after_answer x r marks (Req.load (_ ∷ _)) = refl
+  after_answer x r marks (Req.virt (VirtReq.isRam a)) = ap some (keeps_mapped x _ λ y. refl)
+  after_answer x r marks (Req.virt (VirtReq.notify _)) = refl
+  after_answer x r marks (Req.virt VirtReq.unflushed) = refl
+  after_answer x r marks (Req.virt (VirtReq.caches _)) = refl
+  after_answer x r marks (Req.virt VirtReq.logged) = refl
+  after_answer x r marks Req.readApic = refl
+  after_answer x r marks (Req.writeApic _) = refl
+  after_answer x r marks (Req.any _) = refl
+  after_answer x r marks (Req.choice _) = refl
+  after_answer x r marks (Req.persist _) = refl
+  after_answer x r marks (Req.changeTlb _) = refl
+  after_answer x r marks (Req.translatePhysical _ _) = refl
+  after_answer x r marks (Req.fetch _) = refl
+  after_answer x r marks (Req.fence Fence.lfence) = refl
+  after_answer x r marks (Req.fence Fence.drain) = refl
+  after_answer x r marks (Req.fence Fence.discardPrefetch) = refl
+  after_answer x r marks (Req.fence Fence.discardRewritten) = refl
+  after_answer x r marks (Req.fence (Fence.buffered BufferedFence.sfence)) = refl
+  after_answer x r marks (Req.fence (Fence.buffered BufferedFence.mfence)) = refl
+  after_answer x r marks (Req.fence (Fence.buffered BufferedFence.endString)) = refl
+  after_answer x r marks (Req.platform (PlatformReq.invlpgb _)) = refl
+  after_answer x r marks (Req.platform PlatformReq.tlbsync) = refl
+  after_answer x r marks (Req.platform (PlatformReq.readMsr _)) = refl
+  after_answer x r marks (Req.platform (PlatformReq.writeMsr _ _)) = refl
+  after_answer x r marks (Req.platform (PlatformReq.ipi _)) = refl
+  after_answer x r marks (Req.platform (PlatformReq.eoi _)) = refl
+  after_answer x r marks (Req.platform (PlatformReq.portIn _)) = refl
+  after_answer x r marks (Req.platform (PlatformReq.portOut _ _)) = refl
+  after_answer x r marks (Req.platform PlatformReq.random) = refl
+  after_answer x r marks (Req.platform PlatformReq.clock) = refl
+
+  still_after : (old : Option ReadAhead) (r : Paging) (marks : Bool) (q : Req)
+      → Option.map K (Option.bind old λ x. ReadAhead.after x r marks q)
+        ≡ Option.bind (Option.map K old) (λ x. ReadAhead.after x r marks q)
+  still_after none r marks q = refl
+  still_after (some x) r marks q = after_answer x r marks q
+
+  -- ## Using it
+
+  -- It asks only for what is its own.
+  abbrev pub AsksOwn : Req → Type 0
+  AsksOwn (Req.load loc) = is_own_loc ours false loc ≡ true
+  AsksOwn (Req.fetch loc) = is_own_loc ours true loc ≡ true
+  AsksOwn _ = Unit
+
+  -- The first of what was read, if it serves the request
+  record Serves (x : ReadAhead) (code : Bool) (loc : Loc) (bytes : List Byte) : Type 0 where
+    pub first : EarlyRead
+    pub rest : List EarlyRead
+    pub reads : x.reads ≡ first ∷ rest
+    pub is_code : first.code ≡ code
+    pub at : Bytes-loc first.bytes ≡ loc
+
+  serves : (x : ReadAhead) (code : Bool) (loc : Loc) {bytes : List Byte}
+      → ReadAhead.oldest x code loc ≡ some bytes
+      → Serves x code loc bytes
+  unfolding ReadAhead.oldest
+  serves x code loc {bytes} found = go x.reads refl found
+    where
+      go : (reads : List EarlyRead)
+          → x.reads ≡ reads
+          → Option.map (λ y. List.map (λ z. z.1) y.bytes)
+              (Option.filter
+                (λ y. ReadAhead.changed x && y.claimed && y.code == code && Bytes-loc y.bytes == loc)
+                (List.get? reads 0))
+            ≡ some bytes
+          → Serves x code loc bytes
+      go [] _ found = absurd cc
+      go (y ∷ rest) same found =
+          by_cases (ReadAhead.changed x && y.claimed && y.code == code && Bytes-loc y.bytes == loc)
+            (λ fits.
+              record {
+                first = y;
+                rest = rest;
+                reads = same;
+                is_code = eq_of_beq y.code code (
+                  and_right (ReadAhead.changed x && y.claimed) (y.code == code) (
+                    and_left (ReadAhead.changed x && y.claimed && y.code == code) (Bytes-loc y.bytes == loc) fits));
+                at = eq_of_beq (Bytes-loc y.bytes) loc (
+                  and_right (ReadAhead.changed x && y.claimed && y.code == code) (Bytes-loc y.bytes == loc) fits);
+              })
+            λ fails. absurd (none≢some (rw fails at found))
+        where
+          none≢some : {A : Type 0} {x : A} → none ≡ some x → ⊥
+          none≢some e = absurd cc
+
+  first_kept : {x : ReadAhead} {code : Bool} {loc : Loc} {bytes : List Byte} (it : Serves x code loc bytes)
+      → is_own_loc ours code loc ≡ true
+      → is_kept ours it.first ≡ true
+  first_kept it own = (λ i. is_own_loc ours (it.is_code i) (it.at i)) ∙ own
+
+  same_oldest : {x : ReadAhead} {code : Bool} {loc : Loc} {bytes : List Byte}
+      → Serves x code loc bytes
+      → is_own_loc ours code loc ≡ true
+      → (ReadAhead.oldest (K x) code loc ≡ ReadAhead.oldest x code loc)
+        × (K (ReadAhead.pop x) ≡ ReadAhead.pop (K x))
+  unfolding ReadAhead.oldest ReadAhead.pop ReadAhead.changed
+  same_oldest {x} {code} {loc} it own =
+      let kept = first_kept it own in
+      let reads : (K x).reads ≡ it.first ∷ List.filter (is_kept ours) it.rest =
+        ap (List.filter (is_kept ours)) it.reads ∙ rw kept refl in
+      (ap
+          (λ reads.
+            Option.map (λ y. List.map (λ z. z.1) y.bytes)
+              (Option.filter
+                (λ y. ReadAhead.changed x && y.claimed && y.code == code && Bytes-loc y.bytes == loc)
+                (List.get? reads 0)))
+          reads
+        ∙ sym (
+            ap
+              (λ reads.
+                Option.map (λ y. List.map (λ z. z.1) y.bytes)
+                  (Option.filter
+                    (λ y. ReadAhead.changed x && y.claimed && y.code == code && Bytes-loc y.bytes == loc)
+                    (List.get? reads 0)))
+              it.reads),
+        λ i. record x {
+          reads =
+              (ap (λ reads. List.filter (is_kept ours) (List.drop 1 reads)) it.reads
+                  ∙ sym (ap (List.drop 1) reads))
+                i;
+        })
+
+  found_at : {A B : Type 0} (o : Option A) (f : A → B) {b : B}
+      → Option.map f o ≡ some b
+      → (a : A) × (o ≡ some a)
+  found_at none f found = absurd cc
+  found_at (some a) f found = (a, refl)
+
+  answers : (x : ReadAhead) (q : Req) {a : Req-Ans q × MemEvent}
+      → ReadAhead.answer x q ≡ some a
+      → AsksOwn q
+      → (ReadAhead.answer (K x) q ≡ some a) × (K (ReadAhead.pop x) ≡ ReadAhead.pop (K x))
+  unfolding ReadAhead.answer
+  answers x (Req.fetch loc) found own =
+      let (bytes, there) = found_at (ReadAhead.oldest x true (List.reverse loc)) _ found in
+      let (same, popped) =
+        same_oldest (serves x true (List.reverse loc) there) (own_reversed ours loc ∙ own) in
+      (ap (Option.map _) same ∙ found, popped)
+  answers x (Req.load loc) found own =
+      let (bytes, there) = found_at (ReadAhead.oldest x false loc) _ found in
+      let (same, popped) = same_oldest (serves x false loc there) own in
+      (ap (Option.map _) same ∙ found, popped)
+  answers x (Req.any _) found own = absurd cc
+  answers x (Req.choice _) found own = absurd cc
+  answers x (Req.translate _ _) found own = absurd cc
+  answers x (Req.translatePhysical _ _) found own = absurd cc
+  answers x (Req.store _ _) found own = absurd cc
+  answers x (Req.rmw _ _ _) found own = absurd cc
+  answers x (Req.fence _) found own = absurd cc
+  answers x (Req.persist _) found own = absurd cc
+  answers x (Req.changeTlb _) found own = absurd cc
+  answers x Req.readApic found own = absurd cc
+  answers x (Req.writeApic _) found own = absurd cc
+  answers x (Req.platform _) found own = absurd cc
+  answers x (Req.virt _) found own = absurd cc
+
+  -- ## Reading more
+
+  see_kept : (entry : PAddr) (value : PageEntry) (old : Option ReadAhead)
+      → K (ReadAhead.see entry value old) ≡ ReadAhead.see entry value (Option.map K old)
+  unfolding ReadAhead.see
+  see_kept entry value none = refl
+  see_kept entry value (some x) =
+      by_cases (x.entry == entry) (λ same. rw same refl) λ other. rw other refl
+
+  note_kept : (x : ReadAhead) (e : MemEvent) → K (ReadAhead.note x e) ≡ ReadAhead.note (K x) e
+  unfolding ReadAhead.note
+  note_kept x (MemEvent.walkUpdate _) = refl
+  note_kept x (MemEvent.load _) = refl
+  note_kept x (MemEvent.store _ _) = refl
+  note_kept x (MemEvent.rmw _ _) = refl
+  note_kept x (MemEvent.fence _) = refl
+  note_kept x (MemEvent.fetch _ _) = refl
+  note_kept x (MemEvent.prefetch _) = refl
+  note_kept x (MemEvent.walkRead _ _) = refl
+
+  event_far : (bytes : Bytes) (code : Bool)
+      → is_far ours (ProcessorEvent.speculative (ReadAhead.Bytes-read bytes code))
+        ≡ (! is_own_loc ours code (Bytes-loc bytes))
+  unfolding ReadAhead.Bytes-read
+  event_far bytes true =
+      ap !◌ (ap (is_own_loc ours true) (reversed_loc bytes) ∙ own_reversed ours (Bytes-loc bytes))
+  event_far bytes false = refl
+
+  abbrev cut : EarlyRead → List ByteUpdate → EarlyRead
+  cut y missed = record y { bytes = ReadAhead.Bytes-unmark y.bytes missed }
+
+  one_more : (y : EarlyRead) (missed : List ByteUpdate)
+      → List.filter (is_kept ours) [ record y { bytes = ReadAhead.Bytes-unmark y.bytes missed } ]
+        ≡ cond (is_kept ours y) [ record y { bytes = ReadAhead.Bytes-unmark y.bytes missed } ] []
+  one_more y missed = by_cases (is_kept ours y)
+      (λ kept. rw (unmark_kept y missed ∙ kept) (rw kept refl))
+      λ far. rw (unmark_kept y missed ∙ far) (rw far refl)
+
+  push_near : (x : ReadAhead) (y : EarlyRead) (missed : ℕ)
+      → is_kept ours y ≡ true
+      → K (ReadAhead.push x y missed) ≡ ReadAhead.push (K x) y missed
+  unfolding ReadAhead.push
+  push_near x y missed kept i = record x {
+    reads =
+        (filter_append (is_kept ours) x.reads [ cut y (List.take missed x.marked) ]
+            ∙ ap (List.filter (is_kept ours) x.reads ++◌)
+                (one_more y (List.take missed x.marked) ∙ ap (λ b. cond b [ cut y (List.take missed x.marked) ] []) kept))
+          i;
+  }
+
+  pub push_far : (x : ReadAhead) (y : EarlyRead) (missed : ℕ)
+      → is_kept ours y ≡ false
+      → K (ReadAhead.push x y missed) ≡ K x
+  unfolding ReadAhead.push
+  push_far x y missed far i = record x {
+    reads =
+        (filter_append (is_kept ours) x.reads [ cut y (List.take missed x.marked) ]
+            ∙ ap (List.filter (is_kept ours) x.reads ++◌)
+                (one_more y (List.take missed x.marked) ∙ ap (λ b. cond b [ cut y (List.take missed x.marked) ] []) far)
+            ∙ append_nil (List.filter (is_kept ours) x.reads))
+          i;
+  }
+    where
+      append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+      append_nil [] = refl
+      append_nil (x ∷ xs) = ap (x ∷◌) (append_nil xs)
+
+  -- Reads that it leaves out
+  pub record IsIdle (e : ProcessorEvent) (c c' : Processor) : Type 0 where
+    pub event : MemEvent
+    pub speculative : e ≡ ProcessorEvent.speculative event
+    pub reads : reads_only event ≡ true
+    pub far : is_far ours e ≡ true
+    pub same : P c' ≡ P c
+
+  pub read_event : (bytes : Bytes) (code : Bool) → reads_only (ReadAhead.Bytes-read bytes code) ≡ true
+  unfolding ReadAhead.Bytes-read
+  read_event bytes true = refl
+  read_event bytes false = refl
+
+  read_on : {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {r : Paging} {la : Bits 64}
+      {acc : Access} {m : Mmu} {old : Option ReadAhead} {e : MemEvent} {m' : Mmu} {x : ReadAhead}
+      → ReadAhead.Step p cpu isRam r la acc m old e m' x
+      → ReadAhead.Step p cpu isRam r la acc m (Option.map K old) e m' (K x)
+        ⊎ ((reads_only e ≡ true) × (is_far ours (ProcessorEvent.speculative e) ≡ true) × (m' ≡ m)
+          × (Option.map K old ≡ some (K x)))
+  read_on {p} {cpu} {isRam} {r} {la} {acc} {m} {old} (ReadAhead.Step.watch a level value next) =
+      inl (
+        subst⁻¹ (ReadAhead.Step p cpu isRam r la acc m (Option.map K old) _ m) (see_kept a _ old)
+          (ReadAhead.Step.watch a level value next))
+  read_on {p} {cpu} {isRam} {r} {la} {acc} {m} {old} (ReadAhead.Step.fill x e m' watching fill) =
+      inl (
+        subst⁻¹ (ReadAhead.Step p cpu isRam r la acc m (Option.map K old) e m') (note_kept x e)
+          (ReadAhead.Step.fill (K x) e m' (ap (Option.map K) watching) fill))
+  read_on {p} {cpu} {isRam} {r} {la} {acc} {m} {old} (ReadAhead.Step.dirty x e m' watching marked) =
+      inl (
+        subst⁻¹ (ReadAhead.Step p cpu isRam r la acc m (Option.map K old) e m') (note_kept x e)
+          (ReadAhead.Step.dirty (K x) e m' (ap (Option.map K) watching) marked))
+  read_on {p} {cpu} {isRam} {r} {la} {acc} {m} {old}
+        (ReadAhead.Step.read x w la' a values missed code watching target inPage) =
+      let read : EarlyRead = record {
+        walks = w;
+        la = la';
+        user = false;
+        claimed = false;
+        code = code;
+        bytes = ReadAhead.Bytes-from a values;
+      } in
+      by_cases (is_kept ours read)
+        (λ kept.
+          inl (
+            subst⁻¹ (ReadAhead.Step p cpu isRam r la acc m (Option.map K old) _ m)
+              (push_near x read missed kept)
+              (ReadAhead.Step.read (K x) w la' a values missed code (ap (Option.map K) watching)
+                target inPage)))
+        λ far.
+          inr (
+            read_event read.bytes code,
+            event_far read.bytes code ∙ ap !◌ far,
+            refl,
+            ap (Option.map K) watching ∙ ap some (sym (push_far x read missed far)))
+
+  -- ## A step
+
+  same_answer :
+      {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor} {q : Req} {a : Req-Ans q}
+      {e : ProcessorEvent} {c' : Processor}
+      → Processor-Answer p cpu isRam c q a e c'
+      → Processor-Answer p cpu isRam (P c) q a e (P c')
+  unfolding Processor.changeTlb Processor.answerVirt
+  same_answer (Processor-Answer.any within) = Processor-Answer.any within
+  same_answer (Processor-Answer.choice ok) = Processor-Answer.choice ok
+  same_answer (Processor-Answer.translate answer) = Processor-Answer.translate answer
+  same_answer (Processor-Answer.translatePhysical answer) = Processor-Answer.translatePhysical answer
+  same_answer Processor-Answer.fetch = Processor-Answer.fetch
+  same_answer Processor-Answer.load = Processor-Answer.load
+  same_answer Processor-Answer.store = Processor-Answer.store
+  same_answer Processor-Answer.rmw = Processor-Answer.rmw
+  same_answer Processor-Answer.fence = Processor-Answer.fence
+  same_answer Processor-Answer.persist = Processor-Answer.persist
+  same_answer Processor-Answer.changeTlb = Processor-Answer.changeTlb
+  same_answer Processor-Answer.readApic = Processor-Answer.readApic
+  same_answer Processor-Answer.writeApic = Processor-Answer.writeApic
+  same_answer Processor-Answer.platform = Processor-Answer.platform
+  same_answer (Processor-Answer.virt {q = VirtReq.notify _}) = Processor-Answer.virt
+  same_answer (Processor-Answer.virt {q = VirtReq.isRam _}) = Processor-Answer.virt
+  same_answer (Processor-Answer.virt {q = VirtReq.unflushed}) = Processor-Answer.virt
+  same_answer (Processor-Answer.virt {q = VirtReq.caches _}) = Processor-Answer.virt
+  same_answer (Processor-Answer.virt {q = VirtReq.logged}) = Processor-Answer.virt
+
+  leases_kept : (c : Processor) → Processor.leases (P c) ≡ Processor.leases c
+  unfolding Processor.leases
+  leases_kept c = go c.status refl
+    where
+      go : (status : Status) → c.status ≡ status → Processor.leases (P c) ≡ Processor.leases c
+      go (Status.running _ _) is = rw is refl
+      go Status.ready is = rw is refl
+      go (Status.stopped _) is = rw is refl
+
+  mapped : (b : Bool) (c : Processor)
+      → (if b then some (P c) else none) ≡ Option.map P (if b then some c else none)
+  mapped true c = refl
+  mapped false c = refl
+
+  lease_mapped :
+      (c : Processor) (e : MemEvent) → Processor.useLease (P c) e ≡ Option.map P (Processor.useLease c e)
+  unfolding Processor.useLease
+  lease_mapped c (MemEvent.rmw RmwKind.implicit (y ∷ [])) = rw (leases_kept c) (mapped _ _)
+  lease_mapped c (MemEvent.load bytes) = rw (leases_kept c) (mapped _ _)
+  lease_mapped c (MemEvent.rmw RmwKind.implicit []) = refl
+  lease_mapped c (MemEvent.rmw RmwKind.implicit (_ ∷ _ ∷ _)) = refl
+  lease_mapped c (MemEvent.rmw RmwKind.lock _) = refl
+  lease_mapped c (MemEvent.store _ _) = refl
+  lease_mapped c (MemEvent.fence _) = refl
+  lease_mapped c (MemEvent.fetch _ _) = refl
+  lease_mapped c (MemEvent.prefetch _) = refl
+  lease_mapped c (MemEvent.walkRead _ _) = refl
+  lease_mapped c (MemEvent.walkUpdate _) = refl
+
+  lease_kept : (c : Processor) (e : MemEvent) {c' : Processor}
+      → Processor.useLease c e ≡ some c'
+      → Processor.useLease (P c) e ≡ some (P c')
+  lease_kept c e used = lease_mapped c e ∙ ap (Option.map P) used
+
+  -- **Each step is one of the processor that keeps to what is its own**, or reads something else ahead.
+  pub same_step :
+      {isa : Isa} {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {c : Processor}
+      {e : ProcessorEvent} {c' : Processor}
+      → Processor-Step isa p cpu isRam c e c'
+      → ((entry : EntryPoint) (q : Req) (k : Req-Ans q → Prog Regs)
+          → c.status ≡ Status.running entry (Prog.ask q k)
+          → AsksOwn q)
+      → Processor-Step isa p cpu isRam (P c) e (P c') ⊎ IsIdle e c c'
+  unfolding Processor.enter
+  same_step (Processor-Step.start ready) _ = inl (Processor-Step.start ready)
+  same_step {isa} {p} {cpu} {isRam} {c} {e}
+        (Processor-Step.answer {entry} {q} {k} {a} {c'} asking answer) _ =
+      inl (
+        subst⁻¹
+          (λ ahead.
+            Processor-Step isa p cpu isRam (P c) e
+              (record c' { status = Status.running entry (k a); readAhead = ahead }))
+          (still_after c.readAhead (Regs-paging c.regs) (ProcessorEvent-isWalkUpdate e) q)
+          (Processor-Step.answer asking (same_answer answer)))
+  same_step {isa} {p} {cpu} {isRam} {c}
+        (Processor-Step.answerEarly {entry} {q} {k} {a} {e} {x} asking held answer) asks =
+      let (again, popped) = answers x q answer (asks _ _ _ asking) in
+      inl (
+        subst⁻¹
+          (λ ahead.
+            Processor-Step isa p cpu isRam (P c) (ProcessorEvent.early e)
+              (record c { status = Status.running entry (k a); readAhead = some ahead }))
+          popped
+          (Processor-Step.answerEarly asking (ap (Option.map K) held) again))
+  same_step (Processor-Step.commit finished) _ = inl (Processor-Step.commit finished)
+  same_step (Processor-Step.stop stopping) _ = inl (Processor-Step.stop stopping)
+  same_step (Processor-Step.resume resuming) _ = inl (Processor-Step.resume resuming)
+  same_step (Processor-Step.wake waiting) _ = inl (Processor-Step.wake waiting)
+  same_step (Processor-Step.raise raised) _ = inl (Processor-Step.raise raised)
+  same_step (Processor-Step.interrupt admitted accepted) _ =
+      inl (Processor-Step.interrupt admitted accepted)
+  same_step Processor-Step.receive _ = inl Processor-Step.receive
+  same_step (Processor-Step.lose allowed early) _ = inl (Processor-Step.lose allowed early)
+  same_step (Processor-Step.walk fill) _ = inl (Processor-Step.walk fill)
+  same_step (Processor-Step.setDirty {nested = true} asking marked lookup) _ =
+      inl (Processor-Step.setDirty asking marked lookup)
+  same_step (Processor-Step.setDirty {nested = false} asking marked lookup) _ =
+      inl (Processor-Step.setDirty asking marked lookup)
+  same_step {c} (Processor-Step.readAhead {e} {m} {x} allowed asking step) _ =
+      elim (read_on step) [
+        | inl on ↦ inl (Processor-Step.readAhead allowed asking on)
+        | inr (reads, far, still, same) ↦ inr (record {
+          event = e;
+          speculative = refl;
+          reads = reads;
+          far = far;
+          same = λ i. record c { mmu = still i; readAhead = sym same i };
+        })
+      ]
+  same_step (Processor-Step.evict evicted) _ = inl (Processor-Step.evict evicted)
+  same_step (Processor-Step.prefetch allowed code) _ = inl (Processor-Step.prefetch allowed code)
+  same_step {c} (Processor-Step.lease {e} used) _ = inl (Processor-Step.lease (lease_kept c e used))
+
+  kept_twice : (old : Option ReadAhead) → Option.map K (Option.map K old) ≡ Option.map K old
+  kept_twice none = refl
+  kept_twice (some x) =
+      λ i. some (record x {
+        reads = filter_twice (is_kept ours) (is_kept ours) x.reads (λ _ kept. kept) i;
+      })
+
+  pub twice : (c : Processor) → P (P c) ≡ P c
+  twice c i = record c { readAhead = kept_twice c.readAhead i }
+
+  -- What it reads ahead elsewhere, it is as if it didn't.
+  pub only_far : {c c' : Processor} {e : MemEvent} (it : OnlyReads c e (P c'))
+      → is_far ours (ProcessorEvent.speculative e) ≡ true
+      → P c ≡ c
+      → P c' ≡ c
+  only_far {c} {c'} it far tidy =
+      sym (twice c')
+      ∙ ap P it.after
+      ∙ (λ i. record (P c) {
+        readAhead =
+            some (
+              push_far it.before it.read it.missed
+                (is_not _ (
+                  sym (event_far it.read.bytes it.read.code)
+                  ∙ ap (λ e. is_far ours (ProcessorEvent.speculative e)) (sym it.event)
+                  ∙ far))
+                i);
+      })
+      ∙ (λ i. record (P c) { readAhead = ap (Option.map K) (sym it.held) i })
+      ∙ tidy

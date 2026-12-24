@@ -1,170 +1,241 @@
--- A turn of a process, as the kernel carries it out: in terms of its own data, the registers it keeps for
--- each process, and the memory.
+-- A turn of a process, as a core carries it out. The core holds the process, and at most one thing beside it: a
+-- line, which is room for a channel, or another slot, which is room for a process. All that a turn does is said
+-- in terms of those two.
 
-from PopcornModel.Isolation use Each
-pub from PopcornModel.Machine use Ask, Gift, Machine
-from PopcornModel.System use Answer
-from PopcornModel.Tables use Table, look
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+pub from PopcornModel.Machine use Machine, cpu, is_chosen
+use PopcornModel.System as Model
+from PopcornModel.System use Answer, rewrite
+from PopcornModel.Tables use Table, contents, first_in, is_empty_at, look, pick, set
+from Prim.Native.Nat use ℕ
+from Rattle.system.specs.Asking use Ask, estate_from
+use Rattle.system.specs.Channel as Channel
+from Rattle.system.specs.Channel use Waiting
+use Rattle.system.specs.Process as Process
 from Rattle.system.specs.Process use Process
-from Rattle.system.specs.Store use
-    Store, allocated, closed, connected, exited, freed, received, sent, settled, spawned, start, waited
-from Rattle.system.specs.Table use mapped
 from Rattle.system.types use
-    passing-Received as Received, passing-Sent as Sent, process-Budget as Budget, process-Estate as
-    Estate, store-Waited as Waited
-from native.Bool use eqb
-from std.Bool use Bool, cond, false, true
+    channel-End as End, channel-Side as Side, passing-Received as Received, passing-Sent as Sent,
+    process-Budget as Budget
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
+-- Nobody has an end of a closed channel, so its line is free.
+abbrev pub if_open : Waiting → Option Waiting
+if_open it = cond (Channel.is_open it) (some it) none
 
-from std.Path use ◌≡◌
+-- ## Answers
 
--- What it gives to a new process, as the kernel's code has it.
-abbrev pub estate_from : Gift → Estate
-estate_from gift = record {
-  pages = gift.pages;
-  handles = gift.handles;
-  budget = record { pages = gift.page_budget; slots = gift.slot_budget };
-}
+abbrev pub Reply : Type 0
+Reply = Option (Answer (List ℕ))
 
-abbrev pub in_place : {A : Type 0} → ℕ → A → (ℕ → A) → ℕ → A
-in_place at new map other = cond (eqb at other) new (map other)
+-- One that has to wait gets no answer yet, and asks again on its next turn.
+abbrev pub to_sent : Sent → Reply
+to_sent Sent.Done = some Answer.done
+to_sent Sent.Refused = some Answer.refused
+to_sent Sent.Closed = some Answer.closed
+to_sent Sent.Full = none
 
--- What a process writes ends up in its own page frames.
-unfoldable pub written : {A : Type 0} → (ℕ → A) → (pages : Table ℕ) → (ℕ → A) → ℕ → A
-written _ [] old = old
-written writes (none ∷ rest) old = written (λ place. writes (place + 1)) rest old
-written writes (some frame ∷ rest) old =
-    written (λ place. writes (place + 1)) rest (in_place frame (writes 0) old)
-
--- The kernel has as many page frames and room for as many processes and channels.
-abbrev pub IsBudget : Budget → Type 0
-IsBudget budget = (budget.pages ≤ 256) × (budget.slots < 64)
+abbrev pub to_received : Received → Reply
+to_received (Received.Done words passed) = some (Answer.received words passed)
+to_received Received.Refused = some Answer.refused
+to_received Received.Closed = some Answer.closed
+to_received Received.Empty = none
 
 mod _ (machine : Machine) where
-  pub record State : Type 0 where
-    pub store : Store
-    -- By the place where the kernel keeps the process.
-    pub registers : ℕ → machine.Registers
-    pub memory : ℕ → machine.Page
+  -- ## What a core holds
 
-  -- One that has no answer yet asks again on its next turn.
-  abbrev pub answered :
-      ℕ → Option (Answer (List ℕ)) → (ℕ → machine.Registers) → ℕ → machine.Registers
-  answered me answer old = in_place me (by_answer answer) old
+  pub record Kept : Type 0 where
+    pub process : Process
+    pub registers : machine.Registers
+    -- Its pages are its own, so they need no lock.
+    pub memory : Table machine.Page
+
+  pub data Beside : Type 0 where
+    nobody : Beside
+    line : (at : ℕ) → Option Waiting → Beside
+    slot : (at : ℕ) → Option Kept → Beside
+
+  -- What there is after a turn. Without that, the core can't do it with what it holds, and does nothing.
+  abbrev pub After : Type 0
+  After = Option (Kept × Beside)
+
+  abbrev pub replied : Reply → machine.Registers → machine.Registers
+  replied none old = old
+  replied (some it) old = machine.resume old it
+
+  abbrev pub on_with : Reply → Process → Kept → Kept
+  on_with reply process old = record {
+    process = process;
+    registers = replied reply old.registers;
+    memory = old.memory;
+  }
+
+  -- It gets this answer, and that is all.
+  abbrev pub says : Answer (List ℕ) → Kept → Kept
+  says it me = on_with (some it) me.process me
+
+  -- A core that turns out to need nothing beside the process may not hold anything.
+  abbrev pub alone : Kept → Beside → After
+  alone it nobody = some (it, nobody)
+  alone _ _ = none
+
+  abbrev pub refused : Kept → Beside → After
+  refused me = alone (says Answer.refused me)
+
+  -- What a turn does with the channel at this place,
+  abbrev pub on_line : (at : ℕ) → (Waiting → Kept × Option Waiting) → Beside → After
+  on_line at does (line here (some it)) = cond (eqb here at) (some ((does it).0, line here (does it).1)) none
+  on_line _ _ _ = none
+
+  -- with any line that is free,
+  abbrev pub on_free_line : ((at : ℕ) → Kept × Option Waiting) → Beside → After
+  on_free_line does (line here none) = some ((does here).0, line here (does here).1)
+  on_free_line _ _ = none
+
+  -- with the process at this place,
+  abbrev pub on_slot : (at : ℕ) → (Kept → Kept × Option Kept) → Beside → After
+  on_slot at does (slot here (some it)) = cond (eqb here at) (some ((does it).0, slot here (does it).1)) none
+  on_slot _ _ _ = none
+
+  -- and with any slot that is free.
+  abbrev pub on_free_slot : ((at : ℕ) → Kept × Option Kept) → Beside → After
+  on_free_slot does (slot here none) = some ((does here).0, slot here (does here).1)
+  on_free_slot _ _ = none
+
+  -- ## Channels
+
+  abbrev pub sent : Kept → List ℕ → (passed : Option ℕ) → Waiting → Kept × Option Waiting
+  sent me words passed channel =
+      let after = Process.sent me.process channel words passed in
+      (on_with (to_sent after.0) after.1 me, some after.2)
+
+  abbrev pub send_to : Kept → Beside → List ℕ → (passed : Option ℕ) → Option End → After
+  send_to me beside words passed (some (record { side = Side.Sending; channel = at })) =
+      on_line at (sent me words passed) beside
+  send_to me beside _ _ _ = refused me beside
+
+  abbrev pub received : Kept → Waiting → Kept × Option Waiting
+  received me channel =
+      let after = Process.received me.process channel in
+      (on_with (to_received after.0) after.1 me, some after.2)
+
+  abbrev pub receive_from : Kept → Beside → Option End → After
+  receive_from me beside (some (record { side = Side.Receiving; channel = at })) =
+      on_line at (received me) beside
+  receive_from me beside _ = refused me beside
+
+  abbrev pub closed_at : Kept → Bool × Process → Kept
+  closed_at me (found, after) = on_with (some (cond found Answer.done Answer.refused)) after me
+
+  abbrev pub connected_with : Kept → Option (ℕ × ℕ) × Process → Kept × Option Waiting
+  connected_with me (none, after) = (on_with (some Answer.refused) after me, none)
+  connected_with me (some (sender, receiver), after) =
+      (on_with (some (Answer.opened sender receiver)) after me, some Channel.opened)
+
+  abbrev pub connected : Kept → (at : ℕ) → Kept × Option Waiting
+  connected me at = connected_with me (Process.connected me.process at)
+
+  -- ## Processes
+
+  -- The pages that the child gets go from one slot to the other.
+  abbrev pub spawned_with : Kept → machine.Registers → (pages : ℕ) → Option (ℕ × Process) × Process
+      → Kept × Option Kept
+  spawned_with me _ _ (none, after) = (on_with (some Answer.refused) after me, none)
+  spawned_with me registers pages (some (child, made), after) =
+      (record {
+          process = after;
+          registers = machine.resume me.registers (Answer.spawned child);
+          memory = pick (λ place. not (is_chosen pages place)) me.memory;
+        },
+        some (record {
+          process = made;
+          registers = registers;
+          memory = pick (is_chosen pages) me.memory;
+        }))
+
+  -- If the child is over, `me` takes back what it had.
+  abbrev pub taken_back : Reply → Kept → (child : ℕ) → Kept → Kept × Option Kept
+  taken_back reply me child it = by_budget (Process.left_over it.process)
     where
-      by_answer : Option (Answer (List ℕ)) → machine.Registers
-      by_answer none = old me
-      by_answer (some it) = machine.resume (old me) it
+      by_budget : Option Budget → Kept × Option Kept
+      by_budget none = (me, some it)
+      by_budget (some budget) = (on_with reply (Process.with_back me.process child budget) me, none)
 
-  abbrev pub to_sent : Sent → Option (Answer (List ℕ))
-  to_sent Sent.Done = some Answer.done
-  to_sent Sent.Refused = some Answer.refused
-  to_sent Sent.Closed = some Answer.closed
-  to_sent Sent.Full = none
+  abbrev pub wait_for : Kept → Beside → (child : ℕ) → Option ℕ → After
+  wait_for me beside _ none = refused me beside
+  wait_for me beside child (some at) = on_slot at (taken_back (some Answer.done) me child) beside
 
-  abbrev pub to_received : Received → Option (Answer (List ℕ))
-  to_received (Received.Done words passed) = some (Answer.received words passed)
-  to_received Received.Refused = some Answer.refused
-  to_received Received.Closed = some Answer.closed
-  to_received Received.Empty = none
-
-  abbrev pub to_closed : Bool → Option (Answer (List ℕ))
-  to_closed true = some Answer.done
-  to_closed false = some Answer.refused
-
-  abbrev pub to_connected : Option (ℕ × ℕ) → Option (Answer (List ℕ))
-  to_connected none = some Answer.refused
-  to_connected (some (sender, receiver)) = some (Answer.opened sender receiver)
-
-  abbrev pub to_waited : Waited → Option (Answer (List ℕ))
-  to_waited Waited.Done = some Answer.done
-  to_waited Waited.Refused = some Answer.refused
-  to_waited Waited.NotYet = none
-
-  abbrev pub to_done : {A : Type 0} → Option A → Option (Answer (List ℕ))
-  to_done none = some Answer.refused
-  to_done (some _) = some Answer.done
-
-  abbrev pub went_on : {A : Type 0} → ℕ → State → (A → Option (Answer (List ℕ))) → A × Store → State
-  went_on me old answer (it, store) = record {
-    store = store;
-    registers = answered me (answer it) old.registers;
-    memory = old.memory;
+  abbrev pub exited : Kept → Kept
+  exited me = record {
+    process = Process.ended me.process (length (contents me.memory));
+    registers = me.registers;
+    memory = pick (λ _. false) me.memory;
   }
 
-  abbrev pub made_one : ℕ → machine.Registers → State → Option (ℕ × ℕ) × Store → State
-  made_one me _ old (none, store) = went_on me old to_connected (none, store)
-  made_one me registers old (some (child, place), store) = record {
-    store = store;
-    registers = in_place place registers (answered me (some (Answer.spawned child)) old.registers);
-    memory = old.memory;
+  -- ## Pages
+
+  abbrev pub allocated : Kept → (place : ℕ) → Kept
+  allocated me place = record {
+    process = Process.with_less_pages me.process 1;
+    registers = machine.resume me.registers Answer.done;
+    memory = set place (some machine.blank) me.memory;
   }
 
-  -- A new page is blank, whatever another process left there.
-  abbrev pub cleared : Option ℕ → (ℕ → machine.Page) → ℕ → machine.Page
-  cleared none old = old
-  cleared (some frame) old = in_place frame machine.blank old
+  abbrev pub may_allocate : Kept → (place : ℕ) → Bool
+  may_allocate me place = leb 1 me.process.budget.pages && is_empty_at place me.memory
 
-  abbrev pub asked : (me : ℕ) (pages : Table ℕ) → State → Ask machine.Registers machine.Page → State
-  asked me pages old (Ask.compute registers writes) = record {
-    store = old.store;
-    registers = in_place me registers old.registers;
-    memory = written writes pages old.memory;
-  }
-  asked me _ old (Ask.send handle words passed) =
-      went_on me old to_sent (sent me old.store handle words passed)
-  asked me _ old (Ask.receive handle) = went_on me old to_received (received me old.store handle)
-  asked me _ old (Ask.close handle) = went_on me old to_closed (closed me old.store handle)
-  asked me _ old Ask.connect = went_on me old to_connected (connected me old.store)
-  asked me _ old (Ask.spawn registers gift) =
-      made_one me registers old (spawned me old.store (estate_from gift))
-  asked me _ old (Ask.wait child) = went_on me old to_waited (waited me old.store child)
-  asked me _ old Ask.exit = record old { store = exited me old.store }
-  asked me _ old (Ask.allocate place) =
-      let after = allocated me old.store place in
-      record (went_on me old to_done after) { memory = cleared after.0 old.memory }
-  asked me _ old (Ask.free place) = went_on me old to_done (freed me old.store place)
-
-  -- `Store::settle` has said whether the process may go on. If so, it has its turn.
-  abbrev pub after_settling :
-      machine.Choice → (me : ℕ) → State → Bool × Store → Option Process → State
-  after_settling choice me old (true, _) (some it) =
-      asked me it.pages old (machine.next choice (old.registers me) (mapped old.memory it.pages))
-  after_settling _ _ old (_, store) _ = record old { store = store }
-
-  -- The kernel first closes what is left to close. Only when that is done may the process go on.
-  abbrev pub turned : machine.Choice → (me : ℕ) → State → State
-  turned choice me old =
-      after_settling choice me old (settled me old.store) (look me old.store.processes)
-
-  -- These have a turn, one after another. At a place without a process, nothing happens.
-  unfoldable pub ran : List (ℕ × machine.Choice) → State → State
-  ran [] old = old
-  ran ((me, choice) ∷ later) old = ran later (turned choice me old)
-
-  -- The first process is at place 0.
-  abbrev pub begun :
-      (registers : ℕ → machine.Registers) → Budget → (memory : ℕ → machine.Page) → State
-  begun registers budget memory = record {
-    store = start budget;
-    registers = registers;
-    memory = memory;
+  abbrev pub freed : Kept → (place : ℕ) → Kept
+  freed me place = record {
+    process = Process.with_more_pages me.process 1;
+    registers = machine.resume me.registers Answer.done;
+    memory = set place none me.memory;
   }
 
-  abbrev pub AreAllowed : (May : machine.Choice → Type 0) → List (ℕ × machine.Choice) → Type 0
-  AreAllowed May = Each λ its. May its.1
+  abbrev pub free_at : Kept → Beside → (place : ℕ) → Option machine.Page → After
+  free_at me beside _ none = refused me beside
+  free_at me beside place (some _) = alone (freed me place) beside
 
-  -- By some turns with such choices, one state leads to the other.
-  abbrev pub LeadsTo : (May : machine.Choice → Type 0) (old new : State) → Type 0
-  LeadsTo May old new =
-      (order : List (ℕ × machine.Choice)) × AreAllowed May order × (new ≡ ran order old)
+  -- ## Turns
 
-  -- The kernel gets to this state from some start on, by giving turns to processes in some order.
-  abbrev pub IsReached : State → Type 0
-  IsReached now =
-      (registers : ℕ → machine.Registers) × (budget : Budget) × (memory : ℕ → machine.Page)
-      × (order : List (ℕ × machine.Choice)) × (IsBudget budget
-          × (now ≡ ran order (begun registers budget memory)))
+  abbrev pub asked : Kept → Beside → Ask machine.Registers machine.Page → After
+  asked me beside (Ask.compute registers writes) = alone (record {
+      process = me.process;
+      registers = registers;
+      memory = rewrite (cpu machine) writes me.memory;
+    }) beside
+  asked me beside (Ask.send handle words passed) =
+      send_to me beside words passed (look handle me.process.handles)
+  asked me beside (Ask.receive handle) = receive_from me beside (look handle me.process.handles)
+  asked me beside (Ask.close handle) =
+      alone (closed_at me (Process.with_closing me.process handle)) beside
+  asked me beside Ask.connect = on_free_line (connected me) beside
+  asked me beside (Ask.spawn registers gift) =
+      on_free_slot
+        (λ at. spawned_with me registers gift.pages (Process.spawned me.process (estate_from gift) at)) beside
+  asked me beside (Ask.wait child) = wait_for me beside child (look child me.process.children)
+  asked me beside (Ask.allocate place) =
+      cond (may_allocate me place) (alone (allocated me place) beside) (refused me beside)
+  asked me beside (Ask.free place) = free_at me beside place (look place me.memory)
+  asked me beside Ask.exit = alone (exited me) beside
+
+  -- The kernel first closes what is left to close, one end on each turn.
+  abbrev pub closed_one : Kept → Waiting → Kept × Option Waiting
+  closed_one me channel =
+      let after = Process.closed me.process channel in
+      (on_with none after.0 me, if_open after.1)
+
+  -- One that has ended looks at the first child that it still has.
+  abbrev pub looked_back : Kept → Beside → Option (ℕ × ℕ) → After
+  looked_back me beside none = alone me beside
+  looked_back me beside (some (child, at)) = on_slot at (taken_back none me child) beside
+
+  abbrev pub turned_after : machine.Choice → Kept → Beside → (closing : List End) → After
+  turned_after _ me beside (end ∷ _) = on_line end.channel (closed_one me) beside
+  turned_after choice me beside [] =
+      cond me.process.is_running (asked me beside (machine.next choice me.registers me.memory))
+        (looked_back me beside (first_in me.process.children))
+
+  abbrev pub turned : machine.Choice → Kept → Beside → After
+  turned choice me beside = turned_after choice me beside me.process.closing

@@ -1,6 +1,9 @@
 -- Runs the kernel's own machine code, on every choice the model leaves open.
 
-from Microkernel.Confined use is_mine
+from Alone.Stub use is_door
+from X86.State.Apic use ApicMessage
+from Microkernel.Confined use is_let, is_mine, may_load
+from Microkernel.Stub.Place use is_memory
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌
 from X86.Base.Address use Bytes, Loc, Loc-Value, Loc-place, PAddr
 use X86.Base.Bits
@@ -18,13 +21,14 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
-from std.Path use subst, ◌≡◌
+from std.Path use refl, subst, ◌≡◌
 
 -- What one side of the claims says, in the shape of the computation. A computation may make many
 -- choices that come to the same, and antt shares the parts that are.
 pub data Side : Type 0 where
   nothing : Side
   this : Regs × Apic → Side → Side
+  sends : ApicMessage → Side → Side
   either : Side → Side → Side
 
 -- Two sides that have to be equal, or `none` where the code does something that isn't allowed.
@@ -37,6 +41,16 @@ holds = some (Side.nothing, Side.nothing)
 abbrev pub claim : (Regs × Apic) → (Regs × Apic) → Claims → Claims
 claim a b none = none
 claim a b (some (l, r)) = some (Side.this a l, Side.this b r)
+
+-- The message sent is the one that was to be sent next.
+abbrev pub claim_sent : (sent next : ApicMessage) → Claims → Claims
+claim_sent a b none = none
+claim_sent a b (some (l, r)) = some (Side.sends a l, Side.sends b r)
+
+abbrev pub claim_posts : (left right : List ApicMessage) → Claims → Claims
+claim_posts [] [] rest = rest
+claim_posts (x ∷ xs) (y ∷ ys) rest = claim_sent x y (claim_posts xs ys rest)
+claim_posts _ _ _ = none
 
 abbrev pub both : Claims → Claims → Claims
 both none _ = none
@@ -109,6 +123,19 @@ abbrev pub all_of : (PAddr → Bool) → Loc → Bool
 all_of fixed [] = true
 all_of fixed (x ∷ rest) = fixed x && all_of fixed rest
 
+pub loads_mine : (fixed : PAddr → Bool) (loc : Loc)
+    → all_of is_mine loc ≡ true
+    → all_of (may_load fixed) loc ≡ true
+loads_mine fixed [] h = refl
+loads_mine fixed (x ∷ rest) h = go (is_mine x) (all_of is_mine rest) (loads_mine fixed rest) h
+  where
+    go : (b c : Bool)
+        → (c ≡ true → all_of (may_load fixed) rest ≡ true)
+        → (b && c) ≡ true
+        → ((b || is_let fixed x) && all_of (may_load fixed) rest) ≡ true
+    go true c next h = next h
+    go false c next h = absurd (cc only h)
+
 -- The descriptor of the task. Loading it marks it as busy, which is the one time that the stub changes.
 abbrev pub is_task : PAddr → Bool
 is_task a = leb 0x10_0130 a && ltb a 0x10_0138
@@ -118,9 +145,14 @@ is_task a = leb 0x10_0130 a && ltb a 0x10_0138
 abbrev pub is_start : PAddr → Bool
 is_start a = leb 0x10_0f00 a && ltb a 0x10_1000
 
--- The page with the code of the stub, which is all that `Evaluate` runs. What it may change isn't code.
+-- Where the code of the stub is: in a page before the tables, from `start` on, and in one after them. The doors are
+-- code too.
+abbrev pub is_between : (start a : PAddr) → Bool
+is_between start a = cond (ltb a 0x10_0f00) (leb start a) (leb 0x10_5000 a && ltb a 0x10_5f80) || is_door a
+
+-- That is all that `Evaluate` runs. What it may change isn't code.
 abbrev pub is_text : PAddr → Bool
-is_text a = leb 0x10_0000 a && ltb a 0x10_0f00 && not (is_task a)
+is_text a = is_between 0x10_0000 a && not (is_task a)
 
 -- A fetch asks for at least one byte.
 abbrev pub is_code : Loc → Bool
@@ -140,9 +172,9 @@ same_at place m m' x a rest =
     claim (record x { rip = Bits.zext 64 (m' place) }, a)
       (record x { rip = Bits.zext 64 (m place) }, a) rest
 
--- The kernel's part of memory, with the 2 MiB that a process gets.
+-- All that is mapped where it is, for ring 0
 abbrev pub is_low : Bits 64 → Bool
-is_low la = leb 0x10_0000 (toNat la) && ltb (toNat la) 0x80_0000
+is_low la = is_memory (toNat la)
 
 -- Paging stays on once it is.
 abbrev pub still : Regs → Regs → Regs
@@ -175,7 +207,7 @@ mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) (a : Apic) where
   tree catch rest o r m (Prog.ask (Req.fetch loc) k) =
       cond (is_code loc) (tree catch rest o r m (k (some (map m loc)))) none
   tree catch rest o r m (Prog.ask (Req.load loc) k) =
-      cond (all_of is_mine loc) (tree catch rest o r m (k (shown m loc))) none
+      cond (all_of (may_load fixed) loc) (tree catch rest o r m (k (shown m loc))) none
   tree catch rest o r m (Prog.ask (Req.store kind bytes) k) =
       cond (none_of fixed bytes) (tree catch rest o r (overlay bytes m) (k tt)) none
   tree catch rest o r m (Prog.ask (Req.rmw who loc f) k) =

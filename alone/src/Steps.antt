@@ -1,0 +1,193 @@
+-- The processors, signals and platform of a machine, as one of its processors sees them
+
+from Alone.Signals use same_targets
+from Alone.View use platform_of
+from Alone.View use alone
+from Alone.View use sent_to
+from Alone.Machine use only_one
+from Alone.View use processor_of
+from Alone.View use view_of
+from Alone.Reach use Reach
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use Contents
+use X86.Base.Table
+from X86.Config.Choice use Choice
+use X86.Config.Config
+from X86.Config.Config use Config, MsrScope
+use X86.Config.Profile
+from X86.Init use !◌, Fin, eqBits, eqBool, eqFin, eqNat, ◌!=◌, ◌==◌
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Memory use eqAgent
+use X86.Machine.Platform
+from X86.Machine.Platform use Platform
+from X86.Machine.Processor use Processor
+from X86.Machine.Request use PlatformReq, PlatformReq-Ans
+from X86.Machine.Step use Platform-Serve
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, by_cases, get_set_other, get_set_same
+from X86.State.Apic use ApicMessage, ApicSignal, ApicSignal-boots, eqApicSignal
+from X86.Std.Fin use first
+use X86.Std.List
+use X86.Std.Option
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What it changes, if anything, nobody else has a part in.
+abbrev pub is_private : PlatformReq → Bool
+is_private (PlatformReq.invlpgb _) = false
+is_private (PlatformReq.writeMsr _ _) = false
+is_private _ = true
+
+mod _ {n : ℕ} (cfg : Config n) (k : Fin n) (ours : Reach) (frozen : Contents) where
+  abbrev V : X86Machine n → X86Machine 1
+  V = view_of k ours frozen
+
+  abbrev one : Fin 1
+  one = first 0
+
+  abbrev P : Processor → Processor
+  P = processor_of ours
+
+  -- ## Processors and signals
+
+  pub processors_mine : (s : X86Machine n) (c : Processor)
+      → Table.ofFn (λ (_ : Fin 1). P (Table.get (Table.set s.processors k c) k))
+        ≡ Table.set (V s).processors one (P c)
+  unfolding Table.get Table.ofFn
+  processors_mine s c = Table.ext _ _ λ i.
+      ap P (get_set_same s.processors k c)
+      ∙ sym (get_set_same (V s).processors one (P c))
+      ∙ ap (Table.get (Table.set (V s).processors one (P c))) (sym (only_one i))
+
+  pub processors_other : (s : X86Machine n) (i : Fin n) (c : Processor)
+      → (k == i) ≡ false
+      → Table.ofFn (λ (_ : Fin 1). P (Table.get (Table.set s.processors i c) k)) ≡ (V s).processors
+  unfolding Table.get Table.ofFn
+  processors_other s i c other = Table.ext _ _ λ _. ap P (get_set_other s.processors i k c other)
+
+  pub the_same : (s : X86Machine n) → Table.get (V s).processors one ≡ P (Table.get s.processors k)
+  unfolding Table.get Table.ofFn
+  the_same s = refl
+
+  abbrev Signals : Type 0
+  Signals = List (Fin n × ApicSignal)
+
+  pub sent_append : (xs ys : Signals) → sent_to k (xs ++ ys) ≡ sent_to k xs ++ sent_to k ys
+  sent_append [] ys = refl
+  sent_append ((i, m) ∷ rest) ys =
+      by_cases (i == k) (λ mine. rw mine (ap ((one, m) ∷◌) (sent_append rest ys)))
+        λ other. rw other (sent_append rest ys)
+
+  pub sent_mine :
+      (m : ApicSignal) (rest : Signals) → sent_to k ((k, m) ∷ rest) ≡ (one, m) ∷ sent_to k rest
+  sent_mine m rest = rw (beq_self k) refl
+
+  pub sent_other : (i : Fin n) (m : ApicSignal) (rest : Signals)
+      → (i == k) ≡ false
+      → sent_to k ((i, m) ∷ rest) ≡ sent_to k rest
+  sent_other i m rest other = rw other refl
+
+  pub may_arrive : (before : Signals) (m : ApicSignal)
+      → Platform.mayArrive cfg before k m ≡ true
+      → Platform.mayArrive (alone cfg k) (sent_to k before) one m ≡ true
+  unfolding Platform.mayArrive
+  may_arrive before m may =
+      or_right (Profile.allows cfg.profile Choice.startupUnordered || ! ApicSignal-boots m)
+        (all_there before) may
+    where
+      or_right : (a : Bool) {b c : Bool} → (b ≡ true → c ≡ true) → a || b ≡ true → a || c ≡ true
+      or_right true f h = refl
+      or_right false f h = f h
+
+      left_of : (a b : Bool) → a && b ≡ true → a ≡ true
+      left_of true b h = refl
+      left_of false b h = h
+
+      right_of : (a b : Bool) → a && b ≡ true → b ≡ true
+      right_of true b h = h
+      right_of false b h = absurd (false≢true h)
+
+      dropped : (a b : Bool) → a ≡ true → (! a) || b ≡ true → b ≡ true
+      dropped true b _ h = h
+      dropped false b h _ = absurd (false≢true h)
+
+      both : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+      both true b _ h = h
+      both false b h _ = absurd (false≢true h)
+
+      all_there : (before : Signals)
+          → List.all before (λ x. x.0 != k || (m == ApicSignal.init && ApicSignal-boots x.1)) ≡ true
+          → List.all
+              (sent_to k before)
+              (λ x. x.0 != one || (m == ApicSignal.init && ApicSignal-boots x.1))
+            ≡ true
+      all_there [] h = refl
+      all_there ((i, x) ∷ rest) h =
+          by_cases (i == k)
+            (λ mine. rw mine (
+              both _ _ (dropped (i == k) _ mine (left_of _ _ h)) (all_there rest (right_of _ _ h))))
+            λ other. rw other (all_there rest (right_of _ _ h))
+
+  -- ## The platform
+
+  pub post_seen : (p : Platform n) (m : ApicMessage)
+      → platform_of k (Platform.post p (Platform.targets cfg m))
+        ≡ Platform.post (platform_of k p) (Platform.targets (alone cfg k) m)
+  unfolding Platform.post
+  post_seen p m i = record (platform_of k p) {
+    inFlight =
+        (sent_append p.inFlight (Platform.targets cfg m)
+            ∙ ap (sent_to k p.inFlight ++◌) (same_targets cfg k m))
+          i;
+  }
+
+  pub platform_mine :
+      {p t : Platform n} {q : PlatformReq} {a : PlatformReq-Ans q}
+      → Platform-Serve cfg p k q a t
+      → p.shootdowns ≡ []
+      → is_private q ≡ true
+      → Platform-Serve (alone cfg k) (platform_of k p) one q a (platform_of k t)
+  unfolding Platform.shootdownPending Platform.getMsr Platform.owner Table.get Table.ofFn
+  platform_mine Platform-Serve.invlpgb calm own = absurd (false≢true own)
+  platform_mine {p} Platform-Serve.tlbsync calm own =
+      subst⁻¹
+        (λ a.
+          Platform-Serve (alone cfg k) (platform_of k p) one PlatformReq.tlbsync a
+            (platform_of k p))
+        (ap (λ xs. List.any xs λ x. x.issuer == k) calm) Platform-Serve.tlbsync
+  platform_mine {p} (Platform-Serve.readMsr {index}) calm own =
+      subst
+        (λ a.
+          Platform-Serve (alone cfg k) (platform_of k p) one (PlatformReq.readMsr index) a
+            (platform_of k p))
+        (go (cfg.msrScope index)) Platform-Serve.readMsr
+    where
+      go : (scope : Option _)
+          → Option.map
+              (λ scope.
+                Table.get
+                  (Table.get (platform_of k p).msr (Platform.owner (alone cfg k) one scope))
+                  index)
+              scope
+            ≡ Option.map
+                (λ scope. Table.get (Table.get p.msr (Platform.owner cfg k scope)) index)
+                scope
+      go none = refl
+      go (some MsrScope.processor) = refl
+      go (some MsrScope.core) = refl
+      go (some MsrScope.socket) = refl
+  platform_mine Platform-Serve.writeMsr calm own = absurd (false≢true own)
+  platform_mine {p} (Platform-Serve.ipi {m}) calm own =
+      subst⁻¹ (Platform-Serve (alone cfg k) (platform_of k p) one (PlatformReq.ipi m) tt)
+        (post_seen p m) Platform-Serve.ipi
+  platform_mine Platform-Serve.eoi calm own = Platform-Serve.eoi
+  platform_mine Platform-Serve.portIn calm own = Platform-Serve.portIn
+  platform_mine Platform-Serve.portOut calm own = Platform-Serve.portOut
+  platform_mine Platform-Serve.random calm own = Platform-Serve.random
+  platform_mine Platform-Serve.clock calm own = Platform-Serve.clock
+
+pub beq_flip : {n : ℕ} (i j : Fin n) → (i == j) ≡ false → (j == i) ≡ false
+beq_flip i j other =
+    beq_false_of_ne j i λ same. false≢true (sym other ∙ ap (i ==◌) same ∙ beq_self i)

@@ -1,19 +1,18 @@
--- The table of a kernel's system calls, in place of Linux's. Two use an IO port, a byte at a time. Three
--- are for processes in ring 3: they write and read a window of memory that ring 3 has too, and run the
--- process whose registers are there. The last is how a panic reports itself, and shows nothing here.
+-- The table of a kernel's system calls, in place of Linux's. Two use an IO port, a byte at a time. One runs
+-- a process in ring 3. The last is how a panic reports itself, and shows nothing here.
 --
 -- Rattle's compiler has every call's signature built in, and only for Linux's calls. So these go by the
 -- names of ones with signatures that fit. The names are all that they share with Linux's.
 
-from KernelSession.Ports use Wires, first_core, second_core
-from Prim.Native.Nat use zero, ℕ
+from KernelSession.Ports use first_core
+from Prim.Native.Nat use zero, ℕ, ◌*◌
 from Prim.Native.String use String
 from RattleDenotation.Intrinsics use null
 from RattleDenotation.Platform use Buffer, Footprint, SystemCall
 from RattleGuarantees.Calls use is_named
 from RattleIntegers.Integer use pos, ℤ
-from RattleLanguage.Syntax use u32, u64
-from RattleLanguage.Value use Value, int
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Value use Value, int, ptr
 from RattleStatements.Linking.Bare {0} use bare_calls
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -29,28 +28,14 @@ out_name = "fchmod"
 abbrev pub in_name : String
 in_name = "getsid"
 
--- It takes a word's place in the window and the word, and answers 0.
-abbrev pub poke_name : String
-poke_name = "ftruncate"
+-- It takes the image of a process, runs that until it traps, and leaves the image as it then is. It
+-- answers 0. This is no use of a port: the kernel passes through a gate of the boot stub for it.
+abbrev pub run_name : String
+run_name = "poll"
 
--- It takes a word's place in the window, and another word that means nothing. It answers the first word.
-abbrev pub peek_name : String
-peek_name = "dup2"
-
--- It runs the process until it traps, and answers 0.
-abbrev pub enter_name : String
-enter_name = "sync"
-
--- These are no use of a port. The kernel passes through a gate of the boot stub for each.
-abbrev pub is_gate : (name : String) → Bool
-is_gate name = is_named poke_name name || (is_named peek_name name || is_named enter_name name)
-
-abbrev pub is_end_of : Wires → (port : ℕ) → Bool
-is_end_of core port = eqb port core.exit || eqb port core.overflow
-
--- A core may not say for itself or for another one that it is done.
+-- A byte to one of these ends the machine.
 abbrev pub ends_at : (port : ℕ) → Bool
-ends_at port = is_end_of first_core port || is_end_of second_core port
+ends_at port = eqb port first_core.exit || eqb port first_core.overflow
 
 abbrev pub is_port : (number : ℕ) → Bool
 is_port number = ltb number 0x1_0000
@@ -75,13 +60,12 @@ abbrev pub in_footprint : List Value → Option Footprint
 in_footprint [ int u32 (pos port) ] = shows [ port ]
 in_footprint _ = none
 
-abbrev pub poke_footprint : List Value → Option Footprint
-poke_footprint [ int u32 (pos index), int u64 (pos word) ] = shows [ index, word ]
-poke_footprint _ = none
-
-abbrev pub enter_footprint : List Value → Option Footprint
-enter_footprint [] = shows []
-enter_footprint _ = none
+-- The image is in so many entries of 8 bytes, and the last argument means nothing.
+abbrev pub run_footprint : List Value → Option Footprint
+run_footprint [ ptr start, int u32 (pos entries), int u32 (pos nothing) ] =
+    let image : Buffer = record { start = start; size = entries * 8 } in
+    some (record { arguments = [ entries, nothing ]; sent = [ image ]; filled = [ image ] })
+run_footprint _ = none
 
 abbrev pub is_nothing : ℤ → Bool
 is_nothing (pos zero) = true
@@ -114,20 +98,12 @@ in_row = record {
   can_answer = λ _ _. (pos 0, refl, refl);
 }
 
-abbrev pub poke_row : SystemCall
-poke_row = record out_row { footprint = λ _ _. poke_footprint }
-
-abbrev pub enter_row : SystemCall
-enter_row = record out_row { footprint = λ _ _. enter_footprint }
-
--- The process may have left any word there.
-abbrev pub peek_row : SystemCall
-peek_row = record in_row { footprint = λ _ _. out_footprint; allows = λ _ _. true; can_answer = λ _ _. (pos 0, refl, refl) }
+-- The process may leave anything in its image.
+abbrev pub run_row : SystemCall
+run_row = record out_row { footprint = λ _ _. run_footprint }
 
 abbrev pub port_calls : (name : String) → Option SystemCall
 port_calls name =
     cond (is_named out_name name) (some out_row)
       (cond (is_named in_name name) (some in_row)
-        (cond (is_named poke_name name) (some poke_row)
-          (cond (is_named peek_name name) (some peek_row)
-            (cond (is_named enter_name name) (some enter_row) (bare_calls name)))))
+        (cond (is_named run_name name) (some run_row) (bare_calls name)))

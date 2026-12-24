@@ -1,0 +1,301 @@
+-- Writes, with only the bytes that lie in one region. There they do the same as before.
+
+from X86.Proofs.Basics use eq_of_beq
+from Alone.Reach use Within
+from X86.Base.Address use Bytes, Bytes-loc, Loc, PAddr, byteAfter, overlap
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use !◌, eqBits, eqBool, eqFin, eqNat, ◌==◌
+from X86.Machine.Memory use
+    BufferEntry, BufferEntry-bytes, BufferEntry-isFence, BufferEntry-passes, BufferEntry-snooped,
+    BufferEntry-unordered, BufferedFence, StoreKind, eqAgent, forwardsWhole
+from X86.Proofs.Basics use and_left, and_right, beq_false_of_ne, by_cases
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+use X86.Std.Option
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], reverse-cons, ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- None of these is in the region
+abbrev pub Apart : (PAddr → Bool) → Loc → Type 0
+Apart near loc = (a : PAddr) → a ∈ loc → near a ≡ false
+
+pub never_there : (loc : Loc) (a : PAddr) → ¬ (a ∈ loc) → List.contains loc a ≡ false
+never_there [] a none = refl
+never_there (x ∷ rest) a none =
+    by_cases (a == x)
+      (λ same. absurd (none (subst (λ x. a ∈ x ∷ rest) (eq_of_beq a x same) ◌∈◌.head)))
+      λ other. rw other (never_there rest a λ listed. none (◌∈◌.tail listed))
+
+pub is_there : (loc : Loc) (a : PAddr) → List.contains loc a ≡ true → a ∈ loc
+is_there [] a never = absurd (false≢true never)
+is_there (x ∷ rest) a found =
+    by_cases (a == x) (λ same. subst (λ x. a ∈ x ∷ rest) (eq_of_beq a x same) ◌∈◌.head)
+      λ other. ◌∈◌.tail (is_there rest a (rw other at found))
+
+pub map_append : {A B : Type 0} (f : A → B) (xs ys : List A)
+    → List.map f (xs ++ ys) ≡ List.map f xs ++ List.map f ys
+map_append f [] ys = refl
+map_append f (x ∷ xs) ys = ap (f x ∷◌) (map_append f xs ys)
+
+pub map_reverse :
+    {A B : Type 0} (f : A → B) (xs : List A) → List.reverse (List.map f xs) ≡ List.map f (List.reverse xs)
+map_reverse f [] = refl
+map_reverse f (x ∷ xs) =
+    reverse-cons (f x) (List.map f xs)
+    ∙ ap (◌++ [ f x ]) (map_reverse f xs)
+    ∙ sym (map_append f (List.reverse xs) [ x ])
+    ∙ ap (List.map f) (sym (reverse-cons x xs))
+
+mod _ (near : PAddr → Bool) where
+  -- The bytes in the region
+  abbrev pub masked : Bytes → Bytes
+  masked = List.filter λ y. near y.0
+
+  pub apart_from : {a b : PAddr} → near a ≡ true → near b ≡ false → (a == b) ≡ false
+  apart_from {a} {b} here far = beq_false_of_ne a b λ same. true≢false (sym here ∙ ap near same ∙ far)
+
+  -- ## Bytes
+
+  pub masked_all : (bytes : Bytes) → Within near (Bytes-loc bytes) → masked bytes ≡ bytes
+  unfolding Bytes-loc
+  masked_all [] inside = refl
+  masked_all (y ∷ rest) inside =
+      rw (inside y.0 ◌∈◌.head) (ap (y ∷◌) (masked_all rest λ a listed. inside a (◌∈◌.tail listed)))
+
+  pub masked_none : (bytes : Bytes) → Apart near (Bytes-loc bytes) → masked bytes ≡ []
+  unfolding Bytes-loc
+  masked_none [] apart = refl
+  masked_none (y ∷ rest) apart =
+      rw (apart y.0 ◌∈◌.head) (masked_none rest λ a listed. apart a (◌∈◌.tail listed))
+
+  pub writes_here : (bytes : Bytes) (a : PAddr) (b : Byte)
+      → near a ≡ true
+      → byteAfter a b (masked bytes) ≡ byteAfter a b bytes
+  unfolding byteAfter
+  writes_here [] a b here = refl
+  writes_here (y ∷ rest) a b here =
+      by_cases (near y.0) (λ kept. rw kept (writes_here rest a _ here))
+        λ far. rw far (rw (apart_from here far) (writes_here rest a b here))
+
+  pub writes_nowhere_else : (bytes : Bytes) (a : PAddr) (b : Byte)
+      → near a ≡ false
+      → byteAfter a b (masked bytes) ≡ b
+  unfolding byteAfter
+  writes_nowhere_else [] a b far = refl
+  writes_nowhere_else (y ∷ rest) a b far =
+      by_cases (near y.0)
+        (λ kept.
+          let other : (a == y.0) ≡ false =
+            beq_false_of_ne a y.0 λ same. true≢false (sym kept ∙ ap near (sym same) ∙ far) in
+          rw kept (rw other (writes_nowhere_else rest a b far)))
+        λ dropped. rw dropped (writes_nowhere_else rest a b far)
+
+  -- Which of the bytes at `a` it has
+  pub lists_here : (bytes : Bytes) (a : PAddr)
+      → near a ≡ true
+      → List.contains (Bytes-loc (masked bytes)) a ≡ List.contains (Bytes-loc bytes) a
+  unfolding Bytes-loc
+  lists_here [] a here = refl
+  lists_here (y ∷ rest) a here =
+      by_cases (near y.0) (λ kept. rw kept (ap ((a == y.0) ||◌) (lists_here rest a here)))
+        λ far. rw far (rw (apart_from here far) (lists_here rest a here))
+
+  pub lists_nowhere_else : (bytes : Bytes) (a : PAddr)
+      → near a ≡ false
+      → List.contains (Bytes-loc (masked bytes)) a ≡ false
+  unfolding Bytes-loc
+  lists_nowhere_else [] a far = refl
+  lists_nowhere_else (y ∷ rest) a far =
+      by_cases (near y.0)
+        (λ kept.
+          let other : (a == y.0) ≡ false =
+            beq_false_of_ne a y.0 λ same. true≢false (sym kept ∙ ap near (sym same) ∙ far) in
+          rw kept (rw other (lists_nowhere_else rest a far)))
+        λ dropped. rw dropped (lists_nowhere_else rest a far)
+
+  pub overlaps_here : (loc : Loc) (bytes : Bytes)
+      → Within near loc
+      → overlap loc (Bytes-loc (masked bytes)) ≡ overlap loc (Bytes-loc bytes)
+  unfolding overlap
+  overlaps_here [] bytes inside = refl
+  overlaps_here (a ∷ rest) bytes inside = λ i.
+      lists_here bytes a (inside a ◌∈◌.head) i
+      || overlaps_here rest bytes (λ a listed. inside a (◌∈◌.tail listed)) i
+
+  first_not : (a b : Bool) → (a || b) ≡ false → a ≡ false
+  first_not false b h = refl
+  first_not true b h = h
+
+  then_not : (a b : Bool) → (a || b) ≡ false → b ≡ false
+  then_not false b h = h
+  then_not true b h = absurd (true≢false h)
+
+  pub overlaps_less : (young old : Bytes)
+      → overlap (Bytes-loc young) (Bytes-loc old) ≡ false
+      → overlap (Bytes-loc (masked young)) (Bytes-loc (masked old)) ≡ false
+  unfolding overlap Bytes-loc
+  overlaps_less [] old apart = refl
+  overlaps_less (y ∷ rest) old apart =
+      let after = overlaps_less rest old (then_not (List.contains (Bytes-loc old) y.0) _ apart) in
+      by_cases (near y.0)
+        (λ kept.
+          rw kept (
+            rw (lists_here old y.0 kept ∙ first_not (List.contains (Bytes-loc old) y.0) _ apart)
+              after))
+        λ dropped. rw dropped after
+
+  -- ## Several writes, one after the other
+
+  pub written_here : (stores : List Bytes) (a : PAddr) (b : Byte)
+      → near a ≡ true
+      → List.foldl (byteAfter a) b (List.map masked stores) ≡ List.foldl (byteAfter a) b stores
+  written_here [] a b here = refl
+  written_here (bytes ∷ rest) a b here =
+      ap (λ b. List.foldl (byteAfter a) b (List.map masked rest)) (writes_here bytes a b here)
+      ∙ written_here rest a _ here
+
+  pub avoided_here : (stores : List Bytes) (loc : Loc)
+      → Within near loc
+      → List.any (List.map masked stores) (λ s. overlap loc (Bytes-loc s))
+        ≡ List.any stores (λ s. overlap loc (Bytes-loc s))
+  avoided_here [] loc inside = refl
+  avoided_here (bytes ∷ rest) loc inside =
+      λ i. overlaps_here loc bytes inside i || avoided_here rest loc inside i
+
+  covers_here : (bytes : Bytes) (loc : Loc)
+      → Within near loc
+      → List.all loc (List.contains (Bytes-loc (masked bytes)))
+        ≡ List.all loc (List.contains (Bytes-loc bytes))
+  covers_here bytes [] inside = refl
+  covers_here bytes (a ∷ rest) inside = λ i.
+      lists_here bytes a (inside a ◌∈◌.head) i
+      && covers_here bytes rest (λ a listed. inside a (◌∈◌.tail listed)) i
+
+  pub forwards_here : (stores : List Bytes) (loc : Loc)
+      → Within near loc
+      → forwardsWhole (List.map masked stores) loc ≡ forwardsWhole stores loc
+  unfolding forwardsWhole
+  forwards_here stores loc inside =
+      ap
+          (λ stores.
+            Option.all (λ newest. List.all loc (List.contains (Bytes-loc newest)))
+              (List.find? (λ s. overlap loc (Bytes-loc s)) stores))
+          (map_reverse masked stores)
+        ∙ go (List.reverse stores)
+    where
+      go : (stores : List Bytes)
+          → Option.all (λ newest. List.all loc (List.contains (Bytes-loc newest)))
+              (List.find? (λ s. overlap loc (Bytes-loc s)) (List.map masked stores))
+            ≡ Option.all (λ newest. List.all loc (List.contains (Bytes-loc newest)))
+                (List.find? (λ s. overlap loc (Bytes-loc s)) stores)
+      go [] = refl
+      go (bytes ∷ rest) =
+          by_cases (overlap loc (Bytes-loc bytes))
+            (λ meets.
+              rw (overlaps_here loc bytes inside ∙ meets) (rw meets (covers_here bytes loc inside)))
+            λ misses. rw (overlaps_here loc bytes inside ∙ misses) (rw misses (go rest))
+
+  -- ## Buffers
+
+  abbrev pub masked_entry : BufferEntry → BufferEntry
+  masked_entry (BufferEntry.write kind bytes) = BufferEntry.write kind (masked bytes)
+  masked_entry (BufferEntry.fence kind) = BufferEntry.fence kind
+
+  pub entry_bytes : (e : BufferEntry)
+      → BufferEntry-bytes (masked_entry e) ≡ masked (BufferEntry-bytes e)
+  unfolding BufferEntry-bytes
+  entry_bytes (BufferEntry.write _ _) = refl
+  entry_bytes (BufferEntry.fence _) = refl
+
+  pub entries_bytes : (q : List BufferEntry)
+      → List.map BufferEntry-bytes (List.map masked_entry q)
+        ≡ List.map masked (List.map BufferEntry-bytes q)
+  entries_bytes [] = refl
+  entries_bytes (e ∷ rest) = λ i. entry_bytes e i ∷ entries_bytes rest i
+
+  pub same_snooped : (e : BufferEntry) → BufferEntry-snooped (masked_entry e) ≡ BufferEntry-snooped e
+  unfolding BufferEntry-snooped X86.Machine.Memory.BufferEntry-isWrite
+  same_snooped (BufferEntry.write _ _) = refl
+  same_snooped (BufferEntry.fence _) = refl
+
+  pub same_fences : (kind : BufferedFence) (q : List BufferEntry)
+      → List.any (List.map masked_entry q) (BufferEntry-isFence kind)
+        ≡ List.any q (BufferEntry-isFence kind)
+  unfolding BufferEntry-isFence
+  same_fences kind [] = refl
+  same_fences kind (e ∷ rest) = λ i. one e i || same_fences kind rest i
+    where
+      one : (e : BufferEntry)
+          → BufferEntry-isFence kind (masked_entry e) ≡ BufferEntry-isFence kind e
+      one (BufferEntry.write _ _) = refl
+      one (BufferEntry.fence _) = refl
+
+  same_order : (p : Profile) (young old : BufferEntry)
+      → BufferEntry-unordered p (masked_entry young) (masked_entry old)
+        ≡ BufferEntry-unordered p young old
+  unfolding BufferEntry-unordered
+  same_order p (BufferEntry.write StoreKind.plain _) (BufferEntry.write StoreKind.plain _) = refl
+  same_order p (BufferEntry.write StoreKind.plain _) (BufferEntry.write StoreKind.string _) = refl
+  same_order p (BufferEntry.write StoreKind.plain _) (BufferEntry.write StoreKind.nonTemporal _) = refl
+  same_order p (BufferEntry.write StoreKind.plain _) (BufferEntry.fence BufferedFence.sfence) = refl
+  same_order p (BufferEntry.write StoreKind.plain _) (BufferEntry.fence BufferedFence.mfence) = refl
+  same_order p (BufferEntry.write StoreKind.plain _) (BufferEntry.fence BufferedFence.endString) = refl
+  same_order p (BufferEntry.write StoreKind.string _) (BufferEntry.write StoreKind.plain _) = refl
+  same_order p (BufferEntry.write StoreKind.string _) (BufferEntry.write StoreKind.string _) = refl
+  same_order p (BufferEntry.write StoreKind.string _) (BufferEntry.write StoreKind.nonTemporal _) = refl
+  same_order p (BufferEntry.write StoreKind.string _) (BufferEntry.fence BufferedFence.sfence) = refl
+  same_order p (BufferEntry.write StoreKind.string _) (BufferEntry.fence BufferedFence.mfence) = refl
+  same_order p (BufferEntry.write StoreKind.string _) (BufferEntry.fence BufferedFence.endString) = refl
+  same_order p (BufferEntry.write StoreKind.nonTemporal _) (BufferEntry.write StoreKind.plain _) = refl
+  same_order p (BufferEntry.write StoreKind.nonTemporal _) (BufferEntry.write StoreKind.string _) = refl
+  same_order p (BufferEntry.write StoreKind.nonTemporal _) (BufferEntry.write StoreKind.nonTemporal _) = refl
+  same_order p (BufferEntry.write StoreKind.nonTemporal _) (BufferEntry.fence BufferedFence.sfence) = refl
+  same_order p (BufferEntry.write StoreKind.nonTemporal _) (BufferEntry.fence BufferedFence.mfence) = refl
+  same_order p (BufferEntry.write StoreKind.nonTemporal _) (BufferEntry.fence BufferedFence.endString) = refl
+  same_order p (BufferEntry.fence BufferedFence.sfence) (BufferEntry.write StoreKind.plain _) = refl
+  same_order p (BufferEntry.fence BufferedFence.sfence) (BufferEntry.write StoreKind.string _) = refl
+  same_order p (BufferEntry.fence BufferedFence.sfence) (BufferEntry.write StoreKind.nonTemporal _) = refl
+  same_order p (BufferEntry.fence BufferedFence.sfence) (BufferEntry.fence BufferedFence.sfence) = refl
+  same_order p (BufferEntry.fence BufferedFence.sfence) (BufferEntry.fence BufferedFence.mfence) = refl
+  same_order p (BufferEntry.fence BufferedFence.sfence) (BufferEntry.fence BufferedFence.endString) = refl
+  same_order p (BufferEntry.fence BufferedFence.mfence) (BufferEntry.write StoreKind.plain _) = refl
+  same_order p (BufferEntry.fence BufferedFence.mfence) (BufferEntry.write StoreKind.string _) = refl
+  same_order p (BufferEntry.fence BufferedFence.mfence) (BufferEntry.write StoreKind.nonTemporal _) = refl
+  same_order p (BufferEntry.fence BufferedFence.mfence) (BufferEntry.fence BufferedFence.sfence) = refl
+  same_order p (BufferEntry.fence BufferedFence.mfence) (BufferEntry.fence BufferedFence.mfence) = refl
+  same_order p (BufferEntry.fence BufferedFence.mfence) (BufferEntry.fence BufferedFence.endString) = refl
+  same_order p (BufferEntry.fence BufferedFence.endString) (BufferEntry.write StoreKind.plain _) = refl
+  same_order p (BufferEntry.fence BufferedFence.endString) (BufferEntry.write StoreKind.string _) = refl
+  same_order p (BufferEntry.fence BufferedFence.endString) (BufferEntry.write StoreKind.nonTemporal _) = refl
+  same_order p (BufferEntry.fence BufferedFence.endString) (BufferEntry.fence BufferedFence.sfence) = refl
+  same_order p (BufferEntry.fence BufferedFence.endString) (BufferEntry.fence BufferedFence.mfence) = refl
+  same_order p (BufferEntry.fence BufferedFence.endString) (BufferEntry.fence BufferedFence.endString) = refl
+
+  passes : (p : Profile) (young old : BufferEntry)
+      → BufferEntry-passes p young old ≡ true
+      → BufferEntry-passes p (masked_entry young) (masked_entry old) ≡ true
+  unfolding BufferEntry-passes
+  passes p young old may =
+      rw (same_order p young old
+          ∙ and_left (BufferEntry-unordered p young old) (! overlap (Bytes-loc (BufferEntry-bytes young)) (Bytes-loc (BufferEntry-bytes old)))
+              may,
+          entry_bytes young,
+          entry_bytes old)
+        (rw (overlaps_less (BufferEntry-bytes young) (BufferEntry-bytes old) (not_so _ (and_right (BufferEntry-unordered p young old) _ may)))
+          refl)
+    where
+      not_so : (b : Bool) → (! b) ≡ true → b ≡ false
+      not_so false _ = refl
+      not_so true h = absurd (false≢true h)
+
+  pub passes_all : (p : Profile) (e : BufferEntry) (older : List BufferEntry)
+      → List.all older (BufferEntry-passes p e) ≡ true
+      → List.all (List.map masked_entry older) (BufferEntry-passes p (masked_entry e)) ≡ true
+  passes_all p e [] ready = refl
+  passes_all p e (old ∷ rest) ready =
+      rw (passes p e old (and_left (BufferEntry-passes p e old) _ ready))
+        (passes_all p e rest (and_right (BufferEntry-passes p e old) _ ready))

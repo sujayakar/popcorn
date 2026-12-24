@@ -1,11 +1,16 @@
 -- What the proof needs of an image, and what the loader's memory then holds.
 
-from Microkernel.Handoff use IsAt
-from Microkernel.Boots use base_of, entry_of
+from Microkernel.Stub.Known use IsCode
+from X86.Proofs.Basics use by_cases
+from Microkernel.Stub.Known use offset
+from Alone.Stub use first_copy
+from Alone.Stub use is_door
+from Alone.Handoff use IsAt
 from Microkernel.Stub.Booting use task, task_bytes
 from Microkernel.Stub.Enters use overlay_same
-from Microkernel.Stub.Evaluate use Mem, is_task
+from Microkernel.Stub.Evaluate use Mem, is_between, is_task
 use Microkernel.Stub.Known
+from Microkernel.Stub.Known use placed_code
 from Microkernel.Stub.Known use byte_at, is_slot
 use Microkernel.Stub.Tables
 from Microkernel.Stub.Tables use HasTables, word
@@ -42,21 +47,24 @@ HasTable image offset level =
 -- `boot.bin` is in the image, but for its other bytes, which the stub never reads. `slot` has the
 -- bytes of the kernel's entry.
 pub record HasStub (slot : ℕ → Bits 8) (image : List ℕ) : Type 0 where
-  pub base : base_of image ≡ 0x10_0000
-  pub entry : entry_of image ≡ 0x10_0b00
   pub has_code : (i : ℕ)
       → 0x20 ≤ i
       → i < 0xf00
       → (i < 0x100) ⊎ (0x104 ≤ i)
       → get_elem? image i ≡ some (byte_at i)
+  pub has_more : (i : ℕ) → 0x5000 ≤ i → i < 0x5f80 → get_elem? image i ≡ some (byte_at i)
   pub has_slot : (i : ℕ) → i < 4 → get_elem? image (0x100 + i) ≡ some (toNat (slot i))
   pub fourth_level : HasTable image 0x1000 PageLevel.pml4
   pub third_level : HasTable image 0x2000 PageLevel.pdpt
   pub second_level : HasTable image 0x3000 PageLevel.pd
   pub first_level : HasTable image 0x4000 PageLevel.pt
 
+-- The doors are in the first copy, wherever this one is.
+abbrev pub HasDoors : Contents → Type 0
+HasDoors contents = (a : PAddr) → is_door a ≡ true → byte_at (a - first_copy) # 8 ≡ Table.get contents a
+
 mod _ {slot : ℕ → Bits 8} {image : List ℕ} (has : HasStub slot image) {contents : Contents}
-    (there : IsAt 0x10_0000 image contents) where
+    (there : IsAt 0x10_0000 image contents) (doors : HasDoors contents) where
   abbrev mem : Mem
   mem a = Table.get contents a
 
@@ -68,7 +76,14 @@ mod _ {slot : ℕ → Bits 8} {image : List ℕ} (has : HasStub slot image) {con
   unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
   byte_is i low high around =
       let e : toNat (mem (0x10_0000 + i)) ≡ byte_at i =
-        there i (byte_at i) low (inl high) (has.has_code i low high around) in
+        there i (byte_at i) low (has.has_code i low high around) in
+      X86.Std.BitVec.ext _ _ (omega (e, X86.Std.BitVec.toNat_lt (mem (0x10_0000 + i))))
+
+  more_is : (i : ℕ) → 0x5000 ≤ i → i < 0x5f80 → mem (0x10_0000 + i) ≡ byte_at i # 8
+  unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  more_is i low high =
+      let e : toNat (mem (0x10_0000 + i)) ≡ byte_at i =
+        there i (byte_at i) omega (has.has_more i low high) in
       X86.Std.BitVec.ext _ _ (omega (e, X86.Std.BitVec.toNat_lt (mem (0x10_0000 + i))))
 
   -- The slot is all that the image leaves open.
@@ -93,28 +108,35 @@ mod _ {slot : ℕ → Bits 8} {image : List ℕ} (has : HasStub slot image) {con
 
       inside_ : (a : PAddr)
           → is_slot a ≡ false
-          → (leb 0x10_0020 a && ltb a 0x10_0f00) ≡ true
-          → byte_at (a - 0x10_0000) # 8 ≡ mem a
-      inside_ a open_ h =
-          let above : 0x10_0020 ≤ a =
-            (leb-eq-true_iff 0x10_0020 a).0 (and_left _ (ltb a 0x10_0f00) h) in
-          let below : a < 0x10_0f00 =
-            (ltb-eq-true_iff a 0x10_0f00).0 (and_right (leb 0x10_0020 a) _ h) in
-          let place : 0x10_0000 + (a - 0x10_0000) ≡ a = omega in
-          sym (byte_is (a - 0x10_0000) omega omega (split (outside_slot a open_))) ∙ ap mem place
+          → is_between 0x10_0020 a ≡ true
+          → byte_at (offset a) # 8 ≡ mem a
+      inside_ a open_ h = go (placed_code 0x10_0020 a h)
         where
+          not_door : (is_door a ≡ false → byte_at (a - 0x10_0000) # 8 ≡ mem a) → byte_at (offset a) # 8 ≡ mem a
+          not_door own = by_cases (is_door a) (λ door. rw door (doors a door)) λ none. rw none (own none)
+
           split :
               (a < 0x10_0100) ⊎ (0x10_0104 ≤ a) → (a - 0x10_0000 < 0x100) ⊎ (0x104 ≤ a - 0x10_0000)
           split (inl l) = inl omega
           split (inr l) = inr omega
 
+          go : IsCode 0x10_0020 a
+              → byte_at (offset a) # 8 ≡ mem a
+          go (inl (above, below)) =
+              let place : 0x10_0000 + (a - 0x10_0000) ≡ a = omega in
+              not_door λ _. sym (byte_is (a - 0x10_0000) omega omega (split (outside_slot a open_))) ∙ ap mem place
+          go (inr (inl (above, below))) =
+              let place : 0x10_0000 + (a - 0x10_0000) ≡ a = omega in
+              not_door λ _. sym (more_is (a - 0x10_0000) omega omega) ∙ ap mem place
+          go (inr (inr door)) = rw door (doors a door)
+
       at_ : (a : PAddr) → Known.image mem a ≡ mem a
-      at_ a = go (is_slot a || is_task a) refl (leb 0x10_0020 a && ltb a 0x10_0f00) refl
+      at_ a = go (is_slot a || is_task a) refl (is_between 0x10_0020 a) refl
         where
           go : (b : Bool)
               → (is_slot a || is_task a) ≡ b
-              → (c : Bool) → (leb 0x10_0020 a && ltb a 0x10_0f00) ≡ c
-              → cond b (mem a) (cond c (byte_at (a - 0x10_0000) # 8) (mem a)) ≡ mem a
+              → (c : Bool) → is_between 0x10_0020 a ≡ c
+              → cond b (mem a) (cond c (byte_at (offset a) # 8) (mem a)) ≡ mem a
           go true _ c _ = refl
           go false _ false _ = refl
           go false open_ true h = inside_ a (either_false _ _ open_) h
@@ -155,7 +177,7 @@ mod _ {slot : ℕ → Bits 8} {image : List ℕ} (has : HasStub slot image) {con
   entry_is offset base level starts far table i l =
       word_is (base + 8 * i) (Tables.entry level i) λ k small. X86.Std.BitVec.ext _ _ (
         subst (λ a. toNat (Table.get contents a) ≡ toNat (Bits.lane (Tables.entry level i) 8 k))
-          omega (there (offset + 8 * i + k) _ omega (inr omega) (table i k l small)))
+          omega (there (offset + 8 * i + k) _ omega (table i k l small)))
 
   pub tables : HasTables contents
   tables = record {

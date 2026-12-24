@@ -1,43 +1,58 @@
 # From a multiboot loader's 32-bit entry to the kernel's 64-bit one, and from there to ring 3 and back.
 #
-# This code runs straight through, with no loop. The tables that it loads are in the image already, and
-# klink lays out the kernel after them, with its .bss as zeros.
+# The cores share one kernel, and each has a copy of this stub, in memory of its own: 8 MiB that start at `REGION`,
+# with the core's tables, its stack, and a window that has the process that it runs. The loader starts the first core,
+# which goes on to the kernel's `main`. It wakes another one when the kernel starts a thread, and that runs the thread.
+#
+# The tables that this loads are in the image already, and klink lays out the kernel after the first copy, with its
+# .bss as zeros.
 #
 # At the jump to the kernel's entry:
-#   - long mode, ring 0, interrupts off, and memory up to WINDOW_END mapped to itself, all of it writable
-#     and executable (TODO: map each segment with its own rights)
+#   - long mode, ring 0, interrupts off, and memory mapped to itself, all of it writable and executable, but for the
+#     windows of the other cores (TODO: map each segment with its own rights)
 #   - SSE and AVX are on, which Rattle's code uses freely
 #   - rbx and rsp have the stack's lowest address and its top
 # A trap in ring 0 prints its number and address to the first serial port, and ends QEMU.
 
-# Each core has a copy of all this, in memory of its own: 8 MiB that start at `REGION`, which is a multiple of
-# 2 MiB. The assembler gets `REGION` and `COM`, the core's serial port, by --defsym.
+# The assembler gets `REGION`, a multiple of 8 MiB, by --defsym.
+.set CORES, 4                           # More than that stay asleep.
+.set COM, 0x3f8
 .set BASE, REGION + 0x100000
 .set LONG_MODE, 0x80
 .set IDT, 0x600
 .set TRAPS, 0x820
-.set GATES, 0xb80                       # klink's stubs know the three below.
-.set POKE, GATES
-.set PEEK, GATES + 0x20
-.set ENTER, 0xe80
-.set ENTERS, 0xe00                      # Where `ENTER` goes on
 .set BEGIN, 0xb00
-.set START, 0xf00                       # Where a core starts if there are two
-.set TRAMPOLINE, 0x8000                 # Where the second one wakes up
-.set OTHER, BASE + 0x800000 + START + 0xc0
-.set OTHER_GDT, BASE + 0x800000 + START + 0xe0
+.set ERASE, 0xb80                       # Where `erased` goes on
+.set ENTERS, 0xe00                      # Where `enter` goes on
+.set ENTER, 0xe80
+.set START, 0xf00                       # Where a core goes on that another one woke
 .set TABLES, 0x1000
-.set PAYLOAD, 0x5000                    # klink knows this too,
+.set MORE, 0x5000                       # More code
+.set RUN, MORE
+.set BACK, MORE + 0x80
+.set RESERVE, MORE + 0x100
+.set RELEASE, MORE + 0x180
+.set AWAY, MORE + 0x1a0
+.set PARK, MORE + 0x1c0
+.set ADOPT, MORE + 0x200
+.set LAUNCH, MORE + 0x240
+.set DOORS, MORE + 0xf00                # klink's stubs know these: a kernel goes through them.
+.set OWN, MORE + 0xf80                  # What a core notes for itself
+.set PAYLOAD, 0x6000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
-.set STACK_BOTTOM, REGION + 0x400000
-.set STACK_TOP, REGION + 0x5f0000
-.set WINDOW, REGION + 0x600000         # The process that runs. Its code and its memory come first, a page each.
+.set TRAMPOLINES, 0x8000                # Where the cores wake up, each in a page of its own
+.set STACK_SIZE, 0x1f0000
+.set STACKS, 0x400000                   # Where the first core's is
+.set STACK_BOTTOM, REGION + STACKS
+.set STACK_TOP, STACK_BOTTOM + STACK_SIZE
+.set WINDOW, REGION + 0x600000          # The process that runs. Its code and its memory come first, a page each.
 .set VIRTUAL, 0x8000000                 # Ring 3 has those two pages here, and nothing else.
-.set WINDOW_END, REGION + 0x800000
-.set PROCESS, WINDOW_END - 22 * 8       # Its registers are at the end, where a trap from ring 3 pushes.
+.set PROCESS, WINDOW + 0x2000           # Its registers follow.
+.set PROCESS_END, PROCESS + 22 * 8      # A trap from ring 3 pushes from here down.
+.set IMAGE, PROCESS_END - WINDOW        # All of this, in bytes
 .set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
-.set PERIOD, 10000000                   # Between two interrupts of the timer: 10 ms if its clock has 1 GHz, as QEMU's
+.set PERIOD, 50000000                   # Between two interrupts of the timer: 50 ms if its clock has 1 GHz, as QEMU's
 .set DEBUG_EXIT, 0xf4
 .set TRAP_STATUS, 0x7f
 
@@ -104,7 +119,7 @@ default_mxcsr: .long 0x1f80             # Mask every exception, and round to nea
 .balign 8, 0
 default_flags: .quad 2                  # None. That bit is always set.
 .org ENTRY_SLOT
-entry_slot: .long 0                     # klink puts the kernel's entry here.
+entry_slot: .long BASE + ADOPT          # In the first copy, klink puts the kernel's entry here.
 
 .balign 8, 0
 gdt:                                    # Both are marked as accessed, so loading them writes nothing.
@@ -113,7 +128,7 @@ gdt:                                    # Both are marked as accessed, so loadin
     .quad 0x00cf93000000ffff            # Ring 0 data
     .quad 0x00cff3000000ffff            # Ring 3 data
     .quad 0x00affb000000ffff            # Ring 3 code, 64-bit
-    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16) << 32)
+    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16 & 0xff) << 32) + (BASE >> 24 << 56)
     .quad 0
 .set USER_DATA, 0x1b
 .set USER_CODE, 0x23
@@ -134,7 +149,7 @@ idt_pointer:
     .long 0
 task:
     .long 0
-    .quad WINDOW_END
+    .quad PROCESS_END
     .fill 0x66 - 12, 1, 0                # It ends before the map of IO ports, so ring 3 has none.
 
 # An interrupt gate for each vector, which ring 3 can't ask for with an instruction. There is none for
@@ -260,30 +275,11 @@ begin:
     jmp start
 .code64
 
-# The kernel's own code comes here by a jump, with the place to go on at in rcx. That code is compiled, and
-# it is proved to keep to memory of its own. The window isn't, so these are its only ways to use that.
-
-# Puts rsi into the word with the number edi of the window.
-.org POKE
-poke:
-    andl $0x3ffff, %edi                 # So it is in the window, whatever the number.
-    xchgq %rsi, WINDOW(, %rdi, 8)       # A `mov` would leave the word in the processor's store buffer.
-    jmp *%rcx
-
-# Leaves the word with the number edi in rax. It adds 0 to it, so that this waits for the processor's
-# stores too, as the other two do.
-.org PEEK
-peek:
-    andl $0x3ffff, %edi
-    movl $0, %eax
-    lock xaddq %rax, WINDOW(, %rdi, 8)
-    jmp *%rcx
-
-# Runs the process whose registers are at the end of the window until it traps. The registers that a
-# function must keep are then as they were.
+# Runs the process in the window until it traps, and goes on at rcx. The registers that a function must keep are then as
+# they were.
 #
 # Its registers may hold anything here. What `iretq` would trap on is replaced.
-.org GATES + 0x40
+.org ERASE + 0x40
 cleared:
     movl $0x8001003b, %eax              # As above, and TS. This waits for the kernel's own stores, too.
     movq %rax, %cr0
@@ -398,42 +394,9 @@ enter:
     movq %rsi, %rcx
     jmp enters
 
-# With two cores, the image has two copies of all this, and the loader starts the first one here. It wakes the second,
-# whose APIC has the number 1, and goes on to its own `begin`. A processor wakes up in real mode, in the page below
-# 1 MiB that the second message names. So this puts 28 bytes of code there. Each swap is for its lock, which leaves
-# nothing in the processor's store buffer.
+# A core that another one wakes comes here, once `launch` has sent it through its trampoline.
 .org START
 .code32
-start_both:
-    movl $0x1b, %ecx                    # As in `begin`
-    rdmsr
-    orl $0xc00, %eax
-    movl $0, %edx
-    wrmsr
-    .macro put offset, value
-    movl $\value, %eax
-    xchgl %eax, TRAMPOLINE + \offset
-    .endm
-    put 0x00, 0x16010f66                # lgdtl 0x801a
-    put 0x04, 0xb866801a                # movl $0x11, %eax: PE and ET
-    put 0x08, 0x11
-    put 0x0c, 0x0fc48966                # movl %eax, %esp, whose upper half INIT may leave as anything
-    put 0x10, 0xea66c022                # movl %eax, %cr0
-    put 0x14, OTHER                     # ljmpl $8, $OTHER
-    put 0x18, 0x1f0008                  # What `lgdtl` loads: four descriptors,
-    put 0x1c, OTHER_GDT                 # and where they are
-    movl $0x837, %ecx                   # Errors, which are not to interrupt: a message may cause one here
-    movl $0x10000, %eax
-    movl $0, %edx
-    wrmsr
-    movl $0x830, %ecx                   # A message
-    movl $1, %edx                       # to processor 1
-    movl $0x4500, %eax                  # INIT
-    wrmsr
-    movl $0x4600 + TRAMPOLINE / 0x1000, %eax # Start there.
-    wrmsr
-    jmp begin
-
 .org START + 0xc0
 start_other:
     movl $16, %eax
@@ -451,13 +414,13 @@ start_gdt:
     .quad 0
     .quad 0x00cf9b000000ffff            # Ring 0 code, 32-bit
     .quad 0x00cf93000000ffff            # Ring 0 data
-    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16) << 32)
+    .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16 & 0xff) << 32) + (BASE >> 24 << 56)
 .code64
 
-# The kernel's memory in pages of 2 MiB, all for ring 0, and one of these that is the process's. Of that, only the
-# first two pages of 4 KiB are there. Nothing else is mapped, so the processor can't even read ahead from the
-# memory of another core. Every entry is marked as accessed, and as dirty where it maps a page, so the processor
-# never writes to these tables.
+# Memory in pages of 2 MiB, all for ring 0, but for the windows of the other cores. A page of 2 MiB has the process's
+# memory for ring 3, and of that only the first two pages of 4 KiB are there. Nothing else is mapped, so the processor
+# can't even read ahead from the window of another core. Every entry is marked as accessed, and as dirty where it maps
+# a page, so the processor never writes to these tables.
 .org TABLES
 pml4:
     .quad pdpt + 0x27
@@ -468,7 +431,7 @@ pdpt:
 pd:
 .set i, 0
 .rept 512
-    .if 0x200000 * i >= REGION && 0x200000 * i < WINDOW_END
+    .if i < 4 * CORES && (i % 4 != 3 || 0x200000 * i == WINDOW)
     .quad 0x200000 * i + 0xe3
     .elseif 0x200000 * i == VIRTUAL
     .quad pt + 0x27
@@ -482,5 +445,188 @@ pt:
     .quad WINDOW + 0x67
     .quad WINDOW + 0x1000 + 0x67
     .fill 510, 8, 0
+
+# The kernel's code comes to a door by a jump, with the place to go on at in rcx. Each core goes on in its own copy of
+# this stub, which it knows by where its tables are. The kernel's code is compiled, and it is proved to keep to memory
+# of its own. The windows and these copies aren't.
+
+# Runs a process until it traps. The kernel has its image at rdi, with half a word in each word there, and their number
+# in rsi. This puts the image into the window, which is where ring 3 has it, and back.
+.org RUN
+run:
+    cmpq $IMAGE / 4, %rsi
+    jne 2f
+    movq %rcx, OWN + BASE
+    movq %rbx, OWN + BASE + 8
+    movq %rdi, %rbx
+    movl $0, %edi
+1:  movl %edi, %edx                     # Byte n of the image is at n + (n & ~3).
+    andl $0x3ffc, %edx
+    addl %edi, %edx
+    addq %rbx, %rdx
+    movzbl (%rdx), %esi
+    movl %edi, %edx
+    addl $WINDOW, %edx
+    movb %sil, (%rdx)
+    addl $1, %edi
+    cmpl $IMAGE, %edi
+    jne 1b
+    movl $BASE + BACK, %ecx
+    xchgq %rdi, OWN + BASE + 72         # This waits for the stores.
+    jmp enter
+2:  xchgq %rdi, OWN + BASE              # This waits for the kernel's own stores. The way back always does.
+    jmp away
+
+.org BACK
+back:
+    movl $0, %edi
+1:  movl %edi, %edx
+    addl $WINDOW, %edx
+    movzbl (%rdx), %esi
+    movl %edi, %edx
+    andl $0x3ffc, %edx
+    addl %edi, %edx
+    addq %rbx, %rdx
+    movb %sil, (%rdx)
+    addl $1, %edi
+    cmpl $IMAGE, %edi
+    jne 1b
+    movq OWN + BASE + 8, %rbx
+    movq OWN + BASE, %rcx
+    xchgq %rcx, OWN + BASE              # This waits for the stores.
+    jmp away
+
+# Leaves the lowest address of a new stack in rax, all of it zeros, or -11 if there is none. Its size is to be rsi. Only
+# the first core has stacks to give, one for each other core.
+.org RESERVE
+reserve:
+    cmpq $STACK_SIZE, %rsi
+    ja 2f
+    movl OWN + BASE + 16, %eax
+    cmpl $CORES, %eax
+    je 2f
+    addl $1, OWN + BASE + 16
+    shll $23, %eax
+    addl $STACKS, %eax
+    movl %eax, %edx
+    addl $STACK_SIZE, %eax
+    movl $0, %esi
+1:  movb %sil, (%rdx)
+    addl $1, %edx
+    cmpl %eax, %edx
+    jne 1b
+    subl $STACK_SIZE, %eax
+    xchgq %rsi, OWN + BASE              # This waits for the stores.
+    jmp away
+2:  xchgq %rax, OWN + BASE
+    movq $-11, %rax
+    jmp away
+
+# A thread that ends gives its stack back, and nobody gets that again.
+.org RELEASE
+release:
+    xchgq %rax, OWN + BASE              # This waits for the stores.
+    movl $0, %eax
+    jmp away
+
+# All of these go back to the kernel here.
+.org AWAY
+away:
+    jmp *%rcx
+
+# Its core has nothing left to do. Once its stores are in memory, it goes round for ever.
+.org PARK
+park:
+    xchgq %rax, OWN + BASE
+round:
+    pause
+    jmp round
+
+# A core that has been woken starts its thread, with the registers that `launch` noted for it.
+.org ADOPT
+adopt:
+    movq OWN + BASE + 32, %rcx
+    movq OWN + BASE + 40, %rdx
+    movq OWN + BASE + 48, %r8
+    movq OWN + BASE + 56, %r9
+    movq OWN + BASE + 64, %rsi
+    xchgq %rax, OWN + BASE              # This waits for the stores.
+    movl $0, %eax
+    jmp away
+
+# Starts a thread on the next core that has a stack. It goes on at rcx as well, with 0 in rax, and the same rdx,
+# rsi, r8 and r9. Here, rax has the core's number, or -11 if there is none.
+#
+# A processor wakes up in real mode, in the page below 1 MiB that the second message names. So this puts 28 bytes of code
+# there. Each swap is for its lock, which leaves nothing in the processor's store buffer.
+.org LAUNCH
+launch:
+    movl OWN + BASE + 24, %eax
+    cmpl OWN + BASE + 16, %eax
+    je 9f
+    addl $1, OWN + BASE + 24
+    movq %rcx, %r10
+    .set core, 1
+    .rept CORES - 1
+    .set THERE, 0x800000 * core + 0x100000
+    .set TRAMPOLINE, TRAMPOLINES + 0x1000 * (core - 1)
+    cmpl $core, %eax
+    jne 1f
+    movq %rcx, THERE + OWN + 32
+    movq %rdx, THERE + OWN + 40
+    movq %r8, THERE + OWN + 48
+    movq %r9, THERE + OWN + 56
+    movq %rsi, THERE + OWN + 64
+    .macro put offset, value
+    movl $\value, %eax
+    xchgl %eax, TRAMPOLINE + \offset
+    .endm
+    put 0x00, 0x16010f66                # lgdtl 0x1a of this page
+    put 0x04, 0xb866001a + TRAMPOLINE    # movl $0x11, %eax: PE and ET
+    put 0x08, 0x11
+    put 0x0c, 0x0fc48966                # movl %eax, %esp, whose upper half INIT may leave as anything
+    put 0x10, 0xea66c022                # movl %eax, %cr0
+    put 0x14, THERE + START + 0xc0      # ljmpl $8, $start_other
+    put 0x18, 0x1f0008                  # What `lgdtl` loads: four descriptors,
+    put 0x1c, THERE + START + 0xe0      # and where they are
+    .purgem put
+    movl $0x830, %ecx                   # A message
+    movl $core, %edx                    # to that processor
+    movl $0x4500, %eax                  # INIT
+    wrmsr
+    movl $0x4600 + TRAMPOLINE / 0x1000, %eax # Start there.
+    wrmsr
+    movl $core, %eax
+    movq %r10, %rcx
+    jmp away
+1:  .set core, core + 1
+    .endr
+9:  xchgq %rax, OWN + BASE
+    movq $-11, %rax
+    jmp away
+
+.org DOORS
+.irp gate, RUN, RESERVE, RELEASE, PARK, LAUNCH
+    .balign 16
+    movq %cr3, %rax
+    addq $\gate - TABLES, %rax
+    jmp go_there
+.endr
+    .balign 16
+go_there:
+    jmp *%rax
+
+.org OWN
+    .quad 0                             # Where to go on, while a gate has no other place for it
+    .quad 0                             # The kernel's rbx
+    .if REGION == 0
+    .quad 1                             # The next core to get a stack
+    .quad 1                             # The next one to start
+    .else
+    .quad CORES                         # Only the first core does that.
+    .quad CORES
+    .endif
+    .fill 5, 8, 0                       # rcx, rdx, r8, r9 and rsi for the thread of this core
+    .quad 0                             # Only to swap with
 
 .org PAYLOAD
