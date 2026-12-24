@@ -1,5 +1,9 @@
 use X86.Machine.Platform
 use X86.Std.List
+from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Request use PlatformReq, PlatformReq-Ans
+from X86.Machine.Label use Label
+from std.Logic use ◌≢◌
 from std.Bool use ◌||◌
 from X86.Base.Address use PAddr
 from std.Path use ◌∙◌
@@ -14,6 +18,7 @@ from Prim.Native.Nat use ◌+◌
 from X86.Init use ◌∷◌, ◌#◌
 from Prim.Native.Nat use ℕ
 from Alone.Host use IsHost
+from Alone.Journey use resets_nobody
 from Alone.Lists use passes_by
 from Alone.Stub use wakes
 from X86.Config.Config use Config, CpuModel-apicId
@@ -50,6 +55,32 @@ dozes Place.asleep = true
 dozes (Place.called _) = true
 dozes _ = false
 
+-- How far it has come: it sleeps, it has been called, and it has been told to reset. It never goes back.
+abbrev pub rank : Place → ℕ
+rank Place.asleep = 0
+rank (Place.called false) = 1
+rank _ = 2
+
+pub away_is_up : (p : Place) → is_away p ≡ true → rank p ≡ 2
+away_is_up Place.away _ = refl
+away_is_up Place.home _ = refl
+away_is_up Place.asleep never = absurd (false≢true never)
+away_is_up (Place.called _) never = absurd (false≢true never)
+
+pub home_is_up : (p : Place) → is_home p ≡ true → rank p ≡ 2
+home_is_up Place.home _ = refl
+home_is_up Place.away _ = refl
+home_is_up Place.asleep never = absurd (false≢true never)
+home_is_up (Place.called _) never = absurd (false≢true never)
+
+-- Between sleep and that it can only be waiting for INIT.
+pub ranks : (p : Place) → (p ≡ Place.asleep) ⊎ (p ≡ Place.called false) ⊎ (rank p ≡ 2)
+ranks Place.asleep = inl refl
+ranks (Place.called false) = inr (inl refl)
+ranks (Place.called true) = inr (inr refl)
+ranks Place.home = inr (inr refl)
+ranks Place.away = inr (inr refl)
+
 pub home_is_near : (p : Place) → is_home p ≡ true → is_away p ≡ false
 home_is_near Place.home _ = refl
 home_is_near Place.away never = absurd (false≢true never)
@@ -85,39 +116,68 @@ unsent false core = [ init_for core, start_for core ]
 -- One of them goes out, and `rest` are left.
 pub data Says (told : Bool) (core : ℕ) (m : ApicMessage) (rest : List ApicMessage) : Type 0 where
   resets : (first_ : told ≡ false) (is : m ≡ init_for core) (left : rest ≡ unsent true core) → Says told core m rest
-  starts : (is : m ≡ start_for core) (left : rest ≡ []) → Says told core m rest
+  starts : (first_ : told ≡ true) (is : m ≡ start_for core) (left : rest ≡ []) → Says told core m rest
 
+-- `whole` says that INIT goes first.
 pub says : (told : Bool) (core : ℕ) (sent : List ApicMessage) {m : ApicMessage} {rest : List ApicMessage}
-    → unsent told core ≡ sent ++ m ∷ rest → Says told core m rest
-says true core [] same = Says.starts (cc only same) (cc only same)
-says true core (_ ∷ []) same = absurd (cc only same)
-says true core (_ ∷ _ ∷ _) same = absurd (cc only same)
-says false core [] same = Says.resets refl (cc only same) (cc only same)
-says false core (_ ∷ []) same = Says.starts (cc only same) (cc only same)
-says false core (_ ∷ _ ∷ []) same = absurd (cc only same)
-says false core (_ ∷ _ ∷ _ ∷ _) same = absurd (cc only same)
+    → unsent told core ≡ sent ++ m ∷ rest → (told ≡ false → m ∷ rest ≡ unsent false core) → Says told core m rest
+says true core [] same _ = Says.starts refl (cc only same) (cc only same)
+says true core (_ ∷ []) same _ = absurd (cc only same)
+says true core (_ ∷ _ ∷ _) same _ = absurd (cc only same)
+says false core _ _ whole = let same = whole refl in Says.resets refl (cc only same) (cc only same)
 
 -- What a processor becomes that hears this
 pub data Hears (core : ℕ) (m : ApicMessage) : Place → Place → Type 0 where
   resets : (is : m ≡ init_for core) → Hears core m (Place.called false) (Place.called true)
-  starts : (told : Bool) (is : m ≡ start_for core) → Hears core m (Place.called told) Place.away
+  starts : (is : m ≡ start_for core) → Hears core m (Place.called true) Place.away
+
+-- One of the processors tells this one to reset.
+abbrev pub Resets : Label 4 → (core : ℕ) → Type 0
+Resets l core =
+    (i : Fin 4) × (m : ApicMessage) × (a : PlatformReq-Ans (PlatformReq.ipi m))
+    × (l ≡ Label.processor i (ProcessorEvent.platform (PlatformReq.ipi m) a)) × (m ≡ init_for core)
 
 -- ## Who sends them
 
 abbrev pub put : Fin 4 → Place → (Fin 4 → Place) → Fin 4 → Place
 put k p place j = cond (j == k) p (place j)
 
+-- The first processor has yet to send both messages to whoever has been called and not been told to reset.
+abbrev pub Owes : (k : Fin 4) (place : Fin 4 → Place) (posts : List ApicMessage) → Type 0
+Owes k place posts = k.val ≡ 0 → (j : Fin 4) → 0 < j.val → place j ≡ Place.called false → posts ≡ unsent false j.val
+
 -- Whoever has yet to send some messages wakes another with them.
 pub record Calls (k : Fin 4) (place : Fin 4 → Place) (posts : List ApicMessage) : Type 0 where
   pub by_first : k.val ≡ 0
   pub other : Fin 4
+  pub later : 0 < other.val
   pub told : Bool
   pub is_called : place other ≡ Place.called told
   pub sent : List ApicMessage
   pub are : unsent told other.val ≡ sent ++ posts
+  pub owes : Owes k place posts
 
-abbrev pub Aims : (k : Fin 4) (place : Fin 4 → Place) → List ApicMessage → Type 0
-Aims k place posts = (posts ≡ []) ⊎ Calls k place posts
+-- Nobody's trip has 9 `legs`: such a one only stands in for it while the kernel's process takes a step.
+abbrev pub Aims : (legs : ℕ) (k : Fin 4) (place : Fin 4 → Place) → List ApicMessage → Type 0
+Aims legs k place posts = ((posts ≡ []) × (legs ≢ 9 → Owes k place [])) ⊎ Calls k place posts
+
+-- Only the first processor owes any.
+pub owes_none : {k : Fin 4} {place : Fin 4 → Place} {posts : List ApicMessage} → 0 < k.val → Owes k place posts
+owes_none later first_ = absurd (omega (later, first_))
+
+pub never_owed : {k j : Fin 4} {place : Fin 4 → Place} → Owes k place [] → k.val ≡ 0 → 0 < j.val → place j ≡ Place.called false → ⊥
+never_owed {j} owes first_ later waits = absurd (cc only (owes first_ j later waits))
+
+-- One that isn't the first owes nothing.
+pub aims_later : {legs : ℕ} {k : Fin 4} {place place' : Fin 4 → Place} {posts : List ApicMessage}
+    → 0 < k.val → Aims legs k place posts → Aims legs k place' posts
+aims_later {k} {place'} later (inl (none_, _)) = inl (none_, λ _. owes_none {k = k} {place = place'} later)
+aims_later later (inr calls) = absurd (omega (later, calls.by_first))
+
+pub aims_owes : {legs : ℕ} {k : Fin 4} {place : Fin 4 → Place} {posts : List ApicMessage}
+    → legs ≢ 9 → Aims legs k place posts → Owes k place posts
+aims_owes {k} {place} any (inl (none_, owes)) = subst⁻¹ (Owes k place) none_ (owes any)
+aims_owes _ (inr calls) = calls.owes
 
 append_assoc : (xs ys zs : List ApicMessage) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
 append_assoc [] _ _ = refl
@@ -130,32 +190,59 @@ nothing_left_of (_ ∷ _) same = absurd (cc only same)
 none_after : (sent : List ApicMessage) {after : List ApicMessage} → [] ≡ sent ++ after → after ≡ []
 none_after = nothing_left_of
 
+-- INIT isn't among those that got lost.
+pub owes_less : {k : Fin 4} {place : Fin 4 → Place} {before after : List ApicMessage} (sent : List ApicMessage)
+    → resets_nobody sent ≡ true → before ≡ sent ++ after → Owes k place before → Owes k place after
+owes_less [] _ same owes first_ j later waits = sym same ∙ owes first_ j later waits
+owes_less (x ∷ sent) kept same owes first_ j later waits =
+    let is : x ≡ init_for j.val = cc only (same, owes first_ j later waits) in
+    absurd (true≢false (sym kept ∙ ap (λ (m : ApicMessage). resets_nobody (m ∷ sent)) is))
+
 -- With some of them sent, the rest still wake that one.
-pub aims_less : {k : Fin 4} {place : Fin 4 → Place} {before after : List ApicMessage} (sent : List ApicMessage)
-    → before ≡ sent ++ after → Aims k place before → Aims k place after
-aims_less sent same (inl none_) = inl (none_after sent (sym none_ ∙ same))
-aims_less {after} sent same (inr it) = inr (record {
+pub aims_less : {legs : ℕ} {k : Fin 4} {place : Fin 4 → Place} {before after : List ApicMessage} (sent : List ApicMessage)
+    → (Owes k place before → Owes k place after) → before ≡ sent ++ after → Aims legs k place before → Aims legs k place after
+aims_less sent _ same (inl (none_, owes)) = inl (none_after sent (sym none_ ∙ same), owes)
+aims_less {after} sent keeps same (inr it) = inr (record {
   by_first = it.by_first;
   other = it.other;
+  later = it.later;
   told = it.told;
   is_called = it.is_called;
   sent = it.sent ++ sent;
   are = it.are ∙ ap (it.sent ++◌) same ∙ sym (append_assoc it.sent sent after);
+  owes = keeps it.owes;
 })
 
+-- Nobody waits for INIT who is elsewhere.
+pub away_no_wait : Place.away ≡ Place.called false → ⊥
+away_no_wait same = true≢false (ap is_away same)
+
+pub home_no_wait : Place.home ≡ Place.called false → ⊥
+home_no_wait same = true≢false (ap is_home same)
+
+pub owes_past : {i k : Fin 4} {p : Place} {place : Fin 4 → Place} {posts : List ApicMessage}
+    → (p ≡ Place.called false → ⊥) → Owes i place posts → Owes i (put k p place) posts
+owes_past {k} never owes first_ j later waits = by_cases (j == k)
+    (λ is. absurd (never (sym (rw is refl) ∙ waits)))
+    λ off. owes first_ j later (sym (rw off refl) ∙ waits)
+
 -- They still wake it, if only another changes.
-pub aims_past : {i k : Fin 4} {p : Place} {place : Fin 4 → Place} {posts : List ApicMessage}
-    → ((told : Bool) → place k ≡ Place.called told → ⊥) → Aims i place posts → Aims i (put k p place) posts
-aims_past _ (inl none_) = inl none_
-aims_past {k} {place} not_called (inr it) = inr (record {
+pub aims_past : {legs : ℕ} {i k : Fin 4} {p : Place} {place : Fin 4 → Place} {posts : List ApicMessage}
+    → ((told : Bool) → place k ≡ Place.called told → ⊥) → (p ≡ Place.called false → ⊥)
+    → Aims legs i place posts → Aims legs i (put k p place) posts
+aims_past {i} {k} {p} {place} _ never (inl (none_, owes)) =
+    inl (none_, λ any. owes_past {i = i} {k = k} {p = p} {place = place} never (owes any))
+aims_past {i} {k} {p} {place} not_called never (inr it) = inr (record {
   by_first = it.by_first;
   other = it.other;
+  later = it.later;
   told = it.told;
   is_called = by_cases (it.other == k)
     (λ is. absurd (not_called it.told (ap place (sym (eq_of_beq it.other k is)) ∙ it.is_called)))
     λ off. rw off it.is_called;
   sent = it.sent;
   are = it.are;
+  owes = owes_past {i = i} {k = k} {p = p} {place = place} never it.owes;
 })
 
 from_map : (signal : ApicSignal) (xs : List (Fin 4)) (n : Fin 4) (it : ApicSignal)
@@ -186,10 +273,10 @@ pub record IsFor (cfg : Config 4) (place : Fin 4 → Place) (i k : Fin 4) (m : A
   pub says : Says told k.val m rest
   pub only : (n : Fin 4) (signal : ApicSignal) → (n, signal) ∈ Platform.targets cfg m → n ≡ k
 
-pub is_for : {cfg : Config 4} → IsHost cfg → {i : Fin 4} {place : Fin 4 → Place} {m : ApicMessage} {rest : List ApicMessage}
-    → Aims i place (m ∷ rest) → (k : Fin 4) (signal : ApicSignal) → (k, signal) ∈ Platform.targets cfg m
+pub is_for : {cfg : Config 4} → IsHost cfg → {legs : ℕ} {i : Fin 4} {place : Fin 4 → Place} {m : ApicMessage} {rest : List ApicMessage}
+    → Aims legs i place (m ∷ rest) → (k : Fin 4) (signal : ApicSignal) → (k, signal) ∈ Platform.targets cfg m
     → IsFor cfg place i k m rest
-is_for _ (inl never) _ _ _ = absurd (cc only never)
+is_for _ (inl (never, _)) _ _ _ = absurd (cc only never)
 is_for {cfg} host {place} {m} {rest} (inr it) k signal listed =
     let is : k ≡ it.other = only k signal listed in
     record {
@@ -203,7 +290,8 @@ is_for {cfg} host {place} {m} {rest} (inr it) k signal listed =
     }
   where
     said : Says it.told it.other.val m rest
-    said = says it.told it.other.val it.sent it.are
+    said = says it.told it.other.val it.sent it.are λ yet.
+        it.owes it.by_first it.other it.later (it.is_called ∙ ap Place.called yet)
 
     only : (n : Fin 4) (signal : ApicSignal) → (n, signal) ∈ Platform.targets cfg m → n ≡ it.other
     only n signal listed = go said
@@ -211,25 +299,26 @@ is_for {cfg} host {place} {m} {rest} (inr it) k signal listed =
         go : Says it.told it.other.val m rest → n ≡ it.other
         go (Says.resets _ is _) =
             only_target host it.other ApicSignal.init n signal (subst (λ m. (n, signal) ∈ Platform.targets cfg m) is listed)
-        go (Says.starts is _) =
+        go (Says.starts _ is _) =
             only_target host it.other (ApicSignal.sipi ((7 + it.other.val) # 8)) n signal
               (subst (λ m. (n, signal) ∈ Platform.targets cfg m) is listed)
 
 abbrev pub becomes : {told : Bool} {core : ℕ} {m : ApicMessage} {rest : List ApicMessage} → Says told core m rest → Place
 becomes (Says.resets _ _ _) = Place.called true
-becomes (Says.starts _ _) = Place.away
+becomes (Says.starts _ _ _) = Place.away
 
 pub hears : {told : Bool} {core : ℕ} {m : ApicMessage} {rest : List ApicMessage} (said : Says told core m rest)
     → Hears core m (Place.called told) (becomes said)
 hears {core} {m} (Says.resets first_ is _) =
     subst⁻¹ (λ told. Hears core m (Place.called told) (Place.called true)) first_ (Hears.resets is)
-hears {told} (Says.starts is _) = Hears.starts told is
+hears {core} {m} (Says.starts first_ is _) =
+    subst⁻¹ (λ told. Hears core m (Place.called told) Place.away) first_ (Hears.starts is)
 
 -- It is up, or still to come.
 pub becomes_no_home : {told : Bool} {core : ℕ} {m : ApicMessage} {rest : List ApicMessage} (said : Says told core m rest)
     → (is_home (becomes said) ≡ false) × (is_asleep (becomes said) ≡ false)
 becomes_no_home (Says.resets _ _ _) = (refl, refl)
-becomes_no_home (Says.starts _ _) = (refl, refl)
+becomes_no_home (Says.starts _ _ _) = (refl, refl)
 
 core_of : ApicMessage → ℕ
 core_of m = elim m.dest [ Destination.one core ↦ toNat core | _ ↦ 0 ]
@@ -244,23 +333,46 @@ same_core i j same =
 is_init : ApicMessage → Bool
 is_init m = elim m.signal [ ApicSignal.init ↦ true | _ ↦ false ]
 
+pub never_untold : {told : Bool} {core : ℕ} {m : ApicMessage} {rest : List ApicMessage} (said : Says told core m rest)
+    → becomes said ≡ Place.called false → ⊥
+never_untold (Says.resets _ _ _) same = true≢false (ap (λ (p : Place). elim p [ Place.called told ↦ told | _ ↦ false ]) same)
+never_untold (Says.starts _ _ _) same = true≢false (ap is_away same)
+
 -- Whoever sent it has the rest left.
-pub aims_told : {cfg : Config 4} {i j k : Fin 4} {place : Fin 4 → Place} {m : ApicMessage} {rest : List ApicMessage}
-    (it : IsFor cfg place i k m rest) (sent : List ApicMessage) {after : List ApicMessage}
-    → Aims j place (m ∷ (sent ++ after)) → Aims j (put k (becomes it.says) place) after
+pub aims_told : {cfg : Config 4} {legs : ℕ} {i j k : Fin 4} {place : Fin 4 → Place} {m : ApicMessage} {rest : List ApicMessage}
+    (it : IsFor cfg place i k m rest) (sent : List ApicMessage) {after : List ApicMessage} → resets_nobody sent ≡ true
+    → Aims legs j place (m ∷ (sent ++ after)) → Aims legs j (put k (becomes it.says) place) after
 unfolding core_of is_init
-aims_told _ _ (inl never) = absurd (cc only never)
-aims_told {j} {k} {place} {m} {rest} it sent {after} (inr calls) =
-    go (says calls.told calls.other.val calls.sent calls.are) it.says
+aims_told _ _ _ (inl (never, _)) = absurd (cc only never)
+aims_told {legs} {j} {k} {place} {m} {rest} it sent {after} kept (inr calls) =
+    go (says calls.told calls.other.val calls.sent calls.are λ yet.
+        calls.owes calls.by_first calls.other calls.later (calls.is_called ∙ ap Place.called yet)) it.says owes
   where
-    go : Says calls.told calls.other.val m (sent ++ after) → (said : Says it.told k.val m rest) → Aims j (put k (becomes said) place) after
-    go (Says.starts _ left) _ = inl (none_after sent (sym left))
-    go (Says.resets _ is _) (Says.starts said _) = absurd (true≢false (ap is_init (sym is ∙ said)))
-    go (Says.resets _ is left) (Says.resets _ said _) = inr (record {
+    -- Whoever hasn't been told is another, but it would have had to be the first to be told.
+    owes : Owes j (put k (becomes it.says) place) after
+    owes first_ n later waits = by_cases (n == k)
+      (λ is. absurd (never_untold it.says (sym (rw is refl) ∙ waits)))
+      λ off.
+        let same : m ∷ (sent ++ after) ≡ unsent false n.val = calls.owes first_ n later (sym (rw off refl) ∙ waits) in
+        let is : m ≡ init_for n.val = cc only same in
+        absurd (false≢true (sym off ∙ ap (λ (n : Fin 4). n == k) (by_name {n = n} it.says is) ∙ beq_self k))
+      where
+        by_name : {n : Fin 4} → Says it.told k.val m rest → m ≡ init_for n.val → n ≡ k
+        by_name {n} (Says.resets _ said _) is = same_core n k (ap core_of (sym is ∙ said))
+        by_name (Says.starts _ said _) is = absurd (true≢false (ap is_init (sym is ∙ said)))
+
+    go : Says calls.told calls.other.val m (sent ++ after) → (said : Says it.told k.val m rest)
+        → Owes j (put k (becomes said) place) after → Aims legs j (put k (becomes said) place) after
+    go (Says.starts _ _ left) said owes =
+        let none_ = none_after sent (sym left) in inl (none_, λ _. subst (Owes j (put k (becomes said) place)) none_ owes)
+    go (Says.resets _ is _) (Says.starts _ said _) _ = absurd (true≢false (ap is_init (sym is ∙ said)))
+    go (Says.resets _ is left) (Says.resets _ said _) owes = inr (record {
       by_first = calls.by_first;
       other = calls.other;
+      later = calls.later;
       told = true;
       is_called = rw (same_core calls.other k (ap core_of (sym is ∙ said)), beq_self k) refl;
       sent = sent;
       are = sym left;
+      owes = owes;
     })

@@ -95,7 +95,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 - only processes in ring 3 trap, and never the kernel;
 - nothing leaves what the x86 model describes, but for a process that tries something the model leaves out.
 
-And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for four things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; the serial port doesn't keep the kernel waiting forever; and each processor wakes up at some time. The proof is by contradiction, so it doesn't say when the end comes.
+And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for four things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; the serial port doesn't keep the kernel waiting forever; and a processor that is told to reset gets up at some time after that. That the kernel tells each one so, before it counts on it, is proved. The proof is by contradiction, so it doesn't say when the end comes.
 
 The other points hold until the kernel writes to that port, and by then it has printed all of it. By `never_shows_odd` in [`Screen.antt`](cores/src/Screen.antt), the numbers are always even, whatever you type.
 
@@ -112,7 +112,7 @@ How the proof goes, from the top of the kernel down:
 
 **Not proved:**
 
-- **That the other cores wake up.** In the x86 model, a start-up message that overtakes the INIT is lost, and `boot.S` sends each just once. So that they wake up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
+- **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
 - **The few lines of klink's `main`** that read the files and write what `build` returns. Bazel gives it the file that `//verdict` writes, and tests compare the bytes of each boot stub with the proved ones.
 
 **What is assumed:** of the loader, [`IsLoaded`](alone/src/Handoff.antt). By `meets_loaded` in [`Witness.antt`](cores/src/Tests/Witness.antt), there is a machine like that. Of the machine, [`IsHost`](alone/src/Host.antt): four processors that the x86 model covers, with x2APIC and the numbers 0 to 3, and memory up to 32 MiB. Its devices don't write to memory or interrupt, which `closed` in [`Machine.antt`](alone/src/Machine.antt) says. In the end it all rests on the x86 model, on AnTT, and on the machine doing what the model says.

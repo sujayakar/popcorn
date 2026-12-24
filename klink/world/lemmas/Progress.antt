@@ -1,5 +1,7 @@
 -- **How far each processor is from its thread's next step**, and how that changes when the kernel's process goes on
 
+from X86.Init use inr
+from X86.Init use inl
 from Prim.Native.Nat use ◌≤◌
 from RattleThreads.Machine use Label as Told
 from RattleMemory.Memory use ThreadId
@@ -17,7 +19,7 @@ from Rattle.world.specs.Lemmas.Company use Trip
 from Rattle.world.specs.Lemmas.Errands use Count
 from Rattle.world.specs.Lemmas.Loose use with_one, one_is, rest_are
 from Rattle.world.specs.Lemmas.Passing use Passing, passes_both, passes_none
-from Rattle.world.specs.Lemmas.Places use Place, is_away, put
+from Rattle.world.specs.Lemmas.Places use never_owed, Owes, ranks, rank, Place, is_away, put
 from Rattle.world.specs.Lemmas.Setups use chip
 from Rattle.world.specs.Lemmas.Staying use kernel
 from Rattle.x86_processor.specs.Processor use Abi
@@ -43,7 +45,7 @@ from X86.Proofs.Basics use beq_self
 from X86.Proofs.Basics use by_cases
 from X86.Proofs.Basics use eq_of_beq
 from RattleLanguage.Options use any
-from std.Bool use false≢true
+from std.Bool use cond, false≢true
 from std.Bool use ◌||◌
 from std.List use ◌++◌
 from std.List use ◌++◌, [], ◌∷◌
@@ -154,6 +156,7 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     pub awaits : Fin 4 → Awaits
     pub count : Count
     pub was : Fin 4 → Place
+    pub place : Fin 4 → Place
     pub trip : (k : Fin 4) → Trip cfg k
     pub had : Fin 4 → Bool
     pub left : Fin 4 → Option (List BufferEntry)
@@ -161,11 +164,16 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
   abbrev pub to_go : Stand → Fin 4 → ℕ
   to_go it k = far_off (it.was k) (it.trip k).legs
 
+  -- Whoever waits for INIT then has just been called by it.
+  abbrev pub Fresh : (old new : Stand) → Fin 4 → Type 0
+  Fresh old new k = k.val ≡ 0 → (j : Fin 4) → 0 < j.val → new.place j ≡ Place.called false → old.place j ≡ Place.asleep
+
   -- One is where it was, or has come to the end of a trip or of its stay.
   pub data Fate (s : X86Machine 4) (labels : List Told) (old new : Stand) (k : Fin 4) : Type 1 where
     keeps : new.was k ≡ old.was k → new.trip k ≡ old.trip k → new.had k ≡ old.had k → Fate s labels old new k
     moves : Progress k.val labels (to_go old k) (to_go new k)
         → (is_away (old.was k) ≡ true → Clear new.left s k)
+        → Fresh old new k
         → Fate s labels old new k
 
   pub record Goes (s : X86Machine 4) (old new : Stand) : Type 1 where
@@ -173,6 +181,9 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     pub passing : Pass old.now old.awaits old.count labels new.now new.awaits new.count
     pub fates : (k : Fin 4) → Fate s labels old new k
     pub clears : (k : Fin 4) → Clear old.left s k → Clear new.left s k
+    pub rises : (k : Fin 4) → rank (old.place k) ≤ rank (new.place k)
+    -- Only messages tell anyone to reset.
+    pub tells : (k : Fin 4) → rank (new.place k) ≡ 2 → rank (old.place k) ≡ 2
 
   same_to_go : {old new : Stand} {k : Fin 4} → new.was k ≡ old.was k → new.trip k ≡ old.trip k → to_go new k ≡ to_go old k
   same_to_go {k} same same_trip = λ i. far_off (same i) (same_trip i).legs
@@ -183,6 +194,8 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     passing = passes_none cfg host terms rules abi image is_loaded is_loaded_writable stack_room first_process;
     fates = λ _. Fate.keeps refl refl refl;
     clears = λ _ clear. clear;
+    rises = λ _. omega;
+    tells = λ _ told. told;
   }
 
   pub goes_both : {s : X86Machine 4} {old mid new : Stand} → Goes s old mid → Goes s mid new → Goes s old new
@@ -191,22 +204,41 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     passing = passes_both cfg host terms rules abi image is_loaded is_loaded_writable stack_room first_process one.passing other.passing;
     fates = λ k. go k (one.fates k) (other.fates k);
     clears = λ k clear. other.clears k (one.clears k clear);
+    rises = λ k. omega (one.rises k, other.rises k);
+    tells = λ k told. one.tells k (other.tells k told);
   }
     where
+      still_asleep : (j : Fin 4) → mid.place j ≡ Place.asleep → old.place j ≡ Place.asleep
+      still_asleep j is = elim (ranks (old.place j)) [
+        | inl so ↦ so
+        | inr (inl waits) ↦ absurd (omega (one.rises j, ap rank is, ap rank waits))
+        | inr (inr told) ↦ absurd (omega (one.rises j, ap rank is, told))
+      ]
+
+      fresh_after : (k : Fin 4) → Fresh mid new k → Fresh old new k
+      fresh_after k fresh first_ j later waits = still_asleep j (fresh first_ j later waits)
+
+      fresh_before : (k : Fin 4) → Fresh old mid k → Fresh old new k
+      fresh_before k fresh first_ j later waits = elim (ranks (mid.place j)) [
+        | inl is ↦ still_asleep j is
+        | inr (inl waited) ↦ fresh first_ j later waited
+        | inr (inr told) ↦ absurd (omega (other.rises j, ap rank waits, told))
+      ]
+
       go : (k : Fin 4) → Fate s one.labels old mid k → Fate s other.labels mid new k → Fate s (one.labels ++ other.labels) old new k
       go k (Fate.keeps was trip had) (Fate.keeps was' trip' had') = Fate.keeps (was' ∙ was) (trip' ∙ trip) (had' ∙ had)
-      go k (Fate.keeps was trip had) (Fate.moves on clear) =
+      go k (Fate.keeps was trip had) (Fate.moves on clear fresh) =
           Fate.moves
             (go_on on)
-            λ away. clear (ap is_away was ∙ away)
+            (λ away. clear (ap is_away was ∙ away)) (fresh_after k fresh)
         where
           go_on : Progress k.val other.labels (to_go mid k) (to_go new k) → Progress k.val (one.labels ++ other.labels) (to_go old k) (to_go new k)
           go_on = progress_from (same_to_go {old = old} {new = mid} was trip)
-      go k (Fate.moves on clear) (Fate.keeps was trip had) = Fate.moves (go_on on) λ away. other.clears k (clear away)
+      go k (Fate.moves on clear fresh) (Fate.keeps was trip had) = Fate.moves (go_on on) (λ away. other.clears k (clear away)) (fresh_before k fresh)
         where
           go_on : Progress k.val one.labels (to_go old k) (to_go mid k) → Progress k.val (one.labels ++ other.labels) (to_go old k) (to_go new k)
           go_on = progress_to (same_to_go {old = mid} {new = new} was trip)
-      go k (Fate.moves on clear) (Fate.moves on' _) = Fate.moves (both_progress on on') λ away. other.clears k (clear away)
+      go k (Fate.moves on clear _) (Fate.moves on' _ fresh) = Fate.moves (both_progress on on') (λ away. other.clears k (clear away)) (fresh_after k fresh)
 
   -- `k` is now at `p`, with the trip `tr`.
   abbrev pub with_place : (old : Stand) (k : Fin 4) (p : Place) (tr : Trip cfg k)
@@ -216,6 +248,7 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     awaits = awaits;
     count = count;
     was = put k p old.was;
+    place = put k p old.place;
     trip = with_one {F = Trip cfg} k tr old.trip;
     had = had;
     left = left;
@@ -231,14 +264,21 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
       → Progress k.val labels (to_go old k) (far_off p tr.legs)
       → (is_away (old.was k) ≡ true → Clear left s k)
       → (Clear old.left s k → Clear left s k)
+      → rank p ≡ 2 → rank (old.place k) ≡ 2 → Owes k old.place []
       → Goes s old (with_place old k p tr later awaits count had left)
-  one_goes {s} old k {p} {tr} {later} {awaits} {count} {had} {left} {labels} passing same_had same_left on clear clears = record {
+  one_goes {s} old k {p} {tr} {later} {awaits} {count} {had} {left} {labels} passing same_had same_left on clear clears up was_up owes = record {
     labels = labels;
     passing = passing;
     fates = λ j. go j (j == k) refl;
     clears = λ j. by_cases (j == k)
       (λ is. subst⁻¹ (λ j. Clear old.left s j → Clear left s j) (eq_of_beq j k is) clears)
       λ other. λ clear. ap (λ (o : Option (List BufferEntry)). held left o (Table.get s.mem.buffer (Agent.processor j))) (same_left j other) ∙ clear;
+    rises = λ j. by_cases (j == k)
+      (λ is. rw is (omega (ap (λ (j : Fin 4). rank (old.place j)) (eq_of_beq j k is), was_up, up)))
+      λ other. rw other omega;
+    tells = λ j told. by_cases (j == k)
+      (λ is. ap (λ (j : Fin 4). rank (old.place j)) (eq_of_beq j k is) ∙ was_up)
+      λ other. sym (rw other refl) ∙ told;
   }
     where
       there : put k p old.was k ≡ p
@@ -248,7 +288,15 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
       mine = Fate.moves
           (subst⁻¹ (Progress k.val labels (to_go old k))
             (λ i. far_off (there i) (one_is {F = Trip cfg} k tr old.trip i).legs) on)
-          clear
+          clear fresh
+        where
+          never_up : p ≡ Place.called false → ⊥
+          never_up same = omega (up, ap rank same)
+
+          fresh : Fresh old (with_place old k p tr later awaits count had left) k
+          fresh first_ j later_ waits = by_cases (j == k)
+            (λ is. absurd (never_up (subst (λ (b : Bool). cond b p (old.place j) ≡ Place.called false) is waits)))
+            λ other. absurd (never_owed {k = k} {j = j} {place = old.place} owes first_ later_ (sym (rw other refl) ∙ waits))
 
       go : (j : Fin 4) (b : Bool) → (j == k) ≡ b → Fate s labels old (with_place old k p tr later awaits count had left) j
       go j true is = subst⁻¹ (Fate s labels old (with_place old k p tr later awaits count had left)) (eq_of_beq j k is) mine
