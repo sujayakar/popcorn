@@ -1,105 +1,67 @@
-//! Writes a kernel's boot image. It makes that from a boot stub in machine code, and the MIR of the kernel's crates.
+//! Links a kernel: it reads the file of MIR that `//verdict` writes once it has verified the kernel, and writes the boot
+//! image.
 //!
-//! `building`, in `building/`, does the work, and is proved to do it right for MIR that is verified.
-//! This only reads and writes files. It takes the file that `//verdict` writes once it has verified
-//! the kernel, or with `--unverified` what the compiler writes for each crate, which is quicker.
+//!     klink < kernel.mir > kernel.img
+//!
+//! `joining/` does the work. Here are only the system calls, all in `streams.rt`, so that what klink promises is about the
+//! bytes that it reads and writes. `specs/Linking.antt` has the statement, and `quick/` links a kernel that isn't
+//! verified yet.
 
-#![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.klink.specs.Linking use Exits, Links };
+ghost { from Rattle.klink.specs.Streams use UsesOnlyStreams };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+ghost { from RattleLemmas.Results use IfOk };
+
+mod streams;
 
 use base::{IdVec, ItemId};
-use cli::header::Kind;
-use cli::mir_file::MirFile;
-use cli::{disk, messages, steps};
 use codegen::Unit;
-use errors::{Error, ImageError};
 use limits::CompilationConfig;
-use mir_library::Foreign;
 use object::Rope;
 use pool::Pool;
-use std::process::ExitCode;
 
-const USAGE: &str = "\
-usage: klink OUTPUT BOOT... -- MIR
-       klink --unverified CRATE OUTPUT BOOT... -- MIR...
+/// The limits and `main`, then the crates and hints for optimizers, which klink doesn't use.
+type MirFile = ((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope));
 
-There is a boot stub for each processor.";
+fn main<level l>() -> u8
+    logic l
+    always io { Own UsesOnlyStreams io.log }
+    ensures io { Exits result (all_calls io.log) }
+{
+    let Some(input) = streams::read_input() else {
+        return 1
+    };
+    let input = input.as_slice();
 
-fn main() -> ExitCode {
-    let words: Vec<String> = std::env::args().skip(1).collect();
-    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
-    cli::finish(run(&words))
+    match run(input) {
+        Ok(output) => return streams::write_output(input, output.as_slice()),
+        Err(mut message) => {
+            message.push('\n');
+            streams::report(message.as_bytes());
+            return 1;
+        }
+    }
 }
 
-fn run(words: &[&str]) -> Result<(), String> {
-    let (name, output, rest) = match words {
-        ["--unverified", name, output, rest @ ..] => (Some(*name), output, rest),
-        [output, rest @ ..] => (None, output, rest),
-        _ => return Err(String::from(USAGE)),
+fn run<level l>(input: &[u8]) -> Result<Vec<u8>, String>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (Links input.now) }
+{
+    let Ok(file) = encoding::from_bytes::<MirFile>(input) else {
+        return Err(String::from("error: the input isn't a file of MIR"));
     };
-    let Some(middle) = rest.iter().position(|it| *it == "--") else {
-        return Err(String::from(USAGE));
-    };
-    let file = match (name, &rest[middle + 1..]) {
-        (Some(name), paths) => read_crates(name, paths)?,
-        (None, [path]) => read_verified(path)?,
-        _ => return Err(String::from(USAGE)),
-    };
-    let mut stubs = Vec::new();
-    for path in &rest[..middle] {
-        stubs.push(disk::read(path)?);
-    }
-
     let ((limits, main), (crates, _hints)) = file;
-    match joining::build(&stubs, crates.as_slice(), main, limits, &Pool::new(1)) {
-        Ok(image) => disk::write(output, &image),
-        Err(error) => Err(format!("error: {}", message(&error))),
-    }
-}
-
-fn read_verified(path: &str) -> Result<MirFile, String> {
-    encoding::from_bytes::<MirFile>(&disk::read(path)?).map_err(|_| disk::damaged(path))
-}
-
-fn read_crates(name: &str, paths: &[&str]) -> Result<MirFile, String> {
-    let limits = CompilationConfig::default();
-    let mut crates = Vec::new();
-    for path in paths {
-        let (_, (unit, _foreign)) =
-            disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)?;
-        crates.push(unit);
-    }
-    steps::check_ids(&crates, name)?;
-
-    let main = ItemId::root(name).child("main");
-    Ok(((limits, main), (IdVec::from_vec(crates), Rope::from_vec(Vec::new()))))
-}
-
-fn message(error: &Error) -> String {
-    match error {
-        Error::Build(error) => messages::build_error(error, "main"),
-        Error::Image(ImageError::Link(error)) => messages::link_error(error, "main"),
-        Error::Image(ImageError::NotAStub) => {
-            String::from("the boot stub should have 24 KiB")
+    match joining::build(crates.as_slice(), main, limits, &Pool::new(1)) {
+        Ok(image) => return Ok(image),
+        Err(error) => {
+            let mut message = String::from("error: ");
+            message.push_str(errors::describe(&error).as_str());
+            return Err(message);
         }
-        Error::Image(ImageError::Misaligned) => {
-            String::from("an item in the kernel asks for more alignment than 8 KiB")
-        }
-        Error::Image(ImageError::TooLarge) => {
-            String::from("the kernel would reach its stack")
-        }
-        Error::Image(ImageError::DoesNotFit) => String::from("there should be a boot stub for each processor"),
-        Error::AsksForMore(name) => format!(
-            "`{}` asks for pages or waits for a thread, which a kernel can't, or names a function that isn't in the MIR",
-            name.as_str()
-        ),
-        Error::HasInputs(name) => {
-            format!("`{}` holds a program's arguments, and a kernel has none", name.as_str())
-        }
-        Error::TableInStatic(name) => format!(
-            "the static `{}` holds a `dyn` or a generic function, which klink can't set up yet",
-            name.as_str()
-        ),
-        Error::Incomplete => String::from("the MIR lacks an item that it names"),
     }
 }

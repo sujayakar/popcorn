@@ -77,7 +77,9 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `meets/` | The proof of all that for the first core's stub |
 | `copies/` | How the other cores' proofs come from the first one's |
 | `cores/` | What it means for an image to be correct |
-| `klink/` | The linker, in Rattle: from the verified code of the kernel to its boot image |
+| `klink/` | The linker, in Rattle. Its `main` reads the verified code of the kernel and writes the boot image, and is proved too |
+| `klink/boots/` | The four boot stubs, built into the linker, with the proof that they are the ones that `spec/` is about |
+| `klink/quick/` | The same linker without a proof, for a kernel that isn't verified yet |
 | `klink/world/` | The proof that a kernel's code, on all cores, does on the bare machine what its source says |
 | `klink/loaded/` | The same from where the loader leaves the machine |
 | `klink/stubs/` | The start code and the other machine code that a kernel needs, proved to be the instructions that `linked/` is about |
@@ -89,7 +91,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 
 ## What is proved
 
-[`Joining.antt`](klink/joining/specs/Joining.antt) has the whole theorem, as the contract of klink's `joining::build`: if the four boot stubs are ours, and the code of the kernel is verified, then the file that this returns `IsCorrect`. [`Session.antt`](cores/src/Session.antt) says what that means, and [`Boots.antt`](cores/src/Boots.antt) spells it out. From the loader's handoff on, in every run of a machine with four processors, in whatever order their steps come and however long each keeps its stores to itself:
+[`Joining.antt`](klink/joining/specs/Joining.antt) has the whole theorem, as the contract of klink's `joining::build`: if the code of the kernel is verified, then the file that this returns `IsCorrect`. And [`Linking.antt`](klink/specs/Linking.antt) has it for klink itself, as the contract of its `main`: if klink exits with 0, and what it read is the code of a verified kernel, then what it wrote `IsCorrect`. [`Session.antt`](cores/src/Session.antt) says what that means, and [`Boots.antt`](cores/src/Boots.antt) spells it out. From the loader's handoff on, in every run of a machine with four processors, in whatever order their steps come and however long each keeps its stores to itself:
 
 - the machine uses its ports only as [`Session.antt`](session/src/Session.antt) allows. So all that you see is the greeting, what you type, and what the first process has on its page after some order of turns, each of which did what the bytes of its process do. The compiler doesn't say how much stack its code needs, so the kernel may instead say that it is out of stack and stop;
 - only processes in ring 3 trap, and never the kernel;
@@ -109,11 +111,13 @@ How the proof goes, from the top of the kernel down:
 - **Getting to the end.** By [`Ticking.antt`](spec/src/Stub/Ticking.antt), the timer ends each turn of a process, and by [`Ending.antt`](alone/src/Ending.antt), the stub gets through what it does. So in a fair run, by [`Onwards.antt`](klink/world/lemmas/Onwards.antt), every core that is away comes back to the kernel's code, and every thread goes on. By [`Endless.antt`](klink/world/lemmas/Endless.antt), a run without an end would then be one that the source allows, and the source is proved to end.
 - **Waking a core.** A core sleeps as the loader leaves it until the kernel starts a thread. Then another one writes 32 bytes to a page below 1 MiB and sends it an INIT and a start-up message. By [`Boot.antt`](meets/src/Boot.antt), it gets from there to its thread the way the first core got from the loader to `main`.
 - **The linking.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), a file is correct if it has the four stubs in their places and, behind the first one, what klink links from the objects of a kernel. The proof covers our start code, our other stubs, and how the compiled code uses them. By the contract of `building::build` in [`klink/building`](klink/building/src/lib.rt), those objects are what verified code compiles to. So nothing that the compiler or the linker does on the way has to be trusted.
+- **The boot stubs.** klink has the assembled bytes of the four stubs in it. By the contract of `stubs` in [`klink/boots`](klink/boots/lib.rt.in), these are the bytes that the proofs above are about.
+- **The linker as a program.** `bazel build //klink` checks all the code that klink's `main` reaches, on Linux, the way Rattle checks any program. Its [contract](klink/src/main.rt) is about system calls: with exit status 0, klink has read all of its input, no call failed, and the bytes it wrote are a correct image if those it read are a verified kernel's. [`Guarantee.antt`](klink/proofs/Guarantee.antt) puts that in one theorem, `writes_a_correct_image`.
 
 **Not proved:**
 
 - **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
-- **The few lines of klink's `main`** that read the files and write what `build` returns. Bazel gives it the file that `//verdict` writes, and tests compare the bytes of each boot stub with the proved ones.
+- **That the file klink reads is a verified kernel's.** klink's theorem assumes that. The file comes from `//verdict`, which writes it only once AnTT has checked the kernel. But that the checker writes the same code that it checked is not a theorem, and neither is anything about the shell command that joins the two.
 
 **What is assumed:** of the loader, [`IsLoaded`](alone/src/Handoff.antt). By `meets_loaded` in [`Witness.antt`](cores/src/Tests/Witness.antt), there is a machine like that. Of the machine, [`IsHost`](alone/src/Host.antt): four processors that the x86 model covers, with x2APIC and the numbers 0 to 3, and memory up to 32 MiB. Its devices don't write to memory or interrupt, which `closed` in [`Machine.antt`](alone/src/Machine.antt) says. In the end it all rests on the x86 model, on AnTT, and on the machine doing what the model says.
 
@@ -121,7 +125,7 @@ How the proof goes, from the top of the kernel down:
 
 The ports, the gate and the other cores are system calls and threads to Rattle. The prebuilt compiler knows only Linux's, so they go by those names: writing a port is `fchmod`, reading one `getsid`, and running a process `poll`. [Our fork of Rattle](third_party/rattle) adds what this needs to the logic, and to the compiler's theorem about bare machines: several cores, and leaving compiled code and coming back.
 
-`verdict/` checks the program with a copy of Rattle's own prover. The original can only check a program for Linux, so the copy has the names of Linux's calls and loader replaced by those in `calls/`. It takes about 6 minutes and 9 GB of memory, since AnTT has to check the logic and the crates again with this executable.
+`verdict/` checks the program with a copy of Rattle's own prover. The original can only check a program for Linux. For a kernel, the copy names the calls and the loader in `calls/` instead. For klink, which runs on Linux, it does what the original does. It is also what checks and compiles everything below, since AnTT takes over what was checked before only if the same executable did that. So a change to `verdict/checker.bzl` means that all has to be checked again.
 
 The linker's part rests on two promises that the fork adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. The prebuilt compiler accepts only the logic that it was built with. So here it builds nothing but the fork's compiler, and that one checks and compiles all the rest.
 
