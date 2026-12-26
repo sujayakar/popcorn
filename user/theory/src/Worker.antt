@@ -1,0 +1,500 @@
+-- What `../../worker` is to do, as a claim about its own calls, and that this is enough for the promises in
+-- `PopcornModel.Facts`: whatever it sends is even.
+--
+-- The claim is `Follows`. The program's own contract and the compiler's theorem are to give it. Neither does yet.
+
+from PopcornModel.Facts use IsEven, May, end, is_open, is_proved, results, running, worker
+from PopcornModel.Names use Name, is_same
+from PopcornModel.Promises use IsAnyone, KeepsTo, Known, MayAnyone, When
+from PopcornModel.System use Answer, Call, Message, Move, Side, sender_of
+from PopcornModel.Tables use Table, add, behind, look, set
+from PopcornModel.X86 use Frame, Page, are_same, or_zero
+from PopcornUser.Keeping use AlwaysSaysWell, IsAlive, SaysWell, keeps_to
+from PopcornUser.Lives use Comes, Lives, Spoken, answer_to, is_exit
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌^◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Its protocol
+
+abbrev Said : Type 0
+Said = Spoken running
+
+pub data State : Type 0 where
+  ready : State
+  -- It has heard this and is to answer it, but first it is to close what came along.
+  owes : (words : List ℕ) (passed : Option ℕ) → State
+  -- A call has failed, so it makes no more.
+  over : State
+
+abbrev word : List ℕ → (i : ℕ) → ℕ
+word words i = or_zero (get_elem? words i)
+
+abbrev pub doubled : List ℕ → List ℕ
+doubled words = [ 2 * word words 0 % 2 ^ 64, word words 1, word words 2, word words 3 ]
+
+unfoldable pub on_page : State → Option State
+on_page State.ready = some State.ready
+on_page _ = none
+
+unfoldable pub on_hearing : State → Answer (List ℕ) → Option State
+on_hearing State.ready (Answer.received words passed) = some (State.owes words passed)
+on_hearing State.ready _ = some State.over
+on_hearing _ _ = none
+
+unfoldable pub on_closing : State → (handle : ℕ) → Option State
+on_closing (State.owes words (some place)) handle =
+    cond (eqb handle place) (some (State.owes words none)) none
+on_closing _ _ = none
+
+unfoldable pub once_sent : Answer (List ℕ) → State
+once_sent Answer.done = State.ready
+once_sent _ = State.over
+
+unfoldable pub on_sending : State → (sent : List ℕ) → Answer (List ℕ) → Option State
+on_sending (State.owes words none) sent answer =
+    cond (are_same sent (doubled words)) (some (once_sent answer)) none
+on_sending _ _ _ = none
+
+-- It uses just two handles, and those that came with a message. Its start code asks for pages for its stack.
+unfoldable pub step : State → Said → Option State
+step now (record { call = Call.allocate _; answer = _ }) = on_page now
+step now (record { call = Call.receive handle; answer = answer }) =
+    cond (eqb handle 1) (on_hearing now answer) none
+step now (record { call = Call.close handle; answer = _ }) = on_closing now handle
+step now (record { call = Call.send handle sent none; answer = answer }) =
+    cond (eqb handle 2) (on_sending now sent answer) none
+step _ _ = none
+
+unfoldable pub then_does : Option State → (State → Option State) → Option State
+then_does none _ = none
+then_does (some now) rest = rest now
+
+unfoldable pub after : State → List Said → Option State
+after now [] = some now
+after now (it ∷ rest) = then_does (step now it) λ now. after now rest
+
+-- All its calls so far are as the protocol has them.
+abbrev pub IsDoubling : List Said → Type 0
+IsDoubling said = (now : State) × (after State.ready said ≡ some now)
+
+-- What may be on each channel. Only what's promised of the results matters here.
+abbrev pub MayNow : (Is : Name → Known running → Type 0) → Name → Message (List ℕ) → Type 0
+MayNow Is = MayAnyone is_proved is_open May Is
+
+abbrev pub Follows : (Is : Name → Known running → Type 0) (Real : running.Choice → Type 0)
+    (start : Known running) → Type 0
+Follows Is Real start =
+    (said : List Said) (me : Known running)
+    → Lives (MayNow Is) Real worker start said me
+    → IsDoubling said
+
+-- ## Tables
+
+look_added : {A : Type 0} (new it : A) (i : ℕ) (old next : Table A) (place : ℕ)
+    → look i old ≡ some it
+    → add new old ≡ some (place, next)
+    → (look i next ≡ some it) × (place ≢ i)
+unfolding look add behind
+look_added _ _ _ [] _ _ never _ = grind_qf only never
+look_added _ _ zero (none ∷ _) _ _ never _ = grind_qf only never
+look_added new it (suc i) (none ∷ rest) next place is_there same =
+    let here : some new ∷ rest ≡ next = grind_qf only same in
+    let first : 0 ≡ place = grind_qf only same in
+    (subst (λ all. look (suc i) all ≡ some it) here is_there, λ other. grind_qf only (first, other))
+look_added {A = A} new it i (some old ∷ rest) next place is_there same =
+    one_later i (add new rest) (λ i others before. look_added new it i rest others before) is_there
+      same
+  where
+    one_later : (i : ℕ) (found : Option (ℕ × Table A))
+        → ((i : ℕ) (others : Table A) (before : ℕ)
+            → look i rest ≡ some it
+            → found ≡ some (before, others)
+            → (look i others ≡ some it) × (before ≢ i))
+        → look i (some old ∷ rest) ≡ some it
+        → behind (some old) found ≡ some (place, next)
+        → (look i next ≡ some it) × (place ≢ i)
+    one_later _ none _ _ never = grind_qf only never
+    one_later zero (some (before, others)) _ is_there this =
+        let same : some old ∷ others ≡ next = grind_qf only this in
+        let further : suc before ≡ place = grind_qf only this in
+        (subst (λ all. look 0 all ≡ some it) same is_there, λ other. grind_qf only (further, other))
+    one_later (suc i) (some (before, others)) later is_there this =
+        let same : some old ∷ others ≡ next = grind_qf only this in
+        let further : suc before ≡ place = grind_qf only this in
+        let (still, apart) = later i others before is_there refl in
+        (subst (λ all. look (suc i) all ≡ some it) same still,
+          λ other. apart (grind_qf only (further, other)))
+
+look_past : {A : Type 0} (new : Option A) (i place : ℕ) (old : Table A)
+    → place ≢ i
+    → look i (set place new old) ≡ look i old
+unfolding look set
+look_past new i place [] _ = refl
+look_past new zero zero (_ ∷ _) other = absurd (other refl)
+look_past new zero (suc _) (_ ∷ _) _ = refl
+look_past new (suc _) zero (_ ∷ _) _ = refl
+look_past new (suc i) (suc place) (_ ∷ rest) other =
+    look_past new i place rest λ same. other (ap suc same)
+
+-- ## The protocol's steps
+
+after_both : (now : State) (first more : List Said)
+    → after now (first ++ more) ≡ then_does (after now first) (λ now. after now more)
+unfolding after then_does
+after_both now [] more = refl
+after_both now (it ∷ rest) more = by_step (step now it) λ next. after_both next rest more
+  where
+    by_step : (next : Option State)
+        → ((next : State)
+            → after next (rest ++ more) ≡ then_does (after next rest) (λ now. after now more))
+        → then_does next (λ now. after now (rest ++ more))
+          ≡ then_does (then_does next (λ now. after now rest)) (λ now. after now more)
+    by_step none _ = refl
+    by_step (some next) further = further next
+
+only_one : (next : Option State) (last : State)
+    → then_does next (λ now. after now []) ≡ some last
+    → next ≡ some last
+unfolding then_does after
+only_one none _ never = never
+only_one (some _) _ same = same
+
+both : (one other : Bool) → one && other ≡ true → (one ≡ true) × (other ≡ true)
+both true _ same = (refl, same)
+both false _ never = grind_qf only never
+
+same_words : (one other : List ℕ) → are_same one other ≡ true → one ≡ other
+unfolding are_same
+same_words [] [] _ = refl
+same_words [] (_ ∷ _) never = grind_qf only never
+same_words (_ ∷ _) [] never = grind_qf only never
+same_words (one ∷ ones) (other ∷ others) same =
+    let (first, rest) = both (eqb one other) (are_same ones others) same in
+    cong2 ((eqb-eq-true_iff one other).0 first) (same_words ones others rest)
+  where
+    cong2 : one ≡ other → ones ≡ others → one ∷ ones ≡ other ∷ others
+    cong2 first rest = grind_qf only (first, rest)
+
+under_test : (test : Bool) (it : Option State) (last : State)
+    → cond test it none ≡ some last
+    → (test ≡ true) × (it ≡ some last)
+under_test true _ _ same = (refl, same)
+under_test false _ _ never = grind_qf only never
+
+-- What came along with a message is at another place than its own two.
+Apart : State → Type 0
+Apart (State.owes _ (some place)) = place ≢ 2
+Apart _ = Unit
+
+ApartIn : Answer (List ℕ) → Type 0
+ApartIn (Answer.received _ (some place)) = place ≢ 2
+ApartIn _ = Unit
+
+inside : (one other : State) → some one ≡ some other → one ≡ other
+inside one other same = grind_qf only same
+
+apart_once_sent : (answer : Answer (List ℕ)) → Apart (once_sent answer)
+unfolding Apart once_sent
+apart_once_sent Answer.done = tt
+apart_once_sent Answer.refused = tt
+apart_once_sent Answer.closed = tt
+apart_once_sent (Answer.received _ _) = tt
+apart_once_sent (Answer.opened _ _) = tt
+apart_once_sent (Answer.spawned _) = tt
+
+apart_on_page : (now last : State) → on_page now ≡ some last → Apart last
+unfolding on_page Apart
+apart_on_page State.ready last same = subst Apart (inside State.ready last same) tt
+apart_on_page (State.owes _ _) _ never = grind_qf only never
+apart_on_page State.over _ never = grind_qf only never
+
+apart_on_hearing : (now last : State) (answer : Answer (List ℕ))
+    → ApartIn answer
+    → on_hearing now answer ≡ some last
+    → Apart last
+unfolding on_hearing Apart ApartIn
+apart_on_hearing State.ready last (Answer.received words none) _ same =
+    subst Apart (inside (State.owes words none) last same) tt
+apart_on_hearing State.ready last (Answer.received words (some place)) apart same =
+    subst Apart (inside (State.owes words (some place)) last same) apart
+apart_on_hearing State.ready last Answer.done _ same = subst Apart (inside State.over last same) tt
+apart_on_hearing State.ready last Answer.refused _ same =
+    subst Apart (inside State.over last same) tt
+apart_on_hearing State.ready last Answer.closed _ same =
+    subst Apart (inside State.over last same) tt
+apart_on_hearing State.ready last (Answer.opened _ _) _ same =
+    subst Apart (inside State.over last same) tt
+apart_on_hearing State.ready last (Answer.spawned _) _ same =
+    subst Apart (inside State.over last same) tt
+apart_on_hearing (State.owes _ _) _ _ _ never = grind_qf only never
+apart_on_hearing State.over _ _ _ never = grind_qf only never
+
+on_closing_is : (now last : State) (handle : ℕ)
+    → on_closing now handle ≡ some last
+    → (words : List ℕ) × (now ≡ State.owes words (some handle)) × (last ≡ State.owes words none)
+unfolding on_closing
+on_closing_is (State.owes words (some place)) last handle same =
+    let (test, after) = under_test (eqb handle place) (some (State.owes words none)) last same in
+    let there : handle ≡ place = (eqb-eq-true_iff handle place).0 test in
+    (words, ap (λ place. State.owes words (some place)) (sym there), sym (inside _ last after))
+on_closing_is (State.owes _ none) _ _ never = grind_qf only never
+on_closing_is State.ready _ _ never = grind_qf only never
+on_closing_is State.over _ _ never = grind_qf only never
+
+on_sending_is : (now last : State) (sent : List ℕ) (answer : Answer (List ℕ))
+    → on_sending now sent answer ≡ some last
+    → (words : List ℕ) × (sent ≡ doubled words) × (last ≡ once_sent answer)
+unfolding on_sending
+on_sending_is (State.owes words none) last sent answer same =
+    let (test, after) =
+        under_test (are_same sent (doubled words)) (some (once_sent answer)) last same in
+    (words, same_words sent (doubled words) test, sym (inside _ last after))
+on_sending_is (State.owes _ (some _)) _ _ _ never = grind_qf only never
+on_sending_is State.ready _ _ _ never = grind_qf only never
+on_sending_is State.over _ _ _ never = grind_qf only never
+
+apart_when_owing : (now : State) (words : List ℕ) (place : ℕ)
+    → now ≡ State.owes words (some place)
+    → Apart now
+    → place ≢ 2
+unfolding Apart
+apart_when_owing now words place same apart = subst Apart same apart
+
+abbrev Asking : Type 0
+Asking = Call Frame (List ℕ)
+
+stays_apart : (now : State) (call : Asking) (answer : Answer (List ℕ)) (last : State)
+    → ApartIn answer
+    → step now (record { call = call; answer = answer }) ≡ some last
+    → Apart last
+unfolding step Apart
+stays_apart now (Call.allocate _) _ last _ same = apart_on_page now last same
+stays_apart now (Call.receive handle) answer last apart same =
+    apart_on_hearing now last answer apart
+      (under_test (eqb handle 1) (on_hearing now answer) last same).1
+stays_apart now (Call.close handle) _ last _ same =
+    let (words, _, is_last) = on_closing_is now last handle same in
+    subst Apart (sym is_last) (closed words)
+  where
+    closed : (words : List ℕ) → Apart (State.owes words none)
+    closed _ = tt
+stays_apart now (Call.send handle sent none) answer last _ same =
+    let (_, _, is_last) =
+        on_sending_is now last sent answer
+          (under_test (eqb handle 2) (on_sending now sent answer) last same).1 in
+    subst Apart (sym is_last) (apart_once_sent answer)
+stays_apart _ (Call.send _ _ (some _)) _ _ _ never = grind_qf only never
+stays_apart _ Call.connect _ _ _ never = grind_qf only never
+stays_apart _ (Call.spawn _) _ _ _ never = grind_qf only never
+stays_apart _ (Call.wait _) _ _ _ never = grind_qf only never
+stays_apart _ (Call.free _) _ _ _ never = grind_qf only never
+stays_apart _ Call.exit _ _ _ never = grind_qf only never
+
+one_step : (now : State) (call : Asking) (answer : Answer (List ℕ)) (last : State)
+    → after now [ record { call = call; answer = answer } ] ≡ some last
+    → step now (record { call = call; answer = answer }) ≡ some last
+unfolding after
+one_step now call answer last same = only_one _ last same
+
+no_step : {A : Type 0} (last : State) → none ≡ some last → A
+no_step last never = grind_qf only never
+
+-- ## Its life
+
+mod _ (Is : Name → Known running → Type 0) where
+  abbrev CanSend : Known running → Type 0
+  CanSend me = look 2 me.handles ≡ end Side.sending results
+
+  one_on : (me next : Known running) (now last : State) (more : List Said)
+      (move : Move Frame Page (List ℕ))
+      → Comes (MayNow Is) worker me move more next
+      → CanSend me
+      → Apart now
+      → after now more ≡ some last
+      → CanSend next × Apart last
+  unfolding step after ApartIn
+  one_on me _ now last _ _ Comes.computes can apart same =
+      (can, subst Apart (inside now last same) apart)
+  one_on me _ now last _ _ (Comes.refuses call _) can apart same =
+      (can, stays_apart now call Answer.refused last tt (one_step now call Answer.refused last same))
+  one_on me _ now last _ _ (Comes.nobody_listens handle words passed) can apart same =
+      (can,
+        stays_apart now (Call.send handle words passed) Answer.closed last tt
+          (one_step now (Call.send handle words passed) Answer.closed last same))
+  one_on me _ now last _ _ (Comes.nobody_sends handle) can apart same =
+      (can,
+        stays_apart now (Call.receive handle) Answer.closed last tt
+          (one_step now (Call.receive handle) Answer.closed last same))
+  one_on me _ now last _ _ (Comes.sends {handle} {words} _) can apart same =
+      (can,
+        stays_apart now (Call.send handle words none) Answer.done last tt (one_step now (Call.send handle words none) Answer.done last same))
+  one_on me _ now last _ _ (Comes.passes _ _) can apart same =
+      no_step last (only_one none last same)
+  one_on me _ now last _ _ (Comes.hears {handle} {words} _ _) can apart same =
+      (can,
+        stays_apart now (Call.receive handle) (Answer.received words none) last tt (one_step now (Call.receive handle) (Answer.received words none) last same))
+  one_on me _ now last _ _
+        (Comes.takes {handle} {place} {words} {passed = passed} {handles = handles} _ _ fits) can
+        apart same =
+      let (still, other) =
+          look_added (sender_of passed) (record { side = Side.sending; channel = results }) 2
+            me.handles handles place can fits in
+      (still,
+        stays_apart now (Call.receive handle) (Answer.received words (some place)) last other (one_step now (Call.receive handle) (Answer.received words (some place)) last same))
+  one_on me _ now last _ _ (Comes.closes {handle} _) can apart same =
+      let stepped = one_step now (Call.close handle) Answer.done last same in
+      let (words, is_now, _) = on_closing_is now last handle stepped in
+      (look_past none 2 handle me.handles (apart_when_owing now words handle is_now apart) ∙ can,
+        stays_apart now (Call.close handle) Answer.done last tt stepped)
+  one_on me _ now last _ _ (Comes.connects _ _) can apart same =
+      no_step last (only_one none last same)
+  one_on me _ now last _ _ (Comes.spawns _) can apart same =
+      no_step last (only_one none last same)
+  one_on me _ now last _ _ (Comes.waits _) can apart same =
+      no_step last (only_one none last same)
+  one_on me _ now last _ _ (Comes.allocates {place}) can apart same =
+      (can,
+        stays_apart now (Call.allocate place) Answer.done last tt (one_step now (Call.allocate place) Answer.done last same))
+  one_on me _ now last _ _ (Comes.frees _) can apart same =
+      no_step last (only_one none last same)
+
+  -- Whatever it asks for, the kernel may refuse it, so its protocol has to allow for the call.
+  asks_well : (me : Known running) (now last : State) (call : Asking)
+      → CanSend me
+      → step now (record { call = call; answer = Answer.refused }) ≡ some last
+      → SaysWell (MayNow Is) Is worker me call
+  unfolding step is_same
+  asks_well me now last (Call.send handle sent none) can same = λ channel to.
+      let (is_two, stepped) =
+          under_test (eqb handle 2) (on_sending now sent Answer.refused) last same in
+      let (words, is_sent, _) = on_sending_is now last sent Answer.refused stepped in
+      let is_there = subst (λ at. look at me.handles ≡ _) ((eqb-eq-true_iff handle 2).0 is_two) to in
+      let is_result : results ≡ channel = same_channel _ _ (sym can ∙ is_there) in
+      subst (λ channel. MayNow Is channel (record { words = sent; passed = none })) is_result
+        (subst (λ sent. MayNow Is results (record { words = sent; passed = none })) (sym is_sent)
+          (even words, refl))
+    where
+      same_channel : (one other : Name)
+          → end Side.sending one ≡ end Side.sending other
+          → one ≡ other
+      same_channel one other same = grind_qf only same
+
+      even : (words : List ℕ) → IsEven (word (doubled words) 0)
+      even words = twice (word words 0)
+        where
+          twice : (number : ℕ) → IsEven (2 * number % 2 ^ 64)
+          twice number = omega
+  asks_well _ _ last (Call.send _ _ (some _)) _ never = no_step last never
+  asks_well _ _ last (Call.spawn _) _ never = no_step last never
+  asks_well _ _ _ (Call.receive _) _ _ = tt
+  asks_well _ _ _ (Call.close _) _ _ = tt
+  asks_well _ _ _ Call.connect _ _ = tt
+  asks_well _ _ _ (Call.wait _) _ _ = tt
+  asks_well _ _ _ (Call.allocate _) _ _ = tt
+  asks_well _ _ _ (Call.free _) _ _ = tt
+  asks_well _ _ _ Call.exit _ _ = tt
+
+  mod _ (Real : running.Choice → Type 0) (start : Known running) where
+    record IsGood (said : List Said) (me : Known running) : Type 0 where
+      now : State
+      is_now : after State.ready said ≡ some now
+      can_send : CanSend me
+      is_apart : Apart now
+
+    mod _ (can_at_start : CanSend start) (follows : Follows Is Real start) where
+      always_good : (said : List Said) (me : Known running)
+          → Lives (MayNow Is) Real worker start said me
+          → IsGood said me
+      unfolding after then_does Apart
+      always_good _ _ Lives.begins =
+          record { now = State.ready; is_now = refl; can_send = can_at_start; is_apart = ready }
+        where
+          ready : Apart State.ready
+          ready = tt
+      always_good _ next
+            (Lives.then_comes {said = said} {more = more} {me = me} choice lived real comes) =
+          let before = always_good said me lived in
+          let (last, is_last) = follows (said ++ more) next (Lives.then_comes choice lived real comes) in
+          let same =
+              sym (ap (λ now. then_does now (λ now. after now more)) before.is_now)
+              ∙ sym (after_both State.ready said more)
+              ∙ is_last in
+          let (can, apart) =
+              one_on me next before.now last more _ comes before.can_send before.is_apart same in
+          record { now = last; is_now = is_last; can_send = can; is_apart = apart }
+
+      says_well : AlwaysSaysWell (MayNow Is) Is worker Real start
+      unfolding after then_does
+      says_well said me lived choice real call asks = by_test (is_exit call) refl
+        where
+          says_nothing : (call : Asking) → is_exit call ≡ true
+              → SaysWell (MayNow Is) Is worker me call
+          says_nothing Call.exit _ = tt
+          says_nothing (Call.send _ _ _) never = grind_qf only never
+          says_nothing (Call.receive _) _ = tt
+          says_nothing (Call.close _) _ = tt
+          says_nothing Call.connect _ = tt
+          says_nothing (Call.spawn _) never = grind_qf only never
+          says_nothing (Call.wait _) _ = tt
+          says_nothing (Call.allocate _) _ = tt
+          says_nothing (Call.free _) _ = tt
+
+          refused : Said
+          refused = record { call = call; answer = Answer.refused }
+
+          before : IsGood said me
+          before = always_good said me lived
+
+          by_test : (test : Bool) → is_exit call ≡ test → SaysWell (MayNow Is) Is worker me call
+          by_test true exits = says_nothing call exits
+          by_test false goes_on =
+              let comes =
+                  subst
+                    (λ move.
+                      Comes (MayNow Is) worker me move [ refused ]
+                        (answer_to (MayNow Is) me Answer.refused))
+                    (sym asks) (Comes.refuses call goes_on) in
+              let (last, is_last) = follows _ _ (Lives.then_comes choice lived real comes) in
+              let same =
+                  sym (ap (λ now. then_does now (λ now. after now [ refused ])) before.is_now)
+                  ∙ sym (after_both State.ready said [ refused ])
+                  ∙ is_last in
+              asks_well me before.now last call before.can_send
+                (one_step before.now call Answer.refused last same)
+
+    -- A worker that keeps to its protocol sends only even numbers, whatever anyone else does.
+    pub worker_keeps :
+        ((me : Known running) → Is worker me → (said : List Said) × Lives (MayNow Is) Real worker start said me)
+        → ((me : Known running) → (said : List Said) × Lives (MayNow Is) Real worker start said me → Is worker me)
+        → CanSend start
+        → Follows Is Real start
+        → KeepsTo (MayNow Is) Is Real worker
+    worker_keeps is_alive is_so can follows =
+        keeps_to (MayNow Is) Is worker Real start is_alive is_so (says_well can follows)
+
+-- What the others may know of each process, if `First` is what they know of the first one.
+abbrev pub KnownOf : (First : Known running → Type 0) (Real : running.Choice → Type 0)
+    (start : Known running) → Name → Known running → Type 0
+KnownOf First Real start name me =
+    When (is_same worker name)
+      (IsAlive (MayNow λ _ _. Unit) (λ _ _. Unit) worker Real start me)
+      (First me)
+
+-- This is what `beside_any_code` in the model asks of the worker.
+pub keeps_beside_any_code :
+    (First : Known running → Type 0) (Real : running.Choice → Type 0) (start : Known running)
+    → look 2 start.handles ≡ end Side.sending results
+    → Follows (λ _ _. Unit) Real start
+    → let Is = KnownOf First Real start in
+      KeepsTo
+        (MayAnyone is_proved is_open May Is) (IsAnyone is_proved is_open May Is) Real worker
+unfolding is_same
+keeps_beside_any_code First Real start can follows =
+    worker_keeps (IsAnyone is_proved is_open May (KnownOf First Real start)) Real start
+      (λ _ alive. alive) (λ _ alive. alive) can follows

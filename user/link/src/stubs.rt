@@ -1,0 +1,197 @@
+//! What compiled code expects of its runtime, in ring 3 on popcorn. `../../../klink/stubs` has the kernel's own.
+//!
+//! The kernel changes `rax`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` and `rbx` at most, and compiled code expects to
+//! find `rbx`, `rbp` and `r12` to `r15` as they were.
+
+use assembler::AluOp::{Add, Cmp, Sub};
+use assembler::Instruction::{Alu, Load, Mov, Ret, Store, Ud2, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R11, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+
+// The kernel's calls. `../../../kernel/src/registers.rt` has them all.
+const EXIT: i32 = 0;
+const SEND: i32 = 0x10;
+const RECEIVE: i32 = 0x11;
+const CLOSE: i32 = 0x12;
+const ALLOCATE: i32 = 0x16;
+
+const PLACES: i32 = 16;
+const PAGE: i32 = 256;
+const MEMORY: i32 = 0x800_1000;
+
+/// Compiled code never checks for less than `tables::stack_reserve()`, which is 4112 bytes. A process has 4096 in all,
+/// so this has to make do with less. That is safe only for a program that builds no tables, and nothing checks it.
+const RESERVE: i32 = 64;
+
+pub fn object(main: Declaration, pages: i32) -> Object {
+    let definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), pages)),
+        routine(Runtime::Overflow, "_overflow", exit()),
+        routine(Runtime::Panic, "_panic", exit()),
+        routine(Runtime::SystemCall(ItemId::root("read")), "_receive", receive()),
+        routine(Runtime::SystemCall(ItemId::root("write")), "_send", send()),
+        routine(Runtime::SystemCall(ItemId::root("close")), "_close", close()),
+        routine(Runtime::SystemCall(ItemId::root("report")), "_report", report()),
+    ];
+    Object::new(definitions, vec![main])
+}
+
+/// The compiler's own use vector registers, which ring 3 doesn't have. So these go a byte at a time.
+pub fn byte_routines() -> Object {
+    let all = vec![
+        routine(Runtime::Copy, "_copy", copy()),
+        routine(Runtime::Fill, "_fill", fill()),
+    ];
+    Object::new(all, Vec::new())
+}
+
+/// Copies `rdx` bytes from `rsi` to `rdi`. It goes downward if the destination starts inside the source.
+fn copy() -> Code {
+    let mut asm = Assembler::new();
+    let down = asm.new_label();
+    let to_down = down.label();
+    asm.emit(Mov(Rax, Reg(Rdi)));
+    asm.emit(Alu(Sub, Rax, Reg(Rsi)));
+    asm.emit(Alu(Cmp, Rax, Reg(Rdx)));
+    asm.jump(JumpIf(Condition::Below), to_down);
+    copy_bytes(&mut asm, 0, 1);
+
+    asm.bind(down);
+    asm.emit(Alu(Add, Rdi, Reg(Rdx)));
+    asm.emit(Alu(Add, Rsi, Reg(Rdx)));
+    copy_bytes(&mut asm, -1, -1);
+    asm.finish_short()
+}
+
+fn copy_bytes(asm: &mut Assembler, at: i32, step: i32) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Load(Rax, Width::Bits8, place(Rsi, at)));
+    asm.emit(Store(Width::Bits8, place(Rdi, at), Rax));
+    asm.emit(Alu(Add, Rsi, Imm(step)));
+    asm.emit(Alu(Add, Rdi, Imm(step)));
+    asm.emit(Alu(Sub, Rdx, Imm(1)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+    asm.emit(Ret);
+}
+
+/// Sets `rdx` bytes at `rdi` to the one in `rsi`.
+fn fill() -> Code {
+    let mut asm = Assembler::new();
+    let done = asm.new_label();
+    let to_done = done.label();
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Store(Width::Bits8, place(Rdi, 0), Rsi));
+    asm.emit(Alu(Add, Rdi, Imm(1)));
+    asm.emit(Alu(Sub, Rdx, Imm(1)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn routine(symbol: Runtime, name: &str, code: Code) -> Definition {
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+/// A process starts with a stack pointer, and with no page that it could use for a stack. So this asks for the last
+/// `pages`, and ends the process if it can't have them.
+fn start(main: Symbol, pages: i32) -> Code {
+    let mut asm = Assembler::new();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    asm.emit(Mov(Rbp, Imm(PLACES - pages)));
+    let next = asm.label_here();
+    asm.emit(Mov(Rdi, Reg(Rbp)));
+    call(&mut asm, ALLOCATE);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_failed);
+    asm.emit(Alu(Add, Rbp, Imm(1)));
+    asm.emit(Alu(Cmp, Rbp, Imm(PLACES)));
+    asm.jump(JumpIf(Condition::NotEqual), next);
+
+    asm.emit(Mov(R15, Imm(MEMORY + PAGE * (PLACES - pages) + RESERVE)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    asm.emit(Alu(Sub, Rsp, Imm(16)));
+    asm.refer(Call, main);
+    asm.bind(failed);
+    call(&mut asm, EXIT);
+    asm.finish_short()
+}
+
+fn call(asm: &mut Assembler, number: i32) {
+    asm.emit(Mov(Rax, Imm(number)));
+    asm.emit(Ud2);
+}
+
+fn exit() -> Code {
+    let mut asm = Assembler::new();
+    call(&mut asm, EXIT);
+    asm.finish_short()
+}
+
+fn report() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(handle: u32, letter: *mut u8, size: usize) -> isize`. The letter has 48 bytes.
+fn receive() -> Code {
+    let mut asm = Assembler::new();
+    take_handle(&mut asm);
+    asm.emit(Mov(R11, Reg(Rsi)));
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    call(&mut asm, RECEIVE);
+    for (at, from) in [(0, R10), (8, R8), (16, R9), (24, Rbx), (32, Rdx), (40, Rsi)] {
+        asm.emit(Store(Width::Bits64, place(R11, at), from));
+    }
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(handle: u32, letter: *const u8, size: usize) -> isize`.
+fn send() -> Code {
+    let mut asm = Assembler::new();
+    take_handle(&mut asm);
+    asm.emit(Mov(R11, Reg(Rsi)));
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    for (at, to) in [(0, R10), (8, R8), (16, R9), (24, Rbx), (32, Rdx), (40, Rsi)] {
+        asm.emit(Mov(to, Mem(place(R11, at))));
+    }
+    call(&mut asm, SEND);
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn close() -> Code {
+    let mut asm = Assembler::new();
+    take_handle(&mut asm);
+    call(&mut asm, CLOSE);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// The caller leaves anything in the upper half of a `u32`.
+fn take_handle(asm: &mut Assembler) {
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+}
+
+fn place(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}

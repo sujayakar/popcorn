@@ -1,0 +1,212 @@
+-- A program that is proved by itself keeps its promises next to any others. So `promises_hold` and `beside_any_code`
+-- in the model take it as they take a program that is proved step by step.
+
+from PopcornModel.Names use Name
+from PopcornModel.Promises use
+    After, AfterCall, AfterClosing, AfterConnecting, AfterFreeing, AfterMessage, AfterOpening, AfterPassing,
+    AfterReceiving, AfterSending, AfterSpawning, AfterTaking, AfterWaiting, KeepsTo, Known
+from PopcornModel.System use
+    Call, End, Estate, Message, Move, Processor, Side, sender_of
+from PopcornModel.Tables use Table, add, look, pick
+from PopcornUser.Lives use Comes, Lives, Spoken
+from Prim.Native.Nat use ℕ
+from std.Bool use false
+from std.List use List, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0)
+    (Is : Name → Known cpu → Type 0) (self : Name) where
+  -- What the others rely on, when a process makes this call.
+  abbrev pub SaysWell : (me : Known cpu) → Call cpu.Registers cpu.Words → Type 0
+  SaysWell me (Call.send handle words none) =
+      (channel : Name)
+      → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
+      → May channel (record { words = words; passed = none })
+  SaysWell me (Call.send handle words (some place)) =
+      (channel passed : Name)
+      → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
+      → look place me.handles ≡ some (record { side = Side.sending; channel = passed })
+      → May channel (record { words = words; passed = some passed })
+  SaysWell me (Call.spawn estate) =
+      (place : ℕ) (children : Table ℕ)
+      → add me.made me.children ≡ some (place, children)
+      → Is (me.made ∷ self) (record {
+        registers = estate.registers;
+        memory = pick estate.pages me.memory;
+        handles = pick estate.handles me.handles;
+        children = pick (λ _. false) me.children;
+        made = 0;
+      })
+  SaysWell _ _ = Unit
+
+  mod _ (me : Known cpu) where
+    -- Whatever a move comes to, the process is still as it should be.
+    abbrev StaysSo : Move cpu.Registers cpu.Page cpu.Words → Type 0
+    StaysSo move =
+        (said : List (Spoken cpu)) (next : Known cpu)
+        → Comes May self me move said next
+        → Is self next
+
+    after_passing : (handle : ℕ) (words : cpu.Words) (place : ℕ) (channel : Name)
+        → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
+        → SaysWell me (Call.send handle words (some place))
+        → StaysSo (Move.call (Call.send handle words (some place)))
+        → (it : Option End) → look place me.handles ≡ it
+        → AfterPassing May Is self me channel words place it
+    after_passing handle words place channel to says stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_passing handle words place channel to says stays
+          (some (record { side = Side.receiving; channel = _ })) _ =
+        stays _ _ (Comes.refuses _ refl)
+    after_passing handle words place channel to says stays
+          (some (record { side = Side.sending; channel = passed })) is_there =
+        (says channel passed to is_there, stays _ _ (Comes.passes to is_there))
+
+    after_sending : (handle : ℕ) (words : cpu.Words) (passed : Option ℕ)
+        → SaysWell me (Call.send handle words passed)
+        → StaysSo (Move.call (Call.send handle words passed))
+        → (it : Option End) → look handle me.handles ≡ it
+        → AfterSending May Is self me words passed it
+    after_sending handle words passed says stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_sending handle words passed says stays
+          (some (record { side = Side.receiving; channel = _ })) _ =
+        stays _ _ (Comes.refuses _ refl)
+    after_sending handle words none says stays
+          (some (record { side = Side.sending; channel = channel })) to =
+        (stays _ _ (Comes.nobody_listens _ _ _), says channel to, stays _ _ (Comes.sends to))
+    after_sending handle words (some place) says stays
+          (some (record { side = Side.sending; channel = channel })) to =
+        (stays _ _ (Comes.nobody_listens _ _ _),
+          after_passing handle words place channel to says stays (look place me.handles) refl)
+
+    after_taking : (handle : ℕ) (words : cpu.Words) (channel passed : Name)
+        → look handle me.handles ≡ some (record { side = Side.receiving; channel = channel })
+        → May channel (record { words = words; passed = some passed })
+        → StaysSo (Move.call (Call.receive handle))
+        → (it : Option (ℕ × Table End)) → add (sender_of passed) me.handles ≡ it
+        → AfterTaking May Is self me words it
+    after_taking handle words channel passed from_it may stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_taking handle words channel passed from_it may stays (some (place, handles)) fits =
+        stays _ _ (Comes.takes from_it may fits)
+
+    after_message : (handle : ℕ) (channel : Name)
+        → look handle me.handles ≡ some (record { side = Side.receiving; channel = channel })
+        → StaysSo (Move.call (Call.receive handle))
+        → (message : Message cpu.Words)
+        → May channel message
+        → AfterMessage May Is self me message
+    after_message handle channel from_it stays (record { words = words; passed = none }) may =
+        stays _ _ (Comes.hears from_it may)
+    after_message handle channel from_it stays (record { words = words; passed = some passed })
+          may =
+        after_taking handle words channel passed from_it may stays _ refl
+
+    after_receiving : (handle : ℕ)
+        → StaysSo (Move.call (Call.receive handle))
+        → (it : Option End) → look handle me.handles ≡ it
+        → AfterReceiving May Is self me it
+    after_receiving handle stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_receiving handle stays (some (record { side = Side.sending; channel = _ })) _ =
+        stays _ _ (Comes.refuses _ refl)
+    after_receiving handle stays (some (record { side = Side.receiving; channel = channel }))
+          from_it =
+        (stays _ _ (Comes.nobody_sends _), after_message handle channel from_it stays)
+
+    after_closing : (handle : ℕ)
+        → StaysSo (Move.call (Call.close handle))
+        → (it : Option End) → look handle me.handles ≡ it
+        → AfterClosing May Is self me handle it
+    after_closing handle stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_closing handle stays (some it) is_there = stays _ _ (Comes.closes is_there)
+
+    after_opening : (sender : ℕ) (handles : Table End)
+        → add (record { side = Side.sending; channel = me.made ∷ self }) me.handles
+          ≡ some (sender, handles)
+        → StaysSo (Move.call Call.connect)
+        → (it : Option (ℕ × Table End))
+        → add (record { side = Side.receiving; channel = me.made ∷ self }) handles ≡ it
+        → AfterOpening May Is self me sender it
+    after_opening sender handles one stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_opening sender handles one stays (some (receiver, all)) other =
+        stays _ _ (Comes.connects one other)
+
+    after_connecting : StaysSo (Move.call Call.connect)
+        → (it : Option (ℕ × Table End))
+        → add (record { side = Side.sending; channel = me.made ∷ self }) me.handles ≡ it
+        → AfterConnecting May Is self me it
+    after_connecting stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_connecting stays (some (sender, handles)) one =
+        after_opening sender handles one stays _ refl
+
+    after_spawning : (estate : Estate cpu.Registers)
+        → SaysWell me (Call.spawn estate)
+        → StaysSo (Move.call (Call.spawn estate))
+        → (it : Option (ℕ × Table ℕ)) → add me.made me.children ≡ it
+        → AfterSpawning May Is self me estate it
+    after_spawning estate says stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_spawning estate says stays (some (place, children)) fits =
+        (stays _ _ (Comes.spawns fits), says place children fits)
+
+    after_waiting : (place : ℕ)
+        → StaysSo (Move.call (Call.wait place))
+        → (it : Option ℕ) → look place me.children ≡ it
+        → AfterWaiting May Is self me place it
+    after_waiting place stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_waiting place stays (some _) is_there = stays _ _ (Comes.waits is_there)
+
+    after_freeing : (place : ℕ)
+        → StaysSo (Move.call (Call.free place))
+        → (it : Option cpu.Page) → look place me.memory ≡ it
+        → AfterFreeing May Is self me place it
+    after_freeing place stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_freeing place stays (some _) is_there = stays _ _ (Comes.frees is_there)
+
+    after_call : (call : Call cpu.Registers cpu.Words)
+        → SaysWell me call
+        → StaysSo (Move.call call)
+        → AfterCall May Is self me call
+    after_call (Call.send handle words passed) says stays =
+        after_sending handle words passed says stays _ refl
+    after_call (Call.receive handle) _ stays = after_receiving handle stays _ refl
+    after_call (Call.close handle) _ stays = after_closing handle stays _ refl
+    after_call Call.connect _ stays = (stays _ _ (Comes.refuses _ refl), after_connecting stays _ refl)
+    after_call (Call.spawn estate) says stays =
+        (stays _ _ (Comes.refuses _ refl), after_spawning estate says stays _ refl)
+    after_call (Call.wait place) _ stays = after_waiting place stays _ refl
+    after_call (Call.allocate place) _ stays = (stays _ _ (Comes.refuses _ refl), stays _ _ Comes.allocates)
+    after_call (Call.free place) _ stays = after_freeing place stays _ refl
+    after_call Call.exit _ _ = tt
+
+    after_move : (move : Move cpu.Registers cpu.Page cpu.Words)
+        → ((call : Call cpu.Registers cpu.Words) → move ≡ Move.call call → SaysWell me call)
+        → StaysSo move
+        → After May Is self me move
+    after_move (Move.compute _ _) _ stays = stays _ _ Comes.computes
+    after_move (Move.call call) says stays = after_call call (says call refl) stays
+    after_move Move.fault _ _ = tt
+
+  mod _ (Real : cpu.Choice → Type 0) (start : Known cpu) where
+    abbrev pub IsAlive : Known cpu → Type 0
+    IsAlive me = (said : List (Spoken cpu)) × Lives May Real self start said me
+
+    -- What a program's own proof has to show: in all of its life, it makes no call that the others don't expect.
+    abbrev pub AlwaysSaysWell : Type 0
+    AlwaysSaysWell =
+        (said : List (Spoken cpu)) (me : Known cpu)
+        → Lives May Real self start said me
+        → (choice : cpu.Choice)
+        → Real choice
+        → (call : Call cpu.Registers cpu.Words)
+        → cpu.next choice me.registers me.memory ≡ Move.call call
+        → SaysWell me call
+
+    -- Then it is enough that the others know no more of it than that it is alive.
+    pub keeps_to :
+        ((me : Known cpu) → Is self me → IsAlive me)
+        → ((me : Known cpu) → IsAlive me → Is self me)
+        → AlwaysSaysWell
+        → KeepsTo May Is Real self
+    keeps_to is_alive is_so says choice real me it =
+        let (_, lived) = is_alive me it in
+        after_move me (cpu.next choice me.registers me.memory) (says _ _ lived choice real)
+          λ _ _ comes. is_so _ (_, Lives.then_comes choice lived real comes)

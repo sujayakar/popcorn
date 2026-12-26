@@ -1,0 +1,172 @@
+//! Links a program for ring 3 on popcorn, from the MIR that the compiler writes for each crate. Nothing about it is
+//! proved yet.
+//!
+//! The kernel has room for 4 KiB of code and gives no other memory at the start. So this writes only code, which can
+//! run at any address, and refuses a program that has statics or needs what builds tables.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod stubs;
+
+use base::ItemId;
+use cli::header::Kind;
+use cli::{disk, messages};
+use codegen::{NoBackend, Unit};
+use limits::CompilationConfig;
+use mir_library::Foreign;
+use object::{Contents, Declaration, Object, Runtime, Symbol};
+use pool::Pool;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: ulink CRATE PAGES OUTPUT MIR...";
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
+    cli::finish(run(&words))
+}
+
+fn run(words: &[&str]) -> Result<(), String> {
+    let [name, pages, output, paths @ ..] = words else {
+        return Err(String::from(USAGE));
+    };
+    let pages: i32 = pages.parse().map_err(|_| String::from(USAGE))?;
+    let limits = CompilationConfig::default();
+    let mut crates = Vec::new();
+    for path in paths {
+        let (_, (unit, _foreign)) =
+            disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)?;
+        crates.push(unit);
+    }
+    let main = ItemId::root(name).child("main");
+    let code = build(&crates, main, pages, limits)?;
+    disk::write(output, &code)
+}
+
+fn build(
+    crates: &[Unit],
+    main: ItemId,
+    pages: i32,
+    limits: CompilationConfig,
+) -> Result<Vec<u8>, String> {
+    let pool = Pool::new(1);
+    let hollowed = pruning::hollow(crates, main, &[], &pool)
+        .ok_or_else(|| String::from("error: the MIR lacks an item that it names"))?;
+    let kept = pruning::prune(&hollowed, main, &pool)
+        .map_err(|_| String::from("error: two items have one id"))?;
+
+    let context = lanes::context::of_units(&kept, limits, &pool);
+    let parts = lanes::parts_of(&kept);
+    let mut backends: Vec<NoBackend> = Vec::new();
+    let pieces = lanes::whole_program(&parts, &[], &context, &mut backends, &pool)
+        .map_err(|error| messages::build_error(&error, "main"))?;
+
+    let mut own = Vec::new();
+    for piece in &pieces {
+        for it in piece.definitions() {
+            own.push(it.clone());
+        }
+    }
+    let name = own
+        .iter()
+        .find(|it| it.symbol() == Symbol::Function(main))
+        .map(|it| it.declaration().name().clone())
+        .ok_or_else(|| String::from("error: there is no `main`"))?;
+    let declared = Declaration::new(Symbol::Function(main), name, Vec::new());
+
+    // The pass above keeps every static, and there is no room for those that nothing uses.
+    let own = vec![stubs::object(declared, pages), Object::new(own, Vec::new())];
+    let mut all = link_prune::prune(&own, vec![main], &pool);
+    let needs = needs_of(&all);
+    if needs.tables {
+        all.push(tables::object(limits));
+    }
+    if needs.tables || needs.byte_routines {
+        all.push(stubs::byte_routines());
+    }
+    check_kinds(&all)?;
+    let file = link::link(&all, &pool)
+        .map_err(|error| messages::link_error(&error, "main"))?
+        .to_vec();
+    take_code(&file)
+}
+
+struct Needs {
+    tables: bool,
+    byte_routines: bool,
+}
+
+fn needs_of(objects: &[Object]) -> Needs {
+    let mut needs = Needs { tables: false, byte_routines: false };
+    for object in objects {
+        for batch in object.batches() {
+            for it in batch.definitions() {
+                let Contents::Code(code) = it.contents() else { continue };
+                for relocation in code.relocations() {
+                    match relocation.target() {
+                        Symbol::Runtime(Runtime::Table(_) | Runtime::Settings) => {
+                            needs.tables = true;
+                        }
+                        Symbol::Runtime(
+                            Runtime::Copy | Runtime::Fill,
+                        ) => needs.byte_routines = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    needs
+}
+
+fn kind_of(it: &Contents) -> &'static str {
+    match it {
+        Contents::Code(_) => "code",
+        Contents::Constant(_) => "constant",
+        Contents::Variable(_) => "variable",
+        Contents::Zeroed(..) => "zeroed",
+        Contents::ThreadLocal(..) => "local",
+        Contents::Cache(..) => "cache",
+    }
+}
+
+/// The linker puts constants before the code and variables after it. This takes only code, and there is nothing else:
+/// `check_kinds` has looked.
+fn take_code(file: &[u8]) -> Result<Vec<u8>, String> {
+    let entry = word(file, 24);
+    // The second loaded segment. See `elf.rt` in the compiler's linker.
+    let (code, code_size) = (word(file, 64 + 2 * 56 + 8), word(file, 64 + 2 * 56 + 32));
+    if entry != code {
+        return Err(String::from("error: the start code isn't first"));
+    }
+    let mut code = file[code..code + code_size].to_vec();
+    while let Some(0 | 0xcc) = code.last() {
+        code.pop();
+    }
+    Ok(code)
+}
+
+fn check_kinds(objects: &[Object]) -> Result<(), String> {
+    for object in objects {
+        for batch in object.batches() {
+            for it in batch.definitions() {
+                let (size, name) = (it.contents().size(), it.declaration().name().as_str());
+                eprintln!("{size:6} {} {name}", kind_of(it.contents()));
+                let Contents::Code(code) = it.contents() else {
+                    return Err(format!("error: `{name}` isn't code, and there is no room for it"));
+                };
+                for relocation in code.relocations() {
+                    if let Symbol::Runtime(target) = relocation.target() {
+                        eprintln!("           {target:?}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn word(file: &[u8], at: usize) -> usize {
+    u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize
+}

@@ -38,11 +38,11 @@ Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a
 
 | `rax` | | |
 |---|---|---|
-| `0x10` | send | on the channel with handle `rdi`, the words in `rcx`, `r8`, `r9` and `r10`. If `rdx` isn't 0, the handle `rsi` goes with them |
+| `0x10` | send | on the channel with handle `rdi`, the words in `r10`, `r8`, `r9` and `rbx`. If `rdx` isn't 0, the handle `rsi` goes with them |
 | `0x11` | receive | on the handle `rdi` |
 | `0x12` | close | the handle `rdi` |
 | `0x13` | connect | makes a channel |
-| `0x14` | spawn | a process that starts at `rdi`, with the pages and handles whose bits are set in `rsi` and `rdx`, and a budget of `rcx` pages and `r8` slots |
+| `0x14` | spawn | a process that starts at `rdi`, with the pages and handles whose bits are set in `rsi` and `rdx`, and a budget of `r10` pages and `r8` slots |
 | `0x15` | wait | for the child `rdi` to end, and take back what it had |
 | `0x16` | allocate | a page, at place `rdi` |
 | `0x17` | free | the page at place `rdi` |
@@ -87,6 +87,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `klink/image/` | The part of the linker that makes the first core's image of them and its boot stub |
 | `klink/building/` | All that comes before: it compiles the kernel, adds what that calls, and links |
 | `klink/joining/` | Adds the stubs of the other cores. Its contract is the theorem about the image |
+| `user/` | A start on programs in Rattle: a compiled one that runs in ring 3, not proved yet. See [its README](user/README.md) |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
@@ -178,4 +179,4 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 
 ## What is next
 
-Programs in a file system image, and drivers in ring 3.
+Programs in Rattle, which [`user/`](user/README.md) has started on. Then programs in a file system image, and drivers in ring 3.

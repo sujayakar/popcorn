@@ -1,0 +1,140 @@
+-- The life of a process by itself: its own steps, each call that it makes, and any answer that the kernel may give.
+-- What a program is proved to do is about these, so its proof says nothing of the kernel or of other processes.
+
+from PopcornModel.Names use Name
+from PopcornModel.Promises use Known, answered
+from PopcornModel.System use
+    Answer, Call, End, Estate, Message, Move, Processor, Side, rewrite, sender_of
+from PopcornModel.Tables use Table, add, look, pick, set
+from Prim.Native.Nat use ℕ, ◌+◌
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A call that the kernel has answered.
+pub record Spoken (cpu : Processor) : Type 0 where
+  pub call : Call cpu.Registers cpu.Words
+  pub answer : Answer cpu.Words
+
+abbrev pub is_exit : {Registers Words : Type 0} → Call Registers Words → Bool
+is_exit Call.exit = true
+is_exit _ = false
+
+mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) where
+  -- With an answer, only its registers change.
+  abbrev pub answer_to : Known cpu → Answer cpu.Words → Known cpu
+  answer_to = answered May λ _ _. Unit
+
+  -- What one move can come to. A call that waits comes to nothing, so it isn't here. Whatever arrives is as
+  -- promised.
+  --
+  -- The kernel may refuse any call but an exit, as far as this says, for the budget isn't something that a program knows.
+  pub data Comes (self : Name) (me : Known cpu) :
+      Move cpu.Registers cpu.Page cpu.Words → List (Spoken cpu) → Known cpu → Type 0 where
+    computes : {registers : cpu.Registers} {writes : ℕ → cpu.Page}
+        → Comes self me
+            (Move.compute registers writes)
+            []
+            (record me { registers = registers; memory = rewrite cpu writes me.memory })
+    refuses : (call : Call cpu.Registers cpu.Words)
+        → is_exit call ≡ false
+        → Comes self me
+            (Move.call call)
+            [ record { call = call; answer = Answer.refused } ]
+            (answer_to me Answer.refused)
+    nobody_listens : (handle : ℕ) (words : cpu.Words) (passed : Option ℕ)
+        → Comes self me
+            (Move.call (Call.send handle words passed))
+            [ record { call = Call.send handle words passed; answer = Answer.closed } ]
+            (answer_to me Answer.closed)
+    nobody_sends : (handle : ℕ)
+        → Comes self me
+            (Move.call (Call.receive handle))
+            [ record { call = Call.receive handle; answer = Answer.closed } ]
+            (answer_to me Answer.closed)
+    sends : {handle : ℕ} {words : cpu.Words} {channel : Name}
+        → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
+        → Comes self me
+            (Move.call (Call.send handle words none))
+            [ record { call = Call.send handle words none; answer = Answer.done } ]
+            (answer_to me Answer.done)
+    passes : {handle place : ℕ} {words : cpu.Words} {channel passed : Name}
+        → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
+        → look place me.handles ≡ some (record { side = Side.sending; channel = passed })
+        → Comes self me
+            (Move.call (Call.send handle words (some place)))
+            [ record { call = Call.send handle words (some place); answer = Answer.done } ]
+            (record (answer_to me Answer.done) { handles = set place none me.handles })
+    hears : {handle : ℕ} {words : cpu.Words} {channel : Name}
+        → look handle me.handles ≡ some (record { side = Side.receiving; channel = channel })
+        → May channel (record { words = words; passed = none })
+        → Comes self me
+            (Move.call (Call.receive handle))
+            [ record { call = Call.receive handle; answer = Answer.received words none } ]
+            (answer_to me (Answer.received words none))
+    takes :
+        {handle place : ℕ} {words : cpu.Words} {channel passed : Name} {handles : Table End}
+        → look handle me.handles ≡ some (record { side = Side.receiving; channel = channel })
+        → May channel (record { words = words; passed = some passed })
+        → add (sender_of passed) me.handles ≡ some (place, handles)
+        → Comes self me
+            (Move.call (Call.receive handle))
+            [ record { call = Call.receive handle; answer = Answer.received words (some place) } ]
+            (record (answer_to me (Answer.received words (some place))) { handles = handles })
+    closes : {handle : ℕ} {it : End}
+        → look handle me.handles ≡ some it
+        → Comes self me
+            (Move.call (Call.close handle))
+            [ record { call = Call.close handle; answer = Answer.done } ]
+            (record (answer_to me Answer.done) { handles = set handle none me.handles })
+    connects : {sender receiver : ℕ} {some_handles handles : Table End}
+        → add (record { side = Side.sending; channel = me.made ∷ self }) me.handles
+          ≡ some (sender, some_handles)
+        → add (record { side = Side.receiving; channel = me.made ∷ self }) some_handles
+          ≡ some (receiver, handles)
+        → Comes self me
+            (Move.call Call.connect)
+            [ record { call = Call.connect; answer = Answer.opened sender receiver } ]
+            (record (answer_to me (Answer.opened sender receiver)) {
+              handles = handles;
+              made = me.made + 1;
+            })
+    spawns : {estate : Estate cpu.Registers} {place : ℕ} {children : Table ℕ}
+        → add me.made me.children ≡ some (place, children)
+        → Comes self me
+            (Move.call (Call.spawn estate))
+            [ record { call = Call.spawn estate; answer = Answer.spawned place } ]
+            (record (answer_to me (Answer.spawned place)) {
+              memory = pick (λ place. not (estate.pages place)) me.memory;
+              handles = pick (λ place. not (estate.handles place)) me.handles;
+              children = children;
+              made = me.made + 1;
+            })
+    waits : {place child : ℕ}
+        → look place me.children ≡ some child
+        → Comes self me
+            (Move.call (Call.wait place))
+            [ record { call = Call.wait place; answer = Answer.done } ]
+            (record (answer_to me Answer.done) { children = set place none me.children })
+    allocates : {place : ℕ}
+        → Comes self me
+            (Move.call (Call.allocate place))
+            [ record { call = Call.allocate place; answer = Answer.done } ]
+            (record (answer_to me Answer.done) { memory = set place (some cpu.blank) me.memory })
+    frees : {place : ℕ} {page : cpu.Page}
+        → look place me.memory ≡ some page
+        → Comes self me
+            (Move.call (Call.free place))
+            [ record { call = Call.free place; answer = Answer.done } ]
+            (record (answer_to me Answer.done) { memory = set place none me.memory })
+
+  -- All that it can come to from `start`, with the calls that have been answered on the way.
+  pub data Lives (Real : cpu.Choice → Type 0) (self : Name) (start : Known cpu) :
+      List (Spoken cpu) → Known cpu → Type 0 where
+    begins : Lives Real self start [] start
+    then_comes : {said more : List (Spoken cpu)} {me next : Known cpu} (choice : cpu.Choice)
+        → Lives Real self start said me
+        → Real choice
+        → Comes self me (cpu.next choice me.registers me.memory) more next
+        → Lives Real self start (said ++ more) next
