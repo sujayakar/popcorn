@@ -6,7 +6,7 @@ usage: programs.py KERNELS_OWN PROGRAM OUTPUT
 import re
 import sys
 
-ROOM = 8 * 4096
+ROOM = 32 * 4096
 
 # In the first process, the instructions that say which program the worker is, and how many pages it may have.
 OLD_START = bytes.fromhex("bf02000000be00000000ba06000000" "41ba00000000")

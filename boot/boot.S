@@ -47,7 +47,7 @@
 .set STACK_TOP, STACK_BOTTOM + STACK_SIZE
 .set WINDOW, REGION + 0x600000          # The process that runs. Its code comes first, and then its memory.
 .set VIRTUAL, 0x8000000                 # Ring 3 has those two here, and nothing else.
-.set PAGES, 8 + 16                       # Of 4 KiB, for the code and for the memory
+.set PAGES, 32 + 16                      # Of 4 KiB, for the code and for the memory
 .set PROCESS, WINDOW + 0x1000 * PAGES   # Its registers follow.
 .set PROCESS_END, PROCESS + 22 * 8      # A trap from ring 3 pushes from here down.
 .set IMAGE, PROCESS_END - WINDOW        # All of this, in bytes
@@ -419,7 +419,7 @@ start_gdt:
 .code64
 
 # Memory in pages of 2 MiB, all for ring 0, but for the windows of the other cores. A page of 2 MiB has the process's
-# memory for ring 3, and of that only the first 24 pages of 4 KiB are there. Nothing else is mapped, so the processor
+# memory for ring 3, and of that only the first 48 pages of 4 KiB are there. Nothing else is mapped, so the processor
 # can't even read ahead from the window of another core. Every entry is marked as accessed, and as dirty where it maps
 # a page, so the processor never writes to these tables.
 .org TABLES
@@ -465,7 +465,7 @@ run:
     movq %rdi, %rbx
     movl $0, %edi
 1:  movl %edi, %edx                     # Byte n of the image is at n + (n & ~3).
-    andl $0x1fffc, %edx
+    andl $0x3fffc, %edx
     addl %edi, %edx
     addq %rbx, %rdx
     movzbl (%rdx), %esi
@@ -488,7 +488,7 @@ back:
     addl $WINDOW, %edx
     movzbl (%rdx), %esi
     movl %edi, %edx
-    andl $0x1fffc, %edx
+    andl $0x3fffc, %edx
     addl %edi, %edx
     addq %rbx, %rdx
     movb %sil, (%rdx)

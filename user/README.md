@@ -24,7 +24,7 @@ bazel build //user/...    # check the proofs, and build the rest
 
 **System calls.** The compiler only has the signatures of Linux's calls, so ours borrow the names of three that fit: `read` receives, `write` sends, and `close` closes a handle. A message is a letter of six words: its four, then 0, or 1 and the handle that goes with it. A call answers 0, 1 if it was refused, or 2 if the channel's other end is gone. `calls/src/Rows.antt` says what a program may ask and what may come back. Connect, spawn, wait, allocate and free are still to come.
 
-**Code.** `ulink` makes one piece of code that works at any address and starts at its first byte. Each program has 32 KiB of its own, and whoever spawns it gives its number. The prototype puts the piece in place of the built-in worker.
+**Code.** `ulink` makes one piece of code that works at any address and starts at its first byte. Each program has 128 KiB of its own, and whoever spawns it gives its number. The prototype puts the piece in place of the built-in worker.
 
 **Memory.** A program starts with no pages. Its start code allocates the last few of its 16 for a stack, calls `main`, and exits once that returns. If it doesn't get them, it exits at once. So its maker has to give it a budget. The compiled worker asks for 8 pages, which are 32 KiB.
 
@@ -63,7 +63,7 @@ If a program is stuck or starved, that is no breach of any of this. It says what
 | | The kernel has | A compiled program needs |
 |---|---|---|
 | Memory | 16 pages of 4 KiB for each process | 4112 bytes of stack beyond what its own frames take, for the compiler's theorem to say anything |
-| Code and constants | 32 KiB for each program | 290 bytes for an empty `main`, 3467 for the worker |
+| Code and constants | 128 KiB for each program | 290 bytes for an empty `main`, 3467 for the worker |
 | Statics | none | any program that changes one |
 
 - **Code.** The worker that is written in machine code has 72 bytes. The compiled one is so much larger because the prototype compiles without optimizing. Many library functions also bring in the runtime's tables, which take about 9 KB and need data. There is room for them now, but `ulink` still refuses such programs, as it does any with a string or a table of its own.
