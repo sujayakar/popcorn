@@ -1,0 +1,319 @@
+-- The linker's file, laid out as a loader would, is a picture of the program's memory.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Headers use Bounds, HasHeaders
+from Rattle.link.specs.Lemmas.Alignment use is_pages
+from Rattle.link.specs.Lemmas.Bytes use HasAt-slice
+from Rattle.picture.specs.Fields use HasFields, bounds
+from Rattle.picture.specs.Shown use Shows
+from Rattle.picture.types use Fields
+from Rattle.link.specs.Lemmas.Parsing use
+    AreInOrder, flag_bits, has_alignment, loaded_segments, parse-headers, parsed
+from Rattle.link.specs.Loading use IsPlaced, file_of
+from RattleLemmas.Digits use read_le, to_le_bytes
+from RattleLemmas.Lists use get_or_zero
+from RattleLemmas.Proofs.Digits use from_le_bytes-to_le_bytes
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Widths use w64
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Init use none, some, ◌#◌, ◌∈◌
+use X86.Proofs.Unfold
+from X86.State.Control use Flags-ofBits, SystemFlags-ofBits
+use X86.State.Mxcsr
+from X86.State.Regs use UserRegs
+use X86.State.Segment
+from X86.State.Segment use Selector-ofBits, ring3
+use X86.State.Tiles
+use X86.State.X87
+use X86.Std.BitVec
+use X86User.Abi.Elf
+from X86User.Abi.Elf use
+    Elf, File-get, Segment-byte, Segment-contains, Segment-pageEnd, Segment-pageStart
+from X86User.Abi.ElfNumbers use USER_CS, USER_DS, X86_EFLAGS_IF
+from X86User.Linux.Execve.Loaded use EntryRegs, ProcessImage
+from X86User.Linux.Mm.PageRange use nowhere
+from X86User.Machine.Entry use nullDataSegments
+from native.List use
+    get_or-append, get_or-append_right, get_or-replicate, get_or-take, length, length-append,
+    length-replicate, length-take, replicate, take
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The fields
+
+read_field : {file : List ℕ} {offset : ℕ} (n : ℕ)
+    → n < 2 ^ 64
+    → HasAt file offset (to_le_bytes w64 n)
+    → read_le w64 file offset ≡ n
+read_field {file} {offset} n fits has =
+    let at : (k i : ℕ) → i < 8 → k ≡ offset + i
+        → get_or_zero file k ≡ get_or_zero (to_le_bytes w64 n) i =
+      λ k i inside same. rw same (has.byte i inside) in
+    rw (at _ 0 omega omega, at _ 1 omega omega, at _ 2 omega omega, at _ 3 omega omega,
+        at _ 4 omega omega, at _ 5 omega omega, at _ 6 omega omega, at _ 7 omega omega)
+      (from_le_bytes-to_le_bytes w64 n fits)
+
+-- ## Segments
+
+-- A segment of whole pages covers no address outside it.
+contained : (s : Elf.Segment)
+    → (s.addr % 4096 ≡ 0) × ((s.addr + s.memSize) % 4096 ≡ 0)
+    → (i : ℕ) → Segment-contains s i ≡ true
+    → (s.addr ≤ i) × (i < s.addr + s.memSize)
+unfolding Segment-contains Segment-pageStart Segment-pageEnd
+contained s pages i contains = grind_qf
+
+-- The file up to `zeros`, and then zeros, has what a segment has.
+shown_byte : (file : List ℕ)
+    → All (λ byte. byte < 256) file
+    → (s : Elf.Segment) (zeros end i : ℕ)
+    → s.offset ≡ s.addr
+    → s.addr ≤ i
+    → i < s.addr + s.memSize
+    → s.addr + s.memSize ≤ end
+    → zeros ≤ length file
+    → 0 < s.fileSize
+    → ((s.fileSize ≡ s.memSize) × (s.addr + s.fileSize ≤ zeros))
+      ⊎ ((s.fileSize < s.memSize) × (s.addr + s.fileSize ≡ zeros))
+    → Bits.toNat (Segment-byte s (file_of file) i)
+      ≡ get_or_zero (take zeros file ++ replicate (end - zeros) 0) i
+unfolding Segment-byte File-get
+shown_byte file bytes s zeros end i same above below inside fits full ends =
+    let kernel = take zeros file ++ replicate (end - zeros) 0 in
+    let cases : (i < zeros) ⊎ (zeros ≤ i) = omega in
+    elim cases [
+      inl early ↦
+        let there : get_or_zero kernel i ≡ get_or_zero file i =
+          get_or-append (take zeros file) _ 0 i (omega (length-take zeros file, fits))
+          ∙ get_or-take zeros file i 0 early in
+        let small : get_or_zero file i < 256 = bytes i 0 omega in
+        rw there (grind_qf only (same, above, below, inside, fits, full, ends, early,
+            BitVec.toNat_ofNat 8 (get_or_zero file i), mod-eq_of_lt small))
+      | inr late ↦
+        let there : get_or_zero kernel i ≡ 0 =
+          get_or-append_right (take zeros file) _ 0 i (omega (length-take zeros file))
+          ∙ get_or-replicate 0 0 (end - zeros) (omega (length-take zeros file, fits)) in
+        rw there (grind_qf only (same, above, below, inside, fits, full, ends, late,
+            BitVec.toNat_ofNat 8 0))
+    ]
+
+mod _ {file : List ℕ} (is : HasHeaders file) where
+  abbrev its : Bounds
+  its = bounds is
+
+  in_order : AreInOrder its
+  in_order = record {
+    are_pages = omega;
+    increase = omega;
+    fits = omega only is.sizes.fits;
+    aligns = (is.sizes.aligns.0,
+        is_pages is.sizes.align is.sizes.aligns.0
+          (omega only (is.sizes.aligns.1, is.sizes.widest.fits.1)));
+  }
+
+  pub has_fields : (it : Fields)
+      → it.entry ≡ read_le w64 file 24
+      → it.alignment ≡ read_le w64 file 168
+      → it.variables ≡ read_le w64 file 248
+      → it.file_end ≡ it.variables + read_le w64 file 264
+      → it.memory_end ≡ it.variables + read_le w64 file 272
+      → HasFields is it
+  has_fields it entry alignment variables file_end memory_end =
+      let variables_are =
+        read_field its.variables (omega (in_order.fits, in_order.increase))
+          (HasAt-slice is.has_headers 248 8 omega) in
+      let in_file =
+        read_field (its.zeros - its.variables) (omega (in_order.fits, in_order.increase))
+          (HasAt-slice is.has_headers 264 8 omega) in
+      let in_memory =
+        read_field (its.end - its.variables) (omega (in_order.fits, in_order.increase))
+          (HasAt-slice is.has_headers 272 8 omega) in
+      record {
+        entry_is =
+            entry
+            ∙ read_field is.entry (omega (in_order.fits, is.has_entry))
+                (HasAt-slice is.has_headers 24 8 omega);
+        alignment_is =
+            alignment ∙ read_field its.align (omega in_order.fits) (HasAt-slice is.has_headers 168 8 omega);
+        variables_is = variables ∙ variables_are;
+        file_end_is = omega (file_end, variables, variables_are, in_file, in_order.increase);
+        memory_end_is = omega (memory_end, variables, variables_are, in_memory, in_order.increase);
+      }
+
+  -- What the headers say can be read, and added up.
+  pub reads_small :
+      (280 ≤ length file) × (read_le w64 file 248 + read_le w64 file 264 < 2 ^ 63)
+      × (read_le w64 file 248 + read_le w64 file 272 < 2 ^ 63)
+  reads_small =
+      let variables_are =
+        read_field its.variables (omega (in_order.fits, in_order.increase))
+          (HasAt-slice is.has_headers 248 8 omega) in
+      let in_file =
+        read_field (its.zeros - its.variables) (omega (in_order.fits, in_order.increase))
+          (HasAt-slice is.has_headers 264 8 omega) in
+      let in_memory =
+        read_field (its.end - its.variables) (omega (in_order.fits, in_order.increase))
+          (HasAt-slice is.has_headers 272 8 omega) in
+      omega (variables_are, in_file, in_memory, in_order.fits, in_order.increase, is.has_headers.fits)
+
+  pub fields_are_small :
+      (is.entry < its.end) × (its.variables % 4096 ≡ 0) × (its.variables < its.zeros) × (0 < its.align) × (its.align < 2 ^ 63)
+      × (its.zeros ≤ its.end) × (its.end < 2 ^ 63) × (its.zeros ≤ length file)
+  fields_are_small =
+      omega (in_order.fits, in_order.increase, in_order.are_pages, in_order.aligns.0.0, is.has_entry, is.has_sections)
+
+  -- ## The memory
+
+  abbrev ours : Elf
+  ours = parsed its is.entry
+
+  parses : Elf.parse (file_of file) ≡ some ours
+  parses =
+      parse-headers its is.entry is.sections is.has_headers in_order is.has_entry
+        is.has_sections
+
+  abbrev pub contents : List ℕ
+  contents = take its.zeros file ++ replicate (its.end - its.zeros) 0
+
+  pub length_contents : length contents ≡ its.end
+  length_contents =
+      omega (length-append (take its.zeros file) (replicate (its.end - its.zeros) 0),
+        length-take its.zeros file, length-replicate {A = ℕ} (its.end - its.zeros) 0,
+        is.has_sections, in_order.increase)
+
+  stops : Elf.stop ours ≡ its.end
+  unfolding Elf.stop Segment-pageEnd
+  stops = grind_qf only (in_order.are_pages, in_order.increase)
+
+  -- ## The process
+
+  mod _ (base : ℕ) where
+    regs : UserRegs
+    regs = record {
+      gpr = Table.const (0 # 64);
+      rip = Bits.ofNat 64 (base + is.entry);
+      flags = Flags-ofBits (0 # 64);
+      systemFlags = SystemFlags-ofBits X86_EFLAGS_IF;
+      es = Segment.null (0 # 2);
+      cs = Segment.flatCode64 (Selector-ofBits USER_CS) ring3;
+      ss = Segment.flatData (Selector-ofBits USER_DS) ring3;
+      ds = Segment.null (0 # 2);
+      fs = Segment.null (0 # 2);
+      gs = Segment.null (0 # 2);
+      vec = Table.const (0 # 512);
+      mask = Table.const (0 # 64);
+      x87 = X87.initial;
+      mxcsr = Mxcsr.initial;
+      tiles = Tiles.initial;
+      pkru = 0 # 32;
+      ssp = 0 # 64;
+    }
+
+    has_regs : EntryRegs (base + is.entry) regs
+    unfolding regs X86.Proofs.Unfold.all nullDataSegments
+    has_regs = record {
+      rip = refl;
+      zeroed = λ g _. refl;
+      flags = refl;
+      systemFlags = refl;
+      cs = refl;
+      ss = refl;
+      «data» = (refl, refl, refl);
+      floats = (refl, refl);
+      vectors = (refl, refl, refl);
+      pkru = refl;
+    }
+
+    -- The linker's theorem only looks at the program and the registers.
+    pub process : ProcessImage
+    process = record {
+      program = record { file = file_of file; elf = ours; base = base };
+      interpreter = none;
+      pages = Table.const none;
+      frames = 0;
+      contents = Table.const (0 # 8);
+      regs = regs;
+      auxv = [];
+      stackTop = 0;
+      stackLow = 0;
+      brk = 0;
+      mmapBase = 0;
+      legacyBase = 0;
+      vdso = nowhere;
+      vdsoEntries = [];
+      pid = 0 # 64;
+      altStackFlags = 0 # 32;
+      xsaveSize = 0;
+    }
+
+    pub starts : EntryRegs (base + is.entry) process.regs
+    unfolding process
+    starts = has_regs
+
+    pub is_placed : base % 4096 ≡ 0 → base % its.align ≡ 0 → 4096 ≤ base → base + its.end + 4096 ≤ 2 ^ 47 → IsPlaced file process
+    unfolding process
+    is_placed on_page aligned above small = record {
+      file = refl;
+      parses = parses;
+      is_aligned = (on_page, rw (has_alignment its is.entry in_order) aligned);
+      is_above_null = above;
+      in_user_space = rw stops small;
+      starts = has_regs;
+    }
+
+    -- What the segment has at each address is in the kernel.
+    record IsShown (s : Elf.Segment) : Type 0 where
+      is_same_place : s.offset ≡ s.addr
+      are_pages : (s.addr % 4096 ≡ 0) × ((s.addr + s.memSize) % 4096 ≡ 0)
+      is_inside : s.addr + s.memSize ≤ its.end
+      has_bytes : 0 < s.fileSize
+      has_zeros :
+          ((s.fileSize ≡ s.memSize) × (s.addr + s.fileSize ≤ its.zeros))
+          ⊎ ((s.fileSize < s.memSize) × (s.addr + s.fileSize ≡ its.zeros))
+
+    are_shown : (s : Elf.Segment) → s ∈ loaded_segments its → IsShown s
+    are_shown s ◌∈◌.head = record {
+      is_same_place = refl;
+      are_pages = omega (in_order.are_pages, in_order.increase);
+      is_inside = omega in_order.increase;
+      has_bytes = omega in_order.increase;
+      has_zeros = inl (refl, omega in_order.increase);
+    }
+    are_shown s (◌∈◌.tail ◌∈◌.head) = record {
+      is_same_place = refl;
+      are_pages = omega (in_order.are_pages, in_order.increase);
+      is_inside = omega in_order.increase;
+      has_bytes = omega in_order.increase;
+      has_zeros = inl (refl, omega in_order.increase);
+    }
+    are_shown s (◌∈◌.tail (◌∈◌.tail ◌∈◌.head)) = record {
+      is_same_place = refl;
+      are_pages = omega (in_order.are_pages, in_order.increase, stops);
+      is_inside = omega in_order.increase;
+      has_bytes = omega in_order.increase;
+      has_zeros = inr (omega in_order.increase, omega in_order.increase);
+    }
+    are_shown s (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail x))) = elim x [ ]
+
+    shows_byte : All (λ byte. byte < 256) file
+        → (s : Elf.Segment) → IsShown s
+        → (i : ℕ) → Segment-contains s i ≡ true
+        → (i < its.end) × (Bits.toNat (Segment-byte s (file_of file) i) ≡ get_or_zero contents i)
+    shows_byte bytes s shown i contains =
+        let (above, below) = contained s shown.are_pages i contains in
+        (omega shown.is_inside,
+          shown_byte file bytes s its.zeros its.end i shown.is_same_place above below
+            shown.is_inside is.has_sections shown.has_bytes shown.has_zeros)
+
+    pub shows : All (λ byte. byte < 256) file → Shows base contents process
+    unfolding process
+    shows bytes address rights byte has =
+        let (inside, same) =
+          shows_byte bytes has.segment (are_shown has.segment has.is_listed) has.offset
+            has.contains in
+        (has.offset, sym has.is_at, rw length_contents inside, sym same ∙ has.is_byte)
