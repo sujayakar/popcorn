@@ -2,15 +2,22 @@
 //!
 //! The compiler's own linker makes an executable, and `../../../picture` reads off it how the program's memory looks. Its
 //! constants and its code end where the first page that a process allocates begins, so its variables are in those pages.
+//! The process starts with the 32 KiB before that.
+//!
+//! Such an executable starts with constants that the program doesn't use, such as most of the library's tables. They are
+//! before those 32 KiB, so the process doesn't have them. After them comes one more, `Front`, that has the process's first
+//! instruction.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
+ghost { from Prim.Native.Nat use ◌<◌ };
 ghost { from Rattle.image.specs.Image use IsLaidOut, IsPiece };
 ghost { from Rattle.link.specs.Internal.Headers use HasHeaders };
 ghost { from Rattle.link.specs.Stubs use as_linked };
 ghost { from RattleLemmas.Lists use get_or_zero };
 ghost { from RattleLemmas.Quantifiers use All };
+ghost { from native.List use length };
 ghost { from RattleLemmas.Results use IfOk };
 
 use object::Object;
@@ -22,10 +29,45 @@ const START: u64 = 0x800_0000;
 
 const LENGTH: u64 = 0x8000;
 
+/// Constants that the program doesn't use may take this much.
+const MOST_LEFT_OUT: u64 = 0x400_0000;
+
+/// `Front` has this many words of 4 bytes, so its bytes reach at least as far as the process's first one.
+pub const FRONT_WORDS: u32 = 0x2000;
+
 /// `jmp rel32`, and its length.
 const JUMP: u8 = 0xE9;
 
 const JUMP_LENGTH: u64 = 5;
+
+/// Where in `Front` the process starts, and how far its first instruction jumps.
+#[derive(Clone, Copy)]
+pub struct Front {
+    word: u32,
+    distance: u32,
+}
+
+impl Front {
+    /// To find that place, each word has its own number at first.
+    pub fn numbers() -> Vec<u32> {
+        (0..FRONT_WORDS).collect()
+    }
+
+    /// The jump is at the start of this word.
+    pub fn words(&self) -> Vec<u32> {
+        let mut words = Vec::new();
+        for i in 0..FRONT_WORDS {
+            words.push(if i == self.word {
+                (self.distance << 8) | JUMP as u32
+            } else if i == self.word.wrapping_add(1) {
+                self.distance >> 24
+            } else {
+                0
+            });
+        }
+        words
+    }
+}
 
 #[derive(Drop)]
 pub enum Error {
@@ -44,7 +86,7 @@ pub enum Error {
 pub fn describe(error: &Error) -> String {
     match error {
         Error::Link(_) => String::from("the program can't be linked"),
-        Error::TooLarge => String::from("the program has more than 28 KiB of code and constants"),
+        Error::TooLarge => String::from("the program has more code and constants than the kernel has room for, which is 32 KiB"),
         Error::TooManyVariables => {
             String::from("the program's variables leave no room for a stack, so it needs more pages")
         }
@@ -52,6 +94,23 @@ pub fn describe(error: &Error) -> String {
         Error::HasInitialValues => {
             String::from("a variable starts as something other than zeros, which isn't supported yet")
         }
+    }
+}
+
+/// What `Front` has to be, if it has its numbers in `objects`. If this is wrong, then `link` fails.
+pub fn front(objects: &[Object], pool: &Pool) -> Result<Front, Error> {
+    let file = match link::link(objects, pool) {
+        Ok(file) => file.to_vec(),
+        Err(error) => return Err(Error::Link(error)),
+    };
+    let fields = fields_of(&file);
+    let first = fields.variables.wrapping_sub(LENGTH);
+    match file.get(first as usize..first.wrapping_add(4) as usize) {
+        Some(&[a, b, c, d]) => Ok(Front {
+            word: u32::from_le_bytes([a, b, c, d]),
+            distance: (fields.entry.wrapping_sub(first.wrapping_add(JUMP_LENGTH)) % (1 << 32)) as u32,
+        }),
+        _ => Err(Error::TooLarge),
     }
 }
 
@@ -72,10 +131,14 @@ fn lay_out(file: &[u8], limit: u64) -> Result<Vec<u8>, Error>
 {
     let fields = fields_of(file);
 
-    if fields.variables > LENGTH - JUMP_LENGTH || fields.entry >= fields.variables {
+    if fields.variables < LENGTH || fields.variables - LENGTH > MOST_LEFT_OUT {
         return Err(Error::TooLarge);
     }
-    let base = START + LENGTH - fields.variables;
+    let first = fields.variables - LENGTH;
+    if fields.text < first || fields.entry < first + JUMP_LENGTH || fields.entry >= fields.variables {
+        return Err(Error::TooLarge);
+    }
+    let base = START - first;
     if base % fields.alignment != 0 {
         return Err(Error::Misaligned);
     }
@@ -86,13 +149,34 @@ fn lay_out(file: &[u8], limit: u64) -> Result<Vec<u8>, Error>
         return Err(Error::HasInitialValues);
     }
 
-    let after_jump = START + JUMP_LENGTH;
+    let mut jump = Vec::new();
+    jump.push(JUMP);
+    jump.extend_from_bytes(&((fields.entry - first - JUMP_LENGTH) as u32).to_le_bytes());
+    let bytes = &file[first as usize..fields.variables as usize];
+    if !starts_with(bytes, &jump) {
+        return Err(Error::TooLarge);
+    }
     let mut piece = Vec::new();
-    piece.push(JUMP);
-    piece.extend_from_bytes(&((base + fields.entry - after_jump) as u32).to_le_bytes());
-    piece.extend_with_copies(0, (base - after_jump) as usize);
-    piece.extend_from_bytes(&file[..fields.variables as usize]);
+    piece.extend_from_bytes(bytes);
     Ok(piece)
+}
+
+#[total]
+fn starts_with(bytes: &[u8], first: &[u8]) -> bool
+    ensures {
+        result ≡ true
+        → (i : ℕ) → i < length first.now → get_or_zero bytes.now i ≡ get_or_zero first.now i
+    }
+{
+    for i in 0..first.len() {
+        if i >= bytes.len() {
+            return false;
+        }
+        if bytes[i] != first[i] {
+            return false;
+        }
+    }
+    true
 }
 
 #[total]

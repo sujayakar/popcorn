@@ -1,4 +1,4 @@
--- The jump, and then the linker's file up to the program's variables.
+-- The last 32 KiB of the linker's file before the program's variables.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.image.specs.Image use IsLaidOut
@@ -10,9 +10,11 @@ from RattleLemmas.Digits use to_le_bytes
 from RattleLemmas.Lists use get_or_zero
 from RattleLemmas.Quantifiers use All
 from RattleLemmas.Widths use w32
+from native.Bool use ltb
 from native.List use
-    drop, get_or, get_or-drop, get_or-eq_default, get_or-append, get_or-append_right, get_or-replicate, get_or-take, length, length-append,
+    drop, get_or, get_or-drop, get_or-eq_default, get_or-append, get_or-append_right, get_or-replicate, get_or-take, length, length-append, length-drop,
     length-replicate, length-take, replicate, take
+from std.Bool use cond, false, true
 from std.List use List, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use Path, ap, refl, sym, ◌∙◌, ◌≡◌
@@ -29,61 +31,67 @@ mod _ {file : List ℕ} (is : HasHeaders file) where
   abbrev variables : ℕ
   variables = (bounds is).variables
 
-  abbrev pub base : ℕ
-  base = 0x800_8000 - variables
+  -- What is before this one is left out.
+  abbrev pub first : ℕ
+  first = variables - 0x8000
 
-  abbrev jump : List ℕ
-  jump = 0xE9 ∷ to_le_bytes w32 (base + is.entry - 0x800_0005)
+  abbrev pub base : ℕ
+  base = 0x800_0000 - first
+
+  abbrev pub jump : List ℕ
+  jump = 0xE9 ∷ to_le_bytes w32 (is.entry - first - 5)
 
   abbrev pub piece : List ℕ
-  piece = (jump ++ replicate (base - 0x800_0005) 0) ++ take variables file
+  piece = drop first (take variables file)
 
-  mod _ (small : variables ≤ 0x7FFB) where
+  abbrev pub before : ℕ → ℕ
+  before address = get_or_zero file (address - base)
+
+  mod _ (large : 0x8000 ≤ variables) (small : first ≤ 0x400_0000) where
     in_file : variables ≤ length file
     in_file = omega only (fields_are_small is)
 
-    front : length (jump ++ replicate (base - 0x800_0005) 0) ≡ base - 0x800_0000
-    front =
-        omega only (length-append jump (replicate (base - 0x800_0005) 0),
-          length-replicate {A = ℕ} (base - 0x800_0005) 0, small)
-
     pub is_long : length piece ≡ 0x8000
     is_long =
-        omega only (length-append (jump ++ replicate (base - 0x800_0005) 0) (take variables file),
-          front, length-take variables file, in_file, small)
-
-    pub jumps : (i : ℕ) → i < 5 → get_or_zero piece i ≡ get_or_zero jump i
-    jumps i below =
-        get_or-append (jump ++ replicate (base - 0x800_0005) 0) (take variables file) 0 i
-          (omega only (front, small, below))
-        ∙ get_or-append jump (replicate (base - 0x800_0005) 0) 0 i (omega only below)
+        omega only (length-drop first (take variables file), length-take variables file, in_file, large)
 
     -- Constants and code
-    has_file : (i : ℕ) → i < variables
-        → get_or_zero piece (base + i - 0x800_0000) ≡ get_or_zero file i
+    has_file : (i : ℕ) → i < 0x8000 → get_or_zero piece i ≡ get_or_zero file (first + i)
     has_file i below =
-        get_or-append_right (jump ++ replicate (base - 0x800_0005) 0) (take variables file) 0 _
-          (omega only (front, small))
-        ∙ ap (get_or_zero (take variables file)) (omega only (front, small))
-        ∙ get_or-take variables file i 0 below
+        get_or-drop first (take variables file) i 0
+        ∙ get_or-take variables file (first + i) 0 (omega only (below, large))
 
     -- What follows them is blank.
     has_contents : ((i : ℕ) → variables ≤ i → get_or_zero (contents is) i ≡ 0)
         → (i : ℕ)
-        → get_or_zero piece (base + i - 0x800_0000) ≡ get_or_zero (contents is) i
+        → cond (ltb (base + i) 0x800_0000) (before (base + i)) (get_or_zero piece (base + i - 0x800_0000))
+          ≡ get_or_zero (contents is) i
     has_contents blank i =
         let zeros = (bounds is).zeros in
         let rest = replicate ((bounds is).end - zeros) 0 in
         let sizes = fields_are_small is in
-        let cases : (i < variables) ⊎ (variables ≤ i) = omega in
+        let as_in_file : i < variables → get_or_zero file i ≡ get_or_zero (contents is) i =
+          λ below.
+            sym (get_or-append (take zeros file) rest 0 i
+                (omega only (length-take zeros file, sizes, below))
+              ∙ get_or-take zeros file i 0 (omega only (sizes, below))) in
+        let cases : (i < first) ⊎ ((first ≤ i) × (i < variables)) ⊎ (variables ≤ i) = omega in
         elim cases [
-          | inl below ↦
-              has_file i below
-              ∙ sym (get_or-append (take zeros file) rest 0 i
-                  (omega only (length-take zeros file, sizes, below))
-                ∙ get_or-take zeros file i 0 (omega only (sizes, below)))
-          | inr above ↦
-              get_or-eq_default piece 0 (omega only (is_long, above, small)) ∙ sym (blank i above)
+          | inl left_out ↦
+              let same : base + i - base ≡ i = omega only in
+              let low : ltb (base + i) 0x800_0000 ≡ true = grind_qf only (left_out, small) in
+              rw low (rw same (as_in_file (omega only (left_out, large))))
+          | inr (inl (above, below)) ↦
+              let same : first + (base + i - 0x800_0000) ≡ i = omega only (above, small) in
+              let high : ltb (base + i) 0x800_0000 ≡ false = grind_qf only (above, small) in
+              rw high (
+                has_file (base + i - 0x800_0000) (omega only (above, below, small, large))
+                ∙ rw same (as_in_file below))
+          | inr (inr above) ↦
+              let high : ltb (base + i) 0x800_0000 ≡ false = grind_qf only (above, small, large) in
+              rw high (
+                get_or-eq_default piece 0 (omega only (is_long, above, small, large))
+                ∙ sym (blank i above))
         ]
 
   -- The file says so of its variables, and the rest is zeros anyway.
@@ -108,34 +116,47 @@ mod _ {file : List ℕ} (is : HasHeaders file) where
 
 pub is_laid_out : {file : List ℕ} (is : HasHeaders file) (limit : ℕ)
     → All (λ byte. byte < 256) file
-    → (bounds is).variables ≤ 0x7FFB
-    → is.entry < (bounds is).variables
+    → 0x8000 ≤ (bounds is).variables
+    → first is ≤ 0x400_0000
+    → first is ≤ (bounds is).text
+    → (first is + 5 ≤ is.entry) × (is.entry < (bounds is).variables)
     → base is % (bounds is).align ≡ 0
     → base is + (bounds is).end ≤ limit
     → limit ≤ 0x801_8000
     → ((i : ℕ) → get_or_zero (drop (bounds is).variables (take (bounds is).zeros file)) i ≡ 0)
+    → ((i : ℕ) → i < length (jump is) → get_or_zero (piece is) i ≡ get_or_zero (jump is) i)
     → IsLaidOut limit file (piece is)
-is_laid_out is limit bytes small is_early aligned fits is_low blank =
+is_laid_out {file} is limit bytes large small has_text is_near aligned fits is_low blank jumps =
     let at = base is in
     let sizes = fields_are_small is in
-    let on_page : at % 4096 ≡ 0 = omega only (sizes, small) in
+    let on_page : at % 4096 ≡ 0 = omega only (sizes, small, large) in
+    let distance : at + is.entry - 0x800_0005 ≡ is.entry - first is - 5 =
+      omega only (small, is_near.0) in
     (process is at,
       record {
-        is_long = is_long is small;
+        is_long = is_long is large small;
         entry = at + is.entry;
-        is_near = omega only (small, is_early, on_page);
-        jumps = jumps is small;
+        is_near = omega only (small, large, is_near);
+        jumps = λ i below. rw distance (jumps i below);
         starts = starts is at;
+        left_out = before is;
+        are_bytes = λ address. is_byte bytes (address - at);
         holds = λ address rights byte has.
             let (i, same, inside, is_byte) = shows is at bytes address rights byte has in
-            (omega only (same, small, on_page),
+            (omega only (same, small),
               omega only (same, inside, length_contents is, fits),
-              ap (λ address. get_or_zero (piece is) (address - 0x800_0000)) same
-              ∙ has_contents is small (are_blank is blank) i
-              ∙ is_byte);
+              rw same (has_contents is large small (are_blank is blank) i ∙ is_byte));
         is_variable = λ address rights byte has may.
-            omega only ((divides is at address rights byte has).0 may, small);
+            omega only ((divides is at address rights byte has).0 may, small, large);
         is_code = λ address rights byte has may.
-            omega only ((divides is at address rights byte has).1 may, small);
+            omega only ((divides is at address rights byte has).1 may, small, large, has_text);
       },
       is_placed is at on_page aligned (omega only small) (omega only (fits, is_low)))
+  where
+    is_byte : {file : List ℕ} → All (λ byte. byte < 256) file → (i : ℕ) → get_or_zero file i < 256
+    is_byte {file} bytes i =
+        let cases : (i < length file) ⊎ (length file ≤ i) = omega in
+        elim cases [
+          | inl inside ↦ bytes i 0 inside
+          | inr past ↦ rw (get_or-eq_default file 0 past) omega
+        ]
