@@ -1,0 +1,149 @@
+-- **A call of Rattle's process, from start to end.** It has one thread, so nothing comes in between.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Platform use Event, Exchange, SystemCall, replied, requested
+from RattleFunction.Processor use Processor
+from RattleGuarantees.Calls use calls_of
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleThreads.Buffers use Store, assigned, patched, seen_by, stores, through
+from RattleThreads.Kernel use
+    Service, Transfer, filled_with, fits_buffers, found_in, in_ranges, request_for, sent_from,
+    transfers
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, with_task
+from RattleThreads.Runs use ProcessSteps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub both_calls : (early late : List Event)
+    → calls_of (early ++ late) ≡ calls_of early ++ calls_of late
+both_calls [] _ = refl
+both_calls (replied _ call ∷ early) late = ap (call ∷◌) (both_calls early late)
+both_calls (requested _ _ ∷ early) late = both_calls early late
+both_calls (_ ∷ early) late = both_calls early late
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor)
+    (running : now.ended ≡ none) (empty : (id : ℕ) → now.memory.buffers id ≡ [])
+    {before : processor.Registers} (is_ready : now.tasks 0 ≡ Task.ready before)
+    {service : Service} (asks : host.kernel.service_at before ≡ some service)
+    (it : Transfer) (finds : found_in (seen_by now.memory 0) service ≡ transfers it)
+    (row : SystemCall) (is_row : host.system_calls it.name ≡ some row) (received : List (List ℕ))
+    (result : ℤ) where
+  abbrev sent : List (List ℕ)
+  sent = sent_from (seen_by now.memory 0) it
+
+  abbrev pub call : Exchange
+  call = record { request = request_for it sent; received = received; result = result }
+
+  abbrev wanted : ℕ → ℕ
+  wanted = filled_with it.filled received (seen_by now.memory 0)
+
+  -- The kernel has done what it was asked, and has yet to let the process go on.
+  pub record IsAnswered : Type 0 where
+    pub later : Process processor
+    pub labels : List Label
+    pub steps : ProcessSteps host now labels later
+    pub is_running : later.ended ≡ none
+    pub waits : later.tasks 0 ≡ Task.in_kernel before (transfers it) (Phase.answered result)
+    pub ram : (address : ℕ) → later.memory.ram address ≡ cond (in_ranges it.filled address) (wanted address) (now.memory.ram address)
+    pub is_empty : (id : ℕ) → later.memory.buffers id ≡ []
+    pub mapped : later.mapped ≡ now.mapped
+    pub calls : calls_of later.trace ≡ calls_of now.trace ++ [ call ]
+
+  mod _ (allowed : (trace : List Event) → row.allows trace call ≡ true) (fits_result : fits i64 result ≡ true)
+      (fits_in : fits_buffers it.filled received ≡ true)
+      (are_bytes : (address : ℕ) → in_ranges it.filled address ≡ true → wanted address < 256) where
+    abbrev waiting : Phase → Task processor
+    waiting phase = Task.in_kernel before (transfers it) phase
+
+    abbrev piece : Store
+    piece = record {
+      patch = λ address. cond (in_ranges it.filled address) (some (wanted address)) none;
+      is_unordered = false;
+    }
+
+    abbrev asked : Process processor
+    asked = with_task now 0 (waiting Phase.entered)
+
+    abbrev holds : Process processor
+    holds = with_task asked 0 (waiting (Phase.holding sent))
+
+    abbrev shown : Process processor
+    shown = with_task (record holds { trace = now.trace ++ [ requested 0 (request_for it sent) ] }) 0 (waiting (Phase.asking sent))
+
+    abbrev heard : Process processor
+    heard = with_task (record shown { trace = shown.trace ++ [ replied 0 call ] }) 0 (waiting (Phase.copying wanted result))
+
+    abbrev stored : Process processor
+    stored = with_task (record heard { memory.buffers = assigned now.memory.buffers 0 (now.memory.buffers 0 ++ [ piece ]) }) 0
+        (waiting (Phase.copying wanted result))
+
+    abbrev landed : Process processor
+    landed = record stored {
+      memory = record {
+        ram = patched piece.patch now.memory.ram;
+        buffers = assigned stored.memory.buffers 0 [];
+      };
+    }
+
+    abbrev done_with : Process processor
+    done_with = with_task landed 0 (waiting (Phase.answered result))
+
+    in_piece : (address n : ℕ) → piece.patch address ≡ some n → n < 256
+    in_piece address n = go (in_ranges it.filled address) refl
+      where
+        go : (inside : Bool) → in_ranges it.filled address ≡ inside
+            → cond inside (some (wanted address)) none ≡ some n → n < 256
+        go true inside same = subst (λ m. m < 256) (cc only same) (are_bytes address inside)
+        go false _ never = absurd (cc only never)
+
+    only_there : (address : ℕ) → is_some (piece.patch address) ≡ true → in_ranges it.filled address ≡ true
+    only_there address = go (in_ranges it.filled address)
+      where
+        go : (inside : Bool) → is_some (cond inside (some (wanted address)) none) ≡ true → inside ≡ true
+        go true _ = refl
+        go false never = never
+
+    in_memory : (inside : Bool) (address : ℕ) → in_ranges it.filled address ≡ inside
+        → landed.memory.ram address ≡ cond inside (wanted address) (now.memory.ram address)
+    in_memory true address inside = rw inside refl
+    in_memory false address inside = rw inside refl
+
+    nothing_left : (id : ℕ) (own : Bool) → eqb id 0 ≡ own → done_with.memory.buffers id ≡ []
+    nothing_left id true own = rw own refl
+    nothing_left id false other = rw other (empty id)
+
+    pub is_answered : IsAnswered
+    is_answered = record {
+      later = done_with;
+      labels = _;
+      steps =
+          ProcessSteps.then_steps 0 running
+            (ProcessStep.by_user is_ready (subst (λ found. UserStep host now 0 (Task.ready before) (Label.advancing 0) (with_task now 0 (Task.in_kernel before found Phase.entered))) finds (UserStep.enters asks)))
+            (ProcessSteps.then_steps 0 running (ProcessStep.by_kernel refl KernelStep.gathers)
+              (ProcessSteps.then_steps 0 running (ProcessStep.by_kernel refl KernelStep.sends)
+                (ProcessSteps.then_steps 0 running
+                  (ProcessStep.by_kernel refl (KernelStep.replies row received result call refl is_row (allowed _) fits_result fits_in))
+                  (ProcessSteps.then_steps 0 running
+                    (ProcessStep.by_kernel refl (KernelStep.copies piece
+                      (record { finds = λ _ _ never. absurd (cc only never); writes_bytes = in_piece; is_drained = λ never. absurd never })
+                      λ address there. grind_qf only (only_there address there)))
+                    (ProcessSteps.then_steps 0 running
+                      (ProcessStep.flushes piece [] (ap (◌++ [ piece ]) (empty 0)))
+                      (ProcessSteps.then_steps 0 running
+                        (ProcessStep.by_kernel refl (KernelStep.has_copied λ address inside. in_memory true address inside))
+                        ProcessSteps.stays))))));
+      is_running = running;
+      waits = refl;
+      ram = λ address. in_memory (in_ranges it.filled address) address refl;
+      is_empty = λ id. nothing_left id (eqb id 0) refl;
+      mapped = refl;
+      calls = both_calls (now.trace ++ [ requested 0 (request_for it sent) ]) [ replied 0 call ]
+          ∙ ap (◌++ [ call ]) (both_calls now.trace [ requested 0 (request_for it sent) ] ∙ append-nil (calls_of now.trace));
+    }
