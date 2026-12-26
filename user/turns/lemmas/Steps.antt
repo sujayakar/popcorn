@@ -32,8 +32,8 @@ from RattleLemmas.Proofs.Tests use cond_of_false, cond_of_true
 from RattleLists.Cases use by_test
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use
-    Action, Buffered, CanAct, IsPlain, Log, Store, after_action, assigned, patched, read_by,
-    replayed, written_by
+    Action, Buffered, CanAct, IsPlain, Log, Store, after_action, assigned, lets_read, no_patch, patched,
+    read_by, replayed, seen_by, through, written_by
 from RattleThreads.Kernel use Service
 from RattleThreads.Machine use
     Label, MayBeAlone, MayRetire, Process, ProcessStep, Task, UserStep, code_bytes, with_action
@@ -119,12 +119,53 @@ mod _ (setting : Setting) where
       pub others : (other : ThreadId) → other ≢ id → later.tasks other ≡ now.tasks other
       pub same : record later { tasks = now.tasks; memory = now.memory; stable = now.stable } ≡ now
 
-    pub record Follows (now : Process (processor_of setting)) (own : Own) : Type 0 where
+    -- What it had stored is in memory now.
+    pub record HasLanded (middle later : Process (processor_of setting)) : Type 0 where
       pub labels : List Label
+      pub steps : ProcessSteps setting.host middle labels later
+      pub same : later ≡ record middle { memory = later.memory }
+      pub is_seen : later.memory.ram ≡ seen_by middle.memory id
+      pub is_empty : (other : ThreadId) → later.memory.buffers other ≡ []
+
+    -- One step of ours is one of Rattle's process, or none.
+    pub data Path (now : Process (processor_of setting)) : Process (processor_of setting) → Type 0 where
+      stays : Path now now
+      goes : {label : Label} {middle later : Process (processor_of setting)}
+          → ProcessStep setting.host now id label middle
+          → HasLanded middle later
+          → Path now later
+
+    pub record Follows (now : Process (processor_of setting)) (own : Own) : Type 0 where
       pub later : Process (processor_of setting)
-      pub steps : ProcessSteps setting.host now labels later
+      pub path : Path now later
       pub relates : Relates later own
       pub is_beside : IsBeside now later
+
+    pub steps_of : {now later : Process (processor_of setting)}
+        → now.ended ≡ none
+        → Path now later
+        → (labels : List Label) × ProcessSteps setting.host now labels later
+    steps_of _ Path.stays = ([], ProcessSteps.stays)
+    steps_of running (Path.goes {label} step landed) =
+        (label ∷ landed.labels, ProcessSteps.then_steps id running step landed.steps)
+
+    -- What Rattle's theorem says of the instruction that it is in, if any
+    abbrev pub IsExplained : Process (processor_of setting) → Type 0
+    IsExplained now =
+        (from_here : Registers) (log : Log)
+        → now.tasks id ≡ Task.executing from_here log
+        → (rights : Rights) × (bytes : ℕ → ℕ)
+          × MayBeAlone setting.host (now.stable id) from_here log rights bytes
+          × ((address : ℕ)
+              → lets_read rights address ≡ true
+              → replayed log bytes address ≡ seen_by now.memory id address)
+
+    pub explained_by : {now : Process (processor_of setting)}
+        → IsSound setting.host now id
+        → IsExplained now
+    explained_by sound from_here log is_task =
+        let found = sound.instruction from_here log is_task in
+        (found.0, found.1, found.2, found.5)
 
 -- ## Small facts
 
@@ -204,67 +245,81 @@ only_lacks _ (Exit.raise (Exception.pageFault _ _ _)) never_pages allowed =
 only_lacks _ (Exit.raise Exception.deviceNotAvailable) _ _ = refl
 only_lacks _ _ _ never = absurd never
 
-pub joined :
-    {setting : Setting} {first middle last : Process (processor_of setting)}
-    {some_labels labels : List Label}
-    → ProcessSteps setting.host first some_labels middle
-    → ProcessSteps setting.host middle labels last
-    → ProcessSteps setting.host first (some_labels ++ labels) last
-joined {setting} ProcessSteps.stays more = more
-joined {setting} (ProcessSteps.then_steps id running step rest) more =
-    ProcessSteps.then_steps id running step (joined {setting = setting} rest more)
-
 mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
   -- ## Its stores land at once
 
-  record Landed (before : Buffered) (action : Action) (now : Process (processor_of setting))
-      : Type 0 where
-    labels : List Label
-    memory : Buffered
-    steps : ProcessSteps setting.host now labels (record now { memory = memory })
-    ram : memory.ram ≡ patched (written_by action) before.ram
-    is_empty : (other : ThreadId) → memory.buffers other ≡ []
+  mod _ (before : Buffered) (now : Process (processor_of setting)) (running : now.ended ≡ none)
+      (empty : (other : ThreadId) → before.buffers other ≡ []) where
+    record Lands (action : Action) : Type 0 where
+      memory : Buffered
+      ram : memory.ram ≡ patched (written_by action) before.ram
+      landed : HasLanded setting start first id now (record now { memory = memory })
 
-  lands : (before : Buffered) (action : Action) (now : Process (processor_of setting))
-      → now.ended ≡ none
-      → ((other : ThreadId) → before.buffers other ≡ [])
-      → now.memory ≡ after_action before id action
-      → Landed before action now
-  lands before (Action.loads _) now _ empty same = record {
-    labels = [];
-    memory = now.memory;
-    steps = ProcessSteps.stays;
-    ram = ap (λ (it : Buffered). it.ram) same;
-    is_empty = λ other. ap (λ (it : Buffered). it.buffers other) same ∙ empty other;
-  }
-  lands before (Action.locks _ _) now _ empty same = record {
-    labels = [];
-    memory = now.memory;
-    steps = ProcessSteps.stays;
-    ram = ap (λ (it : Buffered). it.ram) same;
-    is_empty = λ other. ap (λ (it : Buffered). it.buffers other) same ∙ empty other;
-  }
-  lands before (Action.stores it) now running empty same = record {
-    labels = [ Label.landing id ];
-    memory = record {
-      ram = patched it.patch now.memory.ram;
-      buffers = assigned now.memory.buffers id [];
-    };
-    steps =
-        ProcessSteps.then_steps id running
-          (ProcessStep.flushes it []
-            (ap (λ (held : Buffered). held.buffers id) same
-              ∙ assigned_own before.buffers id (before.buffers id ++ [ it ])
-              ∙ ap (◌++ [ it ]) (empty id)))
-          ProcessSteps.stays;
-    ram = ap (λ (held : Buffered). patched it.patch held.ram) same;
-    is_empty = λ other.
-        by_test (eqb other id)
-          (λ own. cond_of_true _ _ _ own)
-          λ elsewhere.
-            cond_of_false _ _ _ elsewhere ∙ ap (λ (held : Buffered). held.buffers other) same
-            ∙ cond_of_false _ _ _ elsewhere ∙ empty other;
-  }
+    at_once : (action : Action)
+        → now.memory.ram ≡ before.ram
+        → now.memory.buffers ≡ before.buffers
+        → written_by action ≡ no_patch
+        → Lands action
+    at_once action same_ram same_buffers writes_nothing =
+        let is_empty : (other : ThreadId) → now.memory.buffers other ≡ [] =
+          λ other. ap (λ buffers. buffers other) same_buffers ∙ empty other in
+        record {
+          memory = now.memory;
+          ram = same_ram ∙ sym (ap (λ it. patched it before.ram) writes_nothing);
+          landed = record {
+            labels = [];
+            steps = ProcessSteps.stays;
+            same = refl;
+            is_seen = sym (ap (λ queue. through queue now.memory.ram) (is_empty id));
+            is_empty = is_empty;
+          };
+        }
+
+    lands : (action : Action) → now.memory ≡ after_action before id action → Lands action
+    lands (Action.loads patch) same =
+        at_once (Action.loads patch) (ap (λ (it : Buffered). it.ram) same)
+          (ap (λ (it : Buffered). it.buffers) same) refl
+    lands (Action.stores it) same =
+        let is_buffered : now.memory.buffers id ≡ [ it ] =
+          ap (λ (held : Buffered). held.buffers id) same
+          ∙ assigned_own before.buffers id (before.buffers id ++ [ it ])
+          ∙ ap (◌++ [ it ]) (empty id) in
+        record {
+          memory = record {
+            ram = patched it.patch now.memory.ram;
+            buffers = assigned now.memory.buffers id [];
+          };
+          ram = ap (λ (held : Buffered). patched it.patch held.ram) same;
+          landed = record {
+            labels = [ Label.landing id ];
+            steps =
+                ProcessSteps.then_steps id running (ProcessStep.flushes it [] is_buffered)
+                  ProcessSteps.stays;
+            same = refl;
+            is_seen = sym (ap (λ queue. through queue now.memory.ram) is_buffered);
+            is_empty = λ other.
+                by_test (eqb other id)
+                  (λ own. cond_of_true _ _ _ own)
+                  λ elsewhere.
+                    cond_of_false _ _ _ elsewhere
+                    ∙ ap (λ (held : Buffered). held.buffers other) same
+                    ∙ cond_of_false _ _ _ elsewhere
+                    ∙ empty other;
+          };
+        }
+    lands (Action.locks old patch) same = record {
+      memory = now.memory;
+      ram = ap (λ (it : Buffered). it.ram) same;
+      landed = record {
+        labels = [];
+        steps = ProcessSteps.stays;
+        same = refl;
+        is_seen =
+            sym (ap (λ queue. through queue now.memory.ram)
+                (ap (λ (it : Buffered). it.buffers id) same ∙ empty id));
+        is_empty = λ other. ap (λ (it : Buffered). it.buffers other) same ∙ empty other;
+      };
+    }
 
   pub agrees_on : {held : Mem} {written : Bytes} {before after : Buffered}
       → Agrees setting start held written before
@@ -279,6 +334,16 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
     wrote = agrees.wrote;
   }
 
+  pub stays_there : {now : Process (processor_of setting)} {after : Own}
+      → Relates setting start first id now after
+      → Follows setting start first id now after
+  stays_there {now} relates = record {
+    later = now;
+    path = Path.stays;
+    relates = relates;
+    is_beside = record { others = λ _ _. refl; same = refl };
+  }
+
   mod _ {now : Process (processor_of setting)} {own : Own}
       (relates : Relates setting start first id now own) where
     -- Rattle's process has nothing to do.
@@ -288,9 +353,8 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
         → IsDoing setting (now.stable id) after.regs after.status (now.tasks id)
         → Follows setting start first id now after
     stands_still _ agrees kept doing = record {
-      labels = [];
       later = now;
-      steps = ProcessSteps.stays;
+      path = Path.stays;
       relates = record {
         is_running = relates.is_running;
         maps_nothing = relates.maps_nothing;
@@ -314,17 +378,14 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
         let middle : Process (processor_of setting) =
           record (with_action now id action) { tasks = assigned now.tasks id next_task } in
         let landing =
-          lands now.memory action middle relates.is_running relates.agrees.is_empty refl in
+          lands now.memory middle relates.is_running relates.agrees.is_empty action refl in
         record {
-          labels = label ∷ landing.labels;
           later = record middle { memory = landing.memory };
-          steps =
-              ProcessSteps.then_steps id relates.is_running (ProcessStep.by_user is_task step)
-                landing.steps;
+          path = Path.goes (ProcessStep.by_user is_task step) landing.landed;
           relates = record {
             is_running = relates.is_running;
             maps_nothing = relates.maps_nothing;
-            agrees = agrees_on agrees landing.ram landing.is_empty;
+            agrees = agrees_on agrees landing.ram landing.landed.is_empty;
             kept = kept;
             doing =
                 subst⁻¹ (IsDoing setting (now.stable id) after.regs after.status)
@@ -381,14 +442,18 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
           let from_here = shown_as setting.chip.role last resumes own.regs.user in
           let task : Task (processor_of setting) = Task.executing from_here [] in
           record {
-            labels = [ Label.other_step ];
             later = record now {
               tasks = assigned now.tasks id task;
               stable = assigned now.stable id now.mapped;
             };
-            steps =
-                ProcessSteps.then_steps id relates.is_running
-                  (ProcessStep.by_user is_task (UserStep.begins asks)) ProcessSteps.stays;
+            path =
+                Path.goes (ProcessStep.by_user is_task (UserStep.begins asks)) (record {
+                  labels = [];
+                  steps = ProcessSteps.stays;
+                  same = refl;
+                  is_seen = sym (ap (λ queue. through queue now.memory.ram) (relates.agrees.is_empty id));
+                  is_empty = relates.agrees.is_empty;
+                });
             relates = record {
               is_running = relates.is_running;
               maps_nothing = relates.maps_nothing;
@@ -427,14 +492,18 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
             ((are_valid setting).image_is_constant address (ap is_some found)).0
           ∙ relates.agrees.has_image address byte found
 
-      starts_trap : {last : Registers} {resumes : Bool} {service : Service}
+      pub starts_trap : {last : Registers} {resumes : Bool} {service : Service}
           → MayResume resumes own.regs.user
           → now.tasks id ≡ Task.ready (shown_as setting.chip.role last resumes own.regs.user)
           → setting.host.kernel.service_at (shown_as setting.chip.role last resumes own.regs.user)
             ≡ some service
-          → Follows setting start first id now begun
-      starts_trap {last} {resumes} may is_task asks =
-          stands_still begun relates.agrees relates.kept (
+          → Relates setting start first id now begun
+      starts_trap {last = last} {resumes = resumes} may is_task asks = record {
+        is_running = relates.is_running;
+        maps_nothing = relates.maps_nothing;
+        agrees = relates.agrees;
+        kept = relates.kept;
+        doing =
             subst⁻¹ (IsDoing setting (now.stable id) own.regs begun.status) is_task (
               same_begun _ _ (
                 IsDoing.at_trap {current = there} asks
@@ -445,7 +514,8 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                     own_is_set_up.is_set_up may there
                     (λ address. toNat_lt (own.memory (place_of (pages_in setting) address)))
                     there_is_code false)
-                  there_is_code)))
+                  there_is_code));
+      }
 
       pub follows_start : own.status ≡ Status.ready → Follows setting start first id now begun
       follows_start is_ready =
@@ -462,14 +532,15 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                   (shown_as setting.chip.role last false own.regs.user))
                 (starts_plainly {last = last} {resumes = false} (λ never. absurd (false≢true never))
                   is_task)
-                λ service.
-                  starts_trap {last = last} {resumes = false} (λ never. absurd (false≢true never))
-                    is_task
+                λ service asks.
+                  stays_there (
+                    starts_trap {last = last} {resumes = false}
+                      (λ never. absurd (false≢true never)) is_task asks)
           from_doing _ _ (IsDoing.in_instruction _ _) never _ = absurd (cc only never)
           from_doing _ _ (IsDoing.after_last_access _) never _ = absurd (cc only never)
           from_doing _ _ (IsDoing.at_trap _ _ _) never _ = absurd (cc only never)
 
-      mod _ (sound : IsSound setting.host now id) where
+      mod _ (explained : IsExplained setting start first id now) where
         -- ## Partway through an instruction
 
         mod _ (nothing_stable : (address : ℕ) → now.stable id address ≡ true → false ≡ true)
@@ -487,7 +558,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
               (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone setting.host
                 (now.stable id)
                 from_here log rights bytes
-          witness = let found = sound.instruction _ _ is_task in (found.0, found.1, found.2)
+          witness = let found = explained _ _ is_task in (found.0, found.1, found.2)
 
           abbrev stable_pages :
               HasStablePages setting.chip setting.abi setting.host frame_of
@@ -605,7 +676,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                       let reads =
                         permitted_reads _ _
                           (access_is_permitted stable_pages witness.2 under_way effect accesses).0 in
-                      (sound.instruction _ _ is_task).5 address (reads address (ap is_some found))
+                      (explained _ _ is_task).3 address (reads address (ap is_some found))
                       ∙ can.finds address byte found)
                     λ silent.
                       let is_nothing = silent_does_nothing effect silent in

@@ -1,0 +1,228 @@
+-- **Code that runs outside of Rattle's process**, such as the start code before `main`. Whoever knows what
+-- each of its instructions does can follow ours through it, over as many turns as it takes.
+
+from Microkernel.ByItself use Process as Own, Step
+from Microkernel.Stub.Evaluate use Mem
+from Prim.Native.Nat use suc, ℕ
+from Rattle.bare.specs.Lemmas.Alone use
+    GoesOn, IsAlone, IsAt, IsBefore, IsCalm, IsSteady, MayGoOn, Sees, is_about_to, is_sound, on_step
+from Rattle.turns.specs.Lemmas.Runs use follows_step, rests
+from Rattle.turns.specs.Lemmas.Settings use Setting
+from Rattle.turns.specs.Lemmas.Steps use
+    HasLanded, IsExplained, IsReady, Path, Relates, explained_by, processor_of
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use Store, through
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Process, Task
+from RattleThreads.Start use WritesOnly
+from X86.Machine.Processor use Status
+from X86.State.Regs use Regs
+from std.Bool use false, false≢true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The code from here leads to a place where `Then` holds, and it asks for nothing on the way.
+pub data Leads (setting : Setting) (Then : Cpu Registers → Type 0) : Cpu Registers → Type 0 where
+  is_there : {cpu : Cpu Registers} → Then cpu → Leads setting Then cpu
+  runs_one : {cpu : Cpu Registers} (may : MayGoOn setting.host cpu)
+      → ((next : Cpu Registers)
+          → (processor_of setting).Step setting.host.image may.rights cpu next
+          → WritesOnly may.rights cpu.bytes next.bytes
+          → Leads setting Then next)
+      → Leads setting Then cpu
+
+mod _ {setting : Setting} {Then : Cpu Registers → Type 0} (steady : IsSteady setting.host)
+    {origin : Process (processor_of setting)} (calm : IsCalm origin) where
+  -- ## How far it has got
+
+  pub data IsAmid (now : Process (processor_of setting)) : Type 0 where
+    in_one : {cpu : Cpu Registers} (may : MayGoOn setting.host cpu)
+        → ((next : Cpu Registers)
+            → (processor_of setting).Step setting.host.image may.rights cpu next
+            → WritesOnly may.rights cpu.bytes next.bytes
+            → Leads setting Then next)
+        → IsAlone setting.host may origin now
+        → IsAmid now
+    between : {cpu : Cpu Registers}
+        → Leads setting Then cpu
+        → IsBefore setting.host origin now cpu
+        → IsAmid now
+
+  mod _ {start : Mem} {first : Regs} where
+    still_sees : {middle later : Process (processor_of setting)} {view : ℕ → ℕ}
+        → Sees setting.host origin middle view
+        → HasLanded setting start first 0 middle later
+        → Sees setting.host origin later view
+    still_sees {middle} {later} {view} sees landed =
+        subst⁻¹ (λ it. Sees setting.host origin it view) landed.same (record {
+          is_from = record {
+            same =
+                ap (λ (it : Process (processor_of setting)). record it { memory = later.memory })
+                  sees.is_from.same;
+            not_stable = sees.is_from.not_stable;
+            no_others = sees.is_from.no_others;
+            no_other_stores = λ n. landed.is_empty (suc n);
+          };
+          is_seen =
+              ap (λ queue. through queue later.memory.ram) (landed.is_empty 0)
+              ∙ landed.is_seen
+              ∙ sees.is_seen;
+          has_code = sees.has_code;
+          stores_fit = λ address is_in. absurd (false≢true (
+                ap (any λ (it : Store). is_some (it.patch address)) (sym (landed.is_empty 0))
+                ∙ is_in));
+        })
+
+    same_task : {middle later : Process (processor_of setting)}
+        → HasLanded setting start first 0 middle later
+        → later.tasks 0 ≡ middle.tasks 0
+    same_task landed = ap (λ (it : Process (processor_of setting)). it.tasks 0) landed.same
+
+    moves_on :
+        {now later : Process (processor_of setting)} {cpu : Cpu Registers}
+        (may : MayGoOn setting.host cpu)
+        → ((next : Cpu Registers)
+            → (processor_of setting).Step setting.host.image may.rights cpu next
+            → WritesOnly may.rights cpu.bytes next.bytes
+            → Leads setting Then next)
+        → IsAlone setting.host may origin now
+        → Path setting start first 0 now later
+        → IsAmid later
+    moves_on may onward alone Path.stays = IsAmid.in_one may onward alone
+    moves_on {now} may onward alone (Path.goes step landed) =
+        elim (on_step setting.host may steady calm now alone 0 step) [
+          | GoesOn.is_there _ still ↦
+              IsAmid.in_one may onward (record {
+                view = still.view;
+                sees = still_sees still.sees landed;
+                is_at =
+                    subst⁻¹ (IsAt setting.host may still.view) (same_task landed) still.is_at;
+              })
+          | GoesOn.is_past next went wrote _ before ↦
+              IsAmid.between (onward next went wrote) (record {
+                sees = still_sees before.sees landed;
+                is_ready = same_task landed ∙ before.is_ready;
+              })
+        ]
+
+    pub record InStretch (own : Own) : Type 0 where
+      pub now : Process (processor_of setting)
+      pub relates : Relates setting start first 0 now own
+      pub amid : IsAmid now
+
+    -- It is about to go on from the end of the stretch.
+    pub record HasArrived (now : Process (processor_of setting)) : Type 0 where
+      pub cpu : Cpu Registers
+      pub then : Then cpu
+      pub before : IsBefore setting.host origin now cpu
+
+    pub explains : {now : Process (processor_of setting)}
+        → IsAmid now
+        → IsExplained setting start first 0 now
+    explains {now} (IsAmid.in_one may _ alone) _ _ is_task =
+        explained_by setting start first 0 (is_sound setting.host may steady calm now alone 0) _ _ is_task
+    explains (IsAmid.between _ before) _ _ is_task = absurd (cc only (before.is_ready, is_task))
+
+    -- ## Its steps
+
+    mod _ (ready : IsReady setting first) where
+      steps_within :
+          {own after : Own} {cpu : Cpu Registers} (it : InStretch own) (may : MayGoOn setting.host cpu)
+          → ((next : Cpu Registers)
+              → (processor_of setting).Step setting.host.image may.rights cpu next
+              → WritesOnly may.rights cpu.bytes next.bytes
+              → Leads setting Then next)
+          → IsAlone setting.host may origin it.now
+          → Step (setting.chip.config.cfg.cpu setting.core) start own after
+          → InStretch after
+      steps_within it may onward alone step =
+          let follows =
+            follows_step it.relates ready (explains (IsAmid.in_one may onward alone)) step in
+          record {
+            now = follows.later;
+            relates = follows.relates;
+            amid = moves_on may onward alone follows.path;
+          }
+
+      at_its_end :
+          {own after : Own} {cpu : Cpu Registers} (it : InStretch own)
+          → Then cpu
+          → IsBefore setting.host origin it.now cpu
+          → Step (setting.chip.config.cfg.cpu setting.core) start own after
+          → InStretch after ⊎ ((own.status ≡ Status.ready) × HasArrived it.now)
+      at_its_end it then before (Step.starts is_ready) =
+          inr (is_ready, record { cpu = _; then = then; before = before })
+      at_its_end it then before (Step.asks asking answers) = inl (record {
+        now = it.now;
+        relates =
+            rests it.relates ready before.is_ready (λ is_ready. absurd (cc only (is_ready, asking)))
+              (Step.asks asking answers);
+        amid = IsAmid.between (Leads.is_there then) before;
+      })
+      at_its_end it then before (Step.commits done) = inl (record {
+        now = it.now;
+        relates =
+            rests it.relates ready before.is_ready (λ is_ready. absurd (cc only (is_ready, done)))
+              (Step.commits done);
+        amid = IsAmid.between (Leads.is_there then) before;
+      })
+      at_its_end it then before (Step.goes_on done) = inl (record {
+        now = it.now;
+        relates =
+            rests it.relates ready before.is_ready (λ is_ready. absurd (cc only (is_ready, done)))
+              (Step.goes_on done);
+        amid = IsAmid.between (Leads.is_there then) before;
+      })
+      at_its_end it then before (Step.waits done) = inl (record {
+        now = it.now;
+        relates =
+            rests it.relates ready before.is_ready (λ is_ready. absurd (cc only (is_ready, done)))
+              (Step.waits done);
+        amid = IsAmid.between (Leads.is_there then) before;
+      })
+      at_its_end it then before (Step.wakes waiting) = inl (record {
+        now = it.now;
+        relates =
+            rests it.relates ready before.is_ready
+              (λ is_ready. absurd (cc only (is_ready, waiting)))
+              (Step.wakes waiting);
+        amid = IsAmid.between (Leads.is_there then) before;
+      })
+
+      pub steps_on : {own after : Own} (it : InStretch own)
+          → Step (setting.chip.config.cfg.cpu setting.core) start own after
+          → InStretch after ⊎ ((own.status ≡ Status.ready) × HasArrived it.now)
+      steps_on it step = elim it.amid [
+        | IsAmid.in_one may onward alone ↦ inl (steps_within it may onward alone step)
+        | IsAmid.between (Leads.runs_one may onward) before ↦
+            inl (steps_within it may onward (is_about_to setting.host may before) step)
+        | IsAmid.between (Leads.is_there then) before ↦ at_its_end it then before step
+      ]
+
+    -- Only from the end of the stretch does it ask for anything.
+    pub asks_at_end : {now : Process (processor_of setting)} {registers : Registers}
+        {service : Service}
+        → IsAmid now
+        → now.tasks 0 ≡ Task.ready registers
+        → setting.host.kernel.service_at registers ≡ some service
+        → HasArrived now
+    asks_at_end {registers} {service} (IsAmid.in_one {cpu} may _ alone) is_task asks =
+        let at_start : IsAt setting.host may alone.view (Task.ready registers) =
+          subst (IsAt setting.host may alone.view) is_task alone.is_at in
+        absurd (none-ne-some service (
+            sym (steady.requests_are_not_run may.rights cpu may.may_run)
+            ∙ ap setting.host.kernel.service_at at_start.0
+            ∙ asks))
+    asks_at_end {registers} {service} (IsAmid.between {cpu} (Leads.runs_one may _) before) is_task
+          asks =
+        let same : cpu.registers ≡ registers = cc only (before.is_ready, is_task) in
+        absurd (none-ne-some service (
+            sym (steady.requests_are_not_run may.rights cpu may.may_run)
+            ∙ ap setting.host.kernel.service_at same
+            ∙ asks))
+    asks_at_end (IsAmid.between (Leads.is_there then) before) _ _ =
+        record { cpu = _; then = then; before = before }
