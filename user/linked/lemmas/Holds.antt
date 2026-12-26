@@ -1,0 +1,235 @@
+-- A program's objects, linked and in a process's file, are all that the theorem about a process's life asks for: its
+-- compiled code, its stubs and its start code do as they should.
+
+from Alone.Host use IsHost
+from PopcornUserCalls.Rows use
+    close_name, close_row, receive_name, receive_row, send_name, send_row, user_calls
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.link.specs.Link use CanLink, definitions_of
+from Rattle.link.specs.Memory use HasProgram
+from Rattle.linked.specs.Lemmas.Asking use IsWired, taking_of
+from Rattle.linked.specs.Lemmas.Placed use
+    HoldsProcess, Placed, image_end, is_in_its_file, is_space, linked, mapped_of, space
+from Rattle.linked.specs.Lemmas.Starts use abi, build_in, own, symbol_for
+from Rattle.linked.specs.Lemmas.Stubs use has_stubs
+from Rattle.linked.specs.Program use HoldsProgram, may_call, top_of
+from Rattle.linux.specs.Lemmas.Claim use is_safe as mir_is_safe
+from Rattle.object.specs.Object use Definition, Object
+from Rattle.object.types use symbol-Marker as Marker, symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.object.types.symbol-Marker use LocalsEnd
+from Rattle.runtime.specs.Object use IsRoutineOf
+from Rattle.runtime_theory.specs.Built use entry_of, locals_size
+from Rattle.runtime_theory.specs.Lemmas.Memory.File use image_has_bytes, image_has_code
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Strings use with_strings_at
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use Mapped, address_of, code_is_loaded
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, index_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use is_laid_out, locals_bounds
+from Rattle.runtime_theory.specs.Lemmas.Prepare use region_is_allowed
+from Rattle.runtime_theory.specs.Lemmas.Theorem use is_backed
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use IsBacked
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Compiled use IsCompiled
+from Rattle.stubs.specs.Code use ReceiveCode
+from Rattle.turns.specs.Lemmas.Calls use Taking
+from Rattle.turns.specs.Lemmas.Chips use chip, follows, is_version_3
+from Rattle.x64_linking.specs.Fills use HoldsFills
+from Rattle.x64_linking.specs.Lemmas.Compiled use is_compiled
+from Rattle.x64_linking.specs.Lemmas.Serving use growth_for, serves_tables
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use Rattle.x86_processor.specs.Instruction as Processor
+from RattleDenotation.Platform use Event, Exchange, SystemCall
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Guarantee use Claim
+from RattleInstances.Behavior use IsSafe
+from RattleInstances.Proofs.Calls use reaches_only
+from RattleLemmas.Quantifiers use Any
+from Rattle.turns.specs.Lemmas.Turns use found_there
+from RattleThreads.Build use Build, source_in
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Stubs use Stubs
+from RattleThreads.Theorem use IsLinked
+from X86.Config.Config use Config
+from X86User.Linux.Execve.Loaded use ProcessImage
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use Option, bind, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub find_item : {definitions : List Definition} {Holds : Definition → Type 0}
+    → Any Holds definitions
+    → (it : Definition) × IsIn definitions it × Holds it
+find_item {definitions} (index, it, is_index, is_it, holds) =
+    (it, rw is_it at (index_is_in definitions index it is_index), holds)
+
+abbrev IgnoresTrace : SystemCall → Type 0
+IgnoresTrace row = (one other : List Event) (it : Exchange) → row.allows one it ≡ row.allows other it
+
+-- No answer depends on what came before.
+rows_ignore_trace : (name : String) (row : SystemCall)
+    → user_calls name ≡ some row → IgnoresTrace row
+rows_ignore_trace name row =
+    by_row (is_named receive_name name) (is_named send_name name) (is_named close_name name)
+  where
+    is_it : (own : SystemCall) → IgnoresTrace own → some own ≡ some row → IgnoresTrace row
+    is_it _ ignores same = subst IgnoresTrace (some-injective _ _ same) ignores
+
+    by_row : (is_receive is_send is_close : Bool)
+        → cond is_receive (some receive_row)
+            (cond is_send (some send_row) (cond is_close (some close_row) none))
+          ≡ some row
+        → IgnoresTrace row
+    by_row true _ _ = is_it receive_row λ _ _ _. refl
+    by_row false true _ = is_it send_row λ _ _ _. refl
+    by_row false false true = is_it close_row λ _ _ _. refl
+    by_row false false false = λ never. absurd (none-ne-some _ never)
+
+mod _ {claim : Claim {0, 0}} {objects : List Object} (user : HoldsProgram claim objects)
+    (can_link : CanLink objects) {process : ProcessImage} (program : HasProgram objects process)
+    {ram : ℕ → ℕ} (held : HoldsProcess process ram)
+    (reserve_fits : program.base + program.offset (Symbols.Marker LocalsEnd)
+        + reserved_stack user.source.program + 16 ≤ top_of user.pages) where
+  -- The program, with a place for the two symbols that only Linux's part of the theorem uses.
+  abbrev pub placed : Placed
+  placed =
+      let moved = with_strings_at can_link program 0 0 in
+      let settings = find_item user.stubs.settings in
+      record {
+        objects = objects;
+        process = process;
+        ram = ram;
+        held = held;
+        program = moved.0;
+        has_strings = moved.2;
+        has_lists = moved.3;
+        can_link = can_link;
+        tables = user.stubs.tables;
+        has_page = user.stubs.has_page;
+        settings = settings.0;
+        has_settings = (settings.1, settings.2);
+        input_bounds = find_item user.stubs.input_bounds;
+        instances = user.choices.tables.copies;
+        top = top_of user.pages;
+        has_top = omega only user.has_pages;
+        has_room = omega only (moved.1, moved.4 (Symbols.Marker LocalsEnd) refl, reserve_fits);
+      }
+
+  -- They change nothing else.
+  pub still_fits : image_end placed + reserved_stack user.source.program + 16 ≤ placed.top
+  still_fits =
+      let moved = with_strings_at can_link program 0 0 in
+      omega only (moved.1, moved.4 (Symbols.Marker LocalsEnd) refl, reserve_fits)
+
+  abbrev mapped : Mapped
+  mapped = mapped_of placed
+
+  pub has_routine : {name : Runtime} {Code : Fragment}
+      → Any (IsRoutineOf name Code) (definitions_of objects)
+      → HasFragment (linked placed) (address_of mapped (Symbols.Runtime name)) Code
+  has_routine defines =
+      let (_, is_item, routine) = find_item defines in
+      routine.meets (linked placed) _
+        (rw routine.has_symbol at (code_is_loaded mapped routine.code is_item routine.is_code))
+
+  -- Where the program takes a letter from the kernel
+  abbrev pub taking : Taking
+  taking = taking_of (has_routine user.stubs.receive)
+
+  mod _ {cores : ℕ} (cfg : Config (suc cores)) (host : IsHost cfg) where
+    abbrev the_chip : Processor.Host
+    the_chip = chip cfg host
+
+    pub compiled :
+        (it : IsCompiled user.source the_chip mapped [] [])
+        × (user.by_thunk ≡ true → it.linkings.has_thunk user.main ≡ true)
+    compiled =
+        subst
+          (λ holes.
+            (it : IsCompiled user.source the_chip mapped [] holes)
+            × (user.by_thunk ≡ true → it.linkings.has_thunk user.main ≡ true))
+          user.no_holes
+          (is_compiled user.source user.choices mapped user.fits user.code user.statics []
+              (subst⁻¹
+                (HoldsFills user.source.program user.choices.tables.needs
+                  user.choices.tables.has_globals user.statics.compiled [])
+                user.no_holes user.fills)
+              (λ space is_space.
+                growth_for user.source user.choices mapped space is_space user.fits user.code
+                  refl)
+              (λ space is_space.
+                serves_tables user.source user.choices mapped space is_space user.fits
+                  user.code refl)
+              the_chip (is_version_3 cfg host) user.foreign (follows cfg host),
+            user.has_entry)
+
+    abbrev pub backed :
+        IsBacked user.source the_chip mapped user.main (entry_of user.by_thunk user.main) []
+          []
+    backed = is_backed compiled.0 user.main user.by_thunk compiled.1
+
+    abbrev pub build : Build (processor_of (x86_chip the_chip) (abi placed backed taking))
+    build = build_in placed backed taking
+
+    pub is_wired : IsWired the_chip (own placed backed taking) (linked placed) taking build
+    unfolding bind
+    is_wired =
+        let the_space = space placed in
+        let symbols = symbol_for placed backed taking in
+        record {
+          follows = follows cfg host;
+          is_for_x86 = user.fits.is_for_x86;
+          has_code = image_has_code mapped the_space symbols;
+          has_bytes = image_has_bytes mapped the_space symbols;
+          serves = λ _. refl;
+          resumes = λ _ _ _ resumes. resumes;
+          entry = λ _ has_symbol. rw has_symbol;
+          overflow = has_routine user.stubs.overflow;
+          panic = has_routine user.stubs.panic;
+          receive = rw (backed.names_calls receive_name) (has_routine user.stubs.receive);
+          send = rw (backed.names_calls send_name) (has_routine user.stubs.send);
+          close = rw (backed.names_calls close_name) (has_routine user.stubs.close);
+          takes_there = refl;
+          code_is_low = λ address is_code.
+              let (n, is) = found_there (code_bytes build.host.image address) (grind_qf only is_code) in
+              is_in_its_file placed symbols address n is;
+          thread_pointer_offset = refl;
+        }
+
+    pub compiled_is_safe : IsSafe (source_in build)
+    compiled_is_safe =
+        user.stands.is_safe (
+          mir_is_safe user.settings user.program user.correct_main λ _ _. user.correct)
+
+    -- The stubs do all that the code asks, since the source asks for no more.
+    does_its_part : Stubs build
+    does_its_part =
+        has_stubs is_wired user.has_calls
+          λ _. reaches_only may_call user.only_calls (user.foreign.makes_no_system_call may_call)
+
+    is_overhead :
+        (locals_size (linked placed) + reserved_stack user.source.program + 16 + 4095) / 4096 * 4096
+        ≤ user.source.config.thread_overhead
+    is_overhead =
+        let locals = locals_bounds mapped in
+        omega only (user.counts_overhead, still_fits, user.has_pages, locals)
+
+    pub is_linked : IsLinked build
+    is_linked = record {
+      implements = λ region _. backed.implements (space placed) (is_space placed) region;
+      stubs = does_its_part;
+      is_laid_out =
+          is_laid_out mapped (space placed) (symbol_for placed backed taking) build.host.kernel user.source
+            (is_space placed);
+      region_fits = λ asked.
+          region_is_allowed user.source.config 0 _ asked is_overhead
+            (omega only (user.counts_overhead, still_fits, user.has_pages, user.stack_size_fits,
+              locals_bounds mapped));
+      is_x86 = user.fits.is_for_x86;
+      same_calls = λ _. refl;
+      ignores_refusals = λ name row trace it is_row.
+          rows_ignore_trace name row
+            (ap (λ (calls : String → Option SystemCall). calls name) (sym user.has_calls) ∙ is_row)
+            trace _ it;
+    }
