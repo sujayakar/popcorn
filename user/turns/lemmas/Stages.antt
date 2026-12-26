@@ -1,0 +1,369 @@
+-- **How far a process has got in its life**: it is in its start code, or in `main`, or takes a letter to memory. Here it
+-- goes on from one step to the next, inside a turn.
+
+from Alone.Host use IsHost
+from Microkernel.ByItself use Process as Own, Step, standard
+from Microkernel.Stub.Evaluate use Mem
+from PopcornModel.Facts use running
+from PopcornModel.Tables use Table as Places, look
+from PopcornModel.X86 use Page
+from PopcornUser.Lives use Spoken
+from PopcornUserCalls.Goal use AllShow
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.bare.specs.Lemmas.Alone use IsBefore, IsCalm, IsSteady
+from Rattle.bare.specs.Lemmas.Prepared use prepared_process
+from Rattle.bare.specs.Lemmas.Runs use steps_append
+from Rattle.turns.specs.Lemmas.Calls use
+    HasTaken, Resumes, Taking, asks_nothing, is_receiving, is_trap, process_service, service_for, word_in
+from Rattle.turns.specs.Lemmas.Chips use Fits, chip, setting_on
+from Rattle.turns.specs.Lemmas.Program use
+    IsAllocating, IsLeaving, IsProgram, IsRattles, Machine, P, early, has_got, host_with, main, place_of
+from Rattle.turns.specs.Lemmas.Runs use follows_step, rests
+from Rattle.turns.specs.Lemmas.Settings use Setting
+from Rattle.turns.specs.Lemmas.Steps use
+    IsDoing, IsReady, Relates, agrees_on, explained_by, processor_of, steps_of
+from Rattle.turns.specs.Lemmas.Stretch use HasArrived, InStretch, IsAmid, Leads, steps_on
+from Rattle.turns.specs.Lemmas.Turns use found_there
+from Rattle.x86_processor.specs.Instruction use Registers, shown_as
+from Rattle.x86_processor.specs.Processor use Abi
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Cpu, Image
+from RattleGuarantees.Calls use calls_of
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range
+from RattleThreads.Buffers use through
+from RattleThreads.Kernel use Service, Transfer, transfers
+from RattleThreads.Machine use
+    Label, Phase, Process, ProcessStep, Task, UserStep, code_bytes, with_task
+from RattleThreads.Runs use ProcessSteps
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Processor use Status
+from X86.Proofs.Basics use and_left, and_right
+from X86.State.Regs use Gpr, Regs
+from X86.Std.Fin use Fin
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## From the code around Rattle's process to that process
+
+and_both : {a b : Bool} → a ≡ true → b ≡ true → a && b ≡ true
+and_both {b} one other = rw one other
+
+mod _ {setting : Setting} {start : Mem} {first : Regs} where
+  was_between : {stable : ℕ → Bool} {saved : Regs} {task : Task (processor_of setting)}
+      {registers : Registers}
+      → IsDoing setting stable saved Status.ready task
+      → task ≡ Task.ready registers
+      → (last : Registers) × (shown_as setting.chip.role last false saved.user ≡ registers)
+  was_between (IsDoing.is_between {last}) same = (last, cc only same)
+
+  hands_over :
+      {now origin next : Process (processor_of setting)} {own : Own} {cpu : Cpu Registers}
+      → Relates setting start first 0 now own
+      → IsBefore setting.host origin now cpu
+      → own.status ≡ Status.ready
+      → next.ended ≡ none
+      → ((address : ℕ) → next.mapped address ≡ true → false ≡ true)
+      → ((id : ℕ) → next.memory.buffers id ≡ [])
+      → next.tasks 0 ≡ Task.ready cpu.registers
+      → ((address : ℕ) → next.memory.ram address ≡ cpu.bytes address)
+      → Relates setting start first 0 next own
+  hands_over {now} {next} {own} {cpu} relates before is_ready goes_on maps_nothing is_empty is_task
+             same_ram =
+      let (last, same) =
+        was_between
+          (subst (λ it. IsDoing setting (now.stable 0) own.regs it (now.tasks 0)) is_ready
+            relates.doing)
+          before.is_ready in
+      record {
+        is_running = goes_on;
+        maps_nothing = maps_nothing;
+        agrees =
+            agrees_on {first = first} {id = 0} relates.agrees
+              (fun_ext same_ram
+                ∙ sym before.sees.is_seen
+                ∙ ap (λ queue. through queue now.memory.ram) (relates.agrees.is_empty 0))
+              is_empty;
+        kept = relates.kept;
+        doing =
+            subst⁻¹ (λ it. IsDoing setting (next.stable 0) own.regs it (next.tasks 0)) is_ready (
+              subst⁻¹ (IsDoing setting (next.stable 0) own.regs Status.ready)
+                (is_task ∙ ap Task.ready (sym same)) (IsDoing.is_between {last = last}));
+      }
+
+-- ## The stages
+
+mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {abi : Abi} {image : Image}
+    {taking : Taking} {stack_room : Range} {is_loaded is_loaded_writable : ℕ → Bool} {pages : ℕ}
+    {Always : List Event → Type 0} {code : List ℕ} {is_4096 : length code ≡ 4096}
+    (program : IsProgram machine is_host abi image taking stack_room is_loaded is_loaded_writable pages Always code is_4096) where
+  abbrev pub Proc : Type 0
+  Proc = P machine is_host abi image taking stack_room
+
+  abbrev pub Host_ : (loaded writable : ℕ → Bool) → Machine machine is_host abi image taking stack_room
+  Host_ = host_with machine is_host abi image taking stack_room
+
+  abbrev pub own_host : Machine machine is_host abi image taking stack_room
+  own_host = main machine is_host abi image taking stack_room is_loaded is_loaded_writable
+
+  abbrev pub loaded_with : (had : ℕ) → ℕ → Bool
+  loaded_with had address =
+      is_loaded address && has_got machine is_host abi image taking stack_room is_loaded is_loaded_writable pages had address
+
+  abbrev pub writable_with : (had : ℕ) → ℕ → Bool
+  writable_with had address =
+      is_loaded_writable address && has_got machine is_host abi image taking stack_room is_loaded is_loaded_writable pages had address
+
+  abbrev pub place_at : ℕ → ℕ
+  place_at = place_of machine is_host abi image taking stack_room is_loaded is_loaded_writable pages
+
+  -- It is Rattle's process, at some time.
+  pub record IsUnder (now : Proc) : Type 0 where
+    pub first : Proc
+    pub rattles : IsRattles machine is_host abi image taking stack_room is_loaded is_loaded_writable Always first
+    pub labels : List Label
+    pub steps : ProcessSteps own_host first labels now
+    pub goes_on : now.ended ≡ none
+
+  -- What a stretch of code leads to. It is outside of Rattle's process.
+  pub data Goal (said : List (Spoken running))
+      : (loaded writable : ℕ → Bool) → (Cpu Registers → Type 0) → Type 1 where
+    allocates : (had : ℕ) → had < pages → AllShow said []
+        → Goal said (loaded_with had) (writable_with had)
+            (λ cpu. IsAllocating machine is_host abi image taking stack_room (place_at had) cpu.registers)
+    leaves : (had : ℕ) → had < pages
+        → Goal said (loaded_with had) (writable_with had)
+            (λ cpu. IsLeaving machine is_host abi image taking stack_room cpu.registers)
+    launches : AllShow said []
+        → Goal said is_loaded is_loaded_writable
+            (λ cpu. IsRattles machine is_host abi image taking stack_room is_loaded is_loaded_writable Always
+              (prepared_process cpu.registers cpu.bytes))
+    -- Rattle's process has the letter already.
+    takes : {waiting : Proc} {before : Registers} {result : ℕ} {it : Transfer}
+        → IsUnder waiting
+        → waiting.tasks 0 ≡ Task.in_kernel before (transfers it) (Phase.answered (pos result))
+        → is_receiving image taking before ≡ true
+        → ((address : ℕ) → waiting.mapped address ≡ true → false ≡ true)
+        → ((id : ℕ) → waiting.memory.buffers id ≡ [])
+        → AllShow said (calls_of waiting.trace)
+        → Goal said is_loaded is_loaded_writable
+            (λ cpu. HasTaken image taking before result cpu.registers
+              × ((address : ℕ) → cpu.bytes address ≡ waiting.memory.ram address))
+
+  -- Before it has all of its stack
+  pub fits_early : (had : ℕ) → Fits machine is_host (Host_ (loaded_with had) (writable_with had))
+  fits_early had = record {
+    is_there = λ address loaded. program.fits.is_there address (and_left _ _ loaded);
+    writable_is_loaded = λ address writable.
+        and_both (program.fits.writable_is_loaded address (and_left _ _ writable))
+          (and_right (is_loaded_writable address) _ writable);
+    code_is_constant = λ address there.
+        let constant = program.fits.code_is_constant address there in
+        let (n, found) = found_there (code_bytes image address) there in
+        let low = (program.has_code.same address n found).0 in
+        (and_both constant.0 (grind only (ltb-eq-true_iff, low, below_stack had)), rw constant.1 refl);
+    asks_by_trap = program.fits.asks_by_trap;
+  }
+    where
+      below_stack : (had : ℕ) → 0x800_8000 ≤ 0x801_8000 - 4096 * (pages - had)
+      below_stack had = omega program.some_pages
+
+  abbrev pub fits_of : {said : List (Spoken running)} {loaded writable : ℕ → Bool} {Then : Cpu Registers → Type 0}
+      → Goal said loaded writable Then
+      → Fits machine is_host (Host_ loaded writable)
+  fits_of (Goal.allocates had _ _) = fits_early had
+  fits_of (Goal.leaves had _) = fits_early had
+  fits_of (Goal.launches _) = program.fits
+  fits_of (Goal.takes _ _ _ _ _ _) = program.fits
+
+  -- What else is known of the process, and of its memory
+  abbrev pub Kind : Type 1
+  Kind = (loaded writable : ℕ → Bool) → Fits machine is_host (Host_ loaded writable) → Proc → Type 0
+
+  pub data Stage (At : Kind) (said : List (Spoken running)) : Type 1 where
+    in_stretch : {loaded writable : ℕ → Bool} {Then : Cpu Registers → Type 0}
+        → (goal : Goal said loaded writable Then)
+        → {origin now : Proc}
+        → IsCalm origin
+        → IsAmid (Host_ loaded writable) Then origin now
+        → At loaded writable (fits_of goal) now
+        → Stage At said
+    in_main : {now : Proc}
+        → IsUnder now
+        → AllShow said (calls_of now.trace)
+        → At is_loaded is_loaded_writable program.fits now
+        → Stage At said
+
+  pub is_steady : {loaded writable : ℕ → Bool}
+      → Fits machine is_host (Host_ loaded writable)
+      → IsSteady (Host_ loaded writable)
+  is_steady fits = record {
+    code_is_fixed = fits.code_is_constant;
+    writable_is_loaded = fits.writable_is_loaded;
+    requests_are_not_run = asks_nothing (chip machine is_host) image taking;
+  }
+
+  -- Each page of its stack that it may use has been allocated.
+  abbrev pub IsAllocated : (loaded : ℕ → Bool) → Places Page → Type 0
+  IsAllocated loaded table =
+      (address : ℕ)
+      → loaded address ≡ true
+      → 0x800_8000 ≤ address
+      → (page : Page) × (look ((address - 0x800_8000) / 4096) table ≡ some page)
+
+  pub asks_there : {registers : Registers}
+      → is_trap image taking registers ≡ true
+      → (service : Service) × (process_service image taking registers ≡ some service)
+  asks_there {registers} at_trap =
+      (service_for image taking registers (word_in registers Gpr.rax), rw at_trap refl)
+
+  -- ## Once it has got to Rattle's process
+
+  -- It comes from the start code
+  pub is_launched : {first : Proc}
+      → IsRattles machine is_host abi image taking stack_room is_loaded is_loaded_writable Always first
+      → first.ended ≡ none
+      → IsUnder first
+  is_launched {first} rattles goes_on = record {
+    first = first;
+    rattles = rattles;
+    labels = [];
+    steps = ProcessSteps.stays;
+    goes_on = goes_on;
+  }
+
+  -- or has all of the letter.
+  pub goes_back : {waiting : Proc} {before after : Registers} {result : ℕ} {it : Transfer}
+      → IsUnder waiting
+      → waiting.tasks 0 ≡ Task.in_kernel before (transfers it) (Phase.answered (pos result))
+      → Resumes image taking before (pos result) after
+      → IsUnder (with_task waiting 0 (Task.ready after))
+  goes_back under waits resumes = record {
+    first = under.first;
+    rattles = under.rattles;
+    labels = _;
+    steps =
+        steps_append under.steps
+          (ProcessSteps.then_steps 0 under.goes_on
+            (ProcessStep.by_user waits (UserStep.resumes resumes)) ProcessSteps.stays);
+    goes_on = under.goes_on;
+  }
+
+  -- ## Inside a turn
+
+  mod _ (core : Fin (suc cores)) (start : Mem) (first : Regs) (table : Places Page) where
+    abbrev pub setting : {loaded writable : ℕ → Bool} → Fits machine is_host (Host_ loaded writable) → Setting
+    setting fits = setting_on machine is_host fits core
+
+    pub record Turning (own : Own) (loaded writable : ℕ → Bool)
+        (fits : Fits machine is_host (Host_ loaded writable)) (now : Proc) : Type 0 where
+      pub ready : IsReady (setting fits) first
+      pub relates : Relates (setting fits) start first 0 now own
+      pub is_allocated : IsAllocated loaded table
+
+    steps_in_main : {said : List (Spoken running)} {now : Proc} {own after : Own}
+        → IsUnder now
+        → AllShow said (calls_of now.trace)
+        → Turning own is_loaded is_loaded_writable program.fits now
+        → Step (machine.cpu core) start own after
+        → Stage (Turning after) said
+    steps_in_main {said} under shown turning step =
+        let sound = under.rattles.is_sound under.labels _ under.steps under.goes_on in
+        let follows =
+          follows_step turning.relates turning.ready
+            (explained_by (setting program.fits) start first 0 sound) step in
+        let (_, more) = steps_of (setting program.fits) start first 0 under.goes_on follows.path in
+        Stage.in_main
+          (record {
+            first = under.first;
+            rattles = under.rattles;
+            labels = _;
+            steps = steps_append under.steps more;
+            goes_on = follows.relates.is_running;
+          })
+          (subst (λ trace. AllShow said (calls_of trace))
+            (sym (ap (λ (it : Proc). it.trace) follows.is_beside.same)) shown)
+          (record {
+            ready = turning.ready;
+            relates = follows.relates;
+            is_allocated = turning.is_allocated;
+          })
+
+    -- It waits at a `ud2` until the kernel has seen that.
+    steps_at_trap : {said : List (Spoken running)} {loaded writable : ℕ → Bool}
+        {Then : Cpu Registers → Type 0} (goal : Goal said loaded writable Then)
+        {origin now : Proc} {own after : Own}
+        → IsCalm origin
+        → (arrived : HasArrived (Host_ loaded writable) Then origin now)
+        → (service : _) × (process_service image taking arrived.cpu.registers ≡ some service)
+        → Turning own loaded writable (fits_of goal) now
+        → Step (machine.cpu core) start own after
+        → Stage (Turning after) said
+    steps_at_trap goal calm arrived asks turning step =
+        Stage.in_stretch goal calm (IsAmid.between (Leads.is_there arrived.then) arrived.before)
+          (record {
+            ready = turning.ready;
+            relates = rests turning.relates turning.ready arrived.before.is_ready (λ _. asks) step;
+            is_allocated = turning.is_allocated;
+          })
+
+    steps_from_end : {said : List (Spoken running)} {loaded writable : ℕ → Bool}
+        {Then : Cpu Registers → Type 0} (goal : Goal said loaded writable Then)
+        {origin now : Proc} {own after : Own}
+        → IsCalm origin
+        → own.status ≡ Status.ready
+        → HasArrived (Host_ loaded writable) Then origin now
+        → Turning own loaded writable (fits_of goal) now
+        → Step (machine.cpu core) start own after
+        → Stage (Turning after) said
+    steps_from_end (Goal.allocates had few shown) calm _ arrived turning step =
+        steps_at_trap (Goal.allocates had few shown) calm arrived
+          (asks_there {registers = arrived.cpu.registers} arrived.then.at_trap) turning step
+    steps_from_end (Goal.leaves had few) calm _ arrived turning step =
+        steps_at_trap (Goal.leaves had few) calm arrived
+          (asks_there {registers = arrived.cpu.registers} arrived.then.at_trap) turning step
+    steps_from_end (Goal.launches shown) _ is_ready arrived turning step =
+        steps_in_main (is_launched arrived.then refl) shown
+          (record {
+            ready = turning.ready;
+            relates =
+                hands_over turning.relates arrived.before is_ready refl (λ _ never. never)
+                  (λ _. refl) refl λ _. refl;
+            is_allocated = turning.is_allocated;
+          })
+          step
+    steps_from_end (Goal.takes under waits receives maps_nothing is_empty shown) _ is_ready arrived
+        turning step =
+        steps_in_main
+          (goes_back under waits (Resumes.has_taken receives arrived.then.0)) shown
+          (record {
+            ready = turning.ready;
+            relates =
+                hands_over turning.relates arrived.before is_ready under.goes_on maps_nothing
+                  is_empty refl λ address. sym (arrived.then.1 address);
+            is_allocated = turning.is_allocated;
+          })
+          step
+
+    pub steps_inside : {said : List (Spoken running)} {own after : Own}
+        → Stage (Turning own) said
+        → Step (machine.cpu core) start own after
+        → Stage (Turning after) said
+    steps_inside (Stage.in_main under shown turning) step = steps_in_main under shown turning step
+    steps_inside (Stage.in_stretch goal calm amid turning) step =
+        elim (steps_on (is_steady (fits_of goal)) calm turning.ready
+              (record { now = _; relates = turning.relates; amid = amid }) step) [
+          | inl after ↦
+              Stage.in_stretch goal calm after.amid (record {
+                ready = turning.ready;
+                relates = after.relates;
+                is_allocated = turning.is_allocated;
+              })
+          | inr (is_ready, arrived) ↦ steps_from_end goal calm is_ready arrived turning step
+        ]
