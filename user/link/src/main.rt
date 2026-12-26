@@ -1,53 +1,70 @@
-//! Links a program for popcorn's processes that isn't verified yet, from the MIR that the compiler writes for each crate.
-//! `../building` does the work, and has a theorem. Nothing is proved about how this reads its files.
+//! Links a program for popcorn's processes: it reads a file of MIR, and writes the piece of code that a process of the
+//! program starts with.
+//!
+//!     ulink < program.mir > program.bin
+//!
+//! `../building` does the work. Here are only the system calls, all through `../../streams`, so that what ulink promises is
+//! about the bytes that it reads and writes. `specs/Linking.antt` has the statement, and `../quick` links a program from the
+//! files that the compiler writes for each crate.
 
-#![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
-use base::ItemId;
-use building::Error;
-use cli::header::Kind;
-use cli::{disk, messages, steps};
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+ghost { from Rattle.streams.specs.Streams use UsesOnlyStreams };
+ghost { from Rattle.ulink.specs.Linking use Exits, Links };
+ghost { from RattleLemmas.Results use IfOk };
+
+use base::{IdVec, ItemId};
 use codegen::Unit;
-use compile_errors::CompileError;
 use limits::CompilationConfig;
-use mir_library::Foreign;
+use object::Rope;
 use pool::Pool;
-use std::process::ExitCode;
 
-const USAGE: &str = "usage: ulink CRATE PAGES OUTPUT MIR...";
+/// The limits and `main`, then the crates and hints for optimizers, which ulink doesn't use.
+type MirFile = ((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope));
 
-fn main() -> ExitCode {
-    let words: Vec<String> = std::env::args().skip(1).collect();
-    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
-    cli::finish(run(&words))
-}
+/// How many of its 16 pages a process allocates before it runs `main`.
+const PAGES: u32 = 8;
 
-fn run(words: &[&str]) -> Result<(), String> {
-    let [name, pages, output, paths @ ..] = words else {
-        return Err(String::from(USAGE));
+fn main<level l>() -> u8
+where
+    l >= 1,
+    logic l
+    always io { Own UsesOnlyStreams io.log }
+    ensures io { Exits result (all_calls io.log) }
+{
+    let Some(input) = streams::read_input() else {
+        return 1
     };
-    let pages: u32 = pages.parse().map_err(|_| String::from(USAGE))?;
-    let limits = CompilationConfig::default();
-    let mut crates = Vec::new();
-    for path in paths {
-        let (_, (unit, _foreign)) =
-            disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)?;
-        crates.push(unit);
-    }
-    steps::check_ids(&crates, name)?;
+    let input = input.as_slice();
 
-    let main = ItemId::root(name).child("main");
-    match building::build(&crates, main, pages, limits, &Pool::new(1)) {
-        Ok(piece) => disk::write(output, &piece),
-        Err(error) => Err(format!("error: {}", message(&error))),
+    match run(input) {
+        Ok(output) => return streams::write_output(input, output.as_slice()),
+        Err(mut message) => {
+            message.push('\n');
+            streams::report(message.as_bytes());
+            return 1;
+        }
     }
 }
 
-fn message(error: &Error) -> String {
-    match error {
-        Error::Compile(CompileError::Build(error)) => messages::build_error(error, "main"),
-        Error::Image(image::Error::Link(error)) => messages::link_error(error, "main"),
-        _ => building::describe(error),
+fn run<level l>(input: &[u8]) -> Result<Vec<u8>, String>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (Links input.now) }
+{
+    let Ok(file) = encoding::from_bytes::<MirFile>(input) else {
+        return Err(String::from("error: the input isn't a file of MIR"));
+    };
+    let ((limits, main), (crates, _hints)) = file;
+    match building::build(crates.as_slice(), main, PAGES, limits, &Pool::new(1)) {
+        Ok(piece) => return Ok(piece),
+        Err(error) => {
+            let mut message = String::from("error: ");
+            message.push_str(building::describe(&error).as_str());
+            return Err(message);
+        }
     }
 }

@@ -33,7 +33,7 @@ The first build also builds the fork's own compiler, proof checker and linker, a
 
 Your process is the attacker. The first process starts it, and a worker. Whatever number you send, the worker doubles and sends on to the first process, which writes it to its page. After about half a minute, the kernel prints that page. You win if there is an odd number in it, or if you get the kernel to do anything but print it. It is proved that you can't.
 
-Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x8000000`, with `rsp` at `0x8018000` and 0 in the other registers. The page with number n is at `0x8008000 + 4096 * n`, for n below 16. You have none at first, so what you write there is lost until you ask for one. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
+Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x8000000`, with `rsp` at `0x8030000` and 0 in the other registers. The page with number n is at `0x8020000 + 4096 * n`, for n below 16. You have none at first, so what you write there is lost until you ask for one. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
 
 `ud2` calls the kernel, with the call's number in `rax`:
 
@@ -80,6 +80,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `cores/` | What it means for an image to be correct |
 | `klink/` | The linker, in Rattle. Its `main` reads the verified code of the kernel and writes the boot image, and is proved too |
 | `klink/boots/` | The four boot stubs, built into the linker, with the proof that they are the ones that `spec/` is about |
+| `picture/`, `compiling/`, `meaning/`, `streams/` | What klink has in common with the linker of user programs: how it reads the compiler's executable, compiles code that is verified, says what that code means, and reads and writes files |
 | `klink/quick/` | The same linker without a proof, for a kernel that isn't verified yet |
 | `klink/world/` | The proof that a kernel's code, on all cores, does on the bare machine what its source says |
 | `klink/loaded/` | The same from where the loader leaves the machine |
@@ -89,7 +90,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `klink/building/` | All that comes before: it compiles the kernel, adds what that calls, and links |
 | `klink/joining/` | Adds the stubs of the other cores. Its contract is the theorem about the image |
 | `whole/` | The theorem about the image that we build: it puts the proofs of the kernel and of klink together, for the very bytes that klink reads |
-| `user/` | A start on programs in Rattle: a compiled one that runs in ring 3, not proved yet. See [its README](user/README.md) |
+| `user/` | Programs in Rattle for ring 3, and their linker, which is proved. No image has a verified one yet. See [its README](user/README.md) |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
