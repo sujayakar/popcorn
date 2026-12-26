@@ -1,0 +1,189 @@
+-- What compiled code in a process asks of the kernel. It does so by `ud2`, with the number of the call in `rax`, as
+-- `../../link/src/stubs.rt` has it.
+
+from PopcornModel.X86 use are_same, listed
+from PopcornUserCalls.Rows use close_name, letter_size, receive_name, send_name, user_calls
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.x86_processor.specs.Instruction use
+    Host as Chip, MayRun, Registers, at_first, decode_code, has_byte, is_code
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleThreads.Kernel use
+    Kernel, Service, Transfer, bytes_in, ends_process, finds_transfer, transfers
+from RattleThreads.Machine use Host as Executable
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Decode.Decoder use decode
+from X86.Decode.Head use Dialect
+from X86.Decode.Parser use Parser
+from X86.Init use ◌#◌
+from X86.Proofs.Unfold use all
+from X86.State.Regs use Gpr
+from X86.Std.Fin use first
+from X86.Syntax.Instr use Instr
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub word_in : Registers → Gpr → ℕ
+word_in registers it = toNat (Table.get registers.gpr it)
+
+-- ## Letters
+
+abbrev pub bytes_of : ℕ → List ℕ
+bytes_of number = listed 8 λ i. number / 2 ^ (8 * i) % 256
+
+-- As a letter would have it, if it had these six words
+abbrev pub letter_in : Registers → List ℕ
+letter_in registers =
+    bytes_of (word_in registers Gpr.r10) ++ bytes_of (word_in registers Gpr.r8)
+    ++ bytes_of (word_in registers Gpr.r9) ++ bytes_of (word_in registers Gpr.rbx)
+    ++ bytes_of (word_in registers Gpr.rdx) ++ bytes_of (word_in registers Gpr.rsi)
+
+abbrev pub letter_at : Registers → Range
+letter_at registers = range (word_in registers Gpr.r11) letter_size
+
+abbrev call_of : (name : String) (arguments : List ℕ) (sent filled : List Range) → Transfer
+call_of name arguments sent filled =
+    record { name = name; arguments = arguments; sent = sent; unshown = 0; filled = filled; lent = none }
+
+abbrev pub send_call : Registers → Transfer
+send_call registers =
+    call_of send_name [ word_in registers Gpr.rdi, letter_size ] [ letter_at registers ] []
+
+abbrev pub receive_call : Registers → Transfer
+receive_call registers =
+    call_of receive_name [ word_in registers Gpr.rdi, letter_size ] [] [ letter_at registers ]
+
+abbrev pub close_call : Registers → Transfer
+close_call registers = call_of close_name [ word_in registers Gpr.rdi ] [] []
+
+-- The kernel takes a letter from the registers. The source says that it is in memory, so it has to be in both.
+abbrev pub finds_letter : Registers → (bytes : ℕ → ℕ) → Option Transfer
+finds_letter registers bytes =
+    cond (are_same (bytes_in bytes (word_in registers Gpr.r11) letter_size) (letter_in registers))
+      (some (send_call registers))
+      none
+
+-- ## The services
+
+abbrev pub is_rax : Gpr → Bool
+is_rax Gpr.rax = true
+is_rax _ = false
+
+-- The kernel gives a letter in registers too. The code after the `ud2` takes that to memory, and to the source all of
+-- this is one service.
+pub record Taking : Type 0 where
+  pub asks_at : ℕ
+  pub done_at : ℕ
+
+mod _ (image : Image) (taking : Taking) where
+  abbrev pub is_trap : Registers → Bool
+  is_trap registers =
+      has_byte image (toNat registers.rip) 0x0F && has_byte image (toNat registers.rip + 1) 0x0B
+
+  -- `ud2` is also for what the source never does.
+  abbrev pub service_for : Registers → (number : ℕ) → Service
+  service_for registers number =
+      cond (eqb number 0x10) (finds_transfer (finds_letter registers)) (
+        cond (eqb number 0x11 && eqb (toNat registers.rip) taking.asks_at)
+          (transfers (receive_call registers)) (
+            cond (eqb number 0x12) (transfers (close_call registers)) (
+              cond (eqb number 0) (ends_process (exited (word_in registers Gpr.rdi % 256)))
+                (cond (eqb number 1) (ends_process overflowed) (ends_process panicked)))))
+
+  abbrev pub process_service : Registers → Option Service
+  process_service registers =
+      cond (is_trap registers) (some (service_for registers (word_in registers Gpr.rax))) none
+
+  abbrev pub is_receiving : Registers → Bool
+  is_receiving registers = eqb (word_in registers Gpr.rax) 0x11
+
+  abbrev pub with_result : Registers → (next result : ℕ) → Registers
+  with_result before next result = record before {
+    rip = next # 64;
+    gpr = Table.ofFn λ it. cond (is_rax it) (result # 64) (Table.get before.gpr it);
+  }
+
+  -- The letter's six words have changed too.
+  pub record HasTaken (before : Registers) (result : ℕ) (after : Registers) : Type 0 where
+    pub rip : toNat after.rip ≡ taking.done_at
+    pub rax : word_in after Gpr.rax ≡ result
+    pub rsp : Table.get after.gpr Gpr.rsp ≡ Table.get before.gpr Gpr.rsp
+    pub rcx : Table.get after.gpr Gpr.rcx ≡ Table.get before.gpr Gpr.rcx
+    pub rbp : Table.get after.gpr Gpr.rbp ≡ Table.get before.gpr Gpr.rbp
+    pub r12 : Table.get after.gpr Gpr.r12 ≡ Table.get before.gpr Gpr.r12
+    pub r13 : Table.get after.gpr Gpr.r13 ≡ Table.get before.gpr Gpr.r13
+    pub r14 : Table.get after.gpr Gpr.r14 ≡ Table.get before.gpr Gpr.r14
+    pub r15 : Table.get after.gpr Gpr.r15 ≡ Table.get before.gpr Gpr.r15
+    pub copies_forward : after.flags.df ≡ false
+    pub resumes : after.resumes ≡ false
+
+  pub data Resumes (before : Registers) : ℤ → Registers → Type 0 where
+    goes_on : (result : ℕ)
+        → is_receiving before ≡ false
+        → Resumes before (pos result) (with_result before (toNat before.rip + 2) result)
+    has_taken : {result : ℕ} {after : Registers}
+        → is_receiving before ≡ true
+        → HasTaken before result after
+        → Resumes before (pos result) after
+
+  mod _ {chip : Chip} {abi : Abi} where
+    -- A process has one thread.
+    abbrev pub process_kernel : Kernel (x86 chip abi)
+    process_kernel =
+        record { service_at = process_service; Resumes = Resumes; Forks = λ _ _. ⊥ }
+
+    abbrev pub program_of :
+        (is_loaded is_loaded_writable : ℕ → Bool) (stack_room : Range) → Executable (x86 chip abi)
+    program_of is_loaded is_loaded_writable stack_room = record {
+      kernel = process_kernel;
+      image = image;
+      system_calls = user_calls;
+      is_loaded = is_loaded;
+      is_loaded_writable = is_loaded_writable;
+      stack_limit = stack_room.size;
+      stack_room = stack_room;
+    }
+
+-- ## Where it asks
+
+-- An instruction has a first byte.
+abbrev HasFirst : Parser Instr → Type 0
+HasFirst parser = (rest : Bits 8 → Parser Instr) × (parser ≡ Parser.next rest)
+
+decodes_first : (env : Dialect) → HasFirst (decode env)
+unfolding all
+decodes_first env = (_, refl)
+
+has_code : {image : Image} {it : Instr} {parser : Parser Instr} (address : ℕ)
+    → HasFirst parser
+    → decode_code image parser address ≡ some it
+    → is_code image address ≡ true
+has_code {image} address (rest, same) decoded = grind_qf only (rw same at decoded)
+
+-- Compiled code runs only what the image holds.
+pub is_code_there : (chip : Chip) (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun chip image rights cpu
+    → is_code image (toNat cpu.registers.rip) ≡ true
+unfolding MayRun
+is_code_there chip image rights cpu may =
+    let (it, _, decodes) = may.2 cpu at_first in
+    has_code {image = image} _ (decodes_first _) (decodes (first _) false)
+
+-- It asks by no instruction that it runs.
+pub asks_nothing :
+    (chip : Chip) (image : Image) (taking : Taking) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun chip image rights cpu
+    → process_service image taking cpu.registers ≡ none
+unfolding MayRun
+asks_nothing chip image taking rights cpu may =
+    let not_trap : is_trap image taking cpu.registers ≡ false = grind_qf only may.0 in
+    rw not_trap refl
