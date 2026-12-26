@@ -108,10 +108,7 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {a
     pub same : (address n : ℕ)
         → code_bytes host.image address ≡ some n
         → (address < 0x800_8000) × (byte_at code address ≡ n)
-    pub is_all : (address : ℕ)
-        → host.is_loaded address ≡ true
-        → address < 0x800_8000
-        → is_some (code_bytes host.image address) ≡ true
+    pub is_constant : (address : ℕ) → host.is_loaded_writable address ≡ true → 0x800_8000 ≤ address
 
   -- Rattle's process rests, and this is what the kernel has of ours.
   pub record Rests (now : Process (x86 (chip machine is_host) abi)) (words : ℕ → ℕ)
@@ -128,6 +125,14 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {a
     pub ram : (address : ℕ)
         → host.is_loaded address ≡ true
         → now.memory.ram address ≡ byte_at (image_of code words pages) address
+
+  -- The program's part of memory is as it should be when the turn begins.
+  abbrev pub HasFirst : (core : Fin (suc cores)) (start : Mem) → Type 0
+  HasFirst core start =
+      (address : ℕ)
+      → 0x800_0000 ≤ address
+      → address < 0x800_8000
+      → toNat (start (place_of (pages_in (setting core)) address)) ≡ byte_at code address
 
   -- ## A turn begins
 
@@ -228,7 +233,7 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {a
       → {r : Regs} {m : Mem}
       → Begins (image_of code words pages) r m
       → (core : Fin (suc cores))
-      → IsReady (setting core) r × Relates (setting core) m r 0 now (at_first r m)
+      → IsReady (setting core) r × Relates (setting core) m r 0 now (at_first r m) × HasFirst core m
   begins_turn {now} {words} {pages} rests {r} {m} begins core =
       let registers = rests.registers in
       let there : (address : ℕ)
@@ -255,13 +260,18 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {a
               let loaded = (fits.code_is_constant address (ap is_some found)).0 in
               there address (grind_qf only loaded) ∙ rests.has_image address n found;
           wrote = λ _ never. absurd (has_written_nothing never);
+          stays = λ address present _. there address present;
         };
         kept = refl;
         doing =
             subst⁻¹ (IsDoing (setting core) (now.stable 0) r Status.ready)
               (rests.is_ready ∙ ap Task.ready (sym (same_registers rests.is_kept begins)))
               (IsDoing.is_between {last = registers});
-      })
+      }, λ address above low.
+        byte_there (image_of code words pages) m begins.pages address _ above (omega only low)
+          (is_placed (setting core) address above (omega only low))
+        ∙ ap (λ word. byte_in word ((address - 0x800_0000) % 8))
+            (in_code code words pages is_4096 ((address - 0x800_0000) / 8) (omega (above, low))))
 
   -- ## A turn ends
 
@@ -355,6 +365,7 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {a
       {lost : Bool}
       → HasCode
       → Relates (setting core) start first 0 now own
+      → HasFirst core start
       → Finds after vector lost own
       → (pages : Places Page)
       → ((address : ℕ)
@@ -367,18 +378,19 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {a
         ≡ byte_at
           (image_of code (registers_in after) (rewrite (cpu processes) (page_in after) pages))
           address
-  kept_memory {core} {now} {own} {after} has_code relates finds pages allocated address loaded =
+  kept_memory {core} {now} {own} {after} has_code relates has_first finds pages allocated address loaded =
       let (above, below) = fits.is_there address loaded in
       let kept = image_of code (registers_in after) (rewrite (cpu processes) (page_in after) pages) in
       let i = (address - 0x800_0000) / 8 in
       by_test (ltb address 0x800_8000)
         (λ low.
           let is_low = (ltb-eq-true_iff address 0x800_8000).0 low in
-          let is_code = has_code.is_all address loaded is_low in
-          let (n, found) = found_there (code_bytes host.image address) is_code in
+          let is_constant : host.is_loaded_writable address ≡ false =
+            by_test (host.is_loaded_writable address)
+              (λ may. absurd (omega only (has_code.is_constant address may, is_low))) λ is. is in
           let in_front : i < 4096 = omega (above, is_low) in
-          relates.agrees.has_image address n found
-          ∙ sym (has_code.same address n found).1
+          sym (relates.agrees.stays address (grind_qf only loaded) (grind_qf only is_constant))
+          ∙ has_first address above is_low
           ∙ ap (λ word. byte_in word ((address - 0x800_0000) % 8))
               (sym (in_code code _ _ is_4096 i in_front)))
         λ not_low.

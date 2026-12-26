@@ -6,6 +6,7 @@ from Rattle.bare.specs.Lemmas.Prepared use prepared_process
 from Rattle.turns.specs.Lemmas.Calls use
     HasTaken, Taking, is_trap, letter_at, letter_in, program_of, with_result, word_in
 from Rattle.turns.specs.Lemmas.Chips use Fits, chip
+from Rattle.turns.specs.Lemmas.Images use byte_at
 from Rattle.turns.specs.Lemmas.Stretch use Leads
 from Rattle.turns.specs.Lemmas.Turns use HasCode
 from Rattle.x86_processor.specs.Instruction use Registers
@@ -14,7 +15,8 @@ from RattleBehavior.Behavior use panicked
 from RattleDenotation.Platform use Event
 from RattleFunction.Processor use Cpu, Image
 from RattleGuarantees.Calls use calls_of
-from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleThreads.Kernel use filled_with
 from RattleThreads.Machine use Host as Executable, Label, Process, code_bytes
 from RattleThreads.Runs use IsSound, ProcessSteps
@@ -24,13 +26,40 @@ use X86.Base.Table
 from X86.Base.Table use Table
 from X86.Config.Config use Config
 from X86.State.Regs use Gpr
-from native.Bool use ltb
 from native.List use length
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use none, some
 from std.Path use ◌≡◌
+
+-- All that the program's file has, as code. The start code runs from there, outside of what the compiler knows of.
+abbrev pub opening : Image → (code : List ℕ) → Image
+opening image code = record image {
+  bytes = λ address. cond (in_range (range 0x800_0000 0x8000) address) (some (byte_at code address)) none;
+  code = range 0x800_0000 0x8000;
+}
+
+pub in_range_at : (r : Range) (address : ℕ) → in_range r address ≡ true
+    → (r.start ≤ address) × (address < end_of r)
+in_range_at _ _ inside = grind_qf only inside
+
+pub is_in_range : (r : Range) (address : ℕ) → r.start ≤ address → address < end_of r → in_range r address ≡ true
+is_in_range _ _ above below = grind_qf only (above, below)
+
+pub is_outside : (r : Range) (address : ℕ) → address < r.start → in_range r address ≡ false
+is_outside _ _ below = grind_qf only below
+
+pub opens_at : (image : Image) (code : List ℕ) (address : ℕ)
+    → is_some (code_bytes (opening image code) address) ≡ true
+    → (0x800_0000 ≤ address) × (address < 0x800_8000)
+opens_at image code address there = grind_qf only there
+
+pub is_opened : (image : Image) (code : List ℕ) (address : ℕ)
+    → 0x800_0000 ≤ address
+    → address < 0x800_8000
+    → code_bytes (opening image code) address ≡ some (byte_at code address)
+is_opened image code address above below = grind_qf only (above, below)
 
 mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) (abi : Abi) (image : Image)
     (taking : Taking) (stack_room : Range) where
@@ -88,9 +117,22 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) (a
     pub copies_forward : after.flags.df ≡ false
     pub resumes : after.resumes ≡ false
 
-  -- It gets its pages from the lowest up, and has the first `had` of them.
-  abbrev pub has_got : (had address : ℕ) → Bool
-  has_got had address = ltb address (0x800_8000 + 4096 * had)
+  -- The program's file is in memory too, constants included.
+  pub record HasFile (code : List ℕ) (bytes : ℕ → ℕ) : Type 0 where
+    pub are_bytes : (address : ℕ) → bytes address < 256
+    pub has_file : (address : ℕ)
+        → 0x800_0000 ≤ address
+        → address < 0x800_8000
+        → bytes address ≡ byte_at code address
+
+  -- It gets its pages from the lowest up, and has the first `had` of them. They are blank until it has them all: the
+  -- start code writes nothing before that.
+  abbrev pub IsBlank : (had : ℕ) (bytes : ℕ → ℕ) → Type 0
+  IsBlank had bytes =
+      (address : ℕ) → 0x800_8000 ≤ address → address < 0x800_8000 + 4096 * had → bytes address ≡ 0
+
+  abbrev pub Allocates : (had : ℕ) → Cpu Registers → Type 0
+  Allocates had cpu = IsAllocating had cpu.registers × IsBlank had cpu.bytes
 
   mod _ (is_loaded is_loaded_writable : ℕ → Bool) where
     abbrev pub main : Machine
@@ -111,62 +153,74 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) (a
           → now.ended ≡ none
           → ∥ ((events : List Event) × Always events × (calls_of events ≡ calls_of now.trace)) ∥₁
 
-    -- Its pages are blank until it has them all. The start code writes nothing before that.
-    abbrev pub IsBlank : (had : ℕ) (bytes : ℕ → ℕ) → Type 0
-    IsBlank had bytes =
-        (address : ℕ)
-        → is_loaded address ≡ true
-        → 0x800_8000 ≤ address
-        → address < 0x800_8000 + 4096 * had
-        → bytes address ≡ 0
+-- All that the kernel gives a process before it has all of its pages. The start code may do as it likes with that.
+abbrev pub early_loaded : (had address : ℕ) → Bool
+early_loaded had = in_range (range 0x800_0000 (0x8000 + 4096 * had))
 
-    abbrev pub Allocates : (had : ℕ) → Cpu Registers → Type 0
-    Allocates had cpu = IsAllocating had cpu.registers × IsBlank had cpu.bytes
+abbrev pub early_writable : (had address : ℕ) → Bool
+early_writable had = in_range (range 0x800_8000 (4096 * had))
 
-    mod _ (pages : ℕ) where
-      abbrev pub early : (had : ℕ) → Machine
-      early had =
-          host_with (λ address. is_loaded address && has_got had address)
-            λ address. is_loaded_writable address && has_got had address
+mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) (abi : Abi) (image : Image)
+    (taking : Taking) (stack_room : Range) (is_loaded is_loaded_writable : ℕ → Bool) (pages : ℕ)
+    (Always : List Event → Type 0) (code : List ℕ) (is_4096 : length code ≡ 4096) where
+  abbrev its_main : Machine machine is_host abi image taking stack_room
+  its_main = main machine is_host abi image taking stack_room is_loaded is_loaded_writable
 
-      pub record IsProgram (Always : List Event → Type 0) (code : List ℕ) (is_4096 : length code ≡ 4096) : Type 1 where
-        pub fits : Fits machine is_host main
-        pub has_code : HasCode machine is_host fits code is_4096
-        pub some_pages : 1 ≤ pages × pages ≤ 16
-        pub has_room : (address : ℕ) → is_loaded address ≡ true → address < 0x800_8000 + 4096 * pages
-        -- It has made no call yet.
-        pub starts_well : ∥ Always [] ∥₁
-        pub begins : (cpu : Cpu Registers) → Starts cpu.registers → HasBytes cpu.bytes
-            → Leads (early 0) (Allocates 0) cpu
-        pub goes_on : (had : ℕ) (registers : Registers) (bytes : ℕ → ℕ)
-            → IsAllocating had registers
-            → suc had < pages
-            → HasBytes bytes
-            → IsBlank (suc had) bytes
-            → Leads (early (suc had)) (Allocates (suc had))
-                (record { registers = with_result image taking registers (toNat registers.rip + 2) 0; bytes = bytes })
-        -- Now it has all of its pages.
-        pub launches : (had : ℕ) (registers : Registers) (bytes : ℕ → ℕ)
-            → IsAllocating had registers
-            → suc had ≡ pages
-            → HasBytes bytes
-            → IsBlank (suc had) bytes
-            → Leads main (λ cpu. IsRattles Always (prepared_process cpu.registers cpu.bytes))
-                (record { registers = with_result image taking registers (toNat registers.rip + 2) 0; bytes = bytes })
-        pub leaves : (had : ℕ) (registers : Registers) (bytes : ℕ → ℕ)
-            → IsAllocating had registers
-            → HasBytes bytes
-            → Leads (early had) (λ cpu. IsLeaving cpu.registers)
-                (record { registers = with_result image taking registers (toNat registers.rip + 2) 1; bytes = bytes })
-        -- The letter's words are in registers, and go to memory.
-        pub takes : (before : Registers) (result : ℕ) (cpu : Cpu Registers)
-            → toNat before.rip ≡ taking.asks_at
-            → IsGiven before result cpu.registers
-            → HasBytes cpu.bytes
-            → ((address : ℕ) → in_range (letter_at before) address ≡ true → is_loaded_writable address ≡ true)
-            → (received : List (List ℕ))
-            → ((result ≡ 0) × (received ≡ [ letter_in cpu.registers ])) ⊎ ((result < 2 ^ 63) × ¬ (result ≡ 0) × (received ≡ []))
-            → Leads main
-                (λ last. HasTaken image taking before result last.registers
-                  × ((address : ℕ) → last.bytes address ≡ filled_with [ letter_at before ] received cpu.bytes address))
-                cpu
+  abbrev pub early : (had : ℕ) → Machine machine is_host abi image taking stack_room
+  early had =
+      host_with machine is_host abi (opening image code) taking stack_room (early_loaded had) (early_writable had)
+
+  abbrev pub Asks : (had : ℕ) → Registers → Type 0
+  Asks = IsAllocating machine is_host abi (opening image code) taking stack_room
+
+  abbrev pub Blank : (had : ℕ) (bytes : ℕ → ℕ) → Type 0
+  Blank = IsBlank machine is_host abi image taking stack_room
+
+  -- After the kernel's answer
+  abbrev pub answered : Registers → (result : ℕ) (bytes : ℕ → ℕ) → Cpu Registers
+  answered registers result bytes = record {
+    registers = with_result image taking registers (toNat registers.rip + 2) result;
+    bytes = bytes;
+  }
+
+  pub record IsProgram : Type 1 where
+    pub fits : Fits machine is_host its_main
+    pub has_code : HasCode machine is_host fits code is_4096
+    pub some_pages : 1 ≤ pages × pages ≤ 16
+    pub has_room : (address : ℕ) → is_loaded address ≡ true → address < 0x800_8000 + 4096 * pages
+    -- It has made no call yet.
+    pub starts_well : ∥ Always [] ∥₁
+    pub begins : (cpu : Cpu Registers) → Starts machine is_host abi image taking stack_room cpu.registers → HasFile machine is_host abi image taking stack_room code cpu.bytes
+        → Leads (early 0) (Allocates machine is_host abi (opening image code) taking stack_room 0) cpu
+    pub goes_on : (had : ℕ) (registers : Registers) (bytes : ℕ → ℕ)
+        → Asks had registers
+        → suc had < pages
+        → HasFile machine is_host abi image taking stack_room code bytes
+        → Blank (suc had) bytes
+        → Leads (early (suc had)) (Allocates machine is_host abi (opening image code) taking stack_room (suc had))
+            (answered registers 0 bytes)
+    -- Now it has all of its pages.
+    pub launches : (had : ℕ) (registers : Registers) (bytes : ℕ → ℕ)
+        → Asks had registers
+        → suc had ≡ pages
+        → HasFile machine is_host abi image taking stack_room code bytes
+        → Blank (suc had) bytes
+        → Leads its_main (λ cpu. IsRattles machine is_host abi image taking stack_room is_loaded is_loaded_writable Always (prepared_process cpu.registers cpu.bytes))
+            (answered registers 0 bytes)
+    pub leaves : (had : ℕ) (registers : Registers) (bytes : ℕ → ℕ)
+        → Asks had registers
+        → HasFile machine is_host abi image taking stack_room code bytes
+        → Leads (early had) (λ cpu. IsLeaving machine is_host abi (opening image code) taking stack_room cpu.registers)
+            (answered registers 1 bytes)
+    -- The letter's words are in registers, and go to memory.
+    pub takes : (before : Registers) (result : ℕ) (cpu : Cpu Registers)
+        → toNat before.rip ≡ taking.asks_at
+        → IsGiven machine is_host abi image taking stack_room before result cpu.registers
+        → HasBytes machine is_host abi image taking stack_room cpu.bytes
+        → ((address : ℕ) → in_range (letter_at before) address ≡ true → is_loaded_writable address ≡ true)
+        → (received : List (List ℕ))
+        → ((result ≡ 0) × (received ≡ [ letter_in cpu.registers ])) ⊎ ((result < 2 ^ 63) × ¬ (result ≡ 0) × (received ≡ []))
+        → Leads its_main
+            (λ last. HasTaken image taking before result last.registers
+              × ((address : ℕ) → last.bytes address ≡ filled_with [ letter_at before ] received cpu.bytes address))
+            cpu

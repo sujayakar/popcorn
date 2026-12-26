@@ -12,65 +12,83 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, 
 from Rattle.turns.specs.Lemmas.Calls use Taking, is_trap
 from Rattle.turns.specs.Lemmas.Images use byte_at, in_code, in_memory
 from Rattle.turns.specs.Lemmas.Letters use look_elsewhere, look_there
-from Rattle.turns.specs.Lemmas.Program use HasBytes, IsAllocating, IsBlank, IsProgram
+from Rattle.turns.specs.Lemmas.Program use
+    HasBytes, HasFile, IsAllocating, IsBlank, IsProgram, early_loaded, early_writable, in_range_at, is_in_range,
+    is_opened, opening, opens_at
 from Rattle.turns.specs.Lemmas.Receiving use is_byte
 from Rattle.turns.specs.Lemmas.Replies use IsPlain, kept_plain
 from Rattle.turns.specs.Lemmas.SettingOff use sets_off
 from Rattle.turns.specs.Lemmas.Stages use
-    Goal, IsAllocated, Proc, Stage, fits_early, loaded_with, writable_with
+    Goal, IsAllocated, Proc, Stage, fits_early, start_image
 from Rattle.turns.specs.Lemmas.Stopping use Resting
-from Rattle.turns.specs.Lemmas.Turns use found_there
 from Rattle.turns.specs.Lemmas.Words use byte_in
 from Rattle.x86_processor.specs.Instruction use Registers, is_code
 from Rattle.x86_processor.specs.Processor use Abi
 from RattleDenotation.Platform use Event
 from RattleFunction.Processor use Image
-from RattleLanguage.Bytes use Range
+from RattleLanguage.Bytes use Range, range
 from RattleLanguage.Options use is_some
 from RattleThreads.Machine use code_bytes
 from X86.Base.Bits use toNat
 from X86.Config.Config use Config
-from X86.Proofs.Basics use and_left, and_right
-from native.Bool use ltb, ltb-eq-true_iff
 from native.List use length
 from native.Nat use zero-div
-from std.Bool use Bool, true, ◌&&◌
+from std.Bool use Bool, true
 from std.List use List, []
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, some
+from std.Option use none, some, some-injective
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {abi : Abi} {image : Image}
     {taking : Taking} {stack_room : Range} {is_loaded is_loaded_writable : ℕ → Bool} {pages : ℕ}
     {Always : List Event → Type 0} {code : List ℕ} {is_4096 : length code ≡ 4096}
     (program : IsProgram machine is_host abi image taking stack_room is_loaded is_loaded_writable pages Always code is_4096) where
-  -- What a process has is made of bytes, and has the program's code in it.
-  pub image_has_bytes : (words : ℕ → ℕ) (table : Places Page)
-      → HasBytes machine is_host abi image taking stack_room (byte_at (image_of code words table))
-  image_has_bytes words table = record {
+  -- What a process has is made of bytes, and has the program's file in it.
+  pub image_has_file : (words : ℕ → ℕ) (table : Places Page)
+      → HasFile machine is_host abi image taking stack_room code (byte_at (image_of code words table))
+  image_has_file words table = record {
     are_bytes = λ address.
         is_byte (word_at (image_of code words table) ((address - 0x800_0000) / 8)) ((address - 0x800_0000) % 8);
+    has_file = λ address above low.
+        ap (λ word. byte_in word ((address - 0x800_0000) % 8))
+          (in_code code words table is_4096 ((address - 0x800_0000) / 8) (omega (above, low)));
+  }
+
+  -- The start code has it all as code, and `main` has some.
+  pub opens_with : {bytes : ℕ → ℕ}
+      → HasFile machine is_host abi image taking stack_room code bytes
+      → HasBytes machine is_host abi (opening image code) taking stack_room bytes
+  opens_with there = record {
+    are_bytes = there.are_bytes;
+    has_image = λ address n found.
+        let (above, low) = opens_at image code address (ap is_some found) in
+        there.has_file address above low ∙ some-injective _ _ (sym (is_opened image code address above low) ∙ found);
+  }
+
+  pub launches_with : {bytes : ℕ → ℕ}
+      → HasFile machine is_host abi image taking stack_room code bytes
+      → HasBytes machine is_host abi image taking stack_room bytes
+  launches_with there = record {
+    are_bytes = there.are_bytes;
     has_image = λ address n found.
         let (low, same) = program.has_code.same address n found in
-        ap (λ word. byte_in word ((address - 0x800_0000) % 8))
-          (in_code code words table is_4096 ((address - 0x800_0000) / 8) (omega low))
-        ∙ same;
+        let above = (program.fits.is_there address (program.fits.code_is_constant address (ap is_some found)).0).0 in
+        there.has_file address above low ∙ same;
   }
 
   mod _ {frame : Frame} {table : Places Page} (is_16 : length table ≡ 16) {had : ℕ} (few : had < pages)
       {now : Proc program}
-      (resting : Resting program frame.words table (loaded_with program had) (writable_with program had) (fits_early program had) now)
-      (allocates : IsAllocating machine is_host abi image taking stack_room had resting.rests.registers)
-      (is_blank : IsBlank machine is_host abi image taking stack_room is_loaded is_loaded_writable had (byte_at (image_of code frame.words table))) where
+      (resting : Resting program frame.words table (start_image program) (early_loaded had) (early_writable had) (fits_early program had few) now)
+      (allocates : IsAllocating machine is_host abi (opening image code) taking stack_room had resting.rests.registers)
+      (is_blank : IsBlank machine is_host abi image taking stack_room had (byte_at (image_of code frame.words table))) where
     abbrev before : Registers
     before = resting.rests.registers
 
     past : toNat before.rip + 2 < 2 ^ 32
     past =
-        let second : is_code image (toNat before.rip + 1) ≡ true = grind_qf only allocates.at_trap in
-        let held : is_some (code_bytes image (toNat before.rip + 1)) ≡ true = grind_qf only second in
-        let (n, found) = found_there _ held in
-        omega (program.has_code.same _ n found).0
+        let second : is_code (opening image code) (toNat before.rip + 1) ≡ true = grind_qf only allocates.at_trap in
+        let held : is_some (code_bytes (opening image code) (toNat before.rip + 1)) ≡ true = grind_qf only second in
+        omega (opens_at image code (toNat before.rip + 1) held).1
 
     abbrev bigger : Places Page
     bigger = set had (some no_words) table
@@ -79,10 +97,10 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
     by_place one other = omega
 
     -- Below the new page are those that it had already.
-    is_there : (address : ℕ) → is_loaded address ≡ true → 0x800_8000 ≤ address
+    is_there : (address : ℕ) → 0x800_8000 ≤ address
         → address < 0x800_8000 + 4096 * suc had
         → (page : Page) × (look ((address - 0x800_8000) / 4096) bigger ≡ some page)
-    is_there address there high below =
+    is_there address high below =
         elim (by_place ((address - 0x800_8000) / 4096) had) [
           | inl same ↦
               (no_words, ap (λ place. look place bigger) same
@@ -90,14 +108,14 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
           | inr differs ↦
               let low : address < 0x800_8000 + 4096 * had = omega (differs, below, high) in
               let (page, found) =
-                resting.is_allocated address (rw (there, (ltb-eq-true_iff address _).1 low) refl) high in
+                resting.is_allocated address (is_in_range (range 0x800_0000 (0x8000 + 4096 * had)) address (omega high) (omega low)) high in
               (page, look_elsewhere had _ (some no_words) table differs ∙ found)
         ]
 
     -- The new page is blank too.
     still_blank : (words : ℕ → ℕ)
-        → IsBlank machine is_host abi image taking stack_room is_loaded is_loaded_writable (suc had) (byte_at (image_of code words bigger))
-    still_blank words address there high below =
+        → IsBlank machine is_host abi image taking stack_room (suc had) (byte_at (image_of code words bigger))
+    still_blank words address high below =
         let j = (address - 0x800_8000) / 8 in
         let small : j < 8192 = omega (below, high, few, program.some_pages) in
         let in_page : (address - 0x800_0000) / 8 ≡ 4096 + j = omega high in
@@ -117,7 +135,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
                 (holds words bigger
                   ∙ ap (λ (page : Page). page (j % 512)) (ap page_or_blank (look_elsewhere had (j / 512) (some no_words) table differs))
                   ∙ sym (holds frame.words table))
-              ∙ is_blank address there high (omega (differs, below, high))
+              ∙ is_blank address high (omega (differs, below, high))
         ]
       where
         at_page : {place : ℕ} → place ≡ had → contents_now bigger place ≡ contents_now bigger had
@@ -133,19 +151,19 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
       | inl more ↦
           sets_off program (Goal.allocates (suc had) more shown)
             (kept_plain image taking {frame = frame} IsPlain.done resting.rests.is_kept past)
-            (image_has_bytes (resumed frame Answer.done).words bigger)
+            (opens_with (image_has_file (resumed frame Answer.done).words bigger))
             (λ _ _. refl)
             (λ address there high.
-              is_there address (and_left _ _ there) high ((ltb-eq-true_iff address _).0 (and_right (is_loaded address) _ there)))
-            (program.goes_on had before _ allocates more (image_has_bytes _ bigger) (still_blank _))
+              is_there address high (omega (in_range_at (range 0x800_0000 (0x8000 + 4096 * suc had)) address there).1))
+            (program.goes_on had before _ allocates more (image_has_file _ bigger) (still_blank _))
       | inr last ↦
           sets_off program (Goal.launches shown)
             (kept_plain image taking {frame = frame} IsPlain.done resting.rests.is_kept past)
-            (image_has_bytes (resumed frame Answer.done).words bigger)
+            (launches_with (image_has_file (resumed frame Answer.done).words bigger))
             (λ _ _. refl)
             (λ address there high.
-              is_there address there high (omega (last, program.has_room address there)))
-            (program.launches had before _ allocates last (image_has_bytes _ bigger) (still_blank _))
+              is_there address high (omega (last, program.has_room address there)))
+            (program.launches had before _ allocates last (image_has_file _ bigger) (still_blank _))
     ]
       where
         more_to_come : (suc had < pages) ⊎ (suc had ≡ pages)
@@ -157,7 +175,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
     gets_no_page shown =
         sets_off program (Goal.leaves had few shown)
           (kept_plain image taking {frame = frame} IsPlain.refused resting.rests.is_kept past)
-          (image_has_bytes (resumed frame Answer.refused).words table)
+          (opens_with (image_has_file (resumed frame Answer.refused).words table))
           (λ _ _. refl)
           resting.is_allocated
-          (program.leaves had before _ allocates (image_has_bytes _ table))
+          (program.leaves had before _ allocates (image_has_file _ table))
