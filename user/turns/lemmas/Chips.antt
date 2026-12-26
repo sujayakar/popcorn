@@ -1,0 +1,171 @@
+-- The processors that run popcorn's processes, as the compiler's theorem asks for them.
+
+from Alone.Host use IsHost
+from Microkernel.ByItself use standard
+from Microkernel.Stub.Blanks use vectors
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Follows use Follows
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip, x86_follows
+from Rattle.turns.specs.Lemmas.Settings use Setting
+from Rattle.x86_processor.specs.Instruction use
+    Host, Registers, Role, has_byte, is_kernel_entry
+from Rattle.x86_processor.specs.Kernel use BareMode
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleLanguage.Options use is_some
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Host as Executable, code_bytes
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Init use ◌#◌
+from X86.Config.Choice use Choice
+from X86.Config.Config use Config, CpuModel-has
+use X86.Config.Feature
+from X86.Config.Feature use Feature
+from X86.Config.Profile use Policy-admits, all, allows
+from X86.State.Mode use Regs-runsPlainly
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatException
+from X86.State.Regs use HiddenRegs-initial, Regs
+use X86.State.Virt
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from X86User.Machine.UserConfig use Supports, UserConfig
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+
+is_listed : {A : Type 0} {items : List A} {item : A} (index : ℕ)
+    → get_elem? items index ≡ some item
+    → item ∈ items
+is_listed {items = []} _ never = absurd (cc only never)
+is_listed {items = first ∷ _} zero same = subst (λ it. it ∈ first ∷ _) (cc only same) ◌∈◌.head
+is_listed {items = _ ∷ _} (suc index) same = ◌∈◌.tail (is_listed index same)
+
+pub allows_all : (it : Choice) → allows all it ≡ true
+unfolding Policy-admits all
+allows_all _ = refl
+
+default_masks : (Mxcsr.ofBits (0x1f80 # 32)).masked ≡ Table.const true
+unfolding X86.Proofs.Unfold.all
+default_masks = Table.ext _ _ (elim [
+  | FloatException.invalid ↦ refl
+  | FloatException.denormal ↦ refl
+  | FloatException.zeroDivide ↦ refl
+  | FloatException.overflow ↦ refl
+  | FloatException.underflow ↦ refl
+  | FloatException.inexact ↦ refl
+])
+
+default_floats : record (Mxcsr.ofBits (0x1f80 # 32)) { raised = Table.const false } ≡ Mxcsr.initial
+unfolding X86.Proofs.Unfold.all
+default_floats = λ i. record Mxcsr.initial { masked = default_masks i }
+
+mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) where
+  -- As the kernel leaves them to a process
+  abbrev pub config : UserConfig
+  config = record {
+    lastCore = cores;
+    cfg = record machine { profile = all };
+    osxsave = true;
+    rdtsc = false;
+    fsgsbase = false;
+    busLockDetect = false;
+    la57 = false;
+    lass = false;
+    linuxGdt = false;
+    xcr0 = vectors;
+    fixedMsr = λ _. none;
+  }
+
+  pub has_baseline : Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+  unfolding CpuModel-has
+  has_baseline core =
+      let listed = is_host.has_features core in
+      rw (listed Feature.cmov (is_listed 8 refl),
+          listed Feature.sse (is_listed 4 refl), listed Feature.sse2 (is_listed 5 refl),
+          listed Feature.syscall (is_listed 9 refl))
+        refl
+
+  abbrev pub chip : Host
+  chip = record {
+    config = config;
+    role = Role.process;
+    has_baseline = has_baseline;
+    uses_avx512 = false;
+    has_avx512 = λ never. absurd (cc only never);
+  }
+
+  pub follows : Follows (x86_chip chip)
+  unfolding CpuModel-has
+  follows = x86_follows chip (record {
+    has_features = λ core.
+        let listed = is_host.has_features core in
+        rw (listed Feature.sse41 (is_listed 12 refl), listed Feature.popcnt (is_listed 14 refl),
+            listed Feature.lzcnt (is_listed 15 refl), listed Feature.bmi1 (is_listed 16 refl),
+            listed Feature.bmi2 (is_listed 17 refl), listed Feature.avx (is_listed 7 refl),
+            listed Feature.avx2 (is_listed 18 refl), listed Feature.fma (is_listed 19 refl))
+          refl;
+    enables_avx = refl;
+  })
+
+  sets_up : (r : Regs) → r.flags.df ≡ false → BareMode true config (standard r)
+  unfolding X86.Proofs.Unfold.all HiddenRegs-initial Mxcsr.initial Virt.initial
+  sets_up r forward = record {
+    level = refl;
+    is_64_bit = (refl, refl, refl, refl);
+    copies_forward = forward;
+    has_floats = (refl, refl, refl);
+    has_default_floats = default_floats;
+    has_vectors = (refl, refl);
+    has_no_traps = (refl, refl);
+    no_breakpoints = refl;
+    owes_nothing = (refl, refl);
+    no_extensions = refl;
+  }
+
+  -- What the kernel sets before each turn is what compiled code expects.
+  pub is_set_up : (r : Regs) → standard r ≡ r → r.flags.df ≡ false → BareMode true config r
+  is_set_up r is_standard forward =
+      subst (BareMode true config) is_standard (sets_up r forward)
+
+  is_plain : (r : Regs) → Regs-runsPlainly (standard r) ≡ true
+  unfolding X86.Proofs.Unfold.all HiddenRegs-initial Virt.initial
+  is_plain r = refl
+
+  pub runs_plainly : (r : Regs) → standard r ≡ r → Regs-runsPlainly r ≡ true
+  runs_plainly r is_standard =
+      subst (λ it. Regs-runsPlainly it ≡ true) is_standard (is_plain r)
+
+  -- A program that fits into a process, and asks for its services by `ud2`.
+  pub record Fits {abi : Abi} (host : Executable (x86 chip abi)) : Type 0 where
+    pub is_there : (address : ℕ)
+        → host.is_loaded address ≡ true
+        → 0x800_0000 ≤ address × address < 0x801_8000
+    pub writable_is_loaded :
+        (address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true
+    pub code_is_constant : (address : ℕ)
+        → is_some (code_bytes host.image address) ≡ true
+        → (host.is_loaded address ≡ true) × (host.is_loaded_writable address ≡ false)
+    pub asks_by_trap : (registers : Registers) (service : Service)
+        → host.kernel.service_at registers ≡ some service
+        → (is_kernel_entry host.image (toNat registers.rip) ≡ true)
+          × (has_byte host.image (toNat registers.rip + 1) 0x0B ≡ true)
+
+  abbrev pub setting_on : {abi : Abi} {host : Executable (x86 chip abi)}
+      → Fits host
+      → (core : Fin (suc cores))
+      → Setting
+  setting_on {abi} {host} fits core = record {
+    chip = chip;
+    is_process = refl;
+    is_free = allows_all;
+    core = core;
+    abi = abi;
+    host = host;
+    is_there = fits.is_there;
+    writable_is_loaded = fits.writable_is_loaded;
+    code_is_constant = fits.code_is_constant;
+    asks_by_trap = fits.asks_by_trap;
+  }
