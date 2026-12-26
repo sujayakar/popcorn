@@ -1,0 +1,263 @@
+"""Has antt-core check everything again that the theorem about our boot image rests on, and prints that theorem.
+
+    recheck.py ANTT ANTT_CORE MIR OUTPUT --kernel CACHE... --klink CACHE...
+
+Each CACHE is a folder of proofs that the checker has left. antt-core doesn't trust them: it reads each definition and
+checks it from nothing. So it doesn't matter who wrote them, or what is done to them here.
+
+For antt-core each name has to be one thing. But the kernel and klink were checked as two programs. Both have a crate
+named `os`, since only that name may declare system calls. Each has its own part of Rattle's `core`, and its own theorem
+in `Program`. So wherever the two differ, the kernel's gets another name here. That is as long as the old one, to leave
+the rest of the file as it is.
+"""
+
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+import theorem
+
+NEW = {b"Program": b"Popcorn", b"Quoted-": b"Kernel-", b"Rattle-": b"Kernel-"}
+MASK = (1 << 64) - 1
+
+
+def modules(caches):
+    """Each module with its file.
+
+    A crate's contracts come from the step that made them. All else comes from the check of the whole program if that
+    has it, since that links its own part of each crate of the library.
+    """
+    found = {}
+    for cache in caches:
+        crate, _, step = os.path.basename(cache).partition(".")
+        for folder in [cache, cache + "/long"]:
+            for name in os.listdir(folder) if os.path.isdir(folder) else []:
+                path = f"{folder}/{name}"
+                if not name.endswith(".oantt"):
+                    continue
+                name = name.removesuffix(".oantt") if folder == cache else lines(path, b"module")[0]
+                is_crates = name.startswith(f"Rattle-{crate}-")
+                if is_crates and step == "contracts.cache":
+                    rank = 0
+                elif step in ["mir.cache", "verdict.cache"]:
+                    rank = 1
+                else:
+                    rank = 2 if is_crates else 3
+                if name not in found or rank < found[name][0]:
+                    found[name] = (rank, path)
+    return {name: path for name, (_, path) in found.items()}
+
+
+def lines(path, *keys):
+    """The first words of the lines of these kinds at the start of a file."""
+    words = []
+    with open(path, "rb") as file:
+        for line in file:
+            if not line.startswith(b"--@"):
+                break
+            _, key, *rest = line.split()
+            if key in keys:
+                words.append(rest[0].decode())
+    return words
+
+
+def below(found, roots):
+    """What these modules rest on, each with what it names itself."""
+    named, todo = {}, list(roots)
+    while todo:
+        name = todo.pop()
+        if name in named:
+            continue
+        named[name] = lines(found[name], b"import", b"saw")
+        todo += named[name]
+        # A crate's contracts are in pieces that name each other.
+        crate, part, _ = name.partition("-contracts-'")
+        if part:
+            todo += [it for it in found if it.startswith(crate + part)]
+    return named
+
+
+def resting_on(named, is_wanted):
+    above = {}
+    for name, names in named.items():
+        for it in names:
+            above.setdefault(it, []).append(name)
+    chosen, todo = set(), [it for it in named if is_wanted(it)]
+    while todo:
+        name = todo.pop()
+        if name not in chosen:
+            chosen.add(name)
+            todo += above.get(name, [])
+    return chosen
+
+
+def content(path):
+    """A file without what depends on how it was made."""
+    with open(path, "rb") as file:
+        made = (b"--@ digest", b"--@ kernel", b"--@ seal")
+        return b"".join(line for line in file if not line.startswith(made))
+
+
+def family(name):
+    """The checker splits a large module into pieces, with names that start as its own does."""
+    return name.partition(".")[0]
+
+
+def clashes(kernel, kernel_named, klink, klink_named):
+    """The families of modules to rename, and all of the kernel's modules that rest on them."""
+    both = [it for it in kernel_named if it in klink_named and not os.path.samefile(kernel[it], klink[it])]
+    families, more = set(), {family(it) for it in both if content(kernel[it]) != content(klink[it])}
+    while more - families:
+        families |= more
+        own = resting_on(kernel_named, lambda name: family(name) in families)
+        more = {family(it) for it in own if it in klink_named}
+    return families, own
+
+
+def renamer(families):
+    """A module's name stands right behind its length, or before a dot, or alone in a line at the start of the file."""
+    words = []
+    for name in sorted(families, key=len, reverse=True):
+        # `RattleDenotation.Program` is another than `Program`, and so is a word that ends that way.
+        alone = rb"(?<![A-Za-z]\.)(?<![A-Za-z_])" if name == "Program" else b""
+        word = re.escape(name.encode())
+        words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, alone + word + rb"(?=[.\s\x00-\x1f])"]
+    names = re.compile(b"|".join(words))
+    return lambda data: names.sub(lambda it: NEW[it[0][:7]] + it[0][7:], data)
+
+
+def rotate(value, by):
+    return (value << by | value >> 64 - by) & MASK
+
+
+def xxh64(data):
+    """What a checked file has at its start, so that a reader sees damage."""
+    one, two, three = 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9
+    four, five = 0x85EBCA77C2B2AE63, 0x27D4EB2F165667C5
+    size, end = len(data), len(data) & ~31
+
+    def step(lane, word):
+        lane = lane + word * two & MASK
+        return (lane << 31 | lane >> 33) * one & MASK
+
+    if end:
+        a, b, c, d = one + two & MASK, two, 0, -one & MASK
+        for w, x, y, z in struct.iter_unpack("<4Q", data[:end]):
+            a, b, c, d = step(a, w), step(b, x), step(c, y), step(d, z)
+        total = rotate(a, 1) + rotate(b, 7) + rotate(c, 12) + rotate(d, 18) & MASK
+        for lane in [a, b, c, d]:
+            total = (total ^ step(0, lane)) * one + four & MASK
+    else:
+        total = five
+    total = total + size & MASK
+    rest = data[end:]
+    while len(rest) >= 8:
+        total = rotate(total ^ step(0, int.from_bytes(rest[:8], "little")), 27) * one + four & MASK
+        rest = rest[8:]
+    if len(rest) >= 4:
+        total = rotate(total ^ int.from_bytes(rest[:4], "little") * one & MASK, 23) * two + three & MASK
+        rest = rest[4:]
+    for byte in rest:
+        total = rotate(total ^ byte * five & MASK, 11) * one & MASK
+    total = (total ^ total >> 33) * two & MASK
+    total = (total ^ total >> 29) * three & MASK
+    return total ^ total >> 32
+
+
+def renamed(data, rename):
+    """A checked file with the new names, and the checksum of that."""
+    head, at, sizes = [], 0, {}
+    while b"body" not in sizes:
+        end = data.index(b"\n", at) + 1
+        key, *words = data[at:end].split()[1:]
+        head.append(data[at:end] if key == b"kernel" else rename(data[at:end]))
+        sizes[key], at = words, end
+    body = rename(data[at:])
+    # The checksum leaves out its own line, and what the module shows, which stands before what it reads.
+    reads = len(body) - (int(sizes[b"reads"][2]) if sizes[b"reads"][0] == b"complete" else 0)
+    items = reads - int(sizes[b"shows"][0])
+    summed = b"".join(it for it in head if not it.startswith(b"--@ digest ")) + body[:items] + body[reads:]
+    digest = b"--@ digest xxh64:%016x\n" % xxh64(summed)
+    return b"".join(digest if it.startswith(b"--@ digest ") else it for it in head) + body
+
+
+def theorem_in(antt, paths):
+    """The line of `antt print` that has a program's theorem."""
+    for path in paths:
+        with open(path, "rb") as file:
+            if b"theorem" not in file.read():
+                continue
+        shown = subprocess.run([antt, "print", path], check=True, capture_output=True).stdout.decode()
+        for line in shown.splitlines():
+            if re.match(r'sealed "[^"]*\.theorem"', line):
+                return line
+    sys.exit("there is no theorem")
+
+
+def check(antt_core, work, inputs, names):
+    """What antt-core prints, but for the code of klink, which is too long to read."""
+    limits = ["--step-limit", "800000000000", "--memory-limit", "10GiB", "--process-memory", "13GiB"]
+    # AnTT's own library declares these two axioms. The listing says after each theorem whether that uses them.
+    allowed = ["--allow-native-ext", "nat,char,string", "--allow-axioms", "Prim.Axiom.lem,Prim.Axiom.ac"]
+    shown = [word for name in names for word in ["--show", name]]
+    command = [os.path.abspath(antt_core), "--kernel", "new", "-j", "4", *limits, *allowed, *shown, *inputs]
+    listing, is_left_out = [], False
+    with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, encoding="utf-8") as process:
+        for line in process.stdout:
+            if line[0] not in " \n":
+                is_left_out = re.match(r'(sealed |symbol )?"Quoted-', line) is not None
+            if not is_left_out:
+                listing.append(line)
+    text = "".join(listing)
+    if process.returncode or len(re.findall(r"^-- it rests on .*; axioms: none$", text, re.M)) != len(names):
+        sys.exit(f"antt-core doesn't accept the proof:\n{text[-4000:]}")
+    return text
+
+
+def main():
+    antt, antt_core, mir, output, *rest = sys.argv[1:]
+    split = rest.index("--klink")
+    kernel, klink = modules(rest[1:split]), modules(rest[split + 1 :])
+    kernel_named = below(kernel, ["Program", "KernelCalls.Host"])
+    klink_named = below(klink, ["Program", theorem.FILE])
+    families, own = clashes(kernel, kernel_named, klink, klink_named)
+    rename = renamer(families)
+
+    with tempfile.TemporaryDirectory() as work:
+        inputs = ["shared", "kernel", "klink", "last.core.antt"]
+        shared, theirs, klinks, last = [f"{work}/{it}" for it in inputs]
+        for folder in [shared, theirs, klinks]:
+            os.mkdir(folder)
+        programs = []
+        for number, name in enumerate(kernel_named):
+            if name not in own:
+                os.symlink(os.path.realpath(kernel[name]), f"{shared}/{number}.oantt")
+                continue
+            with open(kernel[name], "rb") as file:
+                data = renamed(file.read(), rename)
+            with open(f"{theirs}/{number}.oantt", "wb") as file:
+                file.write(data)
+            if family(name) == "Program":
+                programs.append(f"{theirs}/{number}.oantt")
+        for number, name in enumerate(klink_named):
+            if name not in kernel_named or name in own:
+                os.symlink(os.path.realpath(klink[name]), f"{klinks}/{number}.oantt")
+
+        with open(mir, "rb") as file:
+            mir = file.read()
+        with open(last, "w", encoding="utf-8") as file:
+            file.write(theorem.text(mir, theorem_in(antt, programs)))
+
+        of_klink = theorem_in(antt, [path for name, path in klink.items() if family(name) == "Program"])
+        names = [of_klink.split('"')[1], "Popcorn.image_is_correct"]
+        listing = check(antt_core, work, inputs, names)
+    if theorem.bytes_shown(listing) != mir:
+        sys.exit("the theorem is about another file")
+    with open(output, "w", encoding="utf-8") as file:
+        file.write(listing)
+
+
+main()

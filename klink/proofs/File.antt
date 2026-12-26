@@ -1,0 +1,189 @@
+-- What klink writes when it reads a file that is given by its bytes. `../../whole` has the file of our kernel, and there
+-- the two premises about bytes hold by computing.
+
+from RattleGenerated.Prelude use ThisTarget
+mod File {𝓁} ⦃this_target : ThisTarget⦄ where
+from Cores.Session use IsCorrect
+from KernelCalls.Claim use session_claim
+from KernelCalls.Host use Nothing, no_input_loader
+from KernelCalls.Rows use port_calls
+from KernelSession.Ports use first_core
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use Rattle.codegen.specs.Crate as Crates
+from Rattle.codegen.specs.Program use code_of
+use Rattle.encoding.specs.Checksum as Checksum
+use Rattle.encoding.specs.File as Files
+use Rattle.encoding.specs.Format as Formats
+use Rattle.encoding.specs.Primitives as Primitives
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use same_list
+from Rattle.klink.crate.proofs.Guarantee {𝓁} use writes_a_correct_image
+from Rattle.klink.specs.Linking use Exits, mir_file
+use Rattle.mir.specs.Bodies as Bodies
+use Rattle.mir.specs.Constants as Constants
+use Rattle.mir.specs.Internal.Grammar as Grammar
+use Rattle.mir.specs.Internal.Nesting as Nesting
+use Rattle.mir.specs.Internal.Parser as Parser
+use Rattle.mir.specs.Internal.Shape as Shape
+use Rattle.mir.specs.Internal.Shapes as Shapes
+use Rattle.mir.specs.Internal.Sound as Sound
+use Rattle.mir.specs.Parts as Parts
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Verified use IsVerified
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Target use x86_64
+from RattleLemmas.Digits use read_digits, read_le, to_le_bytes
+from RattleLemmas.Widths use w64
+from native.Nat use zero-add
+from native.List use
+    drop, drop-append_of_le, drop-length, get_or, length, length-append, replicate, take, take-append_of_le, take-length
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The checksum in one pass
+
+-- `hash_of` looks each word up from the start of the file, which takes far too long to compute here.
+
+get_drop : (k i : ℕ) (xs : List ℕ) → get_or (drop k xs) i 0 ≡ get_or xs (k + i) 0
+get_drop zero i xs = ap (λ n. get_or xs n 0) (sym (zero-add i))
+get_drop (suc k) i [] = refl
+get_drop (suc k) i (x ∷ xs) = get_drop k i xs ∙ ap (λ n. get_or (x ∷ xs) n 0) (let same : suc (k + i) ≡ suc k + i = omega in same)
+
+read_drop : (count k i : ℕ) (xs : List ℕ)
+    → read_digits 256 count (drop k xs) i ≡ read_digits 256 count xs (k + i)
+read_drop zero _ _ _ = refl
+read_drop (suc count) k i xs =
+    rw (get_drop k i xs, read_drop count k (i + 1) xs)
+      (ap (λ n. get_or xs (k + i) 0 + 256 * read_digits 256 count xs n) omega)
+
+after : (state : ℕ) → List ℕ → (offset blocks : ℕ) → ℕ
+after state bytes offset zero = state
+after state bytes offset (suc n) = Checksum.mix (after state bytes offset n) (read_le w64 bytes (32 * n + offset))
+
+walk : (state : ℕ) → List ℕ → (offset blocks : ℕ) → ℕ
+walk state bytes offset zero = state
+walk state bytes offset (suc n) = walk (Checksum.mix state (read_le w64 bytes offset)) (drop 32 bytes) offset n
+
+shift : (state : ℕ) (bytes : List ℕ) (offset n : ℕ)
+    → after (Checksum.mix state (read_le w64 bytes offset)) (drop 32 bytes) offset n ≡ after state bytes offset (suc n)
+unfolding after
+shift state bytes offset zero = ap (λ i. Checksum.mix state (read_le w64 bytes i)) omega
+shift state bytes offset (suc n) =
+    rw (shift state bytes offset n, read_drop 8 32 (32 * n + offset) bytes)
+      (ap (λ i. Checksum.mix (Checksum.mix (after state bytes offset n) (read_le w64 bytes (32 * n + offset))) (read_le w64 bytes i)) omega)
+
+walk_is : (state : ℕ) (bytes : List ℕ) (offset n : ℕ) → after state bytes offset n ≡ walk state bytes offset n
+unfolding walk
+walk_is state bytes offset zero = unfold after in refl
+walk_is state bytes offset (suc n) =
+    sym (shift state bytes offset n) ∙ walk_is (Checksum.mix state (read_le w64 bytes offset)) (drop 32 bytes) offset n
+
+lane_is : (bytes : List ℕ) (offset n : ℕ) → Checksum.lane_after bytes offset n ≡ after (Checksum.lane_after [] 0 0) bytes offset n
+unfolding after Checksum.lane_after
+lane_is bytes offset zero = refl
+lane_is bytes offset (suc n) = ap (λ s. Checksum.mix s (read_le w64 bytes (32 * n + offset))) (lane_is bytes offset n)
+
+one_pass : List ℕ → ℕ
+one_pass bytes =
+    let lane = λ (offset : ℕ). walk (Checksum.lane_after [] 0 0) bytes offset (suc (length bytes / 32)) in
+    Checksum.mix (Checksum.mix (Checksum.mix (Checksum.mix (length bytes) (lane 0)) (lane 8)) (lane 16)) (lane 24)
+
+one_pass_is : (bytes : List ℕ) → Checksum.hash_of bytes ≡ one_pass bytes
+unfolding one_pass Checksum.hash_of
+one_pass_is bytes =
+    let lane = λ (offset : ℕ).
+        lane_is bytes offset (suc (length bytes / 32))
+        ∙ walk_is (Checksum.lane_after [] 0 0) bytes offset (suc (length bytes / 32)) in
+    rw (lane 0, lane 8, lane 16, lane 24) refl
+
+-- ## The file
+
+abbrev Contents : Type 0
+Contents = (CompilationConfig × ℕ) × (List Crates.Crate × List ℕ)
+
+code_in : Option Contents → Option ((CompilationConfig × ℕ) × List CrateCode)
+code_in none = none
+code_in (some (head, (crates, _))) = some (head, map code_of crates)
+
+-- The limits, `main` and the code that a file has before its checksum.
+pub code_from : List ℕ → Option ((CompilationConfig × ℕ) × List CrateCode)
+code_from body = code_in (Files.read_all mir_file body)
+
+pub checksum : List ℕ → List ℕ
+checksum body = to_le_bytes w64 (one_pass body)
+
+-- All that these two compute with.
+pub unfolding Reading = (
+  code_from, code_in, checksum, one_pass, walk, Checksum.mix, Checksum.lane_after,
+  Primitives.raw_bytes, Primitives.little_endian, Primitives.compact, Primitives.byte_string,
+  Primitives.long_byte_string, Primitives.short_byte_string, Primitives.text, Primitives.one_of, Primitives.repeat,
+  Primitives.list_of,
+  Formats.return, Formats.fail, Formats.◌>>=◌,
+  Files.read_all,
+  Grammar.int_ty, Grammar.format, Grammar.ty, Grammar.term, Grammar.mode, Grammar.rounding, Grammar.unary_op,
+  Grammar.binary_op, Grammar.wide_op, Grammar.bulk_op, Grammar.ordering, Grammar.intrinsic, Grammar.operand,
+  Grammar.projection, Grammar.place, Grammar.generic_arg, Grammar.function_ref, Grammar.rvalue, Grammar.mask,
+  Grammar.vector_op, Grammar.abort_kind, Grammar.arm, Grammar.statement, Grammar.constant, Grammar.generics,
+  Grammar.entry, Grammar.function, Grammar.repr, Grammar.type_definition, Grammar.method, Grammar.impl_constant,
+  Grammar.impl, Grammar.thread_local, Grammar.static, Grammar.declaration,
+  Parser.return, Parser.◌>>=◌, Parser.take_bytes, Parser.byte, Parser.four_bytes, Parser.u32, Parser.u64,
+  Parser.counted_bytes, Parser.one_of, Parser.u128, Parser.i64, Parser.option, Parser.pair, Parser.raw,
+  Parser.items, Parser.list,
+  Shape.end, Shape.both, Shape.one_of, Shape.has_u32, Shape.has_counted, Shape.has_raw, Shape.bool, Shape.u32,
+  Shape.u64, Shape.u128, Shape.i64, Shape.counted_bytes, Shape.option, Shape.inner, Shape.single,
+  Shape.accepts_all, Shape.list,
+  Shapes.int_ty, Shapes.format, Shapes.ty, Shapes.term, Shapes.mode, Shapes.rounding, Shapes.unary_op,
+  Shapes.binary_op, Shapes.wide_op, Shapes.bulk_op, Shapes.ordering, Shapes.intrinsic, Shapes.operand,
+  Shapes.projection, Shapes.place, Shapes.generic_arg, Shapes.function_ref, Shapes.rvalue, Shapes.mask,
+  Shapes.vector_op, Shapes.abort_kind, Shapes.arm, Shapes.statement, Shapes.constant, Shapes.generics,
+  Shapes.entry, Shapes.function, Shapes.repr, Shapes.type_definition, Shapes.method, Shapes.impl_constant,
+  Shapes.impl, Shapes.thread_local, Shapes.static, Shapes.declaration,
+  Sound.is_sound, Sound.owed_of,
+  Nesting.nested,
+  replicate,
+  Bodies.body_of,
+  Constants.constants_of,
+  Parts.parts_left
+)
+
+payload_is : (body : List ℕ) → Files.payload_of (body ++ checksum body) ≡ some body
+unfolding Files.payload_of Files.checksum_of checksum
+payload_is body =
+    let its_length : length (body ++ checksum body) - 8 ≡ length body =
+      ap (λ n. n - 8) (length-append body (checksum body)) ∙ omega in
+    let first : take (length body) (body ++ checksum body) ≡ body =
+      take-append_of_le (length body) body (checksum body) omega ∙ take-length body in
+    let last : drop (length body) (body ++ checksum body) ≡ checksum body =
+      drop-append_of_le (length body) body (checksum body) omega
+      ∙ ap (λ rest. rest ++ checksum body) (drop-length body) in
+    rw (its_length, first, last, sym (one_pass_is body), same_list (to_le_bytes w64 (Checksum.hash_of body))) refl
+
+IsKernels : (CompilationConfig × ℕ) × List CrateCode → Type 0
+IsKernels ((limits, main), codes) =
+    IsVerified x86_64 limits port_calls (no_input_loader {0}) codes main λ (_ : Nothing {0}). session_claim first_core
+
+its_contents : (read : Option Contents) {found : (CompilationConfig × ℕ) × List CrateCode}
+    → code_in read ≡ some found
+    → (contents : Contents) × (read ≡ some contents) × ((contents.0, map code_of contents.1.0) ≡ found)
+unfolding code_in
+its_contents none is = absurd (cc only is)
+its_contents (some it) is = (it, refl, some-injective _ _ is)
+
+-- **If a verified kernel's code is in the file that klink has read, what it writes is a correct boot image.** Nothing is
+-- left to assume of the file but what computing shows.
+pub is_correct_for : {calls : List Exchange} (body end : List ℕ) {limits : CompilationConfig} {main : ℕ}
+    {codes : List CrateCode}
+    → checksum body ≡ end
+    → code_from body ≡ some ((limits, main), codes)
+    → IsVerified x86_64 limits port_calls (no_input_loader {0}) codes main
+        (λ (_ : Nothing {0}). session_claim first_core)
+    → Exits 0 calls
+    → bytes_in 0 calls ≡ body ++ end
+    → IsCorrect (bytes_out 1 calls)
+unfolding IsKernels code_from Files.read_file
+is_correct_for {calls} body end is_end is_code verified exits has_read =
+    let (contents, is_read, same) = its_contents (Files.read_all mir_file body) is_code in
+    let is_file : Files.read_file mir_file (bytes_in 0 calls) ≡ some contents =
+      rw (has_read, sym is_end, payload_is body) is_read in
+    writes_a_correct_image exits is_file (subst IsKernels (sym same) verified)

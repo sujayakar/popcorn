@@ -24,6 +24,7 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, QEMU 9 or later, and [
 bazel build //...  # check our proofs
 bazel test //... @copies//...  # check that they are about the boot stubs that are built
 bazel test //klink/image:linker_proofs  # check the proofs of the compiler's linker
+bazel build //whole  # check all that our image rests on once more, with antt-core
 ```
 
 The first build also builds the fork's own compiler, proof checker and linker, and checks the logic that the proofs are in. That takes far longer than any later build. If it runs out of memory, add `--jobs=2` to `bazel`.
@@ -87,6 +88,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `klink/image/` | The part of the linker that makes the first core's image of them and its boot stub |
 | `klink/building/` | All that comes before: it compiles the kernel, adds what that calls, and links |
 | `klink/joining/` | Adds the stubs of the other cores. Its contract is the theorem about the image |
+| `whole/` | The theorem about the image that we build: it puts the proofs of the kernel and of klink together, for the very bytes that klink reads |
 | `user/` | A start on programs in Rattle: a compiled one that runs in ring 3, not proved yet. See [its README](user/README.md) |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
@@ -114,13 +116,20 @@ How the proof goes, from the top of the kernel down:
 - **The linking.** By `kernel_boots` in [`Kernel.antt`](klink/linked/lemmas/Kernel.antt), a file is correct if it has the four stubs in their places and, behind the first one, what klink links from the objects of a kernel. The proof covers our start code, our other stubs, and how the compiled code uses them. By the contract of `building::build` in [`klink/building`](klink/building/src/lib.rt), those objects are what verified code compiles to. So nothing that the compiler or the linker does on the way has to be trusted.
 - **The boot stubs.** klink has the assembled bytes of the four stubs in it. By the contract of `stubs` in [`klink/boots`](klink/boots/lib.rt.in), these are the bytes that the proofs above are about.
 - **The linker as a program.** `bazel build //klink` checks all the code that klink's `main` reaches, on Linux, the way Rattle checks any program. Its [contract](klink/src/main.rt) is about system calls: with exit status 0, klink has read all of its input, no call failed, and the bytes it wrote are a correct image if those it read are a verified kernel's. [`Guarantee.antt`](klink/proofs/Guarantee.antt) puts that in one theorem, `writes_a_correct_image`.
+- **The file.** That theorem alone would leave it open whether the file is a verified kernel's. `//whole` closes this. By `is_correct_for` in [`File.antt`](klink/proofs/File.antt), it is enough that the file has the right checksum and the kernel's code in it, and both hold for the 111,945 bytes of ours by computing. So `image_is_correct`, the last theorem, takes nothing for granted about the file: **if klink keeps its contract, exits with 0 and has read these bytes, what it wrote is a correct image**. That its verified code keeps the contract is klink's own theorem, and `//whole` has that next to this one.
 
 **Not proved:**
 
 - **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
-- **That the file klink reads is a verified kernel's.** klink's theorem assumes that. The file comes from `//verdict`, which writes it only once AnTT has checked the kernel. But that the checker writes the same code that it checked is not a theorem, and neither is anything about the shell command that joins the two.
+- **That klink's executable is its verified code.** `//klink` checks klink, compiles it and writes the executable in one step, and that this step writes the code that it checked is not a theorem. Neither is anything about the shell command that has klink read the file.
 
 **What is assumed:** of the loader, [`IsLoaded`](alone/src/Handoff.antt). By `meets_loaded` in [`Witness.antt`](cores/src/Tests/Witness.antt), there is a machine like that. Of the machine, [`IsHost`](alone/src/Host.antt): four processors that the x86 model covers, with x2APIC and the numbers 0 to 3, and memory up to 32 MiB. Its devices don't write to memory or interrupt, which `closed` in [`Machine.antt`](alone/src/Machine.antt) says. In the end it all rests on the x86 model, on AnTT, and on the machine doing what the model says.
+
+### Checking it all again
+
+The kernel's proof and klink's can't be in one run of the checker. Each has a crate named `os`, one ours and one Rattle's, since Rattle lets no other crate of ours declare system calls. So [`recheck.py`](whole/recheck.py) takes the proofs that the checker has left, gives the kernel's other names where the two clash, adds the last step, and hands all of it to `antt-core`. That is a part of AnTT that only checks finished proofs. It trusts none of those files, nor the script, nor the checker that wrote them, and checks each definition from nothing. There are about 800,000. This takes about five minutes and 7 GB, and no axiom is used.
+
+`bazel-bin/whole/whole.txt` is what it prints: the two theorems and all definitions that they mention, the file's bytes among them. Only klink's own code is left out there, since that is long.
 
 ### How Rattle takes part
 
