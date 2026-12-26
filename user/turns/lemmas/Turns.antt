@@ -1,0 +1,388 @@
+-- From one turn to the next. The kernel keeps a process as the words of its image, and may go on with it on any core.
+
+from Alone.Host use IsHost
+from Microkernel.ByItself use Begins, Finds, Process as Own, at_first, standard
+from Microkernel.Stub.Entering use user_system
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Starting use allowed
+from PopcornModel.Machine use cpu
+from PopcornModel.System use rewrite
+from PopcornModel.Tables use Table as Places, look
+from PopcornModel.X86 use Page, image_of, page_in, registers_in, word_at, x86 as processes
+from Prim use omega
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.turns.specs.Lemmas.Chips use Fits, chip, is_set_up, runs_plainly, setting_on
+from Rattle.turns.specs.Lemmas.Images use
+    byte_at, byte_there, in_code, in_memory, in_registers, word_written
+from Rattle.turns.specs.Lemmas.Settings use Setting, is_placed, pages_in
+from Rattle.turns.specs.Lemmas.Steps use IsDoing, IsReady, Relates
+from Rattle.turns.specs.Lemmas.Words use byte_in, flags_survive
+from Rattle.x86_processor.specs.Instruction use
+    Registers, Role, classic_of, control_state, is_classic, shown_as
+from Rattle.x86_processor.specs.Lemmas.User.Matches use place_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleLanguage.Options use is_some
+from RattleLemmas.Proofs.Tests use cond_of_true
+from RattleLists.Cases use by_test
+from RattleThreads.Machine use Host as Executable, Process, Task, code_bytes
+from X86.Base.Address use Bytes-loc, PAddr
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use Config
+from X86.Init use ◌#◌
+from X86.Machine.Processor use Status
+from X86.State.Control use Flags, Flags-ofBits
+from X86.State.Mode use Regs-in64BitMode
+from X86.State.Regs use Gpr, Regs
+from X86.Std.BitVec use toNat_lt
+use X86.Std.BitVec
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Where the kernel keeps a register. It has no place for those that it leaves turned off.
+abbrev pub place_for : Gpr → ℕ
+place_for Gpr.r15 = 0
+place_for Gpr.r14 = 1
+place_for Gpr.r13 = 2
+place_for Gpr.r12 = 3
+place_for Gpr.r11 = 4
+place_for Gpr.r10 = 5
+place_for Gpr.r9 = 6
+place_for Gpr.r8 = 7
+place_for Gpr.rbp = 8
+place_for Gpr.rdi = 9
+place_for Gpr.rsi = 10
+place_for Gpr.rdx = 11
+place_for Gpr.rcx = 12
+place_for Gpr.rbx = 13
+place_for Gpr.rax = 14
+place_for _ = 20
+
+-- The kernel has these registers in these words.
+pub record IsKept (registers : Registers) (words : ℕ → ℕ) : Type 0 where
+  pub general : (it : Gpr)
+      → is_classic it ≡ true
+      → toNat (Table.get registers.gpr it) ≡ words (place_for it)
+  pub rip : toNat registers.rip ≡ words 17
+  pub is_low : words 17 < 2 ^ 32
+  pub flags : registers.flags ≡ Flags-ofBits (allowed (words 19 # 32))
+  pub copies_forward : registers.flags.df ≡ false
+  pub resumes : registers.resumes ≡ false
+
+of_number : (value : Bits 64) → toNat value # 64 ≡ value
+unfolding BitVec.toNat BitVec.ofNat
+of_number value = BitVec.ext _ _ (omega (toNat_lt value))
+
+has_written_nothing : {it : PAddr} → ¬ (it ∈ Bytes-loc [])
+unfolding Bytes-loc
+has_written_nothing never = elim never [ ]
+
+found_there : (byte : Option ℕ) → is_some byte ≡ true → (n : ℕ) × (byte ≡ some n)
+found_there (some n) _ = (n, refl)
+found_there none never = absurd (false≢true never)
+
+mod _ {cores : ℕ} (machine : Config (suc cores)) (is_host : IsHost machine) {abi : Abi}
+    {host : Executable (x86 (chip machine is_host) abi)} (fits : Fits machine is_host host)
+    (code : List ℕ) (is_4096 : length code ≡ 4096) where
+  abbrev setting : Fin (suc cores) → Setting
+  setting = setting_on machine is_host fits
+
+  -- The program's part of the process's code is Rattle's.
+  pub record HasCode : Type 0 where
+    pub same : (address n : ℕ)
+        → code_bytes host.image address ≡ some n
+        → (address < 0x800_8000) × (byte_at code address ≡ n)
+    pub is_all : (address : ℕ)
+        → host.is_loaded address ≡ true
+        → address < 0x800_8000
+        → is_some (code_bytes host.image address) ≡ true
+
+  -- Rattle's process rests, and this is what the kernel has of ours.
+  pub record Rests (now : Process (x86 (chip machine is_host) abi)) (words : ℕ → ℕ)
+      (pages : Places Page) : Type 0 where
+    pub registers : Registers
+    pub is_ready : now.tasks 0 ≡ Task.ready registers
+    pub is_kept : IsKept registers words
+    pub is_running : now.ended ≡ none
+    pub maps_nothing : (address : ℕ) → now.mapped address ≡ true → false ≡ true
+    pub is_empty : (id : ℕ) → now.memory.buffers id ≡ []
+    pub has_image : (address n : ℕ)
+        → code_bytes host.image address ≡ some n
+        → now.memory.ram address ≡ n
+    pub ram : (address : ℕ)
+        → host.is_loaded address ≡ true
+        → now.memory.ram address ≡ byte_at (image_of code words pages) address
+
+  -- ## A turn begins
+
+  mod _ {words : ℕ → ℕ} {pages : Places Page} {registers : Registers} (kept : IsKept registers words)
+      {r : Regs} {m : Mem} (begins : Begins (image_of code words pages) r m) where
+    abbrev image : List ℕ
+    image = image_of code words pages
+
+    begins_with : (i : ℕ) (value : Bits 64)
+        → i < 22
+        → toNat value ≡ words i
+        → word_at image (12288 + i) # 64 ≡ value
+    begins_with i value small same =
+        ap (λ word. word # 64) (in_registers code words pages is_4096 i small ∙ sym same)
+        ∙ of_number value
+
+    same_general : (it : Gpr)
+        → cond (is_classic it) (Table.get r.gpr it) (Table.get registers.gpr it)
+          ≡ Table.get registers.gpr it
+    same_general Gpr.rax =
+        begins.rax ∙ begins_with (place_for Gpr.rax) _ omega (kept.general Gpr.rax refl)
+    same_general Gpr.rcx =
+        begins.rcx ∙ begins_with (place_for Gpr.rcx) _ omega (kept.general Gpr.rcx refl)
+    same_general Gpr.rdx =
+        begins.rdx ∙ begins_with (place_for Gpr.rdx) _ omega (kept.general Gpr.rdx refl)
+    same_general Gpr.rbx =
+        begins.rbx ∙ begins_with (place_for Gpr.rbx) _ omega (kept.general Gpr.rbx refl)
+    same_general Gpr.rsp =
+        begins.rsp ∙ begins_with (place_for Gpr.rsp) _ omega (kept.general Gpr.rsp refl)
+    same_general Gpr.rbp =
+        begins.rbp ∙ begins_with (place_for Gpr.rbp) _ omega (kept.general Gpr.rbp refl)
+    same_general Gpr.rsi =
+        begins.rsi ∙ begins_with (place_for Gpr.rsi) _ omega (kept.general Gpr.rsi refl)
+    same_general Gpr.rdi =
+        begins.rdi ∙ begins_with (place_for Gpr.rdi) _ omega (kept.general Gpr.rdi refl)
+    same_general Gpr.r8 =
+        begins.r8 ∙ begins_with (place_for Gpr.r8) _ omega (kept.general Gpr.r8 refl)
+    same_general Gpr.r9 =
+        begins.r9 ∙ begins_with (place_for Gpr.r9) _ omega (kept.general Gpr.r9 refl)
+    same_general Gpr.r10 =
+        begins.r10 ∙ begins_with (place_for Gpr.r10) _ omega (kept.general Gpr.r10 refl)
+    same_general Gpr.r11 =
+        begins.r11 ∙ begins_with (place_for Gpr.r11) _ omega (kept.general Gpr.r11 refl)
+    same_general Gpr.r12 =
+        begins.r12 ∙ begins_with (place_for Gpr.r12) _ omega (kept.general Gpr.r12 refl)
+    same_general Gpr.r13 =
+        begins.r13 ∙ begins_with (place_for Gpr.r13) _ omega (kept.general Gpr.r13 refl)
+    same_general Gpr.r14 =
+        begins.r14 ∙ begins_with (place_for Gpr.r14) _ omega (kept.general Gpr.r14 refl)
+    same_general Gpr.r15 =
+        begins.r15 ∙ begins_with (place_for Gpr.r15) _ omega (kept.general Gpr.r15 refl)
+    same_general Gpr.r16 = refl
+    same_general Gpr.r17 = refl
+    same_general Gpr.r18 = refl
+    same_general Gpr.r19 = refl
+    same_general Gpr.r20 = refl
+    same_general Gpr.r21 = refl
+    same_general Gpr.r22 = refl
+    same_general Gpr.r23 = refl
+    same_general Gpr.r24 = refl
+    same_general Gpr.r25 = refl
+    same_general Gpr.r26 = refl
+    same_general Gpr.r27 = refl
+    same_general Gpr.r28 = refl
+    same_general Gpr.r29 = refl
+    same_general Gpr.r30 = refl
+    same_general Gpr.r31 = refl
+
+    same_rip : r.rip ≡ registers.rip
+    same_rip =
+        let word = in_registers code words pages is_4096 17 omega in
+        begins.rip
+        ∙ ap (λ word. word # 64) (omega (word, kept.rip, kept.is_low))
+        ∙ of_number registers.rip
+
+    same_flags : r.flags ≡ registers.flags
+    same_flags =
+        begins.flags
+        ∙ ap (λ word. Flags-ofBits (allowed (word # 32)))
+            (in_registers code words pages is_4096 19 omega)
+        ∙ sym kept.flags
+
+    same_registers : shown_as Role.process registers false r.user ≡ registers
+    same_registers = λ i. record registers {
+      rip = same_rip i;
+      gpr = (Table.ext (classic_of r.gpr registers.gpr) registers.gpr λ it.
+          Table.get_ofFn _ it ∙ same_general it) i;
+      flags = same_flags i;
+      resumes = sym kept.resumes i;
+    }
+
+    goes_forward : r.flags.df ≡ false
+    goes_forward = ap (λ (it : Flags). it.df) same_flags ∙ kept.copies_forward
+
+  pub begins_turn :
+      {now : Process (x86 (chip machine is_host) abi)} {words : ℕ → ℕ} {pages : Places Page}
+      → Rests now words pages
+      → {r : Regs} {m : Mem}
+      → Begins (image_of code words pages) r m
+      → (core : Fin (suc cores))
+      → IsReady (setting core) r × Relates (setting core) m r 0 now (at_first r m)
+  begins_turn {now} {words} {pages} rests {r} {m} begins core =
+      let registers = rests.registers in
+      let there : (address : ℕ)
+          → (pages_in (setting core)).is_present address ≡ true
+          → toNat (m (place_of (pages_in (setting core)) address)) ≡ now.memory.ram address =
+        λ address present.
+          let loaded : host.is_loaded address ≡ true = grind_qf only present in
+          let (above, below) = fits.is_there address loaded in
+          byte_there (image_of code words pages) m begins.pages address _ above below
+            (is_placed (setting core) address above below)
+          ∙ sym (rests.ram address loaded) in
+      (record {
+        is_set_up =
+            is_set_up machine is_host r begins.is_standard (goes_forward rests.is_kept begins);
+        runs_plainly = runs_plainly machine is_host r begins.is_standard;
+      }, record {
+        is_running = rests.is_running;
+        maps_nothing = rests.maps_nothing;
+        agrees = record {
+          is_empty = rests.is_empty;
+          ram = there;
+          has_image = rests.has_image;
+          began_with = λ address n found.
+              let loaded = (fits.code_is_constant address (ap is_some found)).0 in
+              there address (grind_qf only loaded) ∙ rests.has_image address n found;
+          wrote = λ _ never. absurd (has_written_nothing never);
+        };
+        kept = refl;
+        doing =
+            subst⁻¹ (IsDoing (setting core) (now.stable 0) r Status.ready)
+              (rests.is_ready ∙ ap Task.ready (sym (same_registers rests.is_kept begins)))
+              (IsDoing.is_between {last = registers});
+      })
+
+  -- ## A turn ends
+
+  mod _ {first : Regs} (is_standard : standard first ≡ first) (forward : first.flags.df ≡ false)
+      {own : Own} (control : control_state own.regs ≡ control_state first) where
+    own_system : record own.regs.systemFlags { rf = false } ≡ user_system
+    unfolding control_state
+    own_system =
+        ap (λ (it : Regs). it.systemFlags) control
+        ∙ sym (ap (λ (it : Regs). record it.systemFlags { rf = false }) is_standard)
+
+    own_direction : own.regs.flags.df ≡ false
+    unfolding control_state
+    own_direction = ap (λ (it : Regs). it.flags.df) control ∙ forward
+
+    own_width : Regs-in64BitMode own.regs ≡ true
+    unfolding control_state X86.Proofs.Unfold.all
+    own_width =
+        ap Regs-in64BitMode control
+        ∙ sym (ap Regs-in64BitMode is_standard)
+
+    pub kept_after : {after : List ℕ} {vector : ℕ} (registers last : Registers)
+        → Finds after vector false own
+        → shown_as Role.process last false own.regs.user ≡ registers
+        → toNat registers.rip < 2 ^ 32
+        → IsKept registers (registers_in after)
+    kept_after {after} registers last finds same is_low =
+        subst (λ it. IsKept it (registers_in after)) same (record {
+          general = general;
+          rip = sym (finds.rip refl);
+          is_low =
+              omega (finds.rip refl, ap (λ (it : Registers). toNat it.rip) same, is_low);
+          flags =
+              sym (ap (λ word. Flags-ofBits (allowed (word # 32))) finds.flags
+                ∙ flags_survive own.regs finds.resume own_system);
+          copies_forward = own_direction;
+          resumes = refl;
+        })
+      where
+        left_there : (it : Gpr)
+            → is_classic it ≡ true
+            → Table.get (classic_of own.regs.gpr last.gpr) it ≡ Table.get finds.left it
+        left_there it classic =
+            Table.get_ofFn _ it
+            ∙ cond_of_true _ _ _ classic
+            ∙ ap (λ table. Table.get table it) (sym (finds.is_left.whole own_width))
+
+        general : (it : Gpr)
+            → is_classic it ≡ true
+            → toNat (Table.get (classic_of own.regs.gpr last.gpr) it)
+              ≡ registers_in after (place_for it)
+        general Gpr.rax classic = ap toNat (left_there Gpr.rax classic) ∙ sym finds.rax
+        general Gpr.rcx classic = ap toNat (left_there Gpr.rcx classic) ∙ sym finds.rcx
+        general Gpr.rdx classic = ap toNat (left_there Gpr.rdx classic) ∙ sym finds.rdx
+        general Gpr.rbx classic = ap toNat (left_there Gpr.rbx classic) ∙ sym finds.rbx
+        general Gpr.rsp classic = ap toNat (left_there Gpr.rsp classic) ∙ sym finds.rsp
+        general Gpr.rbp classic = ap toNat (left_there Gpr.rbp classic) ∙ sym finds.rbp
+        general Gpr.rsi classic = ap toNat (left_there Gpr.rsi classic) ∙ sym finds.rsi
+        general Gpr.rdi classic = ap toNat (left_there Gpr.rdi classic) ∙ sym finds.rdi
+        general Gpr.r8 classic = ap toNat (left_there Gpr.r8 classic) ∙ sym finds.r8
+        general Gpr.r9 classic = ap toNat (left_there Gpr.r9 classic) ∙ sym finds.r9
+        general Gpr.r10 classic = ap toNat (left_there Gpr.r10 classic) ∙ sym finds.r10
+        general Gpr.r11 classic = ap toNat (left_there Gpr.r11 classic) ∙ sym finds.r11
+        general Gpr.r12 classic = ap toNat (left_there Gpr.r12 classic) ∙ sym finds.r12
+        general Gpr.r13 classic = ap toNat (left_there Gpr.r13 classic) ∙ sym finds.r13
+        general Gpr.r14 classic = ap toNat (left_there Gpr.r14 classic) ∙ sym finds.r14
+        general Gpr.r15 classic = ap toNat (left_there Gpr.r15 classic) ∙ sym finds.r15
+        general Gpr.r16 never = absurd (false≢true never)
+        general Gpr.r17 never = absurd (false≢true never)
+        general Gpr.r18 never = absurd (false≢true never)
+        general Gpr.r19 never = absurd (false≢true never)
+        general Gpr.r20 never = absurd (false≢true never)
+        general Gpr.r21 never = absurd (false≢true never)
+        general Gpr.r22 never = absurd (false≢true never)
+        general Gpr.r23 never = absurd (false≢true never)
+        general Gpr.r24 never = absurd (false≢true never)
+        general Gpr.r25 never = absurd (false≢true never)
+        general Gpr.r26 never = absurd (false≢true never)
+        general Gpr.r27 never = absurd (false≢true never)
+        general Gpr.r28 never = absurd (false≢true never)
+        general Gpr.r29 never = absurd (false≢true never)
+        general Gpr.r30 never = absurd (false≢true never)
+        general Gpr.r31 never = absurd (false≢true never)
+
+  -- What the kernel keeps of its memory is what Rattle's process has. It may only have what was allocated.
+  pub kept_memory :
+      {core : Fin (suc cores)} {start : Mem} {first : Regs}
+      {now : Process (x86 (chip machine is_host) abi)} {own : Own} {after : List ℕ} {vector : ℕ}
+      {lost : Bool}
+      → HasCode
+      → Relates (setting core) start first 0 now own
+      → Finds after vector lost own
+      → (pages : Places Page)
+      → ((address : ℕ)
+          → host.is_loaded address ≡ true
+          → 0x800_8000 ≤ address
+          → (page : Page) × (look ((address - 0x800_8000) / 4096) pages ≡ some page))
+      → (address : ℕ)
+      → host.is_loaded address ≡ true
+      → now.memory.ram address
+        ≡ byte_at
+          (image_of code (registers_in after) (rewrite (cpu processes) (page_in after) pages))
+          address
+  kept_memory {core} {now} {own} {after} has_code relates finds pages allocated address loaded =
+      let (above, below) = fits.is_there address loaded in
+      let kept = image_of code (registers_in after) (rewrite (cpu processes) (page_in after) pages) in
+      let i = (address - 0x800_0000) / 8 in
+      by_test (ltb address 0x800_8000)
+        (λ low.
+          let is_low = (ltb-eq-true_iff address 0x800_8000).0 low in
+          let is_code = has_code.is_all address loaded is_low in
+          let (n, found) = found_there (code_bytes host.image address) is_code in
+          let in_front : i < 4096 = omega (above, is_low) in
+          relates.agrees.has_image address n found
+          ∙ sym (has_code.same address n found).1
+          ∙ ap (λ word. byte_in word ((address - 0x800_0000) % 8))
+              (sym (in_code code _ _ is_4096 i in_front)))
+        λ not_low.
+          let is_high : 0x800_8000 ≤ address = grind only not_low in
+          let (its_page, page) = allocated address loaded is_high in
+          let j = i - 4096 in
+          let small : j < 8192 = omega (is_high, below) in
+          let is_place : (address - 0x800_8000) / 4096 ≡ j / 512 = omega is_high in
+          let there : 4096 + j ≡ i = omega is_high in
+          sym (relates.agrees.ram address (grind_qf only loaded))
+          ∙ byte_there after own.memory finds.pages address _ above below
+              (is_placed (setting core) address above below)
+          ∙ ap (λ word. byte_in word ((address - 0x800_0000) % 8))
+              (ap (word_at after) (sym there)
+                ∙ sym (word_written after pages j small
+                  (subst (λ place. look place pages ≡ some its_page) is_place page))
+                ∙ sym (in_memory code _ _ is_4096 j small)
+                ∙ ap (word_at kept) there)
