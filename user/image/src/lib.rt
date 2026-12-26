@@ -1,0 +1,93 @@
+//! Links a program for popcorn's processes: the memory that a process of it starts with.
+//!
+//! The compiler's own linker makes an executable, and `../../../picture` reads off it how the program's memory looks. Its
+//! constants and its code end where the first page that a process allocates begins, so its variables are in those pages.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.image.specs.Image use IsLaidOut, IsPiece };
+ghost { from Rattle.link.specs.Internal.Headers use HasHeaders };
+ghost { from Rattle.link.specs.Stubs use as_linked };
+ghost { from RattleLemmas.Lists use get_or_zero };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use object::Object;
+use picture::fields_of;
+use pool::Pool;
+
+/// Where a process starts. It has this much memory from there on before it asks for any.
+const START: u64 = 0x800_0000;
+
+const LENGTH: u64 = 0x8000;
+
+/// `jmp rel32`, and its length.
+const JUMP: u8 = 0xE9;
+
+const JUMP_LENGTH: u64 = 5;
+
+#[derive(Drop)]
+pub enum Error {
+    Link(link::Error),
+    /// The program has more code and constants than the kernel has room for.
+    TooLarge,
+    /// Its variables reach into its stack.
+    TooManyVariables,
+    /// Some item asks for more alignment than its place has.
+    Misaligned,
+    /// A process's own pages are blank, so for now each variable has to start as zeros.
+    HasInitialValues,
+}
+
+/// `lemmas/Laid.antt` says what the process has if `objects` are linked to it. No variable is at `limit` or after.
+pub fn link(objects: &[Object], limit: u64, pool: &Pool) -> Result<Vec<u8>, Error>
+    requires { limit ≤ 0x801_8000 }
+    ensures { IfOk result (IsPiece limit (as_linked objects.now)) }
+{
+    match link::link(objects, pool) {
+        Ok(file) => lay_out(&file.to_vec(), limit),
+        Err(error) => Err(Error::Link(error)),
+    }
+}
+
+fn lay_out(file: &[u8], limit: u64) -> Result<Vec<u8>, Error>
+    requires { HasHeaders file.now × limit ≤ 0x801_8000 }
+    ensures { IfOk result (IsLaidOut limit file.now) }
+{
+    let fields = fields_of(file);
+
+    if fields.variables > LENGTH - JUMP_LENGTH || fields.entry >= fields.variables {
+        return Err(Error::TooLarge);
+    }
+    let base = START + LENGTH - fields.variables;
+    if base % fields.alignment != 0 {
+        return Err(Error::Misaligned);
+    }
+    if base + fields.memory_end > limit {
+        return Err(Error::TooManyVariables);
+    }
+    if !are_zeros(&file[fields.variables as usize..fields.file_end as usize]) {
+        return Err(Error::HasInitialValues);
+    }
+
+    let after_jump = START + JUMP_LENGTH;
+    let mut piece = Vec::new();
+    piece.push(JUMP);
+    piece.extend_from_bytes(&((base + fields.entry - after_jump) as u32).to_le_bytes());
+    piece.extend_with_copies(0, (base - after_jump) as usize);
+    piece.extend_from_bytes(&file[..fields.variables as usize]);
+    Ok(piece)
+}
+
+#[total]
+fn are_zeros(bytes: &[u8]) -> bool
+    ensures { result ≡ true → (i : ℕ) → get_or_zero bytes.now i ≡ 0 }
+{
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
