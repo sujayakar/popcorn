@@ -55,10 +55,13 @@ from native.List use length
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use none, some, some-injective
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
-no_file : (code : List ℕ) (address : ℕ) → 0x800_8000 ≤ address → first_bytes code address ≡ 0
-no_file _ _ above = grind_qf only above
+no_file : (code : List ℕ) (left_out : ℕ → ℕ) (address : ℕ)
+    → 0x800_8000 ≤ address
+    → first_bytes code left_out address ≡ 0
+no_file _ _ _ above = grind_qf only above
 
 -- A page stays allocated when its process writes to it.
 still_there : (table : Places Page) (writes : ℕ → Page) (place : ℕ) {page : Page}
@@ -76,8 +79,9 @@ still_there (some _ ∷ rest) writes (suc place) found =
 mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {abi : Abi}
     {image : Image} {taking : Taking} {stack_room : Range} {is_loaded is_loaded_writable : ℕ → Bool}
     {pages : ℕ} {Always : List Event → Type 0} {code : List ℕ} {is_4096 : length code ≡ 4096}
+    {left_out : ℕ → ℕ}
     (program : IsProgram machine is_host abi image taking stack_room is_loaded is_loaded_writable
-      pages Always code is_4096) where
+      pages Always code is_4096 left_out) where
   -- ## Between two turns
 
   pub record Resting (words : ℕ → ℕ) (table : Places Page) (held : Image)
@@ -217,6 +221,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
           is_running = relates.is_running;
           maps_nothing = relates.maps_nothing;
           is_empty = relates.agrees.is_empty;
+          below = λ address there. relates.agrees.below address (grind_qf only there);
           has_image = relates.agrees.has_image;
           ram =
               kept_memory machine is_host fits code is_4096 {core = core} has_code relates
@@ -257,7 +262,10 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
           has_image = λ address n found.
               same_ram address (program.fits.code_is_constant address (ap is_some found)).0
               ∙ resting.rests.has_image address n found;
-          ram = λ address there. same_ram address there ∙ resting.rests.ram address there;
+          ram = λ address there ours.
+              same_ram address there ∙ resting.rests.ram address there ours;
+          below = λ address there is_below.
+              subst⁻¹ (◌< 256) (same_ram address there) (resting.rests.below address there is_below);
         };
         is_allocated = resting.is_allocated;
       }
@@ -386,11 +394,12 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
           sym (
             resting.rests.ram address (
               is_in_range (range 0x800_0000 (0x8000 + 4096 * had)) address (omega high)
-                (omega low)))
+                (omega low))
+              (omega only high))
           ∙ ap (λ queue. through queue now.memory.ram address) (sym (resting.rests.is_empty 0))
           ∙ ap (λ view. view address) arrived.before.sees.is_seen
           ∙ ap (λ bytes. bytes address) arrived.then.1
-          ∙ no_file code address high
+          ∙ no_file code left_out address high
   asks_from (Goal.leaves had few shown) arrived resting exact same _ =
       AsksFor.leaves
         (sym (exact Gpr.rax refl)
@@ -422,7 +431,8 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
         → AsksFor said (registers_in after) table
         → HasStopped said after table
     -- The kernel ends it.
-    is_over : registers_in after 15 ≡ 7 → HasStopped said after table
+    is_over :
+        (registers_in after 15 ≡ 7) ⊎ (registers_in after 15 ≡ 14) → HasStopped said after table
 
   same_trap : {after : List ℕ} {vector : ℕ} {lost : Bool} {own : Own}
       → Finds after vector lost own
@@ -431,6 +441,13 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
       → registers_in after 15 ≡ n
   unfolding BitVec.toNat BitVec.ofNat
   same_trap finds {n} same small = finds.stopped_for ∙ omega (same, small)
+
+  gives_up_so : {after : List ℕ} {vector : ℕ} {lost : Bool} {own : Own}
+      → Finds after vector lost own
+      → (vector ≡ 7) ⊎ (vector ≡ 14)
+      → (registers_in after 15 ≡ 7) ⊎ (registers_in after 15 ≡ 14)
+  gives_up_so finds (inl is_7) = inl (same_trap finds is_7 omega)
+  gives_up_so finds (inr is_14) = inr (same_trap finds is_14 omega)
 
   mod _ {core : Fin (suc cores)} {start : Mem} {first : Regs} {table : Places Page}
       (is_standard : standard first ≡ first) (forward : first.flags.df ≡ false) {own : Own} where
@@ -478,7 +495,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
             (asks_low program.fits {registers = registers} asked) in
         HasStopped.asks (same_trap finds is_6 omega)
           (AsksFor.calls under shown resting exact (sees_same {held = image} same asked))
-    main_stops _ _ _ finds (StopsAs.gives_up is_7) = HasStopped.is_over (same_trap finds is_7 omega)
+    main_stops _ _ _ finds (StopsAs.gives_up is_ending) = HasStopped.is_over (gives_up_so finds is_ending)
 
     stretch_stops :
         {said : List (Spoken running)} {held : Image} {loaded writable : ℕ → Bool}
@@ -509,8 +526,8 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {is_host : IsHost machine} {a
         HasStopped.asks (same_trap finds is_6 omega) (
           asks_from goal arrived resting exact (cc only (arrived.before.is_ready, is_task, same))
             (sees_same {held = held} same asked))
-    stretch_stops _ _ _ _ finds (StopsAs.gives_up is_7) =
-        HasStopped.is_over (same_trap finds is_7 omega)
+    stretch_stops _ _ _ _ finds (StopsAs.gives_up is_ending) =
+        HasStopped.is_over (gives_up_so finds is_ending)
 
     pub stops_there : {said : List (Spoken running)} {after : List ℕ} {vector : ℕ} {lost : Bool}
         → Stage program (Turning program core start first table own) said

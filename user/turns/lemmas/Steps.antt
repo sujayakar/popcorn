@@ -2,7 +2,7 @@
 
 from Microkernel.ByItself use Process as Own, Step
 from Microkernel.Stub.Evaluate use Mem
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.bare.specs.Lemmas.Control use runs_as_boot, stays_in_mode
 from Rattle.turns.specs.Lemmas.Answers use
     Agrees, IsJustified, IsMatched, answer_is_matched, landed, seen_when_empty
@@ -80,7 +80,7 @@ mod _ (setting : Setting) where
         → ((rights : Rights) (bytes : ℕ → ℕ)
             → MayBeAlone setting.host stable start log rights bytes
             → IsExecuting setting.chip setting.host.image frame_of rights start bytes log saved
-                false rest)
+                true rest)
         → IsDoing stable saved (Status.running entry rest) (Task.executing start log)
     after_last_access : {entry : EntryPoint} {start : Registers} {r : Regs}
         → control_state r ≡ control_state saved
@@ -95,7 +95,7 @@ mod _ (setting : Setting) where
         → registers.resumes ≡ false
         → InAttempt setting.chip setting.host.image frame_of code_only
             (record { registers = registers; bytes = current })
-            current saved false rest has_accessed
+            current saved true rest has_accessed
         → ((address byte : ℕ)
             → code_bytes setting.host.image address ≡ some byte
             → current address ≡ byte)
@@ -233,16 +233,21 @@ has_retired_or_not :
 has_retired_or_not (Prog.ret r) = inl (r, refl)
 has_retired_or_not _ = inr λ _ never. cc never
 
-pub only_lacks :
+-- The kernel ends a process at one of these, though Rattle's process would go on: at a vector register, and at a
+-- constant that its program has left out.
+pub data IsEnding : Exception → Type 0 where
+  lacks_vectors_there : IsEnding Exception.deviceNotAvailable
+  lacks_page : {address : _} {access : _} {cause : _}
+      → IsEnding (Exception.pageFault address access cause)
+
+pub only_ends :
     {machine : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
     (attempt : Attempt machine image rights cpu) (exit : Exit)
-    → attempt.may_page ≡ false
     → IsAllowed attempt (Prog.exit exit)
-    → exit ≡ Exit.raise Exception.deviceNotAvailable
-only_lacks _ (Exit.raise (Exception.pageFault _ _ _)) never_pages allowed =
-    absurd (false≢true (sym never_pages ∙ allowed.1))
-only_lacks _ (Exit.raise Exception.deviceNotAvailable) _ _ = refl
-only_lacks _ _ _ never = absurd never
+    → (fault : Exception) × (exit ≡ Exit.raise fault) × IsEnding fault
+only_ends _ (Exit.raise (Exception.pageFault _ _ _)) _ = (_, refl, IsEnding.lacks_page)
+only_ends _ (Exit.raise Exception.deviceNotAvailable) _ = (_, refl, IsEnding.lacks_vectors_there)
+only_ends _ _ never = absurd never
 
 mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
   -- ## Its stores land at once
@@ -326,12 +331,15 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
       → Agrees setting start held written after
   agrees_on agrees same empty = record {
     is_empty = empty;
-    ram = λ address present. agrees.ram address present ∙ sym (ap (λ ram. ram address) same);
+    ram = λ address present ours.
+        agrees.ram address present ours ∙ sym (ap (λ ram. ram address) same);
+    below = λ address present is_below.
+        subst⁻¹ (◌< 256) (ap (λ ram. ram address) same) (agrees.below address present is_below);
     has_image = λ address n found. ap (λ ram. ram address) same ∙ agrees.has_image address n found;
     began_with = agrees.began_with;
     wrote = agrees.wrote;
-    stays = λ address present constant.
-        agrees.stays address present constant ∙ sym (ap (λ ram. ram address) same);
+    stays = λ address present constant ours.
+        agrees.stays address present constant ours ∙ sym (ap (λ ram. ram address) same);
   }
 
   pub stays_there : {now : Process (processor_of setting)} {after : Own}
@@ -472,7 +480,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                           (shown_again setting.chip.role last resumes resumes own.regs.user
                             own.regs.user)
                           own_is_set_up.is_set_up may at_first
-                          (λ address. (alone.has_bytes address, λ _. refl)) false));
+                          (λ address. (alone.has_bytes address, λ _. refl)) true));
             };
             is_beside = record {
               others = λ other differs. assigned_other now.tasks id task other differs;
@@ -490,6 +498,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
       there_is_code address byte found =
           relates.agrees.ram address
             ((are_valid setting).image_is_constant address (ap is_some found)).0
+            (setting.code_is_ours address (ap is_some found))
           ∙ relates.agrees.has_image address byte found
 
       pub starts_trap : {last : Registers} {service : Service}
@@ -510,7 +519,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                   (shown_again setting.chip.role last false false own.regs.user own.regs.user)
                   own_is_set_up.is_set_up (λ never. absurd (false≢true never)) there
                   (λ address. toNat_lt (own.memory (place_of (pages_in setting) address)))
-                  there_is_code false)
+                  there_is_code true)
                 there_is_code));
       }
 
@@ -545,7 +554,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
               (rights : Rights) (bytes : ℕ → ℕ)
               → MayBeAlone setting.host (now.stable id) from_here log rights bytes
               → IsExecuting setting.chip setting.host.image frame_of rights from_here bytes log
-                  saved false rest
+                  saved true rest
 
           witness :
               (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone setting.host
@@ -578,12 +587,12 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
 
           pub is_allowed_exit : (exit : Exit)
               → EachExecutes own.regs (Prog.exit exit)
-              → exit ≡ Exit.raise Exception.deviceNotAvailable
+              → (fault : Exception) × (exit ≡ Exit.raise fault) × IsEnding fault
           is_allowed_exit exit each =
               let under_way = each _ _ witness.2 in
               let safe =
                 attempt_is_safe stable_pages witness.2 under_way.retries under_way.inside in
-              only_lacks under_way.inside.attempt exit under_way.inside.paging safe.1
+              only_ends under_way.inside.attempt exit safe.1
 
           pub retires_quietly : {entry : EntryPoint} {r : Regs}
               → EachExecutes own.regs (Prog.ret r)
@@ -638,7 +647,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                         inside =
                             goes_on stable_pages alone old
                               (subst
-                                (Effect setting.chip (pages_in setting) false own.regs request
+                                (Effect setting.chip (pages_in setting) true own.regs request
                                   answer after.regs)
                                 is_nothing effect)
                               λ _ _ never. absurd (cc only never);
@@ -652,7 +661,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                 InAttempt setting.chip setting.host.image frame_of witness.0
                   (each _ _ witness.2).last
                   (replayed (matched.0 ∷ log) witness.1)
-                  after.regs false
+                  after.regs true
                   (next answer)
                   (is_access request || (each _ _ witness.2).has_accessed)
             unfolding witness
@@ -688,7 +697,7 @@ mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
                       (subst
                         (λ rest.
                           InAttempt setting.chip setting.host.image frame_of rights under_way.last
-                            (replayed (action ∷ log) bytes) after.regs false rest
+                            (replayed (action ∷ log) bytes) after.regs true rest
                             (is_access request || under_way.has_accessed))
                         retired (goes_on stable_pages alone under_way effect replays.0))
                       λ address.
