@@ -60,10 +60,20 @@ words_in _ = []
 
 -- ## What it takes to go on with a process
 
--- Its registers are by their places in its image.
+-- There are programs that a process can run, and it runs the one with this number. Its registers are by their
+-- places in its image.
 pub record Frame : Type 0 where
-  pub code : List ℕ
+  pub programs : List (List ℕ)
+  pub program : ℕ
   pub words : ℕ → ℕ
+
+-- As a process has the code of this program: 8 pages, and zeros after the program's end. If there is no such
+-- program, that is all zeros.
+abbrev pub code_in : (programs : List (List ℕ)) (program : ℕ) → List ℕ
+code_in programs program = listed 4096 λ i. get_or (get_or programs program []) i 0
+
+abbrev pub code_of : Frame → List ℕ
+code_of it = code_in it.programs it.program
 
 -- Any number for a call or its answer is in one of these eight.
 abbrev pub rax : ℕ
@@ -118,35 +128,40 @@ is_calling registers = eqb (registers trap) 6
 
 -- ## Its image
 
--- The code is here, for each process, and its memory right after that, in 16 pages of 32 words.
+-- The code is here, for each process, and its memory right after that, in 16 pages of 4 KiB, or 512 words.
 abbrev pub code_start : ℕ
 code_start = 0x800_0000
 
 abbrev pub memory_start : ℕ
-memory_start = 0x800_1000
+memory_start = 0x800_8000
 
-abbrev pub starting_at : (code : List ℕ) (address : ℕ) → Frame
-starting_at code address = record {
-  code = code;
-  words = with_word trap 32 (with_word rip address (with_word rsp (code_start + 0x2000) no_words));
+abbrev pub memory_end : ℕ
+memory_end = 0x801_8000
+
+-- A program starts at its first byte.
+abbrev pub starting : (programs : List (List ℕ)) (program : ℕ) → Frame
+starting programs program = record {
+  programs = programs;
+  program = program;
+  words = with_word trap 32 (with_word rip code_start (with_word rsp memory_end no_words));
 }
 
 -- One page after another. What isn't there is blank, and what a process writes there is lost.
 abbrev pub flat : Table Page → ℕ → ℕ
-flat pages i = contents_now pages (i / 32) (i % 32)
+flat pages i = contents_now pages (i / 512) (i % 512)
 
 abbrev pub image_of : (code : List ℕ) (registers : ℕ → ℕ) → Table Page → List ℕ
-image_of code registers pages = code ++ (listed 512 (flat pages) ++ listed 22 registers)
+image_of code registers pages = code ++ (listed 8192 (flat pages) ++ listed 22 registers)
 
 abbrev pub word_at : List ℕ → ℕ → ℕ
 word_at image i = get_or image i 0
 
 abbrev pub registers_in : (image : List ℕ) → ℕ → ℕ
-registers_in image i = cond (ltb i 22) (word_at image (1024 + i)) 0
+registers_in image i = cond (ltb i 22) (word_at image (12288 + i)) 0
 
 abbrev pub page_in : (image : List ℕ) (place : ℕ) → Page
 page_in image place word =
-    cond (ltb place 16 && ltb word 32) (word_at image (512 + (32 * place + word))) 0
+    cond (ltb place 16 && ltb word 512) (word_at image (4096 + (512 * place + word))) 0
 
 -- ## Calls
 
@@ -159,9 +174,9 @@ pick_call default [] _ = default
 pick_call default ((first, it) ∷ rest) number =
     cond (eqb number first) it (pick_call default rest number)
 
--- A process that it makes has the same code.
+-- A process that it makes can run any of the same programs.
 abbrev pub call_of : Frame → (number : ℕ) → Ask Frame Page
-call_of (record { code = code; words = registers }) = pick_call Ask.exit [
+call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.exit [
   (0x10,
       Ask.send (registers rdi) [ registers r10, registers r8, registers r9, registers rbx ]
         (to_pass registers (eqb (registers rdx) 0))),
@@ -169,7 +184,7 @@ call_of (record { code = code; words = registers }) = pick_call Ask.exit [
   (0x12, Ask.close (registers rdi)),
   (0x13, Ask.connect),
   (0x14,
-      Ask.spawn (starting_at code (registers rdi)) (record {
+      Ask.spawn (starting programs (registers rdi)) (record {
         pages = registers rsi % 2 ^ 16;
         handles = registers rdx % 2 ^ 16;
         page_budget = registers r10;
@@ -215,15 +230,15 @@ pub record Run : Type 0 where
   pub before : List ℕ
   pub after : List ℕ
 
-abbrev pub went : (code after : List ℕ) → Ask Frame Page
-went code after = Ask.compute (record { code = code; words = registers_in after }) (page_in after)
+abbrev pub went : Frame → (after : List ℕ) → Ask Frame Page
+went it after = Ask.compute (record it { words = registers_in after }) (page_in after)
 
 -- If it isn't a run of this process as it is now, nothing happens.
 abbrev pub after_run : Option Run → Frame → Table Page → Ask Frame Page
 after_run none it pages = Ask.compute it (contents_now pages)
 after_run (some run) it pages =
-    cond (are_same (image_of it.code it.words pages) run.before)
-      (went it.code run.after) (Ask.compute it (contents_now pages))
+    cond (are_same (image_of (code_of it) it.words pages) run.before)
+      (went it run.after) (Ask.compute it (contents_now pages))
 
 abbrev pub next_for : Option Run → Frame → Table Page → Ask Frame Page
 next_for run it pages = cond (is_running it.words) (after_run run it pages) (asks it)
@@ -234,7 +249,7 @@ x86 = record {
   Registers = Frame;
   Page = Page;
   blank = no_words;
-  no_registers = record { code = []; words = no_words };
+  no_registers = record { programs = []; program = 0; words = no_words };
   Choice = Option Run;
   next = next_for;
   resume = resumed;

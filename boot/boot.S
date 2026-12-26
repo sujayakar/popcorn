@@ -45,9 +45,10 @@
 .set STACKS, 0x400000                   # Where the first core's is
 .set STACK_BOTTOM, REGION + STACKS
 .set STACK_TOP, STACK_BOTTOM + STACK_SIZE
-.set WINDOW, REGION + 0x600000          # The process that runs. Its code and its memory come first, a page each.
-.set VIRTUAL, 0x8000000                 # Ring 3 has those two pages here, and nothing else.
-.set PROCESS, WINDOW + 0x2000           # Its registers follow.
+.set WINDOW, REGION + 0x600000          # The process that runs. Its code comes first, and then its memory.
+.set VIRTUAL, 0x8000000                 # Ring 3 has those two here, and nothing else.
+.set PAGES, 8 + 16                       # Of 4 KiB, for the code and for the memory
+.set PROCESS, WINDOW + 0x1000 * PAGES   # Its registers follow.
 .set PROCESS_END, PROCESS + 22 * 8      # A trap from ring 3 pushes from here down.
 .set IMAGE, PROCESS_END - WINDOW        # All of this, in bytes
 .set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
@@ -418,7 +419,7 @@ start_gdt:
 .code64
 
 # Memory in pages of 2 MiB, all for ring 0, but for the windows of the other cores. A page of 2 MiB has the process's
-# memory for ring 3, and of that only the first two pages of 4 KiB are there. Nothing else is mapped, so the processor
+# memory for ring 3, and of that only the first 24 pages of 4 KiB are there. Nothing else is mapped, so the processor
 # can't even read ahead from the window of another core. Every entry is marked as accessed, and as dirty where it maps
 # a page, so the processor never writes to these tables.
 .org TABLES
@@ -442,9 +443,12 @@ pd:
 .endr
 
 pt:
-    .quad WINDOW + 0x67
-    .quad WINDOW + 0x1000 + 0x67
-    .fill 510, 8, 0
+.set i, 0
+.rept PAGES
+    .quad WINDOW + 0x1000 * i + 0x67
+    .set i, i + 1
+.endr
+    .fill 512 - PAGES, 8, 0
 
 # The kernel's code comes to a door by a jump, with the place to go on at in rcx. Each core goes on in its own copy of
 # this stub, which it knows by where its tables are. The kernel's code is compiled, and it is proved to keep to memory
@@ -461,7 +465,7 @@ run:
     movq %rdi, %rbx
     movl $0, %edi
 1:  movl %edi, %edx                     # Byte n of the image is at n + (n & ~3).
-    andl $0x3ffc, %edx
+    andl $0x1fffc, %edx
     addl %edi, %edx
     addq %rbx, %rdx
     movzbl (%rdx), %esi
@@ -484,7 +488,7 @@ back:
     addl $WINDOW, %edx
     movzbl (%rdx), %esi
     movl %edi, %edx
-    andl $0x3ffc, %edx
+    andl $0x1fffc, %edx
     addl %edi, %edx
     addq %rbx, %rdx
     movb %sil, (%rdx)
