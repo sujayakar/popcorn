@@ -7,17 +7,18 @@ from PopcornUserCalls.Rows use
     close_name, close_row, letter_size, receive_name, receive_row, send_name, send_row, user_calls
 from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Is, Placement, WithLabel, ◌▹◌
 from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
-from Rattle.assembler.specs.Follows use Shows, core_of
+from Rattle.assembler.specs.Follows use HasCode, Shows, core_of
 from Rattle.assembler.specs.Lemmas.Running use processor_of
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load
 from Rattle.assembler.types use
-    Imm, Mov, R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Ret, Rsi, Rsp, Ud2,
-    instruction-Register as Register
+    Alu, Cmp, Imm, Mov, R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Ud2,
+    instruction-Instruction as Instruction, instruction-Register as Register
 from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.linked.specs.Program use may_call
 from Rattle.linked.specs.Lemmas.Asking use
     IsAnswered, IsAsking, IsReceiving, IsTrap, IsWaiting, IsWired, asks, gets, on_answered,
-    on_received, others, passed_in, taking_of, traps_there
+    on_received, others, panics_there, passed_in, taking_of, traps_there
 from Rattle.linked.specs.Lemmas.Returned use has_returned
 from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
@@ -29,16 +30,20 @@ from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
 from Rattle.runtime_theory.specs.Lemmas.Words use write_i64
 from Rattle.runtime_theory.specs.Linux use IsAt
 from Rattle.stubs.specs.Code use
-    Asks, CloseCode, GoesBack, OverflowCode, PanicCode, ReceiveCode, SendCode, TakesLetter
-from Rattle.turns.specs.Lemmas.Calls use Taking, passes_as_said, service_for, word_in
+    CloseCode, Ends, GoesBack, OverflowCode, PanicCode, ReceiveCode, SendCode, TakesLetter
+from Rattle.turns.specs.Lemmas.Calls use Taking, asks_nothing, passes_as_said, service_for, word_in
 use Rattle.x64_refinement.specs.Convention
 from Rattle.x64_refinement.specs.Convention use signature_by, word_passing
 from Rattle.x64_refinement.specs.Interface use Interface, abi_for
 from Rattle.x86_processor.specs.Instruction use Host, Registers, has_byte
-from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleDenotation.Operations use Builtin, system_call
+from RattleDenotation.Platform use SystemCall
 from RattleFunction.Agreement use block_is, is_real
-from RattleFunction.Operations use IsShared
+from RattleFunction.Operations use IsRoutine, IsShared
 from RattleFunction.Processor use Cpu, Image, Routine
+from RattleGuarantees.Calls use is_named
+from RattleInstances.Behavior use MayReach
+from RattleInstances.Proofs.Calls.Trees use may_perform
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use range
 from RattleLanguage.Proofs.Value use fits-from_bits
@@ -48,41 +53,97 @@ from RattleLanguage.Value use
     Pointer, Provenance, Value, fits, from_bits, int, no_provenance, ptr, to_block, to_c_function,
     to_function, to_table
 from RattleMemory.Memory use block_id
-from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Build use Build, IsRegion, Region, setting_of, source_in
 from RattleThreads.Kernel use Service, ends_process, finds_transfer
 use RattleThreads.Stubs
-from RattleThreads.Stubs use DoesCall, IsPublicIn, Knowledge, ReturnsValue, transfer_of
+from RattleThreads.Stubs use Does, DoesCall, IsCalled, IsPublicIn, Knowledge, ReturnsValue, transfer_of
 use X86.Base.Bits
 from X86.Base.Bits use toNat
 from X86.State.Regs use Gpr
-from native.Bool use eqb
-from native.List use get_or
-from std.Bool use Bool, false, true
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use take
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, none-ne-some, some, some-injective
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
 
 encode-Ud2 : encode Ud2 ≡ [ 0x0F, 0x0B ]
 unfolding encode head rex_prefix opcode_bytes
 encode-Ud2 = refl
 
-pub is_trap_at : {image : Image} {pc number : ℕ} {s : Core} (it : IsAt image Ud2 pc)
-    → s.register Rax ≡ number
-    → IsTrap image number pc s
-is_trap_at {image} {pc} it has_number =
+pub ends_after_two : {at : Placement} {from to : ℕ} → Is Ud2 at from to → to ≡ from + 2
+ends_after_two code = rw encode-Ud2 at code.ends
+
+-- No instruction that may follow a request starts as `ud2` does.
+abbrev StartsWith : Instruction → (byte : ℕ) → Type 0
+StartsWith i byte = (rest : List ℕ) × (encode i ≡ byte ∷ rest)
+
+return_starts : StartsWith Ret 0xC3
+unfolding encode head rex_prefix opcode_bytes
+return_starts = (_, refl)
+
+move_starts : StartsWith (Mov Rbx (Reg Rcx)) 0x48
+unfolding encode head rex_prefix opcode_bytes Rattle.assembler.specs.Encoding.direct
+move_starts = (_, refl)
+
+compare_starts : StartsWith (Alu Cmp Rax (Imm (pos 0))) 0x48
+unfolding encode head rex_prefix opcode_bytes Rattle.assembler.specs.Encoding.immediate Rattle.assembler.specs.Encoding.direct
+compare_starts = (_, refl)
+
+pub has_two_bytes : {image : Image} {pc : ℕ} (it : IsAt image Ud2 pc)
+    → (has_byte image pc 0x0F ≡ true) × (has_byte image (pc + 1) 0x0B ≡ true)
+has_two_bytes {image} {pc} it =
     let text = rw encode-Ud2 at it.is.has_text in
     let first = it.has_code _ _ (text.byte 0 omega) in
     let second = it.has_code _ _ (text.byte 1 omega) in
     let place : pc + 0 ≡ pc = omega in
+    (subst (λ (pc : ℕ). has_byte image pc 0x0F ≡ true) place (grind_qf only first),
+      grind_qf only second)
+
+is_another : {image : Image} {at : Placement} {i : Instruction} {byte from to : ℕ}
+    → HasCode image at.image
+    → StartsWith i byte
+    → eqb byte 0x0F ≡ false
+    → Is i at from to
+    → has_byte image from 0x0F ≡ false
+is_another {image} {from} has_code starts differs is =
+    let text = rw starts.1 at is.has_text in
+    let first = has_code _ _ (text.byte 0 omega) in
+    let place : from + 0 ≡ from = omega in
+    subst (λ (from : ℕ). has_byte image from 0x0F ≡ false) place (grind_qf only (first, differs))
+
+pub is_trap_at :
+    {image : Image} {at : Placement} {i : Instruction} {byte number from middle to : ℕ} {s : Core}
+    → HasCode image at.image
+    → Is Ud2 at from middle
+    → StartsWith i byte
+    → eqb byte 0x0F ≡ false
+    → Is i at middle to
+    → s.register Rax ≡ number
+    → IsTrap image number from s
+is_trap_at {image} {at} {from} has_code asks starts differs next has_number =
+    let (first, second) =
+      has_two_bytes {image = image}
+        (record { at = at; has_code = has_code; next = _; is = asks }) in
     record {
-      first = subst (λ (pc : ℕ). has_byte image pc 0x0F ≡ true) place (grind_qf only first);
-      second = grind_qf only second;
+      first = first;
+      second = second;
+      no_panic =
+          subst (λ (pc : ℕ). has_byte image pc 0x0F ≡ false) (ends_after_two asks)
+            (is_another {image = image} has_code starts differs next);
       has_number = has_number;
     }
 
-pub ends_after_two : {at : Placement} {from to : ℕ} → Is Ud2 at from to → to ≡ from + 2
-ends_after_two code = rw encode-Ud2 at code.ends
+pub asks_at : {image : Image} {at : Placement} {number from middle to : ℕ} {s : Core}
+    → HasCode image at.image
+    → Is Ud2 at from middle
+    → Is Ret at middle to
+    → s.register Rax ≡ number
+    → IsTrap image number from s
+asks_at has_code asks next has_number =
+    is_trap_at has_code asks return_starts refl next has_number
 
 -- What a routine answers, by what it leaves in `rax`.
 abbrev IsAnswer : (answer : ℤ) → ℕ → Type 0
@@ -96,10 +157,16 @@ small_answer result is_small = grind_qf only is_small
 abbrev kept_ones : List Register
 kept_ones = [ Rbp, R12, R13, R14, R15 ]
 
+-- The stub looks at the answer next.
+record IsNext (at : Placement) (from : ℕ) : Type 0 where
+  to : ℕ
+  is : Is (Alu Cmp Rax (Imm (pos 0))) at from to
+
 -- Where the letter's stub asks, and what is there to do once the letter is in memory
 record Receives (taking : Taking) (at : Placement) (from to : ℕ) : Type 0 where
   is_there : from ≡ taking.asks_at
   asks : Is Ud2 at from (from + 2)
+  follows : IsNext at (from + 2)
   goes_on : GoesBack at taking.done_at to
 
 as_received : {linked : Linked} {base : ℕ} (stub : HasFragment linked base ReceiveCode)
@@ -111,7 +178,9 @@ as_received : {linked : Linked} {base : ℕ} (stub : HasFragment linked base Rec
           has_label = stub.has_label;
         })
         base stub.to
-as_received stub =
+as_received {linked} {base} stub =
+    let at : Placement =
+      record { image = linked; base = base; offset = stub.offset; has_label = stub.has_label } in
     let code = stub.meets.code in
     record {
       middle = _;
@@ -122,6 +191,12 @@ as_received stub =
         rest = record {
           is_there = refl;
           asks = subst (Is Ud2 _ _) (ends_after_two code.rest.first.rest) code.rest.first.rest;
+          follows = record {
+            to = code.rest.rest.middle;
+            is =
+                subst (λ from. Is (Alu Cmp Rax (Imm (pos 0))) at from code.rest.rest.middle)
+                  (ends_after_two code.rest.first.rest) code.rest.rest.first;
+          };
           goes_on = code.rest.rest.rest.rest.rest.rest;
         };
       };
@@ -158,7 +233,7 @@ mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame sc
         CloseCode start
   runs_close = plainly ◁ regroups ◁ plainly ◁ record {
     from = λ code. stops (record {
-      trap = is_trap_at (record { at = _; has_code = site.has_code; next = _; is = code.first }) refl;
+      trap = asks_at site.has_code code.first code.rest refl;
       brings_none = refl;
       passes = refl;
       after = λ result next answered same_rbx.
@@ -193,7 +268,8 @@ mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame sc
       ◁ regroups ◁ plainly ◁ regroups ◁ plainly ◁ regroups ◁ plainly ◁ regroups ◁ plainly ◁ plainly
       ◁ regroups ◁ plainly ◁ record {
     from = λ code. stops (record {
-      trap = is_trap_at (record { at = _; has_code = site.has_code; next = _; is = code.first }) refl;
+      trap =
+          is_trap_at site.has_code code.first move_starts refl code.rest.first refl;
       brings_none = refl;
       passes = (refl, refl, refl, refl, refl, refl, passed_on (start.register R9) is_word);
       after = λ result next answered _.
@@ -212,7 +288,7 @@ mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame sc
           (TakesLetter ▹ Is (Mov Rax (Imm (pos 0x11))) ▹ Receives taking) start
   runs_receive taking = regroups ◁ plainly ◁ regroups ◁ plainly ◁ plainly ◁ plainly ◁ record {
     from = λ code. stops (record {
-      trap = is_trap_at (record { at = _; has_code = site.has_code; next = _; is = code.asks }) refl;
+      trap = is_trap_at site.has_code code.asks compare_starts refl code.follows.is refl;
       is_there = code.is_there;
       passes = (refl, refl);
       after = λ result next answered.
@@ -220,12 +296,11 @@ mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame sc
     });
   }
 
--- `ud2` with any number but those of the calls ends the process.
 runs_end : {site : Site} {number : ℕ} (s : Core)
-    → Performs (task_of site (λ _. false) (IsTrap site.image number)) (Asks (pos number)) s
-runs_end {site} s = plainly ◁ record {
+    → Performs (task_of site (λ _. false) (IsTrap site.image number)) (Ends (pos number)) s
+runs_end {site} s = regroups ◁ plainly ◁ record {
   from = λ code. stops (
-      is_trap_at (record { at = _; has_code = site.has_code; next = _; is = code }) refl);
+      asks_at site.has_code code.first code.rest refl);
 }
 
 -- ## One call of a stub
@@ -462,3 +537,159 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
           rw same at (rw (← wired.takes_there) at (
             (runs_receive {site = site} frame (taking_of wired.receive)).from
               (as_received wired.receive)))
+
+  -- ## By name
+
+  -- A routine may be passed no more than six operands.
+  abbrev ArePassed : (operands arguments : List Value) → Type 0
+  ArePassed operands arguments = (arguments ≡ operands) ⊎ (arguments ≡ take 6 operands)
+
+  abbrev DoesWith : (name : String) (operands arguments : List Value) → SystemCall → Type 0
+  DoesWith name operands arguments row =
+      IsCallOf name arguments
+      → DoesCall build region known (Routine.system_call name) arguments start name operands row
+
+  -- A call's row says which operands it can have, and those are few.
+  if_all_passed : (name : String) (operands : List Value) {arguments : List Value} (row : SystemCall)
+      → take 6 operands ≡ operands
+      → ArePassed operands arguments
+      → DoesIt name operands row
+      → DoesWith name operands arguments row
+  if_all_passed name operands {arguments} row are_few passed does =
+      let same : arguments ≡ operands =
+        elim passed [ inl same ↦ same | inr same ↦ same ∙ are_few ] in
+      subst (λ arguments. DoesWith name operands arguments row) (sym same) does
+
+  does_any_close : (operands arguments : List Value)
+      → ArePassed operands arguments
+      → DoesWith close_name operands arguments close_row
+  does_any_close [ int u32 (pos handle) ] _ passed =
+      if_all_passed close_name [ int u32 (pos handle) ] close_row refl passed (does_close handle)
+  does_any_close _ _ _ = λ _.
+      (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
+
+  does_any_send : (operands arguments : List Value)
+      → ArePassed operands arguments
+      → DoesWith send_name operands arguments send_row
+  does_any_send
+        [ int u32 (pos handle), int u64 (pos one), int u64 (pos two), int u64 (pos three),
+          int u64 (pos four), int u64 (pos last) ] _ passed =
+      if_all_passed send_name (send_operands handle one two three four last) send_row refl passed
+        (does_send handle one two three four last)
+  does_any_send _ _ _ = λ _.
+      (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
+
+  does_any_receive : (operands arguments : List Value)
+      → ArePassed operands arguments
+      → DoesWith receive_name operands arguments receive_row
+  does_any_receive [ int u32 (pos handle), ptr p, int u64 (pos size) ] arguments passed =
+      by_test (eqb size letter_size) refl
+    where
+      by_test : (is_letter : Bool)
+          → eqb size letter_size ≡ is_letter
+          → DoesWith receive_name [ int u32 (pos handle), ptr p, int u64 (pos size) ] arguments
+              receive_row
+      by_test true is =
+          subst
+            (λ size.
+              ArePassed [ int u32 (pos handle), ptr p, int u64 (pos size) ] arguments
+              → DoesWith receive_name [ int u32 (pos handle), ptr p, int u64 (pos size) ] arguments
+                  receive_row)
+            (sym ((eqb-eq-true_iff size letter_size).0 is))
+            (λ passed.
+              if_all_passed receive_name (receive_operands handle p) receive_row refl passed
+                (does_receive handle p))
+            passed
+      by_test false is = λ _.
+          (λ _ never. cc only never,
+            λ _ _ _. (λ _ never. cc only never, λ _ _ _ found. absurd (none-ne-some _ (rw is at found))))
+  does_any_receive _ _ _ = λ _.
+      (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
+
+  mod _ (same_calls : build.source.program.system_calls ≡ user_calls)
+      (only_calls : (o : Builtin)
+        → MayReach (source_in build) o
+        → may_perform may_call (inl o) ≡ true) where
+    does_named : (name : String) (operands arguments : List Value)
+        → ArePassed operands arguments
+        → IsCallOf name arguments
+        → Does build region known (Routine.system_call name) arguments start (system_call name operands)
+    does_named name operands arguments passed called row has_row =
+        by_name (is_named receive_name name) (is_named send_name name) (is_named close_name name)
+          refl refl refl (ap (λ (calls : String → Option SystemCall). calls name) (sym same_calls) ∙ has_row)
+      where
+        it_is : (own : String) (own_row : SystemCall)
+            → (ArePassed operands arguments → DoesWith own operands arguments own_row)
+            → is_named own name ≡ true
+            → some own_row ≡ some row
+            → DoesCall build region known (Routine.system_call name) arguments start name operands row
+        it_is own own_row does named same =
+            let same_name : own ≡ name = path_by_compare own name (grind_qf only named) in
+            subst (DoesCall build region known (Routine.system_call name) arguments start name operands)
+              (some-injective _ _ same)
+              (subst (λ name. DoesWith name operands arguments own_row) same_name (does passed) called)
+
+        by_name : (receives sends closes : Bool)
+            → is_named receive_name name ≡ receives
+            → is_named send_name name ≡ sends
+            → is_named close_name name ≡ closes
+            → cond receives (some receive_row)
+                (cond sends (some send_row) (cond closes (some close_row) none))
+              ≡ some row
+            → DoesCall build region known (Routine.system_call name) arguments start name operands row
+        by_name true _ _ named _ _ = it_is receive_name receive_row (does_any_receive operands arguments) named
+        by_name false true _ _ named _ = it_is send_name send_row (does_any_send operands arguments) named
+        by_name false false true _ _ named = it_is close_name close_row (does_any_close operands arguments) named
+        by_name false false false _ _ _ = λ never. absurd (none-ne-some _ never)
+
+    does : {o : Builtin} {routine : Routine} {arguments : List Value}
+        → IsRoutine o routine arguments
+        → IsCalled build (setting_of build region) known routine arguments start
+        → Does build region known routine arguments start o ⊎ ¬ MayReach (source_in build) o
+    does IsRoutine.maps _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.unmaps _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.remaps _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.spawns _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.waits _ = inr λ reached. cc only (only_calls _ reached)
+    does IsRoutine.wakes _ = inr λ reached. cc only (only_calls _ reached)
+    does (IsRoutine.calls_system {name} {operands}) called =
+        inl (does_named name operands operands (inl refl) called)
+    does (IsRoutine.calls_system_with_six {name} {operands}) called =
+        inl (does_named name operands (take 6 operands) (inr refl) called)
+
+pub has_stubs :
+    {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
+    {build : Build (processor_of (x86_chip host) (abi_for (x86_chip host) interface))}
+    → IsWired host interface linked taking build
+    → build.source.program.system_calls ≡ user_calls
+    → ((o : Builtin) → MayReach (source_in build) o → may_perform may_call (inl o) ≡ true)
+    → Stubs.Stubs build
+has_stubs {host} {linked} {taking} {build} wired same_calls only_calls = record {
+  are_not_run = λ rights cpu may.
+      wired.serves cpu.registers
+      ∙ asks_nothing host build.host.image taking rights cpu may;
+  do_overflow = λ start is_at.
+      let site = site_of build.host.image wired.has_code wired.overflow in
+      let same : linked.address (Symbol.Runtime Runtime.Overflow)
+          ≡ (x86_chip host).program_counter start.registers =
+        cc only (is_at, wired.entry Routine.overflow refl) in
+      gets wired _
+        (rw same at ((runs_end {site = site} (core_of (x86_chip host) start)).from wired.overflow.meets))
+        (λ _ _ trap registers shows. traps_there wired registers shows trap)
+        start.registers (shows_itself wired.follows start);
+  do_panic = λ registers is_at.
+      let same : linked.address (Symbol.Runtime Runtime.Panic)
+          ≡ (x86_chip host).program_counter registers =
+        cc only (is_at, wired.entry Routine.panic refl) in
+      let code = wired.panic.meets in
+      let (first, second) =
+        has_two_bytes {image = build.host.image}
+          (record { at = _; has_code = wired.has_code; next = _; is = code.first }) in
+      let (again, _) =
+        has_two_bytes {image = build.host.image}
+          (record { at = _; has_code = wired.has_code; next = _; is = code.rest }) in
+      panics_there wired registers same first second
+        (subst (λ (pc : ℕ). has_byte build.host.image pc 0x0F ≡ true) (ends_after_two code.first) again);
+  do_routines = λ region known _ _ _ start is_region.
+      does wired region known start is_region same_calls only_calls;
+}
