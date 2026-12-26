@@ -1,0 +1,307 @@
+//! The code that a program has for popcorn's processes, where it would have the runtime's for Linux.
+//!
+//! `specs/Code.antt` has each piece as instructions, and the contracts here say that the bytes are those.
+//!
+//! A process asks the kernel with `ud2`, and `rax` says for what. The kernel changes `rax`, `rdi`, `rsi`, `rdx`, `r10`,
+//! `r8`, `r9` and `rbx` at most, and compiled code expects to find `rbx`, `rbp` and `r12` to `r15` as they were.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.assembler.specs.Assembler use Appends, Fragment, Meets };
+ghost { from Rattle.assembler.specs.Labels use IsMade, SettlesWithin };
+ghost { from Rattle.runtime.specs.Inputs use IsInputBounds };
+ghost { use Rattle.runtime.specs.Launch as launch };
+ghost { from Rattle.runtime.specs.Object use IsRoutineOf, IsSettings };
+ghost { use Rattle.runtime.specs.Routines as routines };
+ghost { use Rattle.stubs.specs.Code as spec };
+ghost { from Rattle.stubs.specs.Object use HasRoutines, HasStubs };
+
+mod memory;
+
+use assembler::AluOp::{Add, Cmp};
+use assembler::Instruction::{Alu, Lea, Locked, Mov, MovAbs, Ret, Store, Ud2, ZeroExtend};
+use assembler::LockedOp::Swap;
+use assembler::Register::{
+    R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
+};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Assembler, Condition, Label, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol};
+
+/// The settings, and two words after them that only the runtime for Linux uses.
+const SETTINGS_BYTES: u64 = 128;
+
+// The kernel's calls. `../../../kernel/src/registers.rt` has them all.
+const EXIT: i32 = 0;
+const SEND: i32 = 0x10;
+const RECEIVE: i32 = 0x11;
+const CLOSE: i32 = 0x12;
+const ALLOCATE: i32 = 0x16;
+
+/// What compiled code expects of its runtime. The compiler knows Linux's names only, so the `os` crate borrows three
+/// whose signatures fit. No other system call is here, nor threads or an allocator, so a program that may use any of
+/// those doesn't link.
+///
+/// The process gets `pages` pages. They hold its variables, and the stack from there up to `top`.
+pub fn object(main: Declaration, pages: i32, top: i32, tables: u64, reserve: i32) -> Object
+    requires { (4096 ≤ tables) × (tables ≤ 2 ^ 47) }
+    ensures { HasStubs main.symbol pages top reserve result.definitions }
+{
+    let definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), pages, top, tables, reserve)),
+        routine(Runtime::Overflow, "_overflow", overflow()),
+        routine(Runtime::Panic, "_panic", panic()),
+        routine(Runtime::SystemCall(ItemId::root("read")), "_receive", receive()),
+        routine(Runtime::SystemCall(ItemId::root("write")), "_send", send()),
+        routine(Runtime::SystemCall(ItemId::root("close")), "_close", close()),
+        settings(tables),
+        input_bounds(),
+    ];
+    Object::new(definitions, vec![main])
+}
+
+/// The routines that compiled code calls for runs of bytes and for floats.
+pub fn byte_routines() -> Object
+    ensures { HasRoutines result.definitions }
+{
+    let definitions = vec![
+        routine(Runtime::Copy, "_copy", memory::copy_routine()),
+        routine(Runtime::Fill, "_fill", memory::fill_routine()),
+        routine(Runtime::Compare, "_compare", memory::compare_routine()),
+        routine(Runtime::Remainder, "_remainder", x64_backend::remainder_routine()),
+    ];
+    Object::new(definitions, Vec::new())
+}
+
+fn routine<level l>(symbol: Runtime, name: &str, code: Code) -> Definition
+where
+    l >= 1,
+    logic l
+    ensures { (fragment : Fragment) → Meets code fragment → IsRoutineOf symbol fragment result }
+{
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+fn settings(tables: u64) -> Definition
+    requires { tables ≤ 2 ^ 47 }
+    ensures { IsSettings tables result }
+{
+    let symbol = Symbol::Runtime(Runtime::Settings);
+    let declaration = Declaration::new(symbol, Name::new("_settings"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(SETTINGS_BYTES + tables, 8))
+}
+
+/// A program for Linux finds its arguments through these. One for popcorn has none, so they stay zeros.
+fn input_bounds() -> Definition
+    ensures { IsInputBounds result }
+{
+    let symbol = Symbol::Static(ItemId::input_bounds());
+    let declaration = Declaration::new(symbol, Name::new("_input_bounds"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(48, 8))
+}
+
+/// A process starts with no memory but its code. So this asks for the pages, and ends the process if it can't have
+/// them. The pages come blank.
+///
+/// Compiled code keeps its stack's limit in `r15`, below which there are `reserve` bytes for code that doesn't check
+/// it. In `r14` it has the distance to its thread's copy of the thread locals, which is 0 since the one thread uses the
+/// original.
+fn start(main: Symbol, pages: i32, top: i32, tables: u64, reserve: i32) -> Code
+    ensures { Meets result (spec.StartCode main tables pages top reserve) }
+{
+    let mut asm = Assembler::new();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    allocate_pages(&mut asm, pages, to_failed);
+    find_stack(&mut asm, top);
+    asm.emit(MovAbs(R12, 0)); // No thread asks for the default size of a stack.
+    record_settings(&mut asm, tables);
+    fill_in_pointers(&mut asm);
+    run_main(&mut asm, main, reserve);
+    asm.bind(failed);
+    ask(&mut asm, EXIT);
+    asm.finish_short()
+}
+
+/// Asks for the lowest page first.
+fn allocate_pages(asm: &mut Assembler, pages: i32, failed: Label)
+    requires { IsMade asm.old failed }
+    ensures appends { Appends asm.old asm.new (spec.AllocatesPages pages failed) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.emit(Mov(Rbp, Imm(0)));
+    let next = asm.label_here();
+    asm.emit(Mov(Rdi, Reg(Rbp)));
+    ask(asm, ALLOCATE);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), failed);
+    asm.emit(Alu(Add, Rbp, Imm(1)));
+    asm.emit(Alu(Cmp, Rbp, Imm(pages)));
+    asm.jump(JumpIf(Condition::NotEqual), next);
+}
+
+/// Leaves the stack's lowest address in `r13`.
+fn find_stack(asm: &mut Assembler, top: i32)
+    ensures appends { Appends asm.old asm.new (spec.FindsStack top) }
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    asm.refer(LoadAddress(R13), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(Rsp, Imm(top)));
+}
+
+/// The space for tables follows the settings.
+fn record_settings(asm: &mut Assembler, tables: u64)
+    ensures appends { Appends asm.old asm.new (launch.RecordsSettings tables) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.refer(LoadAddress(Rdi), Symbol::Runtime(Runtime::Settings));
+    asm.emit(Lea(Rax, at(Rdi, 128)));
+    asm.emit(MovAbs(Rcx, tables));
+    asm.emit(Store(Width::Bits64, at(Rdi, 0), Rax));
+    asm.emit(Store(Width::Bits64, at(Rdi, 8), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rdi, 16), R12));
+}
+
+/// The linker's list has three words for each pointer in a static: its place, 8, and its target.
+fn fill_in_pointers(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new routines.FillsInPointers }
+    ensures settles { SettlesWithin asm.old asm.new 1024 }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.refer(LoadAddress(Rbx), Symbol::Marker(Marker::LoadAddress));
+    asm.refer(LoadAddress(Rsi), Symbol::Marker(Marker::PointersStart));
+    asm.refer(LoadAddress(Rdi), Symbol::Marker(Marker::PointersEnd));
+
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rsi, Reg(Rdi)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    fill_in_pointer(asm);
+    asm.emit(Alu(Add, Rsi, Imm(24)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+}
+
+fn fill_in_pointer(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new routines.FillsInPointer }
+    ensures settles { SettlesWithin asm.old asm.new 128 }
+{
+    asm.emit(Mov(Rax, Mem(at(Rsi, 0))));
+    asm.emit(Mov(Rcx, Mem(at(Rsi, 16))));
+    asm.emit(Alu(Add, Rax, Reg(Rbx)));
+    asm.emit(Alu(Add, Rcx, Reg(Rbx)));
+    asm.emit(Store(Width::Bits64, at(Rax, 0), Rcx));
+}
+
+/// The swap is for its lock: what the code before it stored is in memory once it is done. The kernel gets the result.
+fn run_main(asm: &mut Assembler, main: Symbol, reserve: i32)
+    ensures appends { Appends asm.old asm.new (spec.RunsMain main reserve) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.emit(Mov(Rbx, Reg(R13)));
+    asm.emit(Lea(R15, at(Rbx, reserve)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    asm.emit(Locked(Swap, Width::Bits64, at(Rsp, -8), Rax));
+    asm.refer(Call, main);
+    asm.emit(Mov(Rdi, Reg(Rax)));
+}
+
+/// Compiled code comes here when it is out of stack, so this uses none.
+fn overflow() -> Code
+    ensures { Meets result spec.OverflowCode }
+{
+    let mut asm = Assembler::new();
+    ask(&mut asm, 1);
+    asm.finish_short()
+}
+
+/// To the kernel this is the same as the end of the process, like any number that it doesn't know.
+fn panic() -> Code
+    ensures { Meets result spec.PanicCode }
+{
+    let mut asm = Assembler::new();
+    ask(&mut asm, 2);
+    asm.finish_short()
+}
+
+/// `fn(handle: u32, letter: *mut u8, size: usize) -> isize`. The letter has 48 bytes. If there is none, `rax` isn't 0,
+/// and this leaves the caller's memory alone.
+fn receive() -> Code
+    ensures { Meets result spec.ReceiveCode }
+{
+    let mut asm = Assembler::new();
+    let done = asm.new_label();
+    let to_done = done.label();
+    take_letter(&mut asm);
+    ask(&mut asm, RECEIVE);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_done);
+    asm.emit(Store(Width::Bits64, at(R11, 0), R10));
+    asm.emit(Store(Width::Bits64, at(R11, 8), R8));
+    asm.emit(Store(Width::Bits64, at(R11, 16), R9));
+    asm.emit(Store(Width::Bits64, at(R11, 24), Rbx));
+    asm.emit(Store(Width::Bits64, at(R11, 32), Rdx));
+    asm.emit(Store(Width::Bits64, at(R11, 40), Rsi));
+    asm.bind(done);
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(handle: u32, letter: *const u8, size: usize) -> isize`.
+fn send() -> Code
+    ensures { Meets result spec.SendCode }
+{
+    let mut asm = Assembler::new();
+    take_letter(&mut asm);
+    asm.emit(Mov(R10, Mem(at(R11, 0))));
+    asm.emit(Mov(R8, Mem(at(R11, 8))));
+    asm.emit(Mov(R9, Mem(at(R11, 16))));
+    asm.emit(Mov(Rbx, Mem(at(R11, 24))));
+    asm.emit(Mov(Rdx, Mem(at(R11, 32))));
+    asm.emit(Mov(Rsi, Mem(at(R11, 40))));
+    ask(&mut asm, SEND);
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn close() -> Code
+    ensures { Meets result spec.CloseCode }
+{
+    let mut asm = Assembler::new();
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    ask(&mut asm, CLOSE);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// The caller leaves anything in the upper half of a `u32`. A call leaves `r11` and `rcx` alone.
+fn take_letter(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.TakesLetter }
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.emit(Mov(R11, Reg(Rsi)));
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+}
+
+fn ask(asm: &mut Assembler, number: i32)
+    ensures appends { Appends asm.old asm.new (spec.Asks number) }
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    asm.emit(Mov(Rax, Imm(number)));
+    asm.emit(Ud2);
+}
+
+fn at(base: Register, offset: i32) -> Address
+    ensures value { result ≡ record { base = base; offset = offset } }
+{
+    Address { base, offset }
+}

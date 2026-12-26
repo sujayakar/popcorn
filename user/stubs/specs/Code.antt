@@ -1,0 +1,105 @@
+-- The code that a program has for popcorn's processes. `src/lib.rt` says what each piece is for.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, RefersToLabel, RefersToSymbol, WithLabel, ◌▹◌
+from Rattle.assembler.types use
+    Add, Alu, Bits32, Bits64, Call, Cmp, Imm, JumpIf, Lea, LoadAddress, Locked, Mem, Mov, MovAbs, NotEqual, R10, R11,
+    R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Store, Swap, Ud2, ZeroExtend
+from Rattle.object.types use LocalsEnd, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Launch use RecordsSettings
+from Rattle.runtime.specs.Routines use FillsInPointers, offset_from
+from RattleIntegers.Integer use negsuc, pos, ℤ
+
+abbrev pub Asks : (number : ℤ) → Fragment
+Asks number = Is (Mov Rax (Imm number)) ▹ Is Ud2
+
+-- ## The start
+
+-- It asks for one page after the other, from the lowest.
+abbrev pub Allocates : (pages : ℤ) (failed next : Label) → Fragment
+Allocates pages failed next =
+    Binds next
+    ▹ Is (Mov Rdi (Reg Rbp))
+    ▹ Asks (pos 0x16)
+    ▹ Is (Alu Cmp Rax (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) failed
+    ▹ Is (Alu Add Rbp (Imm (pos 1)))
+    ▹ Is (Alu Cmp Rbp (Imm pages))
+    ▹ RefersToLabel (JumpIf NotEqual) next
+
+abbrev pub AllocatesPages : (pages : ℤ) (failed : Label) → Fragment
+AllocatesPages pages failed = Is (Mov Rbp (Imm (pos 0))) ▹ WithLabel (Allocates pages failed)
+
+-- The stack has all that the program's variables leave, but for 16 bytes at its top.
+abbrev pub FindsStack : (top : ℤ) → Fragment
+FindsStack top = RefersToSymbol (LoadAddress R13) (Symbols.Marker LocalsEnd) ▹ Is (Mov Rsp (Imm top))
+
+abbrev pub RunsMain : (main : Symbol) (reserve : ℤ) → Fragment
+RunsMain main reserve =
+    Is (Mov Rbx (Reg R13))
+    ▹ Is (Lea R15 (offset_from Rbx reserve))
+    ▹ Is (Mov Rbp (Imm (pos 0)))
+    ▹ Is (Mov R14 (Imm (pos 0)))
+    ▹ Is (Locked Swap Bits64 (offset_from Rsp (negsuc 7)) Rax)
+    ▹ RefersToSymbol Call main
+    ▹ Is (Mov Rdi (Reg Rax))
+
+-- Once it has its pages
+abbrev pub SetsUp : (main : Symbol) (tables : ℕ) (top reserve : ℤ) → Fragment
+SetsUp main tables top reserve =
+    FindsStack top ▹ Is (MovAbs R12 0) ▹ RecordsSettings tables ▹ FillsInPointers ▹ RunsMain main reserve
+
+abbrev pub StartCode : (main : Symbol) (tables : ℕ) (pages top reserve : ℤ) → Fragment
+StartCode main tables pages top reserve = WithLabel λ failed.
+    AllocatesPages pages failed ▹ SetsUp main tables top reserve ▹ Binds failed ▹ Asks (pos 0)
+
+abbrev pub OverflowCode : Fragment
+OverflowCode = Asks (pos 1)
+
+abbrev pub PanicCode : Fragment
+PanicCode = Asks (pos 2)
+
+-- ## The calls
+
+abbrev pub TakesHandle : Fragment
+TakesHandle = Is (ZeroExtend Rdi Bits32)
+
+-- The letter's place is in `r11`, and `rbx` waits in `rcx`.
+abbrev pub TakesLetter : Fragment
+TakesLetter = TakesHandle ▹ Is (Mov R11 (Reg Rsi)) ▹ Is (Mov Rcx (Reg Rbx))
+
+abbrev pub StoresLetter : Fragment
+StoresLetter =
+    Is (Store Bits64 (offset_from R11 (pos 0)) R10)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 8)) R8)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 16)) R9)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 24)) Rbx)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 32)) Rdx)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 40)) Rsi)
+
+abbrev pub LoadsLetter : Fragment
+LoadsLetter =
+    Is (Mov R10 (Mem (offset_from R11 (pos 0))))
+    ▹ Is (Mov R8 (Mem (offset_from R11 (pos 8))))
+    ▹ Is (Mov R9 (Mem (offset_from R11 (pos 16))))
+    ▹ Is (Mov Rbx (Mem (offset_from R11 (pos 24))))
+    ▹ Is (Mov Rdx (Mem (offset_from R11 (pos 32))))
+    ▹ Is (Mov Rsi (Mem (offset_from R11 (pos 40))))
+
+abbrev pub GoesBack : Fragment
+GoesBack = Is (Mov Rbx (Reg Rcx)) ▹ Is Ret
+
+-- With a letter, `rax` is 0. If there is none, the registers have nothing to store.
+abbrev pub KeepsLetter : (done : Label) → Fragment
+KeepsLetter done =
+    Is (Alu Cmp Rax (Imm (pos 0))) ▹ RefersToLabel (JumpIf NotEqual) done ▹ StoresLetter ▹ Binds done ▹ GoesBack
+
+abbrev pub ReceiveCode : Fragment
+ReceiveCode = WithLabel λ done. TakesLetter ▹ Asks (pos 0x11) ▹ KeepsLetter done
+
+abbrev pub SendCode : Fragment
+SendCode = TakesLetter ▹ LoadsLetter ▹ Asks (pos 0x10) ▹ GoesBack
+
+abbrev pub CloseCode : Fragment
+CloseCode = TakesHandle ▹ Asks (pos 0x12) ▹ Is Ret
