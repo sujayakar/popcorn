@@ -1,0 +1,85 @@
+//! Links a program for popcorn's processes from the MIR of its crates. All of `ulink` that has a theorem is here, or in
+//! what this uses.
+//!
+//! If that MIR is proved to keep `main`'s contract, a process that runs the result makes only the calls that the contract
+//! allows. `../calls/src/Goal.antt` has the statement.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from PopcornUserCalls.Goal use IsRight };
+ghost { from Rattle.building.specs.Internal use AreStubs };
+ghost { from Rattle.codegen.specs.Program use code_of };
+ghost { from Prim.Native.Nat use ◌<◌, ◌^◌, ◌≤◌ };
+ghost { from Rattle.object.types use symbol-Symbol as Symbols };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from std.List use map };
+
+use base::ItemId;
+use codegen::Unit;
+use compile_errors::CompileError;
+use limits::CompilationConfig;
+use object::{Declaration, Object};
+use pool::Pool;
+
+/// Where a process's pages begin.
+const MEMORY: u32 = 0x800_8000;
+
+const PAGE: u32 = 4096;
+
+/// A process has a table of this many pages.
+pub const MOST_PAGES: u32 = 16;
+
+/// What a function may use before it looks for more room, and the 16 bytes that the stack starts below.
+const RESERVE: u32 = 4112 + 16;
+
+/// Room for the tables that generic code builds as it runs.
+const TABLE_BYTES: u64 = 4096;
+
+#[derive(Drop)]
+pub enum Error {
+    Compile(CompileError),
+    Image(image::Error),
+    /// A process has from 1 to 16 pages.
+    WrongPages,
+}
+
+/// The process allocates `pages` pages before it runs `main`. They hold its variables and its stack.
+pub fn build<level l>(
+    crates: &[Unit],
+    main: ItemId,
+    pages: u32,
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<Vec<u8>, Error>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (IsRight limits (map code_of crates.now) main) }
+{
+    if pages == 0 || pages > MOST_PAGES {
+        return Err(Error::WrongPages);
+    }
+    let own = match compiling::compile(crates, main, limits, false, pool) {
+        Ok(own) => own,
+        Err(error) => return Err(Error::Compile(error)),
+    };
+    let top = MEMORY + PAGE * pages - 16;
+    let first = stubs(compiling::declared(&own, main), main, pages, top);
+    let all = match compiling::complete(first, own, stubs::byte_routines(), limits) {
+        Ok(all) => all,
+        Err(error) => return Err(Error::Compile(error)),
+    };
+    match image::link(&all, (top - RESERVE) as u64, pool) {
+        Ok(piece) => Ok(piece),
+        Err(error) => Err(Error::Image(error)),
+    }
+}
+
+fn stubs(declared: Declaration, main: ItemId, pages: u32, top: u32) -> Object
+    requires { (declared.symbol ≡ Symbols.Function main) × (pages ≤ 16) × (top < 2 ^ 31) }
+    ensures { AreStubs main pages top result }
+{
+    let reserve = tables::stack_reserve() as i32;
+    stubs::object(declared, pages as i32, top as i32, TABLE_BYTES, reserve)
+}

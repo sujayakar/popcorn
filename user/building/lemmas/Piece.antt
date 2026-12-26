@@ -1,0 +1,100 @@
+-- The words that the kernel keeps of a program have the bytes of the linker's piece.
+
+from PopcornModel.X86 use code_in, or_zero
+from PopcornUserCalls.Goal use Has
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.image.specs.Image use IsPieceOf
+from Rattle.link.specs.Memory use HasProgram
+from Rattle.linked.specs.Lemmas.Made use JumpsTo
+from Rattle.linked.specs.Lemmas.Placed use HoldsProcess
+from Rattle.object.specs.Lemmas.Bytes use little_endian-4
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use symbol-Marker as Marker, symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.object.types.symbol-Marker use LocalsEnd, LocalsStart
+from Rattle.object.types.symbol-Runtime use Start
+from Rattle.turns.specs.Lemmas.Images use at_listed, byte_at
+from Rattle.turns.specs.Lemmas.Program use first_bytes
+from Rattle.turns.specs.Lemmas.Replies use number_of_word
+from RattleLemmas.Lists use get_or_zero
+from X86.Base.Bits use toNat
+from X86User.Linux.Execve.Loaded use ProcessImage
+from native.List use get_elem?, get_or, get_or-eq_default, length, length-replicate
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+or_is : (list : List ℕ) (i : ℕ) → or_zero (get_elem? list i) ≡ get_or list i 0
+unfolding get_elem? get_or
+or_is [] _ = refl
+or_is (_ ∷ _) zero = refl
+or_is (_ ∷ rest) (suc i) = or_is rest i
+
+mod _ {limit : ℕ} {process : ProcessImage} {piece : List ℕ} (is : IsPieceOf limit process piece)
+    (programs : List (List ℕ)) (it : ℕ) (has : Has (get_or programs it []) piece) where
+  abbrev code : List ℕ
+  code = code_in programs it
+
+  has_byte_at : (i : ℕ) → i < 0x8000 → byte_at code (0x800_0000 + i) ≡ get_or_zero piece i
+  has_byte_at i below =
+      let own = get_or programs it [] in
+      let from_start : 0x800_0000 + i - 0x800_0000 ≡ i = omega in
+      ap (λ place. get_or code (place / 8) 0 / 2 ^ (8 * (place % 8)) % 256) from_start
+      ∙ ap (λ word. word / 2 ^ (8 * (i % 8)) % 256)
+          (at_listed 4096 (λ i. get_or own i 0) (i / 8) (omega only below) ∙ sym (or_is own (i / 8)))
+      ∙ has.same i (omega only (below, is.is_long))
+      ∙ or_is piece i
+
+  first_is : (address : ℕ) → 0x800_0000 ≤ address
+      → first_bytes code address ≡ get_or_zero piece (address - 0x800_0000)
+  first_is address above =
+      let cases : (address < 0x800_8000) ⊎ (0x800_8000 ≤ address) = omega in
+      elim cases [
+        | inl below ↦
+            let place : 0x800_0000 + (address - 0x800_0000) ≡ address = omega only above in
+            let there : first_bytes code address ≡ byte_at code address = grind_qf only (above, below) in
+            there ∙ ap (byte_at code) (sym place)
+            ∙ has_byte_at (address - 0x800_0000) (omega only (above, below))
+        | inr past ↦
+            let blank : first_bytes code address ≡ 0 = grind_qf only past in
+            blank ∙ sym (get_or-eq_default piece 0 (omega only (past, is.is_long)))
+      ]
+
+  pub holds_process : HoldsProcess process (first_bytes code)
+  holds_process = record {
+    are_bytes = λ address. grind_qf;
+    holds = λ {address} {n} {rights} there.
+        let (above, _, same) = is.holds address rights n there in
+        first_is address (omega only above) ∙ same;
+    is_inside = λ {address} {n} {rights} there. omega only (is.holds address rights n there).0;
+    is_variable = λ {address} {n} {rights} there. is.is_variable address rights n there;
+    is_code = λ {address} {n} {rights} there. is.is_code address rights n there;
+  }
+
+  mod _ {objects : List Object} (program : HasProgram objects process) where
+    -- The variables that the start code gives `main` come last.
+    pub ends_before : program.base + program.offset (Symbols.Marker LocalsEnd) ≤ limit
+    ends_before =
+        let start = program.offset (Symbols.Marker LocalsStart) in
+        let count = program.offset (Symbols.Marker LocalsEnd) - start in
+        let more = program.has_bounds.has_locals in
+        let last =
+          program.locals_are_zeros.byte (count - 1)
+            (omega only (more, length-replicate {A = ℕ} count 0)) in
+        omega only ((is.holds _ _ _ last).1, more)
+
+    pub jumps_there : JumpsTo code (program.base + program.offset (Symbols.Runtime Start))
+    jumps_there =
+        let bounds = program.has_bounds in
+        let its_start = program.base + program.offset (Symbols.Runtime Start) in
+        let same : is.entry ≡ its_start =
+          sym (number_of_word is.entry (omega only is.is_near))
+          ∙ ap toNat (sym is.starts.rip ∙ program.starts.rip)
+          ∙ number_of_word its_start
+              (omega only (bounds.last (Symbols.Runtime Start) refl, bounds.in_user_space)) in
+        record {
+          is_near = rw (← same) is.is_near;
+          jumps = λ i below.
+              has_byte_at i (omega only below) ∙ is.jumps i below
+              ∙ ap (λ bytes. get_or (0xE9 ∷ bytes) i 0) (sym (little_endian-4 (is.entry - 0x800_0005)))
+              ∙ rw same refl;
+        }

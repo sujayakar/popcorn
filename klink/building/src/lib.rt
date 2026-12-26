@@ -1,4 +1,4 @@
-//! Builds a kernel's boot image from the MIR of its crates. All of klink that has a theorem is here.
+//! Builds a kernel's boot image from the MIR of its crates. All of klink that has a theorem is here, or in what this uses.
 //!
 //! If that MIR is proved to keep `main`'s contract, the image boots into it and does only what the
 //! contract allows. `verdict/` writes the MIR that it has checked, so nothing between the two needs
@@ -8,22 +8,24 @@
 #![never_panics]
 
 ghost { from Rattle.building.specs.Building use Boots };
-ghost { from Rattle.building.specs.Internal use AreCovered, HasObjects, IsKept };
-ghost { from Rattle.codegen.specs.Internal.Index use Every };
-ghost { from Rattle.codegen.specs.Internal.Pieces use IsPiece };
-ghost { from RattleLemmas.Lists use flat_map };
+ghost { from Rattle.building.specs.Internal use AreStubs, IsRoutineFrom };
+ghost { from Rattle.codegen.specs.Internal.Definitions use HasByteRoutines };
+ghost { from Rattle.object.types use symbol-Symbol as Symbols };
 ghost { from RattleLemmas.Results use IfOk };
 
-mod asking;
-pub mod objects;
-
-use base::ItemId;
-use codegen::{BuildError, NoBackend, Piece, Unit};
+use base::{ItemId, Name};
+use codegen::Unit;
 use errors::Error;
 use limits::CompilationConfig;
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
 use pool::Pool;
 
-/// The baseline generator compiles the code. The optimizers aren't used yet.
+/// Room for the tables that generic code builds as it runs. A program for Linux has 256 MiB.
+const TABLE_BYTES: u64 = 64 << 10;
+
+/// What a thread's own frames may take. `boot.S` has 0x1f0000 bytes for that and what goes with it.
+const STACK_BYTES: u64 = 0x1e_0000;
+
 pub fn build<level l>(
     stub: &[u8],
     crates: &[Unit],
@@ -36,78 +38,43 @@ where
     logic l
     ensures { IfOk result (Boots stub.now limits crates.now main) }
 {
-    let kept = keep(crates, main, pool)?;
-    asking::check(&kept)?;
-
-    let pieces = compile(&kept, limits, pool)?;
-    let own = objects::definitions_of(&pieces);
-    compare(&kept, pieces, main, limits, pool)?;
-
-    let all = objects::of_kernel(own, main, limits);
-    objects::check_no_tables(&all)?;
+    let own = match compiling::compile(crates, main, limits, true, pool) {
+        Ok(own) => own,
+        Err(error) => return Err(Error::Compile(error)),
+    };
+    let first = stubs(compiling::declared(&own, main), main);
+    let all = match compiling::complete(first, own, byte_routines(), limits) {
+        Ok(all) => all,
+        Err(error) => return Err(Error::Compile(error)),
+    };
     match boot_image::link(stub, &all, pool) {
         Ok(image) => Ok(image),
         Err(error) => Err(Error::Image(error)),
     }
 }
 
-/// Drops what `main` can't reach, such as most of the library.
-pub fn keep(crates: &[Unit], main: ItemId, pool: &Pool) -> Result<Vec<Unit>, Error>
-    ensures { IfOk result (IsKept crates.now main) }
+fn stubs(declared: Declaration, main: ItemId) -> Object
+    requires { declared.symbol ≡ Symbols.Function main }
+    ensures { AreStubs main result }
 {
-    let Some(hollowed) = pruning::hollow(crates, main, &[], pool) else {
-        return Err(Error::Incomplete);
-    };
-    match pruning::prune(&hollowed, main, pool) {
-        Ok(kept) => Ok(kept),
-        Err(same) => Err(Error::Build(BuildError::SameId(same.0))),
-    }
+    let reserve = tables::stack_reserve() as i32;
+    stubs::object(declared, STACK_BYTES, TABLE_BYTES, reserve)
 }
 
-pub fn compile<level l>(
-    crates: &[Unit],
-    limits: CompilationConfig,
-    pool: &Pool,
-) -> Result<Vec<Piece>, Error>
-where
-    l >= 1,
-    logic l
-    ensures { IfOk result (Every IsPiece) }
+fn byte_routines() -> Object
+    ensures { HasByteRoutines result.definitions }
 {
-    let context = lanes::context::of_units(crates, limits, pool);
-    let parts = lanes::parts_of(crates);
-    let mut backends: Vec<NoBackend> = Vec::new();
-    match lanes::whole_program(&parts, &[], &context, &mut backends, pool) {
-        Ok(pieces) => Ok(pieces),
-        Err(error) => Err(Error::Build(error)),
-    }
+    let mut all = Vec::new();
+    all.push(routine(Runtime::Copy, "rattle_copy", x64_backend::copy_routine()));
+    all.push(routine(Runtime::Fill, "rattle_fill", x64_backend::fill_routine()));
+    all.push(routine(Runtime::Compare, "rattle_compare", x64_backend::compare_routine()));
+    all.push(routine(Runtime::Remainder, "rattle_remainder", x64_backend::remainder_routine()));
+    Object::new(all, Vec::new())
 }
 
-/// Fails unless the pieces have the code of the crates. The compiler compares them once they are
-/// linked for Linux, so this does that too, and drops the file.
-fn compare<level l>(
-    crates: &[Unit],
-    pieces: Vec<Piece>,
-    main: ItemId,
-    limits: CompilationConfig,
-    pool: &Pool,
-) -> Result<(), Error>
-where
-    l >= 1,
-    logic l
-    ensures {
-        IfOk result λ _.
-          Every IsPiece pieces
-          → AreCovered limits crates.now main (flat_map (λ piece. piece.definitions) pieces)
-    }
+fn routine(symbol: Runtime, name: &str, code: Code) -> Definition
+    ensures { IsRoutineFrom symbol code result }
 {
-    let config = codegen::runtime_config();
-    let linked = match codegen::link_with(pieces, Vec::new(), &[], main, limits, config, pool) {
-        Ok(linked) => linked,
-        Err(error) => return Err(Error::Build(error)),
-    };
-    match codegen::check_origins(crates, main, &linked, &[], &[]) {
-        Ok(()) => Ok(()),
-        Err(error) => Err(Error::Build(error)),
-    }
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
 }
