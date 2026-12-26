@@ -1,0 +1,519 @@
+-- Whatever answer a process gets when it runs by itself, it is one that Rattle's process allows.
+
+from Microkernel.ByItself use Answers, Process as Own, Was, Were, leads_to, writes
+from Microkernel.Stub.Evaluate use Mem, shown
+from Microkernel.Stub.Works use after_bytes
+from Prim.Native.Nat use ℕ, ◌*◌
+from Rattle.turns.specs.Lemmas.Leading use
+    gate_is_far, gate_leads_nowhere, leads_home
+from Rattle.turns.specs.Lemmas.Settings use Setting, are_valid, is_placed, pages_in
+from Rattle.x86_processor.specs.Instruction use
+    IsAllowed, IsGranted, ReadsGate, Registers
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    Effect, HasRights, IsReading, action_is_granted, chose, faulted, fence_action, fenced, flushed,
+    got_code, granted_has_right, granted_is_readable, granted_place, has_code_byte, loaded, nothing, persisted,
+    picked, stored, translated, updated, value_is_granted
+from Rattle.x86_processor.specs.Lemmas.User.Answer use nothing_can_act
+from Rattle.x86_processor.specs.Lemmas.User.Matches use IsPatchFor, has_right, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    patch_for, patch_for_is_right, patch_has_bytes, patch_is_held, patch_is_written
+from Rattle.x86_processor.specs.Lemmas.User.Thread use InAttempt
+from RattleFunction.Processor use Cpu, Rights
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsWithin, Patch, no_patch, patched, seen_by, through, written_by
+from RattleThreads.Machine use code_bytes
+from X86.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr, byteAfter
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Init use ◌∈◌
+from X86.Machine.Memory use Fence, RmwKind, StoreKind
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Bytes use Contents-get_write, Contents-holds_place, Loc-place_loc
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, AccessKind, Translation
+use X86.Std.BitVec
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The same memory after an action, once that has landed.
+abbrev pub landed : Buffered → Action → Buffered
+landed memory action = record memory { ram = patched (written_by action) memory.ram }
+
+mod _ (setting : Setting) (start : Mem) where
+  -- What the process holds is what Rattle's process holds. Its stores have all landed.
+  pub record Agrees (held : Mem) (written : Bytes) (memory : Buffered) : Type 0 where
+    pub is_empty : (id : ThreadId) → memory.buffers id ≡ []
+    pub ram : (address : ℕ)
+        → (pages_in setting).is_present address ≡ true
+        → toNat (held (place_of (pages_in setting) address)) ≡ memory.ram address
+    pub has_image : Holds memory.ram (code_bytes setting.host.image)
+    pub began_with : (address n : ℕ)
+        → code_bytes setting.host.image address ≡ some n
+        → toNat (start (place_of (pages_in setting) address)) ≡ n
+    -- It never writes its code.
+    pub wrote : (it : PAddr)
+        → it ∈ Bytes-loc written
+        → (address : ℕ) × (place_of (pages_in setting) address ≡ it)
+          × ((pages_in setting).is_writable address ≡ true)
+
+  -- Some attempt has got to this request, and may make it.
+  pub record IsJustified (saved : Regs) (request : Req) (next : Req-Ans request → Prog Regs)
+      : Type 0 where
+    pub rights : Rights
+    pub last : Cpu Registers
+    pub current : ℕ → ℕ
+    pub has_accessed : Bool
+    pub inside :
+        InAttempt setting.chip setting.host.image (pages_in setting).frame_of rights last current
+          saved false
+          (Prog.ask request next)
+          has_accessed
+    pub fits : HasRights (pages_in setting) rights
+    pub allowed : IsAllowed inside.attempt (Prog.ask request next)
+
+  -- Rattle's process can take the same action, and then they still agree.
+  abbrev pub IsMatched : (memory : Buffered) (id : ThreadId) (saved : Regs) (request : Req)
+      → Req-Ans request
+      → (after : Own)
+      → Type 0
+  IsMatched memory id saved request answer after =
+      (action : Action)
+      × Effect setting.chip (pages_in setting) false saved request answer after.regs action
+      × CanAct memory id action
+      × Agrees after.memory after.written (landed memory action)
+
+pub seen_when_empty : (memory : Buffered) (id : ThreadId)
+    → memory.buffers id ≡ []
+    → (address : ℕ) → seen_by memory id address ≡ memory.ram address
+seen_when_empty memory _ empty address = ap (λ queue. through queue memory.ram address) empty
+
+patched_elsewhere : (patch : Patch) (old : ℕ → ℕ) (address : ℕ)
+    → is_some (patch address) ≡ false
+    → patched patch old address ≡ old address
+patched_elsewhere patch old address none_there = grind_qf
+
+abbrev table_of : Mem → Contents
+table_of memory = Table.ofFn memory
+
+reads_table : (memory : Mem) (it : PAddr) → Table.get (table_of memory) it ≡ memory it
+reads_table memory it = Table.get_ofFn memory it
+
+lists_place : {it : PAddr} {byte : Bits 8} (bytes : Bytes)
+    → (it, byte) ∈ bytes
+    → it ∈ Bytes-loc bytes
+unfolding Bytes-loc
+lists_place _ ◌∈◌.head = ◌∈◌.head
+lists_place _ (◌∈◌.tail listed) = ◌∈◌.tail (lists_place _ listed)
+
+both_lists : (it : PAddr) (first second : Bytes)
+    → it ∈ Bytes-loc (first ++ second)
+    → (it ∈ Bytes-loc first) ⊎ (it ∈ Bytes-loc second)
+unfolding Bytes-loc
+both_lists it [] second listed = inr listed
+both_lists it (_ ∷ first) second ◌∈◌.head = inl ◌∈◌.head
+both_lists it (_ ∷ first) second (◌∈◌.tail listed) = elim (both_lists it first second listed) [
+  | inl own ↦ inl (◌∈◌.tail own)
+  | inr other ↦ inr other
+]
+
+shows_table : (memory : Mem) (loc : Loc)
+    → shown memory loc ≡ Contents-read (table_of memory) (8 * length loc) loc
+unfolding Contents-read Table.get Table.ofFn
+shows_table memory loc = refl
+
+written_there : (bytes : Bytes) (memory : Mem) (it : PAddr)
+    → Table.get (Contents-write (table_of memory) bytes) it ≡ byteAfter it (memory it) bytes
+written_there bytes memory it =
+    Contents-get_write (table_of memory) bytes it
+    ∙ ap (λ old. byteAfter it old bytes) (reads_table memory it)
+
+both_tests : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+both_tests first second = rw (first, second) refl
+
+right_is_present : {setting : Setting} (kind : AccessKind) (address : ℕ)
+    → has_right (pages_in setting) kind address ≡ true
+    → (pages_in setting).is_present address ≡ true
+right_is_present AccessKind.read _ may = may
+right_is_present {setting} AccessKind.write address may =
+    (are_valid setting).writable_is_present address may
+right_is_present {setting} AccessKind.execute address may =
+    ((are_valid setting).image_is_constant address
+        (has_code_byte setting.host.image address ∙ may)).0
+right_is_present _ _ never = absurd (false≢true never)
+
+mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : ThreadId)
+    (agrees : Agrees setting start own.memory own.written memory) where
+  -- ## What it writes
+
+  code_is_kept : (patch : Patch)
+      → IsWithin patch (pages_in setting).is_writable
+      → (address : ℕ) → is_some (code_bytes setting.host.image address) ≡ true
+      → is_some (patch address) ≡ false
+  code_is_kept patch within address code =
+      let constant = ((are_valid setting).image_is_constant address code).1 in
+      grind_qf only (within address, constant)
+
+  agrees_after : (bytes : Bytes) (patch : Patch)
+      → IsPatchFor (pages_in setting) bytes patch
+      → IsWithin patch (pages_in setting).is_writable
+      → Agrees setting start (writes bytes own).memory (writes bytes own).written
+          (record memory { ram = patched patch memory.ram })
+  agrees_after bytes patch is_patch within = record {
+    is_empty = agrees.is_empty;
+    ram = λ address present.
+        let it = place_of (pages_in setting) address in
+        ap toNat (
+          sym (after_bytes bytes own.memory it)
+          ∙ sym (written_there bytes own.memory it))
+        ∙ patch_is_written (are_valid setting) bytes patch is_patch (table_of own.memory) memory.ram
+            address present
+            (ap toNat (reads_table own.memory (place_of (pages_in setting) address))
+              ∙ agrees.ram address present);
+    has_image = λ address n found.
+        patched_elsewhere patch memory.ram address
+          (code_is_kept patch within address (ap is_some found))
+        ∙ agrees.has_image address n found;
+    began_with = agrees.began_with;
+    wrote = λ it listed. elim (both_lists it bytes own.written listed) [
+      | inl now ↦
+          let (address, placed, written) = is_patch.has_all it now in
+          (address, placed, within address written)
+      | inr before ↦ agrees.wrote it before
+    ];
+  }
+
+  -- ## What it fetches
+
+  never_wrote_code : (address : ℕ)
+      → is_some (code_bytes setting.host.image address) ≡ true
+      → ¬ (place_of (pages_in setting) address ∈ Bytes-loc own.written)
+  never_wrote_code address code listed =
+      let valid = are_valid setting in
+      let (other, placed, writable) = agrees.wrote _ listed in
+      let constant = valid.image_is_constant address code in
+      let same =
+        valid.has_no_aliases other address (valid.writable_is_present other writable) constant.0
+          placed in
+      false≢true (sym constant.1 ∙ sym (ap (pages_in setting).is_writable same) ∙ writable)
+
+  is_code_still : (address n : ℕ) (byte : Bits 8)
+      → code_bytes setting.host.image address ≡ some n
+      → Was start own (place_of (pages_in setting) address) byte
+      → toNat byte ≡ n
+  is_code_still address n byte code (inl same) = ap toNat same ∙ agrees.began_with address n code
+  is_code_still address n byte code (inr written) =
+      absurd (never_wrote_code address (ap is_some code) (lists_place own.written written))
+
+  fetches_code : (loc : Loc) (bytes : List (Bits 8)) (contents : Contents)
+      → ((it : PAddr)
+          → it ∈ loc
+          → (address : ℕ) × (place_of (pages_in setting) address ≡ it)
+            × (is_some (code_bytes setting.host.image address) ≡ true))
+      → Were (Was start own) loc bytes
+      → Holds
+          (λ address. toNat (Table.get contents (place_of (pages_in setting) address)))
+          (code_bytes setting.host.image)
+      → bytes ≡ map (Table.get contents) loc
+  fetches_code [] [] _ _ _ _ = refl
+  fetches_code [] (_ ∷ _) _ _ never _ = absurd never
+  fetches_code (_ ∷ _) [] _ _ never _ = absurd never
+  fetches_code (it ∷ loc) (byte ∷ bytes) contents placed (was, were) holds =
+      let (address, here, code) = placed it ◌∈◌.head in
+      let (n, found) = is_there (code_bytes setting.host.image address) code in
+      let same : byte ≡ Table.get contents it =
+        BitVec.ext _ _ (
+          is_code_still address n byte found (subst⁻¹ (λ at. Was start own at byte) here was)
+          ∙ sym (holds address n found) ∙ ap (λ at. toNat (Table.get contents at)) here) in
+      rw same
+        (ap (Table.get contents it ∷◌)
+          (fetches_code loc bytes contents (λ other listed. placed other (◌∈◌.tail listed)) were
+            holds))
+    where
+      is_there : {A : Type 0} (it : Option A) → is_some it ≡ true → (x : A) × (it ≡ some x)
+      is_there (some x) _ = (x, refl)
+      is_there none never = absurd (false≢true never)
+
+  -- ## One request
+
+  abbrev Placed : AccessKind → Loc → Type 0
+  Placed kind loc =
+      (it : PAddr)
+      → it ∈ loc
+      → (address : ℕ) × (place_of (pages_in setting) address ≡ it)
+        × (has_right (pages_in setting) kind address ≡ true)
+
+  mod _ {saved : Regs} {request : Req} {next : Req-Ans request → Prog Regs}
+      (why : IsJustified setting start saved request next) where
+    reaches : (kind : AccessKind) (loc : Loc)
+        → IsGranted why.inside.attempt kind loc
+        → Placed kind loc
+    reaches kind loc allowed it listed =
+        let (address, placed, may) =
+          granted_place (are_valid setting) why.fits why.inside kind loc allowed it listed in
+        (address, placed, granted_has_right why.fits kind address may)
+
+    is_present_there : (kind : AccessKind) (loc : Loc)
+        → IsGranted why.inside.attempt kind loc
+        → (it : PAddr) → it ∈ loc
+        → (address : ℕ) × (place_of (pages_in setting) address ≡ it)
+          × ((pages_in setting).is_present address ≡ true)
+    is_present_there kind loc allowed it listed =
+        let (address, placed, may) =
+          granted_place (are_valid setting) why.fits why.inside kind loc allowed it listed in
+        (address, placed,
+          why.fits.to_read address
+            (granted_is_readable setting.host.image why.rights kind address may))
+
+    has_patch : (kind : AccessKind) (bytes : Bytes)
+        → IsGranted why.inside.attempt kind (Bytes-loc bytes)
+        → IsPatchFor (pages_in setting) bytes (patch_for (pages_in setting) bytes)
+    has_patch kind bytes allowed =
+        patch_for_is_right (are_valid setting) bytes (is_present_there kind _ allowed)
+
+    value_has_patch : (kind : AccessKind) (loc : Loc) (value : Loc-Value loc)
+        → IsGranted why.inside.attempt kind loc
+        → IsPatchFor
+            (pages_in setting)
+            (Loc-place loc value)
+            (patch_for (pages_in setting) (Loc-place loc value))
+    value_has_patch kind loc value allowed =
+        has_patch kind _
+          (subst⁻¹ (IsGranted why.inside.attempt kind) (Loc-place_loc loc value) allowed)
+
+    is_reading : (kind : AccessKind) (loc : Loc)
+        → IsGranted why.inside.attempt kind loc
+        → IsReading setting.chip
+            (pages_in setting)
+            loc
+            (shown own.memory loc)
+            (patch_for (pages_in setting) (Loc-place loc (shown own.memory loc)))
+          × Holds (seen_by memory id)
+              (patch_for (pages_in setting) (Loc-place loc (shown own.memory loc)))
+    is_reading kind loc allowed =
+        let value = shown own.memory loc in
+        let is_patch = value_has_patch kind loc value allowed in
+        let is_read : value ≡ Contents-read (table_of own.memory) _ loc =
+          shows_table own.memory loc in
+        let holds =
+          patch_is_held (are_valid setting) _ _ is_patch (table_of own.memory)
+            ((Contents-holds_place _ loc refl value).1 is_read) in
+        (record {
+          seen = table_of own.memory;
+          is_read = is_read;
+          is_patch = is_patch;
+          holds = holds;
+        },
+          λ address byte found.
+            seen_when_empty memory id (agrees.is_empty id) address
+            ∙ sym (agrees.ram address (is_patch.is_present address (ap is_some found)))
+            ∙ sym (ap toNat (reads_table own.memory (place_of (pages_in setting) address)))
+            ∙ holds address byte found)
+
+  same_agrees : (action : Action) → written_by action ≡ no_patch
+      → Agrees setting start own.memory own.written (landed memory action)
+  same_agrees action nothing_written = record {
+    is_empty = agrees.is_empty;
+    ram = λ address present. agrees.ram address present ∙ sym (unchanged address);
+    has_image = λ address n found. unchanged address ∙ agrees.has_image address n found;
+    began_with = agrees.began_with;
+    wrote = agrees.wrote;
+  }
+    where
+      unchanged : (address : ℕ)
+          → patched (written_by action) memory.ram address ≡ memory.ram address
+      unchanged address = ap (λ patch. patched patch memory.ram address) nothing_written
+
+  acts_on_nothing : CanAct memory id nothing
+  acts_on_nothing = nothing_can_act memory id
+
+  fence_can_act : (fence : Fence) → CanAct memory id (fence_action fence)
+  fence_can_act (Fence.buffered _) = record {
+    finds = λ _ _ never. absurd (cc only never);
+    writes_bytes = λ _ _ never. absurd (cc only never);
+    is_drained = λ never. absurd never;
+  }
+  fence_can_act Fence.lfence = acts_on_nothing
+  fence_can_act _ = acts_on_nothing
+
+  fence_writes_nothing : (fence : Fence) → written_by (fence_action fence) ≡ no_patch
+  fence_writes_nothing (Fence.buffered _) = refl
+  fence_writes_nothing _ = refl
+
+  silently : {saved new_saved : Regs} {request : Req} {answer : Req-Ans request}
+      → Effect setting.chip (pages_in setting) false saved request answer new_saved nothing
+      → new_saved ≡ own.regs
+      → IsMatched setting start memory id saved request answer own
+  silently {saved} {request} {answer} effect same = (nothing,
+      subst (λ it. Effect setting.chip (pages_in setting) false saved request answer it nothing)
+        same effect,
+      acts_on_nothing, same_agrees nothing refl)
+
+  abbrev Goes : (request : Req) → Req-Ans request → Own → Type 0
+  Goes request answer after = IsMatched setting start memory id own.regs request answer after
+
+  abbrev Justified : (request : Req) → (Req-Ans request → Prog Regs) → Type 0
+  Justified request next = IsJustified setting start own.regs request next
+
+  is_loaded_there : (address : ℕ)
+      → (pages_in setting).is_present address ≡ true
+      → setting.host.is_loaded address ≡ true
+  is_loaded_there address present = grind_qf only present
+
+  translated_home :
+      (address : Bits 64) (access : Access) (next : Translation → Prog Regs) (it : PAddr)
+      → Justified (Req.translate address access) next
+      → leads_to access (toNat address) ≡ some it
+      → (has_right (pages_in setting) access.kind (toNat address) ≡ true)
+        × (it ≡ place_of (pages_in setting) (toNat address))
+        × ¬ ReadsGate address access
+  translated_home address access _ it why leads =
+      elim why.allowed [
+        | inl (_, seen, (_, may)) ↦
+            let right = granted_has_right why.fits access.kind (toNat address) may in
+            let present =
+              why.fits.to_read (toNat address)
+                (granted_is_readable setting.host.image why.rights access.kind (toNat address) may) in
+            (right,
+              same_some
+                (sym leads
+                  ∙ leads_home setting access (toNat address) seen (is_loaded_there _ present)),
+              no_gate)
+        | inr reads ↦ absurd (no_gate reads)
+      ]
+    where
+      no_gate : ¬ ReadsGate address access
+      no_gate reads = none-ne-some it (sym (gate_leads_nowhere address access reads) ∙ leads)
+
+  leads_somewhere :
+      (address : Bits 64) (access : Access) (next : Translation → Prog Regs)
+      → Justified (Req.translate address access) next
+      → leads_to access (toNat address) ≡ none
+      → has_right (pages_in setting) access.kind (toNat address) ≡ true
+      → ⊥
+  leads_somewhere address access _ why nowhere right = elim why.allowed [
+    | inl (_, seen, (_, may)) ↦
+        let present =
+          why.fits.to_read (toNat address)
+            (granted_is_readable setting.host.image why.rights access.kind (toNat address) may) in
+        none-ne-some _
+          (sym nowhere
+            ∙ leads_home setting access (toNat address) seen (is_loaded_there _ present))
+    | inr reads ↦
+        let present : (pages_in setting).is_present (toNat address) ≡ true =
+          subst (λ kind. has_right (pages_in setting) kind (toNat address) ≡ true) reads.1 right in
+        let there = setting.is_there (toNat address) (is_loaded_there _ present) in
+        absurd (omega (there, gate_is_far address access reads))
+  ]
+
+  -- That is within the memory that there is.
+  stays_near : (address : Bits 64) (access : Access)
+      → has_right (pages_in setting) access.kind (toNat address) ≡ true
+      → (it : PAddr) → it ≡ place_of (pages_in setting) (toNat address)
+      → (leb 0x10_0000 it && ltb it 0x80_0000) ≡ false
+      → ⊥
+  stays_near address access right it same outside =
+      let there = setting.is_there (toNat address) (is_loaded_there _ (right_is_present {setting = setting} access.kind (toNat address) right)) in
+      let placed = is_placed setting (toNat address) there.0 there.1 in
+      false≢true (
+        sym outside
+        ∙ both_tests ((leb-eq-true_iff 0x10_0000 it).1 (omega (there, placed, same)))
+            ((ltb-eq-true_iff it 0x80_0000).1 (omega (there, placed, same))))
+
+  reaches_code : {request : Req} {next : Req-Ans request → Prog Regs}
+      (why : Justified request next) (loc : Loc)
+      → IsGranted why.inside.attempt AccessKind.execute loc
+      → (it : PAddr) → it ∈ loc
+      → (address : ℕ) × (place_of (pages_in setting) address ≡ it)
+        × (is_some (code_bytes setting.host.image address) ≡ true)
+  reaches_code why loc allowed it listed =
+      let (address, placed, may) = reaches why AccessKind.execute loc allowed it listed in
+      (address, placed, has_code_byte setting.host.image address ∙ may)
+
+  stores_bytes : (kind : StoreKind) (bytes : Bytes) (next : Unit → Prog Regs)
+      (why : Justified (Req.store kind bytes) next)
+      → IsGranted why.inside.attempt AccessKind.write (Bytes-loc bytes)
+      → Goes (Req.store kind bytes) tt (writes bytes own)
+  stores_bytes kind bytes next why granted =
+      let is_patch = has_patch why AccessKind.write bytes granted in
+      (_, stored is_patch,
+        record {
+          finds = λ _ _ never. absurd (cc only never);
+          writes_bytes = patch_has_bytes (are_valid setting) _ _ is_patch;
+          is_drained = λ never. absurd never;
+        },
+        agrees_after bytes _ is_patch λ address written.
+          why.fits.to_write address
+            ((action_is_granted (are_valid setting) why.fits why.inside (Req.store kind bytes) next
+                _ _ _ (stored is_patch) why.allowed).1 address written))
+
+  pub answer_is_matched :
+      {request : Req} {answer : Req-Ans request} {after : Own} (next : Req-Ans request → Prog Regs)
+      → Answers start own request answer after
+      → Justified request next
+      → Goes request answer after
+  answer_is_matched _ (Answers.any within) _ = silently (picked within) refl
+  answer_is_matched _ (Answers.choice {d}) _ = silently (chose λ _. setting.is_free d) refl
+  answer_is_matched next (Answers.translate {la} {acc} {a} leads) why =
+      let home = translated_home la acc next a why leads in
+      silently (translated (λ _. home.1) home.2) refl
+  answer_is_matched next (Answers.faults {la} {acc} nowhere) why =
+      silently (faulted λ right. absurd (leads_somewhere la acc next why nowhere right)) refl
+  answer_is_matched next (Answers.nowhere_near {la} {acc} {a} leads outside) why =
+      let home = translated_home la acc next a why leads in
+      absurd (stays_near la acc home.0 a home.1 outside)
+  answer_is_matched _ (Answers.fetch {loc} {bytes} _ were) why =
+      silently
+        (got_code λ contents holds.
+          ap some
+            (fetches_code loc bytes contents (reaches_code why loc why.allowed.0) were holds))
+        refl
+  answer_is_matched _ (Answers.outdated {loc} {a} _ inside changed) why =
+      let (address, placed, code) = reaches_code why loc why.allowed.0 a inside in
+      absurd (never_wrote_code address code (subst⁻¹ (◌∈ Bytes-loc own.written) placed changed))
+  answer_is_matched _ (Answers.load {loc} _) why =
+      let reading = is_reading why AccessKind.read loc why.allowed in
+      let old = patch_for (pages_in setting) (Loc-place loc (shown own.memory loc)) in
+      (Action.loads old, loaded reading.0,
+        record {
+          finds = reading.1;
+          writes_bytes = λ _ _ never. absurd (cc only never);
+          is_drained = λ never. absurd never;
+        },
+        same_agrees (Action.loads old) refl)
+  answer_is_matched _ (Answers.store {kind = StoreKind.nonTemporal} _) why = absurd why.allowed
+  answer_is_matched next (Answers.store {kind = StoreKind.plain} {bytes} _) why =
+      stores_bytes StoreKind.plain bytes next why why.allowed
+  answer_is_matched next (Answers.store {kind = StoreKind.string} {bytes} _) why =
+      stores_bytes StoreKind.string bytes next why why.allowed
+  answer_is_matched _ (Answers.rmw {who = RmwKind.implicit} _) why = absurd why.allowed
+  answer_is_matched _ (Answers.rmw {who = RmwKind.lock} {loc} {f} _) why =
+      let old = shown own.memory loc in
+      let is_patch = value_has_patch why AccessKind.write loc (f old) why.allowed in
+      let reading = is_reading why AccessKind.write loc why.allowed in
+      (_, updated reading.0 is_patch,
+        record {
+          finds = reading.1;
+          writes_bytes = patch_has_bytes (are_valid setting) _ _ is_patch;
+          is_drained = λ _. agrees.is_empty id;
+        },
+        agrees_after _ _ is_patch λ address written.
+          why.fits.to_write address
+            (value_is_granted (are_valid setting) why.fits why.inside AccessKind.write loc (f old) _
+              is_patch why.allowed address written))
+  answer_is_matched _ (Answers.fence {f}) _ =
+      (_, fenced, fence_can_act f, same_agrees (fence_action f) (fence_writes_nothing f))
+  answer_is_matched _ (Answers.persist {f}) _ = (nothing, persisted, acts_on_nothing, same_agrees nothing refl)
+  answer_is_matched _ Answers.changeTlb _ = silently flushed refl
+  answer_is_matched _ (Answers.readApic _) why = absurd why.allowed
+  answer_is_matched _ (Answers.platform _) why = absurd why.allowed
+  answer_is_matched _ (Answers.virt _) why = absurd why.allowed

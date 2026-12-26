@@ -1,0 +1,327 @@
+-- **Each step of ours is some of Rattle's process.** Ours stops for the timer, or at a `ud2`, or for an
+-- instruction that uses the vector registers.
+
+use Microkernel.ByItself
+from Microkernel.ByItself use Process as Own, Step, Steps, Stops, is_lost, recorded
+from Microkernel.Stub.Evaluate use Mem
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.turns.specs.Lemmas.Answers use Agrees, IsJustified, IsMatched, answer_is_matched
+from Rattle.turns.specs.Lemmas.Settings use Setting, are_valid, frame_of, pages_in
+from Rattle.turns.specs.Lemmas.Steps use
+    Follows, IsBeside, IsDoing, IsReady, Relates, agrees_on, follows_answer, follows_start,
+    harmless_does_nothing, is_allowed_exit, is_justified, joined, never_resumes, processor_of,
+    retires_quietly, stands_still
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, IsAllowed, Progress, Registers, control_state, has_byte, shown_as
+from Rattle.x86_processor.specs.Lemmas.Breakpoint use is_harmless
+from Rattle.x86_processor.specs.Lemmas.Entry use IsEntering, enters_trap
+from Rattle.x86_processor.specs.Lemmas.Text use IsTrapFault, trap_byte
+from Rattle.x86_processor.specs.Lemmas.User.Alone use Effect, attempt_continues, nothing, persisted
+from Rattle.x86_processor.specs.Lemmas.User.Executing use code_has_rights
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages
+from Rattle.x86_processor.specs.Lemmas.User.Thread use InAttempt, code_only
+from RattleFunction.Processor use Image
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Action, patched, written_by
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Label, Process, Task, code_bytes
+from RattleThreads.Runs use IsSound, ProcessSteps
+from X86.Config.Config use CpuModel
+from X86.Init use ◌#◌
+from X86.Machine.Accept use Accepted
+from X86.Machine.Processor use EntryPoint, Status, Status-accepts
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Interrupt use Exception, Exception-vector, Interrupt
+from X86.State.Regs use Regs
+from X86.Base.Bits use toNat
+use X86.Std.BitVec
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+harmless_keeps :
+    {machine : _} {pages : Pages} {may_page : Bool} {saved new_saved : Regs} {request : Req}
+    {answer : Req-Ans request} {action : Action}
+    → Effect machine pages may_page saved request answer new_saved action
+    → is_harmless request ≡ true
+    → new_saved ≡ saved
+harmless_keeps persisted never = absurd (false≢true never)
+harmless_keeps _ _ = refl
+
+opcodes_differ : (image : Image) (address : ℕ)
+    → has_byte image address 0x0B ≡ true
+    → has_byte image address 0x05 ≡ true
+    → ⊥
+opcodes_differ image address one other = grind_qf only (one, other)
+
+is_no_breakpoint : (image : Image) (address : ℕ)
+    → has_byte image address 0x0B ≡ true
+    → has_byte image address (trap_byte false) ≡ true
+    → ⊥
+is_no_breakpoint image address one other = grind_qf only (one, other)
+
+raise_only_lacks :
+    {machine : _} {image : Image} {rights : _} {cpu : _} (fault : Exception)
+    (attempt : Attempt machine image rights cpu)
+    → attempt.may_page ≡ false
+    → IsAllowed attempt (Prog.exit (Exit.raise fault))
+    → fault ≡ Exception.deviceNotAvailable
+raise_only_lacks (Exception.pageFault _ _ _) _ never_pages allowed =
+    absurd (false≢true (sym never_pages ∙ allowed.1))
+raise_only_lacks Exception.deviceNotAvailable _ _ _ = refl
+raise_only_lacks _ _ _ never = absurd never
+
+lacks_7 : recorded Exception.deviceNotAvailable ≡ 7
+unfolding Exception-vector BitVec.toNat BitVec.ofNat
+lacks_7 = refl
+
+trap_6 : recorded Exception.invalidOpcode ≡ 6
+unfolding Exception-vector BitVec.toNat BitVec.ofNat
+trap_6 = refl
+
+-- ## Where Rattle's process is when ours has stopped
+
+mod _ {setting : Setting} {start : Mem} {first : Regs} {id : ThreadId} where
+  pub data StopsAs (now : Process (processor_of setting)) (own : Own)
+      : (vector : ℕ) (lost : Bool) → Type 0 where
+    -- The timer's
+    is_between : {last : Registers}
+        → now.tasks id ≡ Task.ready (shown_as setting.chip.role last false own.regs.user)
+        → StopsAs now own 32 false
+    -- It is where it asks for `service`.
+    has_asked : {registers : Registers} {service : Service}
+        → now.tasks id ≡ Task.ready registers
+        → setting.host.kernel.service_at registers ≡ some service
+        → shown_as setting.chip.role registers registers.resumes own.regs.user ≡ registers
+        → {vector : ℕ} → vector ≡ 6
+        → StopsAs now own vector false
+    -- The kernel lets no process use the vector registers, and ends one that tries.
+    gives_up : {vector : ℕ} → vector ≡ 7 → StopsAs now own vector false
+
+  mod _ {now : Process (processor_of setting)} {own : Own}
+      (relates : Relates setting start first id now own) where
+    -- ## At a `ud2`
+
+    mod _ {registers : Registers} {service : Service} {current : ℕ → ℕ} {has_accessed : Bool}
+        (is_task : now.tasks id ≡ Task.ready registers)
+        (asks : setting.host.kernel.service_at registers ≡ some service)
+        (has_code : (address byte : ℕ)
+          → code_bytes setting.host.image address ≡ some byte
+          → current address ≡ byte) where
+      abbrev Trapping : Regs → Prog Regs → Bool → Type 0
+      Trapping saved rest has_accessed =
+          InAttempt setting.chip setting.host.image frame_of code_only
+            (record { registers = registers; bytes = current })
+            current saved false rest has_accessed
+
+      enters : {rest : Prog Regs} (inside : Trapping own.regs rest has_accessed)
+          → IsEntering inside.attempt own.regs rest
+      enters inside =
+          let (is_entry, is_trap) = setting.asks_by_trap registers service asks in
+          enters_trap inside.attempt is_entry is_trap _ inside.gets
+
+      never_retires : {r : Regs} → Trapping own.regs (Prog.ret r) has_accessed → ⊥
+      never_retires inside =
+          opcodes_differ setting.host.image (toNat registers.rip + 1)
+            (setting.asks_by_trap registers service asks).1
+            (enters inside).1
+
+      trap_is_justified : {request : Req} {next : Req-Ans request → Prog Regs}
+          → Trapping own.regs (Prog.ask request next) has_accessed
+          → IsJustified setting start own.regs request next
+      trap_is_justified inside = record {
+        rights = code_only;
+        last = _;
+        current = current;
+        has_accessed = has_accessed;
+        inside = inside;
+        fits = code_has_rights (are_valid setting);
+        allowed = (enters inside).1;
+      }
+
+      trap_goes_on :
+          {entry : EntryPoint} {request : Req} {next : Req-Ans request → Prog Regs}
+          {answer : Req-Ans request} {after : Own}
+          → Trapping own.regs (Prog.ask request next) has_accessed
+          → IsMatched setting start now.memory id own.regs request answer after
+          → Follows setting start first id now
+              (record after { status = Status.running entry (next answer) })
+      trap_goes_on {entry} {request} {next} {answer} {after} inside (action, effect, _, agrees) =
+          let is_harmless_here = (enters inside).2 in
+          let is_nothing = harmless_does_nothing effect is_harmless_here in
+          let is_kept : after.regs ≡ own.regs = harmless_keeps effect is_harmless_here in
+          record {
+            labels = [];
+            later = now;
+            steps = ProcessSteps.stays;
+            relates = record {
+              is_running = relates.is_running;
+              maps_nothing = relates.maps_nothing;
+              agrees =
+                  agrees_on {first = first} {id = id} agrees
+                    (sym (ap (λ it. patched (written_by it) now.memory.ram) is_nothing))
+                    relates.agrees.is_empty;
+              kept = ap control_state is_kept ∙ relates.kept;
+              doing =
+                  subst⁻¹
+                    (IsDoing setting (now.stable id) after.regs (Status.running entry (next answer)))
+                    is_task
+                    (IsDoing.at_trap {current = current} asks
+                      (attempt_continues (are_valid setting) (code_has_rights (are_valid setting))
+                        inside
+                        (subst
+                          (Effect setting.chip (pages_in setting) false own.regs request answer
+                            after.regs)
+                          is_nothing effect)
+                        (enters inside).1 has_code
+                        λ _ _ never. absurd (cc only never))
+                      has_code);
+            };
+            is_beside = record { others = λ _ _. refl; same = refl };
+          }
+
+      fault_is_asking : (fault : Exception)
+          → Trapping own.regs (Prog.exit (Exit.raise fault)) has_accessed
+          → (fault ≡ Exception.deviceNotAvailable)
+            ⊎ ((fault ≡ Exception.invalidOpcode)
+              × (shown_as setting.chip.role registers registers.resumes own.regs.user ≡ registers))
+      fault_is_asking fault inside = let (is_saved, why) = enters inside in elim why [
+        | inl allowed ↦ inl (raise_only_lacks fault inside.attempt inside.paging allowed)
+        | inr (true, is_fault, _) ↦
+            inr (is_fault,
+              ap (λ (r : Regs). shown_as setting.chip.role registers registers.resumes r.user)
+                is_saved
+              ∙ inside.attempt.has_registers)
+        | inr (false, _, other) ↦
+            absurd (is_no_breakpoint setting.host.image (toNat registers.rip + 1)
+              (setting.asks_by_trap registers service asks).1 other)
+      ]
+
+    mod _ (ready : IsReady setting first) (sound : IsSound setting.host now id) where
+      abbrev cpu : CpuModel
+      cpu = setting.chip.config.cfg.cpu setting.core
+
+      -- What it does now, given what the model says of its status
+      seen_as : {status : Status}
+          → own.status ≡ status
+          → IsDoing setting (now.stable id) own.regs status (now.tasks id)
+      seen_as is_status =
+          subst (λ it. IsDoing setting (now.stable id) own.regs it (now.tasks id)) is_status
+            relates.doing
+
+      asks_for :
+          {entry : EntryPoint} {request : Req} {next : Req-Ans request → Prog Regs}
+          {answer : Req-Ans request} {after : Own} {task : Task (processor_of setting)}
+          → IsDoing setting (now.stable id) own.regs
+              (Status.running entry (Prog.ask request next))
+              task
+          → now.tasks id ≡ task
+          → Microkernel.ByItself.Answers start own request answer after
+          → Follows setting start first id now
+              (record after { status = Status.running entry (next answer) })
+      asks_for {next} {after} (IsDoing.in_instruction nothing_stable each) is_task answers =
+          follows_answer relates ready sound nothing_stable is_task {after = after} each
+            (answer_is_matched id relates.agrees next answers
+              (is_justified relates ready sound nothing_stable is_task each))
+      asks_for {next} {after} (IsDoing.at_trap asks inside has_code) is_task answers =
+          trap_goes_on is_task asks has_code {after = after} inside
+            (answer_is_matched id relates.agrees next answers
+              (trap_is_justified is_task asks has_code inside))
+
+      retires :
+          {entry : EntryPoint} {r : Regs} {task : Task (processor_of setting)}
+          → IsDoing setting (now.stable id) own.regs (Status.running entry (Prog.ret r)) task
+          → now.tasks id ≡ task
+          → Follows setting start first id now (record own { status = Status.ready; regs = r })
+      retires {entry} (IsDoing.in_instruction nothing_stable each) is_task =
+          retires_quietly relates ready sound nothing_stable is_task {entry = entry} each
+      retires {r} (IsDoing.after_last_access {start = from_here} same) is_task =
+          stands_still relates (record own { status = Status.ready; regs = r }) relates.agrees
+            (same ∙ relates.kept)
+            (subst⁻¹ (IsDoing setting (now.stable id) r Status.ready)
+              (is_task ∙ ap Task.ready (never_resumes setting from_here r.user))
+              (IsDoing.is_between {last = from_here}))
+      retires (IsDoing.at_trap asks inside has_code) is_task =
+          absurd (never_retires is_task asks has_code inside)
+
+      -- It ends an instruction in no other way than by a fault.
+      never_exits :
+          {entry : EntryPoint} {exit : Exit} {task : Task (processor_of setting)}
+          → IsDoing setting (now.stable id) own.regs (Status.running entry (Prog.exit exit)) task
+          → now.tasks id ≡ task
+          → ((fault : Exception) → exit ≢ Exit.raise fault)
+          → ⊥
+      never_exits {exit} (IsDoing.in_instruction nothing_stable each) is_task differs =
+          differs _ (is_allowed_exit relates ready sound nothing_stable is_task exit each)
+      never_exits {exit = Exit.raise fault} (IsDoing.at_trap _ _ _) _ differs =
+          differs fault refl
+      never_exits {exit = Exit.resume} (IsDoing.at_trap asks inside has_code) is_task _ =
+          enters is_task asks has_code inside
+      never_exits {exit = Exit.stuck _} (IsDoing.at_trap asks inside has_code) is_task _ =
+          enters is_task asks has_code inside
+      never_exits {exit = Exit.stop _} (IsDoing.at_trap asks inside has_code) is_task _ =
+          enters is_task asks has_code inside
+
+      never_waits : {stop : Stop} {task : Task (processor_of setting)}
+          → IsDoing setting (now.stable id) own.regs (Status.stopped stop) task
+          → ⊥
+      never_waits it = elim it [ ]
+
+      pub follows_step : {after : Own}
+          → Step cpu start own after
+          → Follows setting start first id now after
+      follows_step (Step.starts is_ready) = follows_start relates ready is_ready
+      follows_step (Step.asks asking answers) = asks_for (seen_as asking) refl answers
+      follows_step (Step.commits done) = retires (seen_as done) refl
+      follows_step (Step.goes_on done) =
+          absurd (never_exits (seen_as done) refl λ _ never. cc only never)
+      follows_step (Step.waits done) =
+          absurd (never_exits (seen_as done) refl λ _ never. cc only never)
+      follows_step (Step.wakes waiting) = absurd (never_waits (seen_as waiting))
+
+      when_ready : {task : Task (processor_of setting)}
+          → IsDoing setting (now.stable id) own.regs Status.ready task
+          → now.tasks id ≡ task
+          → StopsAs now own 32 false
+      when_ready (IsDoing.is_between {last}) is_task = StopsAs.is_between {last = last} is_task
+
+      when_faulted :
+          {entry : EntryPoint} {fault : Exception} {task : Task (processor_of setting)}
+          → IsDoing setting (now.stable id) own.regs
+              (Status.running entry (Prog.exit (Exit.raise fault)))
+              task
+          → now.tasks id ≡ task
+          → StopsAs now own (recorded fault) (is_lost fault)
+      when_faulted {fault} (IsDoing.in_instruction nothing_stable each) is_task =
+          let is_exit =
+            is_allowed_exit relates ready sound nothing_stable is_task (Exit.raise fault) each in
+          let same : fault ≡ Exception.deviceNotAvailable = cc only is_exit in
+          subst⁻¹ (λ it. StopsAs now own (recorded it) (is_lost it)) same
+              (StopsAs.gives_up lacks_7)
+      when_faulted {fault} (IsDoing.at_trap {registers} asks inside has_code) is_task =
+          elim (fault_is_asking is_task asks has_code fault inside) [
+            | inl same ↦
+                subst⁻¹ (λ it. StopsAs now own (recorded it) (is_lost it)) same
+              (StopsAs.gives_up lacks_7)
+            | inr (same, shows) ↦
+                subst⁻¹ (λ it. StopsAs now own (recorded it) (is_lost it)) same
+                  (StopsAs.has_asked is_task asks shows trap_6)
+          ]
+
+      by_timer : (status : Status)
+          → Status-accepts status (Accepted.deliver (Interrupt.external (32 # 8))) ≡ true
+          → own.status ≡ status
+          → StopsAs now own 32 false
+      unfolding Status-accepts
+      by_timer Status.ready _ is_ready = when_ready (seen_as is_ready) refl
+      by_timer (Status.running _ _) never _ = absurd (false≢true never)
+      by_timer (Status.stopped _) _ is_stopped = absurd (never_waits (seen_as is_stopped))
+
+      pub stops_as : {vector : ℕ} {lost : Bool}
+          → Stops own.status vector lost
+          → StopsAs now own vector lost
+      stops_as (Stops.faults _ raises) = when_faulted (seen_as raises) refl
+      stops_as (Stops.timer may) = by_timer own.status may refl
