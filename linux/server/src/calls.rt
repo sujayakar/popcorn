@@ -56,6 +56,7 @@ impl Server {
             20 => self.vectors(i, a, b, c as usize, true),
             21 => self.can_access(i, HERE, a, b as u32),
             22 => self.pipe(i, a, 0),
+            25 => self.move_map(i, a, b, c, d),
             32 => self.duplicate(i, a, 0, false),
             33 => self.duplicate_to(i, a, b, 0),
             34 => self.wait_for_signal(i, None),
@@ -888,6 +889,58 @@ impl Server {
         Ok((START + first * PAGE) as u64)
     }
 
+    /// `mremap`. The pages that there are move, and blank ones follow them.
+    fn move_map(&mut self, i: usize, at: u64, old: u64, new: u64, flags: u64) -> Result<u64, Stop> {
+        const MAY_MOVE: u64 = 1;
+        if at as usize % PAGE != 0 || old == 0 || new == 0 || flags & !MAY_MOVE != 0 {
+            return fail(EINVAL);
+        }
+        if new > (os::PLACES * PAGE) as u64 || old > (os::PLACES * PAGE) as u64 {
+            return fail(ENOMEM);
+        }
+        let first = place_of(at)?;
+        let (old, new) = ((old as usize).div_ceil(PAGE), (new as usize).div_ceil(PAGE));
+        let Some(Task { memory: Some(memory), heap_end, .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        for place in first..first + old {
+            if !memory.map.has(place) {
+                return fail(EFAULT);
+            }
+        }
+        if new <= old {
+            for place in first + new..first + old {
+                memory.remove(&mut self.hands, place);
+            }
+            return Ok(at);
+        }
+        let bottom = (*heap_end as usize - START).div_ceil(PAGE);
+        let has_room = first + new <= os::PLACES && memory.map.is_empty(first + old, first + new);
+        let to = if has_room {
+            first
+        } else if flags & MAY_MOVE != 0 {
+            match memory.map.find(new, bottom, os::PLACES) {
+                Some(to) => to,
+                None => return fail(ENOMEM),
+            }
+        } else {
+            return fail(ENOMEM);
+        };
+        // The new pages come first, since only they can fail.
+        for n in old..new {
+            if memory.add_blank(&mut self.hands, to + n).is_err() {
+                for added in old..n {
+                    memory.remove(&mut self.hands, to + added);
+                }
+                return fail(ENOMEM);
+            }
+        }
+        if to != first {
+            for n in 0..old {
+                memory.relocate(&mut self.hands, first + n, to + n)?;
+            }
+        }
+        Ok((START + to * PAGE) as u64)
+    }
+
     fn unmap(&mut self, i: usize, at: u64, size: u64) -> Result<u64, Stop> {
         let Some(Task { memory: Some(memory), .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
         let Ok(first) = place_of(at) else { return fail(EINVAL) };
@@ -969,6 +1022,7 @@ impl Server {
             folder: task.folder,
             mask: task.mask,
             signals,
+            call_sites: task.call_sites,
             is_calling: false,
             done: 0,
             deadline: None,
@@ -1069,6 +1123,7 @@ impl Server {
         }
         let task = self.task(i)?;
         task.signals.after_exec();
+        task.call_sites = [0; SITES];
         task.heap = started.heap;
         task.heap_end = started.heap;
         if let Some(Memory { child, .. }) = task.memory.replace(started.memory) {

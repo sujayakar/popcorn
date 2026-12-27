@@ -23,7 +23,7 @@ FRAMES = 32 << 20
 PAGE = 4096
 START = 0x8000000  # Where a process has its first page
 STACK_END = 0x7F0000  # From there on
-STACK = 2 << 20
+STACK = 5 << 20
 FILES = 0x800000  # `user/os` looks for them there.
 MOST = 3200 * PAGE  # The server has other uses for what is above.
 

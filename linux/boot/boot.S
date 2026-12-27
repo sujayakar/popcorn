@@ -63,7 +63,7 @@
 .set VECTOR_OFFSET, 0x200               # and where its vector registers are
 .set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
-.set PERIOD, 50000000                   # Between two interrupts of the timer: 50 ms if its clock has 1 GHz, as QEMU's
+.set PERIOD, 5000000                    # Between two interrupts of the timer: 5 ms if its clock has 1 GHz, as QEMU's
 .set DEBUG_EXIT, 0xf4
 .set TRAP_STATUS, 0x7f
 
