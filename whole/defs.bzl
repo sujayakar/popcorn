@@ -1,6 +1,5 @@
 """Has antt-core check again all the proofs that the theorem about our boot image rests on."""
 
-load("@rattle//bazel:antt.bzl", "AnttLibraryInfo")
 load("@rattle//bazel:logic.bzl", "LogicInfo")
 
 CachesInfo = provider(
@@ -38,7 +37,7 @@ def _image_theorem_impl(ctx):
     # In the order that the script wants.
     caches = {
         "--klink": ctx.attr.klink[CachesInfo].caches,
-        "--shows": ctx.attr.shows[AnttLibraryInfo].checked,
+        "--shows": depset([ctx.attr.shows[LogicInfo].checked]),
         "--kernel": ctx.attr.kernel[CachesInfo].caches,
         "--worker": ctx.attr.worker[CachesInfo].caches,
         "--ulink": ctx.attr.ulink[CachesInfo].caches,
@@ -67,7 +66,7 @@ image_theorem = rule(
     attrs = {
         "kernel": attr.label(mandatory = True, allow_single_file = [".mir"], aspects = [_caches]),
         "klink": attr.label(mandatory = True, aspects = [_caches]),
-        "shows": attr.label(mandatory = True, providers = [AnttLibraryInfo]),
+        "shows": attr.label(mandatory = True, providers = [LogicInfo]),
         "ulink": attr.label(mandatory = True, aspects = [_caches]),
         "worker": attr.label(mandatory = True, allow_single_file = [".mir"], aspects = [_caches]),
         "_antt": attr.label(default = "@rattle//bazel:antt", executable = True, cfg = "target"),

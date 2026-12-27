@@ -145,7 +145,7 @@ def text(kernel, worker, called):
         f" → {_equal(_list(NAT), f'{wrote} links', bytes_are)}"
         f" → {klinks} → {runs} joins"
         f' → {_equal(_list(NAT), f"{reads} joins", _named("kernel.file"))}'
-        f' → "Cores.Screen.NeverShowsOdd" ({writes} joins)',
+        f' → "Cores.Screen.NeverShowsOdd" {compiled} ({writes} joins)',
         'λ links ran read wrote joins runs reads. "PopcornWhole.Shows.all_of_it"'
         f" {its_limits} {in_code} {its_main} {claim}"
         f' ({_theorem(worker[1])} {{0}}) {refl(BOOL, FALSE)} (λ events it. it) "Popcorn.worker.words" ({wrote} links)'

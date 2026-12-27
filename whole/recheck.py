@@ -21,14 +21,15 @@ import tempfile
 
 import theorem
 
-OLD = [b"Program", b"Quoted-", b"Rattle-"]
+# The last is that of names like `RattlePassed-building-mir`.
+OLD = [b"Program", b"Quoted-", b"Rattle-", b"RattleP"]
 # `shows` is no program, but what puts them together, so it has nothing to rename.
 NEW = {
     "klink": [],
     "shows": [],
-    "kernel": [b"KernelP", b"Kernel-", b"Kernel-"],
-    "worker": [b"WorkerP", b"Worker-", b"Worker-"],
-    "ulink": [b"LinkerP", b"Linker-", b"Linker-"],
+    "kernel": [b"TheKern", b"Kernel-", b"Kernel-", b"KernelP"],
+    "worker": [b"TheWork", b"Worker-", b"Worker-", b"WorkerP"],
+    "ulink": [b"TheLink", b"Linker-", b"Linker-", b"LinkerP"],
 }
 ROOTS = {
     "klink": ["Program", "Rattle-klink-crate-proofs.File"],
@@ -113,7 +114,8 @@ def resting_on(named, is_wanted):
 def content(path):
     """A file without what depends on how it was made."""
     with open(path, "rb") as file:
-        made = (b"--@ digest", b"--@ kernel", b"--@ seal")
+        # `stands` has what may be unfolded where, in an order that varies, and `head` is a checksum of all this.
+        made = (b"--@ digest", b"--@ head", b"--@ kernel", b"--@ seal", b"--@ stands")
         return b"".join(line for line in file if not line.startswith(made))
 
 
@@ -134,19 +136,31 @@ def clashes(found, named, placed):
     return families, own
 
 
-def renamer(families, new):
+def is_program(data, at, modules):
+    """Whether what reads `Program` here is that module, and not the end of `RattleDenotation.Program`, say."""
+    before = data[max(at - 200, 0) : at]
+    # A dot or a letter may be the length of what starts here. Those of other programs' modules end in a module's name,
+    if before.endswith(b"."):
+        before = re.sub(rb"Rattle\.([^.]*)\.specs\b", rb"Rattle-\1-specs", before)
+        return not any(before[start:-1] in modules for start in range(len(before) - 1))
+    # and only the pieces of a module have names so long that their length is a letter.
+    return data.startswith(b"Program.piece'", at) or not re.search(rb"[A-Za-z_]$", before)
+
+
+def renamer(families, new, modules):
     """A module's name stands right behind its length, or before a dot, or alone in a line at the start of the file."""
     words = []
     for name in sorted(families, key=len, reverse=True):
-        # `RattleDenotation.Program` is another than `Program`, and so is a word that ends that way.
-        alone = rb"(?<![A-Za-z]\.)(?<![A-Za-z_])" if name == "Program" else b""
         word = re.escape(name.encode())
-        words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, alone + word + rb"(?=[.\s\x00-\x1f])"]
-    names = re.compile(b"|".join(words))
-    if not words:
-        return lambda data: data
-    known = dict(zip(OLD, new))
-    return lambda data: names.sub(lambda it: known[it[0][:7]] + it[0][7:], data)
+        words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, word + rb"(?=[.\s\x00-\x1f])"]
+    names, known = re.compile(b"|".join(words)), dict(zip(OLD, new))
+
+    def new_name(it):
+        if it[0] == b"Program" and not is_program(it.string, it.start(), modules):
+            return it[0]
+        return known[it[0][:7]] + it[0][7:]
+
+    return lambda data: names.sub(new_name, data) if words else data
 
 
 def rotate(value, by):
@@ -248,9 +262,11 @@ def main():
             found = modules(caches[program])
             named = below(found, ROOTS[program])
             families, own = clashes(found, named, placed)
-            if families and not new:
-                sys.exit(f"{program} was checked with other versions of {sorted(families)}")
-            rename = renames[program] = renamer(families, new)
+            shared = sorted(it for it in families if not new or it.encode()[:7] not in OLD)
+            if shared:
+                sys.exit(f"{program} was checked with other versions of {shared}")
+            all_names = {".".join(it.split(".")[:end]).encode() for it in found for end in range(1, it.count(".") + 2)}
+            rename = renames[program] = renamer(families, new, all_names)
             os.mkdir(f"{work}/{program}")
             programs = []
             for number, name in enumerate(named):
@@ -260,6 +276,9 @@ def main():
                         data = renamed(file.read(), rename)
                     with open(path, "wb") as file:
                         file.write(data)
+                    # It may have kept its own name, and only have others' names changed in it.
+                    if family(name) not in families:
+                        placed[name] = path
                 elif name not in placed:
                     os.symlink(os.path.realpath(found[name]), path)
                     placed[name] = found[name]
