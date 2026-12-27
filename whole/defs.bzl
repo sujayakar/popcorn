@@ -1,5 +1,6 @@
 """Has antt-core check again all the proofs that the theorem about our boot image rests on."""
 
+load("@rattle//bazel:antt.bzl", "AnttLibraryInfo")
 load("@rattle//bazel:logic.bzl", "LogicInfo")
 
 CachesInfo = provider(
@@ -34,15 +35,23 @@ _caches = aspect(
 
 def _image_theorem_impl(ctx):
     output = ctx.actions.declare_file(ctx.label.name + ".txt")
-    kernel, klink = ctx.attr.kernel[CachesInfo].caches, ctx.attr.klink[CachesInfo].caches
+    # In the order that the script wants.
+    caches = {
+        "--klink": ctx.attr.klink[CachesInfo].caches,
+        "--shows": ctx.attr.shows[AnttLibraryInfo].checked,
+        "--kernel": ctx.attr.kernel[CachesInfo].caches,
+        "--worker": ctx.attr.worker[CachesInfo].caches,
+        "--ulink": ctx.attr.ulink[CachesInfo].caches,
+    }
+    files = [ctx.file.kernel, ctx.file.worker]
     arguments = ctx.actions.args()
-    arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core, ctx.file.kernel, output])
-    arguments.add_all("--kernel", kernel, expand_directories = False)
-    arguments.add_all("--klink", klink, expand_directories = False)
+    arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core] + files + [output])
+    for name, its in caches.items():
+        arguments.add_all(name, its, expand_directories = False)
     ctx.actions.run(
         executable = "python3",
         arguments = [arguments],
-        inputs = depset([ctx.file.kernel, ctx.file._script, ctx.file._theorem], transitive = [kernel, klink]),
+        inputs = depset(files + [ctx.file._script, ctx.file._theorem], transitive = caches.values()),
         tools = [ctx.executable._antt, ctx.executable._antt_core],
         outputs = [output],
         execution_requirements = {"cpu:4": "", "resources:memory:11000": ""},
@@ -53,11 +62,14 @@ def _image_theorem_impl(ctx):
     return [DefaultInfo(files = depset([output]))]
 
 image_theorem = rule(
-    doc = "The theorem that klink makes a correct boot image of the very file that the kernel's check wrote, as antt-core prints it.",
+    doc = "The theorem about the image that klink makes of our kernel, with the worker from ulink in it, as antt-core prints it.",
     implementation = _image_theorem_impl,
     attrs = {
         "kernel": attr.label(mandatory = True, allow_single_file = [".mir"], aspects = [_caches]),
         "klink": attr.label(mandatory = True, aspects = [_caches]),
+        "shows": attr.label(mandatory = True, providers = [AnttLibraryInfo]),
+        "ulink": attr.label(mandatory = True, aspects = [_caches]),
+        "worker": attr.label(mandatory = True, allow_single_file = [".mir"], aspects = [_caches]),
         "_antt": attr.label(default = "@rattle//bazel:antt", executable = True, cfg = "target"),
         "_antt_core": attr.label(default = "@rattle//bazel:antt_core", executable = True, cfg = "target"),
         "_script": attr.label(default = ":recheck.py", allow_single_file = True),
