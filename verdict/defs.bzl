@@ -1,4 +1,4 @@
-"""Checks a kernel's whole program, as Rattle's verdict does for a Linux program's."""
+"""Checks a whole program that runs without Linux, as Rattle's verdict does for a Linux program."""
 
 load("@rattle//bazel:logic.bzl", "LogicInfo")
 load("@rattle//bazel:malloc.bzl", "MALLOC_TUNING")
@@ -12,7 +12,7 @@ def _by_checker_impl(_settings, _attr):
     return {_COMPILER: str(_CHECKER)}
 
 # AnTT takes what an earlier step has checked only if the same executable wrote it. So the checker also
-# proves the kernel's crates and the library below them.
+# proves the program's crates and the library below them.
 _by_checker = transition(implementation = _by_checker_impl, inputs = [], outputs = [_COMPILER])
 
 def _by_prebuilt_impl(_settings, _attr):
@@ -58,13 +58,13 @@ def _verdict_impl(ctx):
         outputs = [output, cache],
         env = MALLOC_TUNING,
         execution_requirements = {"cpu:4": "", "resources:memory:8000": ""},
-        mnemonic = "KernelVerdict",
+        mnemonic = "ProgramVerdict",
         progress_message = "Checking the whole program %{label}",
     )
     return [DefaultInfo(files = depset([output]))]
 
-kernel_verdict = rule(
-    doc = "The MIR of a kernel and of all below it, once `main`'s contract is proved of it on a machine without Linux.",
+program_verdict = rule(
+    doc = "The MIR of a kernel or a user program and of all below it, once `main`'s contract is proved of it without Linux.",
     implementation = _verdict_impl,
     attrs = {
         "crate": attr.label(mandatory = True, providers = [ProofInfo], cfg = _by_checker),
