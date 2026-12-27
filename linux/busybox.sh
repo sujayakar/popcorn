@@ -24,11 +24,9 @@ ln -s "/usr/include/$(uname -m)-linux-gnu/asm" headers/asm
 # rest are for a network, users, modules and services, which there are none of.
 make defconfig > /dev/null
 off() { for it; do sed -i "s/^CONFIG_$it=y/# CONFIG_$it is not set/" .config; done; }
-off TC $(sed -n '/^# Networking Utilities/,/^# Process Utilities/s/^CONFIG_\([A-Z0-9_]*\)=y/\1/p' .config)
-off $(sed -n '/^# Login\/Password/,/^# Linux Ext2/s/^CONFIG_\([A-Z0-9_]*\)=y/\1/p' .config)
-off $(sed -n '/^# Linux Module/,/^# Linux System/s/^CONFIG_\([A-Z0-9_]*\)=y/\1/p' .config)
-off $(sed -n '/^# Mail Utilities/,/^# Networking/s/^CONFIG_\([A-Z0-9_]*\)=y/\1/p' .config)
-off $(sed -n '/^# Print Utilities/,/^# Shells/s/^CONFIG_\([A-Z0-9_]*\)=y/\1/p' .config)
+group() { sed -n "/^# $1/,/^# $2/s/^CONFIG_\\([A-Z0-9_]*\\)=y/\\1/p" .config; }
+off TC $(group 'Login\/Password' 'Linux Ext2') $(group 'Linux Module' 'Linux System') \
+    $(group 'Networking Utilities' 'Process Utilities')
 yes '' 2> /dev/null | make oldconfig > /dev/null || true
 
 # It can run at any address, since the kernel has the one that programs usually get. BusyBox also links with the compiler
