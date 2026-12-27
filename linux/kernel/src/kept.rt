@@ -1,0 +1,222 @@
+//! What the kernel keeps of a process, and what the kernel does for one.
+//!
+//! Each of these is one step. Whoever does one has the process to itself, and also the one thing that the step is about,
+//! if there is such a thing.
+
+use crate::asking::Answer;
+use crate::registers;
+use crate::shared::Shared;
+use os::frames::{PAGE, Page};
+use os::session::Session;
+use os::space::{PLACES, Space};
+use system::channel::Channel;
+use system::passing::{Received, Sent};
+use system::process::{Budget, Estate, Process};
+
+/// The place of a process's registers, right after those of its memory.
+pub const REGISTERS: usize = PLACES;
+
+#[derive(Drop)]
+pub struct Kept {
+    pub process: Process,
+    /// While these are here, the process goes about its own business. Without them, it stands still, and only then can its
+    /// maker give it pages or take them.
+    pub registers: Option<&'static mut Page>,
+    /// Its traps are for its maker, and not for the kernel.
+    pub is_supervised: bool,
+    /// Nobody else can reach these, so they need no lock.
+    pub space: Space,
+    /// What it has ended with.
+    pub status: Option<u8>,
+}
+
+impl Kept {
+    /// Runs the process until it traps, or its time is up. That is a turn of its own.
+    pub fn run(&mut self, session: &mut Session) {
+        if let Some(page) = &mut self.registers {
+            session.run(page, &mut self.space);
+        }
+    }
+
+    pub fn reply(&mut self, answer: Answer) {
+        if let Some(page) = &mut self.registers {
+            registers::answer(page, answer);
+        }
+    }
+
+    /// One that has to wait gets no answer yet, and asks again on its next turn.
+    pub fn send(&mut self, channel: &mut Channel, words: [u64; 4], passed: Option<usize>) {
+        match self.process.send(channel, words, passed) {
+            Sent::Done => self.reply(Answer::Done),
+            Sent::Refused => self.reply(Answer::Refused),
+            Sent::Closed => self.reply(Answer::Closed),
+            Sent::Full => {}
+        }
+    }
+
+    pub fn receive(&mut self, channel: &mut Channel) {
+        match self.process.receive(channel) {
+            Received::Done(words, passed) => self.reply(Answer::Received { words, passed }),
+            Received::Refused => self.reply(Answer::Refused),
+            Received::Closed => self.reply(Answer::Closed),
+            Received::Empty => {}
+        }
+    }
+
+    pub fn close(&mut self, handle: usize) {
+        let answer = if self.process.close(handle) { Answer::Done } else { Answer::Refused };
+        self.reply(answer);
+    }
+
+    /// Opens a channel at this place, unless the process has no room for it or can't afford it.
+    pub fn connect(&mut self, at: usize) -> Option<Channel> {
+        match self.process.connect(at as u32) {
+            Some((sender, receiver)) => {
+                self.reply(Answer::Opened { sender, receiver });
+                Some(Channel::open())
+            }
+            None => {
+                self.reply(Answer::Refused);
+                None
+            }
+        }
+    }
+
+    /// Closes the next end that there is to close. The channel is gone once both ends are.
+    pub fn close_next(&mut self, channel: &mut Channel) -> bool {
+        self.process.close_next(channel);
+        channel.is_open()
+    }
+
+    /// Makes a process in this slot, which has no process now. It stands still at first.
+    pub fn spawn(&mut self, is_supervised: bool, handles: u16, budget: Budget, at: usize) -> Option<Kept> {
+        match self.process.spawn(Estate { pages: 0, handles, budget }, at as u32) {
+            Some((child, process)) => {
+                self.reply(Answer::Spawned { child });
+                let space = unsafe { Space::of(at) };
+                Some(Kept { process, registers: None, is_supervised, space, status: None })
+            }
+            None => {
+                self.reply(Answer::Refused);
+                None
+            }
+        }
+    }
+
+    /// If the child is over, this one takes back what it had.
+    pub fn take_back(&mut self, child: usize, other: &Kept, answer: Option<Answer>) -> bool {
+        let Some(budget) = other.process.is_over() else { return false };
+        self.process.take_back(child, budget);
+        if let Some(answer) = answer {
+            self.reply(answer);
+        }
+        true
+    }
+
+    /// Moves a page to the child. A page is always in one place only, so no two processes ever have the same one.
+    pub fn give(&mut self, other: &mut Kept, mine: usize, its: usize) -> Answer {
+        if !other.stands_still() {
+            return Answer::Refused;
+        }
+        let Some(page) = self.space.take(mine) else { return Answer::Refused };
+        if its == REGISTERS {
+            other.registers = Some(page);
+            return Answer::Done;
+        }
+        if let Some(page) = other.space.put(its, page) {
+            self.space.put(mine, page);
+            return Answer::Refused;
+        }
+        Answer::Done
+    }
+
+    /// Moves a page back from the child.
+    pub fn take(&mut self, other: &mut Kept, its: usize, mine: usize) -> Answer {
+        if !self.space.is_empty_at(mine) {
+            return Answer::Refused;
+        }
+        let page = if its == REGISTERS {
+            match &other.registers {
+                Some(page) if other.is_supervised => {
+                    if !registers::has_stopped(page) {
+                        return Answer::Busy;
+                    }
+                }
+                _ => return Answer::Refused,
+            }
+            other.registers.take()
+        } else if other.stands_still() {
+            other.space.take(its)
+        } else {
+            None
+        };
+        match page {
+            Some(page) => {
+                self.space.put(mine, page);
+                Answer::Done
+            }
+            None => Answer::Refused,
+        }
+    }
+
+    pub fn stop(&mut self) -> Answer {
+        match &mut self.registers {
+            Some(page) if self.is_supervised => {
+                registers::stop(page);
+                Answer::Done
+            }
+            _ => Answer::Refused,
+        }
+    }
+
+    pub fn stands_still(&self) -> bool {
+        self.process.is_running() && self.registers.is_none()
+    }
+
+    /// Gets this page at this place, blank, whatever another process may have left there. If it may not, that is the
+    /// result.
+    pub fn allocate(&mut self, place: usize, page: &'static mut Page) -> Option<&'static mut Page> {
+        page.words = [0; PAGE];
+        if !self.process.may_have_page() {
+            self.reply(Answer::Refused);
+            return Some(page);
+        }
+        if let Some(page) = self.space.put(place, page) {
+            self.reply(Answer::Refused);
+            return Some(page);
+        }
+        self.process.pay_page();
+        self.reply(Answer::Done);
+        None
+    }
+
+    /// Gives up the page at this place, if there is one.
+    pub fn free(&mut self, place: usize) -> Option<&'static mut Page> {
+        let page = self.space.take(place);
+        match page {
+            Some(_) => {
+                self.process.regain_page();
+                self.reply(Answer::Done);
+            }
+            None => self.reply(Answer::Refused),
+        }
+        page
+    }
+
+    /// The process is over, and all its pages are free.
+    pub fn exit(&mut self, status: u8, shared: &Shared) {
+        let mut count = 0;
+        for place in 0..PLACES {
+            if let Some(page) = self.space.take(place) {
+                shared.give_page(page);
+                count += 1;
+            }
+        }
+        if let Some(page) = self.registers.take() {
+            shared.give_page(page);
+            count += 1;
+        }
+        self.process.end(count);
+        self.status = Some(status);
+    }
+}

@@ -1,0 +1,87 @@
+//! Links a program for a process of the kernel in `../../kernel`, from the MIR that the compiler writes for each crate.
+//! It is `//user/quick` for a kernel with real pages: a process may be large, and it starts with all of its memory in
+//! place. Nothing here is proved.
+//!
+//! It writes the memory from the process's first place on, with zeros for the variables that start so. `../image.py` adds
+//! a stack, and needs to know where the program starts. So that is what this prints.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod stubs;
+
+use base::{ItemId, Name};
+use cli::header::Kind;
+use cli::{disk, messages, steps};
+use codegen::Unit;
+use compile_errors::CompileError;
+use limits::CompilationConfig;
+use mir_library::Foreign;
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+use picture::fields_of;
+use pool::Pool;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: link CRATE OUTPUT MIR...";
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
+    cli::finish(run(&words))
+}
+
+fn run(words: &[&str]) -> Result<(), String> {
+    let [name, output, paths @ ..] = words else {
+        return Err(String::from(USAGE));
+    };
+    let limits = CompilationConfig::default();
+    let mut crates = Vec::new();
+    for path in paths {
+        let (_, (unit, _foreign)) =
+            disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)?;
+        crates.push(unit);
+    }
+    steps::check_ids(&crates, name)?;
+    let main = ItemId::root(name).child("main");
+    let pool = Pool::new(1);
+
+    let own = compiling::compile(&crates, &[], main, limits, false, &pool).map_err(|it| describe(&it))?;
+    let first = stubs::object(compiling::declared(&own, main), tables::stack_reserve() as i32);
+    let all = compiling::complete(first, own, byte_routines(), limits).map_err(|it| describe(&it))?;
+    let file = match link::link(&all, &pool) {
+        Ok(file) => file.to_vec(),
+        Err(error) => return Err(format!("error: {}", messages::link_error(&error, "main"))),
+    };
+
+    // Each address in the file is also an offset.
+    let fields = fields_of(&file);
+    let mut memory = file[..fields.file_end as usize].to_vec();
+    memory.resize(fields.memory_end as usize, 0);
+    println!("{}", fields.entry);
+    disk::write(output, &memory)
+}
+
+fn describe(error: &CompileError) -> String {
+    match error {
+        CompileError::Build(error) => format!("error: {}", messages::build_error(error, "main")),
+        _ => format!("error: {}", compile_errors::describe(error)),
+    }
+}
+
+/// The compiler's own, since ring 3 has the vector registers here.
+fn byte_routines() -> Object {
+    Object::new(
+        vec![
+            routine(Runtime::Copy, "_copy", x64_backend::copy_routine()),
+            routine(Runtime::Fill, "_fill", x64_backend::fill_routine()),
+            routine(Runtime::Compare, "_compare", x64_backend::compare_routine()),
+            routine(Runtime::Remainder, "_remainder", x64_backend::remainder_routine()),
+        ],
+        Vec::new(),
+    )
+}
+
+pub fn routine(symbol: Runtime, name: &str, code: Code) -> Definition {
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}

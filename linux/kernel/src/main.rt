@@ -1,0 +1,69 @@
+//! A kernel for a prototype of the Linux layer. It is `../../../kernel` with real pages, with processes that supervise
+//! their children, and with the serial port for the first process. `../../README.md` says what that is for and what it
+//! will mean for the proofs. Nothing here is proved.
+//!
+//! It runs in ring 0, on every core that `../../boot` sets up, and there is one of it. The first process comes with the
+//! image. The machine ends when that does.
+
+#![targets("x86_64-linux")]
+
+mod asking;
+mod kept;
+mod memory;
+mod objects;
+mod registers;
+mod shared;
+mod steps;
+mod turns;
+
+use core::mem::forget_linear;
+use kept::Kept;
+use memory::MEMORY;
+use objects::Slot;
+use os::session;
+use os::threads::{self, Work};
+use shared::{CORES, SHARED, Shared};
+
+/// `../../../klink` calls this on the first core, and reports the result to QEMU: what the first process has ended with,
+/// or the number of its trap.
+fn main() -> u8 {
+    let Some(memory) = MEMORY.take() else { return 1 };
+    let (shared, first) = memory.open();
+    if let Err(unused) = SHARED.set(shared) {
+        // Nobody else sets it.
+        unsafe { forget_linear(unused) };
+    }
+    let Some(shared) = SHARED.get() else { return 1 };
+    for _ in 1..CORES {
+        threads::start::<Helper>();
+    }
+    let mut slot = Slot { at: 0, body: Some(first) };
+    let mut console = session::start();
+    // This core has no turns for others, so that whoever supervises them doesn't have to wait for one to pass.
+    loop {
+        turns::turn(&mut slot, shared, &mut console, true);
+        if let Some(status) = ended(&slot) {
+            return status;
+        }
+    }
+}
+
+fn ended(slot: &Slot) -> Option<u8> {
+    match &slot.body {
+        Some(kept) => kept.status,
+        None => Some(1),
+    }
+}
+
+/// What the other cores do.
+struct Helper {}
+
+impl Work for Helper {
+    fn work() {
+        let Some(shared) = SHARED.get() else { return };
+        let mut session = session::start();
+        loop {
+            turns::round(shared, &mut session);
+        }
+    }
+}

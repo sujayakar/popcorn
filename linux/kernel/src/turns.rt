@@ -1,0 +1,60 @@
+//! Gives the processes their turns. Every core does this at once.
+//!
+//! On its turn, a process runs in ring 3 for a while, or the kernel does the next thing for it. Whoever does that has
+//! taken the locks of the process and of what the turn is about. If another core has one of those just now, nothing
+//! happens, and the process asks again on its next turn. No core ever waits while it holds a lock, so nothing can get
+//! stuck.
+
+use crate::shared::{SLOTS, Shared};
+use crate::objects::Slot;
+use crate::steps::Need;
+use os::session::Session;
+
+/// Gives every process a turn that no other core has just now. The first belongs to the first core.
+pub fn round(shared: &Shared, session: &mut Session) {
+    for at in 1..SLOTS {
+        if let Some(slot) = shared.slot(at) {
+            turn(slot, shared, session, false);
+            shared.give_slot(slot);
+        }
+    }
+}
+
+/// `has_ports` is for the first process.
+pub fn turn(slot: &mut Slot, shared: &Shared, session: &mut Session, has_ports: bool) {
+    let Some(kept) = &mut slot.body else { return };
+    if kept.can_run() {
+        kept.run(session);
+        return;
+    }
+    match kept.needs() {
+        Need::Nothing => kept.alone(shared),
+        Need::Ports => kept.on_ports(if has_ports { Some(session) } else { None }),
+        Need::Line(at) => {
+            if let Some(line) = shared.line(at) {
+                kept.on_line(at, &mut line.channel);
+                shared.give_line(line);
+            }
+        }
+        Need::FreeLine => {
+            if let Some(line) = shared.free_line() {
+                kept.on_line(line.at, &mut line.channel);
+                shared.give_line(line);
+            }
+        }
+        Need::Slot(at) => match shared.slot(at) {
+            Some(other) => {
+                kept.on_slot(at, &mut other.body, shared);
+                shared.give_slot(other);
+            }
+            // Another core runs it, or is just looking at it.
+            None => kept.on_busy_slot(),
+        },
+        Need::FreeSlot => {
+            if let Some(other) = shared.free_slot() {
+                kept.on_slot(other.at, &mut other.body, shared);
+                shared.give_slot(other);
+            }
+        }
+    }
+}

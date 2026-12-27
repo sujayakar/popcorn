@@ -1,0 +1,206 @@
+//! What a program has in its memory, and how the server gets at that.
+//!
+//! While a program stands still, the server takes a page of it, reads or writes that, and gives it back. The program
+//! can't tell.
+
+use crate::errors::{EFAULT, ENAMETOOLONG, ENOMEM, Stop, fail};
+use os::{Child, PAGE, PLACES, Page, Place, START};
+
+/// The end of what a program can have.
+pub const END: u64 = (START + PLACES * PAGE) as u64;
+
+/// Where the server puts the pages that it looks at.
+pub struct Hands {
+    pub one: Option<Place>,
+    pub other: Option<Place>,
+}
+
+/// Which of its places have a page.
+#[derive(Clone, Copy)]
+pub struct Map {
+    bits: [u64; PLACES / 64],
+}
+
+impl Map {
+    pub fn new() -> Map {
+        Map { bits: [0; PLACES / 64] }
+    }
+
+    pub fn has(&self, place: usize) -> bool {
+        place < PLACES && (self.bits[place / 64] >> (place % 64)) & 1 == 1
+    }
+
+    fn add(&mut self, place: usize) {
+        self.bits[place / 64] |= 1 << (place % 64);
+    }
+
+    fn remove(&mut self, place: usize) {
+        self.bits[place / 64] &= !(1 << (place % 64));
+    }
+
+    /// So many empty places in a row, as high as there are below `top`, but not below `bottom`.
+    pub fn find(&self, count: usize, bottom: usize, top: usize) -> Option<usize> {
+        let mut place = top;
+        let mut free = 0;
+        while place > bottom {
+            place -= 1;
+            if self.has(place) {
+                free = 0;
+            } else {
+                free += 1;
+                if free == count {
+                    return Some(place);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A program's memory: the process that has it, and the server's list of what is there.
+pub struct Memory {
+    pub child: Child,
+    pub map: Map,
+}
+
+pub fn place_of(address: u64) -> Result<usize, Stop> {
+    if address < START as u64 || address >= END {
+        return fail(EFAULT);
+    }
+    Ok((address as usize - START) / PAGE)
+}
+
+impl Memory {
+    fn fetch(&mut self, place: usize, hand: &mut Option<Place>) -> Result<Page, Stop> {
+        if !self.map.has(place) {
+            return fail(EFAULT);
+        }
+        let Some(at) = hand.take() else { return fail(EFAULT) };
+        match self.child.take(place, at) {
+            Ok(page) => Ok(page),
+            Err(at) => {
+                *hand = Some(at);
+                fail(EFAULT)
+            }
+        }
+    }
+
+    /// Gives the page to the program, and frees it if it can't have it.
+    fn put(&mut self, page: Page, place: usize, hand: &mut Option<Place>) -> Result<(), Stop> {
+        match self.child.give(page, place) {
+            Ok(at) => {
+                *hand = Some(at);
+                self.map.add(place);
+                Ok(())
+            }
+            Err(page) => {
+                *hand = Some(os::free(page));
+                fail(ENOMEM)
+            }
+        }
+    }
+
+    /// Reads the program's memory from this address on.
+    pub fn read(&mut self, hands: &mut Hands, from: u64, into: &mut [u8]) -> Result<(), Stop> {
+        let mut done = 0;
+        while done < into.len() {
+            let address = from.wrapping_add(done as u64);
+            let place = place_of(address)?;
+            let start = address as usize % PAGE;
+            let count = (PAGE - start).min(into.len() - done);
+            let page = self.fetch(place, &mut hands.one)?;
+            into[done..done + count].copy_from_slice(&page.bytes()[start..start + count]);
+            self.put(page, place, &mut hands.one)?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, hands: &mut Hands, to: u64, from: &[u8]) -> Result<(), Stop> {
+        let mut done = 0;
+        while done < from.len() {
+            let address = to.wrapping_add(done as u64);
+            let place = place_of(address)?;
+            let start = address as usize % PAGE;
+            let count = (PAGE - start).min(from.len() - done);
+            let mut page = self.fetch(place, &mut hands.one)?;
+            page.bytes_mut()[start..start + count].copy_from_slice(&from[done..done + count]);
+            self.put(page, place, &mut hands.one)?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    pub fn read_word(&mut self, hands: &mut Hands, from: u64) -> Result<u64, Stop> {
+        let mut bytes = [0; 8];
+        self.read(hands, from, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Reads up to a zero, which isn't counted.
+    pub fn read_text(&mut self, hands: &mut Hands, from: u64, into: &mut [u8]) -> Result<usize, Stop> {
+        let mut done = 0;
+        while done < into.len() {
+            let address = from.wrapping_add(done as u64);
+            let count = (PAGE - address as usize % PAGE).min(into.len() - done).min(256);
+            self.read(hands, address, &mut into[done..done + count])?;
+            for i in done..done + count {
+                if into[i] == 0 {
+                    return Ok(i);
+                }
+            }
+            done += count;
+        }
+        fail(ENAMETOOLONG)
+    }
+
+    /// Adds a blank page.
+    pub fn add_blank(&mut self, hands: &mut Hands, place: usize) -> Result<(), Stop> {
+        let page = blank(&mut hands.one)?;
+        self.put(page, place, &mut hands.one)
+    }
+
+    /// Adds a page with this in it.
+    pub fn add(&mut self, hands: &mut Hands, place: usize, page: Page) -> Result<(), Stop> {
+        self.put(page, place, &mut hands.one)
+    }
+
+    pub fn remove(&mut self, hands: &mut Hands, place: usize) {
+        if let Ok(page) = self.fetch(place, &mut hands.one) {
+            hands.one = Some(os::free(page));
+            self.map.remove(place);
+        }
+    }
+
+    /// Gives `other`, which is new, a copy of each page.
+    pub fn copy_to(&mut self, hands: &mut Hands, other: &mut Memory) -> Result<(), Stop> {
+        for place in 0..PLACES {
+            if self.map.has(place) {
+                let mut copy = blank(&mut hands.other)?;
+                match self.fetch(place, &mut hands.one) {
+                    Ok(page) => {
+                        *copy.words_mut() = *page.words();
+                        self.put(page, place, &mut hands.one)?;
+                    }
+                    Err(stop) => {
+                        hands.other = Some(os::free(copy));
+                        return Err(stop);
+                    }
+                }
+                other.put(copy, place, &mut hands.other)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn blank(hand: &mut Option<Place>) -> Result<Page, Stop> {
+    let Some(at) = hand.take() else { return fail(ENOMEM) };
+    match os::allocate(at) {
+        Ok(page) => Ok(page),
+        Err(at) => {
+            *hand = Some(at);
+            fail(ENOMEM)
+        }
+    }
+}

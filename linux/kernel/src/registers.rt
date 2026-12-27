@@ -1,0 +1,115 @@
+//! The registers of a process that isn't running, and what such a process asks for.
+//!
+//! They are in a page, which belongs to the process as its memory does. While a supervised process stands still, its
+//! maker may have that page, and write anything to it. So nothing in it is to be relied on.
+//!
+//! A process asks with `ud2`, an instruction that always traps. `rax` has the call's number, and rdi, rsi, rdx, r10, r8, r9
+//! and rbx have the words 1 to 7. The answer is in the same registers.
+
+use crate::asking::{Answer, Ask};
+use os::frames::Page;
+use system::process::Budget;
+
+const R10: usize = 5;
+const R9: usize = 6;
+const R8: usize = 7;
+const RDI: usize = 9;
+const RSI: usize = 10;
+const RDX: usize = 11;
+const RBX: usize = 13;
+const RAX: usize = 14;
+/// Why it stopped: the number of its trap.
+const VECTOR: usize = 15;
+const RIP: usize = 17;
+
+/// The trap of an undefined instruction.
+const CALL: u64 = 6;
+
+/// The timer's. A process that this has stopped goes on.
+const TIMER: u64 = 32;
+
+/// No trap has this number. It is for a process that its maker has stopped.
+const STOPPED: u64 = 33;
+
+/// It has trapped, for a call or a fault, or was stopped. So it can't go on until someone has dealt with that.
+pub fn has_stopped(page: &Page) -> bool {
+    page.words[VECTOR] != TIMER
+}
+
+pub fn stop(page: &mut Page) {
+    if !has_stopped(page) {
+        page.words[VECTOR] = STOPPED;
+    }
+}
+
+/// What it has stopped for.
+pub fn ask(page: &Page) -> Ask {
+    let word = |at: usize| page.words[at];
+    let place = |at: usize| page.words[at] as usize;
+    if word(VECTOR) != CALL {
+        return Ask::Exit { status: (word(VECTOR) % 0x40) as u8 };
+    }
+    match word(RAX) {
+        0 => Ask::Exit { status: (word(RDI) % 0x100) as u8 },
+        0x10 => {
+            let passed = if word(RDX) == 0 { None } else { Some(place(RSI)) };
+            Ask::Send { handle: place(RDI), words: [word(R10), word(R8), word(R9), word(RBX)], passed }
+        }
+        0x11 => Ask::Receive { handle: place(RDI) },
+        0x12 => Ask::Close { handle: place(RDI) },
+        0x13 => Ask::Connect,
+        0x14 => Ask::Spawn {
+            is_supervised: word(RDI) != 0,
+            handles: (word(RDX) % 0x1_0000) as u16,
+            budget: Budget { pages: place(R10), slots: place(R8) },
+        },
+        0x15 => Ask::Wait { child: place(RDI) },
+        0x16 => Ask::Allocate { place: place(RDI) },
+        0x17 => Ask::Free { place: place(RDI) },
+        0x18 => Ask::Give { child: place(RDI), mine: place(RSI), its: place(RDX) },
+        0x19 => Ask::Take { child: place(RDI), its: place(RSI), mine: place(RDX) },
+        0x1a => Ask::Stop { child: place(RDI) },
+        0x1b => Ask::Read { port: word(RDI) },
+        0x1c => Ask::Write { port: word(RDI), value: word(RSI) },
+        _ => Ask::Exit { status: CALL as u8 },
+    }
+}
+
+/// It goes on after its `ud2`, with this answer.
+pub fn answer(page: &mut Page, answer: Answer) {
+    let status = match answer {
+        Answer::Done => 0,
+        Answer::Refused => 1,
+        Answer::Closed => 2,
+        Answer::Busy => 3,
+        Answer::Opened { sender, receiver } => {
+            page.words[RDI] = sender as u64;
+            page.words[RSI] = receiver as u64;
+            0
+        }
+        Answer::Spawned { child } => {
+            page.words[RDI] = child as u64;
+            0
+        }
+        Answer::Received { words, passed } => {
+            page.words[R10] = words[0];
+            page.words[R8] = words[1];
+            page.words[R9] = words[2];
+            page.words[RBX] = words[3];
+            if let Some(handle) = passed {
+                page.words[RSI] = handle as u64;
+                page.words[RDX] = 1;
+            } else {
+                page.words[RDX] = 0;
+            }
+            0
+        }
+        Answer::Byte(byte) => {
+            page.words[RDI] = byte as u64;
+            0
+        }
+    };
+    page.words[RAX] = status;
+    page.words[VECTOR] = TIMER;
+    page.words[RIP] = page.words[RIP].wrapping_add(2);
+}

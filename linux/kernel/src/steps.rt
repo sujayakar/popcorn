@@ -1,0 +1,235 @@
+//! The turns in which the kernel does something for a process: the next thing that the process has asked for, or what
+//! is left to do once it has ended.
+//!
+//! What a turn needs beside the process is a line, another slot or neither. There is a function here for each. It
+//! looks again at what the process needs, so it doesn't matter how the caller has picked the thing. If that is the
+//! wrong one, nothing happens.
+
+use crate::asking::{Answer, Ask};
+use crate::kept::{Kept, REGISTERS};
+use crate::registers;
+use crate::shared::Shared;
+use os::session::Session;
+use system::channel::{Channel, End, Side};
+
+/// What a process needs for its next turn.
+pub enum Need {
+    Nothing,
+    Ports,
+    Line(usize),
+    FreeLine,
+    Slot(usize),
+    FreeSlot,
+}
+
+/// The serial port's.
+const FIRST_PORT: u64 = 0x3f8;
+const LAST_PORT: u64 = 0x3ff;
+
+impl Kept {
+    /// Whether it goes on in ring 3 on its next turn.
+    pub fn can_run(&self) -> bool {
+        if self.process.next_to_close().is_some() || !self.process.is_running() {
+            return false;
+        }
+        match &self.registers {
+            Some(page) => !registers::has_stopped(page),
+            None => false,
+        }
+    }
+
+    pub fn needs(&self) -> Need {
+        if let Some(end) = self.process.next_to_close() {
+            return Need::Line(end.channel as usize);
+        }
+        if !self.process.is_running() {
+            return match self.process.first_child() {
+                Some((_, at)) => Need::Slot(at as usize),
+                None => Need::Nothing,
+            };
+        }
+        let Some(ask) = self.asks() else { return Need::Nothing };
+        match ask {
+            Ask::Send { handle, .. } | Ask::Receive { handle } => match self.process.look(handle) {
+                Some(end) => Need::Line(end.channel as usize),
+                None => Need::Nothing,
+            },
+            Ask::Connect => Need::FreeLine,
+            Ask::Spawn { .. } => Need::FreeSlot,
+            Ask::Wait { child } | Ask::Give { child, .. } | Ask::Take { child, .. } | Ask::Stop { child } => {
+                match self.process.child(child) {
+                    Some(at) => Need::Slot(at as usize),
+                    None => Need::Nothing,
+                }
+            }
+            Ask::Read { .. } | Ask::Write { .. } => Need::Ports,
+            _ => Need::Nothing,
+        }
+    }
+
+    /// What it asks the kernel for, if it is its turn to. What a supervised process has trapped on is for its maker.
+    fn asks(&self) -> Option<Ask> {
+        if self.process.next_to_close().is_some() || !self.process.is_running() || self.is_supervised {
+            return None;
+        }
+        match &self.registers {
+            Some(page) if registers::has_stopped(page) => Some(registers::ask(page)),
+            _ => None,
+        }
+    }
+
+    /// A turn that needs nothing else. The free pages come and go here.
+    pub fn alone(&mut self, shared: &Shared) {
+        let Some(ask) = self.asks() else { return };
+        match ask {
+            Ask::Send { handle, .. } => {
+                if let Some(End { side: Side::Sending, .. }) = self.process.look(handle) {
+                    return;
+                }
+                self.reply(Answer::Refused);
+            }
+            Ask::Receive { handle } => {
+                if let Some(End { side: Side::Receiving, .. }) = self.process.look(handle) {
+                    return;
+                }
+                self.reply(Answer::Refused);
+            }
+            Ask::Wait { child } | Ask::Give { child, .. } | Ask::Take { child, .. } | Ask::Stop { child } => {
+                if self.process.child(child).is_some() {
+                    return;
+                }
+                self.reply(Answer::Refused);
+            }
+            Ask::Close { handle } => self.close(handle),
+            Ask::Allocate { place } => {
+                let Some(page) = shared.free_page() else { return };
+                if let Some(page) = self.allocate(place, page) {
+                    shared.give_page(page);
+                }
+            }
+            Ask::Free { place } => {
+                if let Some(page) = self.free(place) {
+                    shared.give_page(page);
+                }
+            }
+            Ask::Exit { status } => self.exit(status, shared),
+            Ask::Connect | Ask::Spawn { .. } | Ask::Read { .. } | Ask::Write { .. } => {}
+        }
+    }
+
+    /// A turn with the machine's ports, if it has any.
+    pub fn on_ports(&mut self, ports: Option<&mut Session>) {
+        let answer = match (self.asks(), ports) {
+            (Some(Ask::Read { port }), Some(session)) if has_port(port) => Answer::Byte(session.inb(port as u16)),
+            (Some(Ask::Write { port, value }), Some(session)) if has_port(port) => {
+                unsafe { session.outb(port as u16, (value % 0x100) as u8) };
+                Answer::Done
+            }
+            _ => Answer::Refused,
+        };
+        self.reply(answer);
+    }
+
+    /// A turn with the line at this place.
+    pub fn on_line(&mut self, at: usize, body: &mut Option<Channel>) {
+        if let Some(end) = self.process.next_to_close() {
+            let Some(channel) = body else { return };
+            if end.channel as usize != at {
+                return;
+            }
+            if !self.close_next(channel) {
+                *body = None;
+            }
+            return;
+        }
+        let Some(ask) = self.asks() else { return };
+        match (ask, body) {
+            (Ask::Send { handle, words, passed }, Some(channel)) => {
+                let Some(End { side: Side::Sending, channel: there }) = self.process.look(handle) else {
+                    self.reply(Answer::Refused);
+                    return;
+                };
+                if there as usize == at {
+                    self.send(channel, words, passed);
+                }
+            }
+            (Ask::Receive { handle }, Some(channel)) => {
+                let Some(End { side: Side::Receiving, channel: there }) = self.process.look(handle) else {
+                    self.reply(Answer::Refused);
+                    return;
+                };
+                if there as usize == at {
+                    self.receive(channel);
+                }
+            }
+            (Ask::Connect, body @ None) => *body = self.connect(at),
+            _ => {}
+        }
+    }
+
+    /// A turn with the slot at this place, which isn't its own.
+    pub fn on_slot(&mut self, at: usize, body: &mut Option<Kept>, shared: &Shared) {
+        if self.process.next_to_close().is_none() && !self.process.is_running() {
+            let Some((child, there)) = self.process.first_child() else { return };
+            let Some(other) = body else { return };
+            if there as usize != at {
+                return;
+            }
+            if other.stands_still() || other.process.is_running() && other.is_supervised {
+                other.exit(0, shared);
+            }
+            if self.take_back(child, other, None) {
+                *body = None;
+            }
+            return;
+        }
+        let Some(ask) = self.asks() else { return };
+        if let Ask::Spawn { is_supervised, handles, budget } = ask {
+            if body.is_none() {
+                *body = self.spawn(is_supervised, handles, budget, at);
+            }
+            return;
+        }
+        let child = match ask {
+            Ask::Wait { child } | Ask::Give { child, .. } | Ask::Take { child, .. } | Ask::Stop { child } => child,
+            _ => return,
+        };
+        let Some(there) = self.process.child(child) else { return };
+        let Some(other) = body else { return };
+        if there as usize != at {
+            return;
+        }
+        match ask {
+            Ask::Wait { .. } => {
+                // Nobody but this one could ever have it go on.
+                if other.stands_still() {
+                    other.exit(0, shared);
+                }
+                if self.take_back(child, other, Some(Answer::Done)) {
+                    *body = None;
+                }
+            }
+            Ask::Give { mine, its, .. } => {
+                let answer = self.give(other, mine, its);
+                self.reply(answer);
+            }
+            Ask::Take { mine, its, .. } => {
+                let answer = self.take(other, its, mine);
+                self.reply(answer);
+            }
+            Ask::Stop { .. } => self.reply(other.stop()),
+            _ => {}
+        }
+    }
+
+    /// Whoever asks whether a child has trapped doesn't wait for one that runs.
+    pub fn on_busy_slot(&mut self) {
+        if let Some(Ask::Take { its: REGISTERS, .. }) = self.asks() {
+            self.reply(Answer::Busy);
+        }
+    }
+}
+
+fn has_port(port: u64) -> bool {
+    FIRST_PORT <= port && port <= LAST_PORT
+}

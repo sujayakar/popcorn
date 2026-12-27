@@ -1,0 +1,212 @@
+//! The terminal, on the first serial port. The server polls it, as the kernel doesn't tell of interrupts.
+
+use crate::errors::Stop;
+
+const DATA: u16 = 0x3f8;
+const INTERRUPT_ENABLE: u16 = 0x3f9;
+const FIFO_CONTROL: u16 = 0x3fa;
+const LINE_CONTROL: u16 = 0x3fb;
+const MODEM_CONTROL: u16 = 0x3fc;
+const LINE_STATUS: u16 = 0x3fd;
+
+/// In `LINE_STATUS`, whether there is a byte to read, and whether the port has sent all that it was given.
+const HAS_KEY: u8 = 0x01;
+const IS_EMPTY: u8 = 0x20;
+
+/// How many bytes the port takes at once then.
+const FIFO: usize = 16;
+
+const ROOM: usize = 1024;
+
+// The settings that matter here, as in Linux's `struct termios`
+const ICRNL: u32 = 0x100;
+const OPOST: u32 = 0x1;
+const ONLCR: u32 = 0x4;
+const ISIG: u32 = 0x1;
+const ICANON: u32 = 0x2;
+const ECHO: u32 = 0x8;
+const VMIN: usize = 6;
+
+pub const SETTINGS: usize = 36;
+
+pub struct Console {
+    input: u32,
+    output: u32,
+    control: u32,
+    local: u32,
+    /// The line discipline, and then the control characters.
+    rest: [u8; SETTINGS - 16],
+    /// What was typed and not read yet. Of that, only the first `ready` bytes can be read: the rest is a line that may
+    /// still be changed.
+    typed: [u8; ROOM],
+    count: usize,
+    ready: usize,
+    /// Someone has typed Ctrl-D on an empty line.
+    has_ended: bool,
+    /// The processes that Ctrl-C is for.
+    pub group: u32,
+}
+
+impl Console {
+    /// 115200 baud, 8 bits, no parity and one stop bit, with no interrupts.
+    pub fn start() -> Console {
+        os::write_port(INTERRUPT_ENABLE, 0);
+        os::write_port(LINE_CONTROL, 0x80); // The next two set the divisor.
+        os::write_port(DATA, 1);
+        os::write_port(INTERRUPT_ENABLE, 0);
+        os::write_port(LINE_CONTROL, 0x03);
+        os::write_port(FIFO_CONTROL, 0x07);
+        os::write_port(MODEM_CONTROL, 0x03);
+        let mut rest = [0; SETTINGS - 16];
+        // Ctrl-C, Ctrl-\, Delete, Ctrl-U, Ctrl-D, 0 and 1 for VTIME and VMIN, and Ctrl-Q, Ctrl-S, Ctrl-Z
+        let characters = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26];
+        rest[1..12].copy_from_slice(&characters);
+        Console {
+            input: ICRNL,
+            output: OPOST | ONLCR,
+            control: 0x10b2,
+            local: ISIG | ICANON | ECHO | 0x8230,
+            rest,
+            typed: [0; ROOM],
+            count: 0,
+            ready: 0,
+            has_ended: false,
+            group: 1,
+        }
+    }
+
+    pub fn settings(&self) -> [u8; SETTINGS] {
+        let mut all = [0; SETTINGS];
+        all[0..4].copy_from_slice(&self.input.to_le_bytes());
+        all[4..8].copy_from_slice(&self.output.to_le_bytes());
+        all[8..12].copy_from_slice(&self.control.to_le_bytes());
+        all[12..16].copy_from_slice(&self.local.to_le_bytes());
+        all[16..].copy_from_slice(&self.rest);
+        all
+    }
+
+    pub fn set(&mut self, all: &[u8; SETTINGS]) {
+        self.input = u32::from_le_bytes([all[0], all[1], all[2], all[3]]);
+        self.output = u32::from_le_bytes([all[4], all[5], all[6], all[7]]);
+        self.control = u32::from_le_bytes([all[8], all[9], all[10], all[11]]);
+        self.local = u32::from_le_bytes([all[12], all[13], all[14], all[15]]);
+        self.rest.copy_from_slice(&all[16..]);
+        if self.local & ICANON == 0 {
+            self.ready = self.count;
+        }
+    }
+
+    /// Whether a read wouldn't wait.
+    pub fn can_read(&self) -> bool {
+        self.ready > 0 || self.has_ended
+    }
+
+    pub fn typed_bytes(&self) -> usize {
+        self.ready
+    }
+
+    pub fn read(&mut self, into: &mut [u8]) -> Result<usize, Stop> {
+        if self.ready == 0 {
+            if self.has_ended || (self.local & ICANON == 0 && self.rest[1 + VMIN] == 0) {
+                self.has_ended = false;
+                return Ok(0);
+            }
+            return Err(Stop::Wait);
+        }
+        let mut count = 0;
+        while count < into.len() && count < self.ready {
+            into[count] = self.typed[count];
+            count += 1;
+            if self.local & ICANON != 0 && into[count - 1] == b'\n' {
+                break;
+            }
+        }
+        for i in count..self.count {
+            self.typed[i - count] = self.typed[i];
+        }
+        self.count -= count;
+        self.ready -= count;
+        Ok(count)
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        let mut room = 0;
+        for &byte in bytes {
+            if byte == b'\n' && self.output & OPOST != 0 && self.output & ONLCR != 0 {
+                send(b'\r', &mut room);
+            }
+            send(byte, &mut room);
+        }
+    }
+
+    /// Takes in what was typed. The result is a signal for `group`, if one of the keys means that.
+    pub fn poll(&mut self) -> Option<u32> {
+        while self.count < ROOM && os::read_port(LINE_STATUS) & HAS_KEY != 0 {
+            let signal = self.take_key(os::read_port(DATA));
+            if signal.is_some() {
+                return signal;
+            }
+        }
+        None
+    }
+
+    fn take_key(&mut self, key: u8) -> Option<u32> {
+        let key = if key == b'\r' && self.input & ICRNL != 0 { b'\n' } else { key };
+        if self.local & ISIG != 0 && (key == self.rest[1] || key == self.rest[2]) && key != 0 {
+            self.count = 0;
+            self.ready = 0;
+            self.echo(if key == self.rest[1] { b"^C\n" } else { b"^\\\n" });
+            return Some(if key == self.rest[1] { 2 } else { 3 });
+        }
+        if self.local & ICANON == 0 {
+            self.push(key);
+            self.ready = self.count;
+            self.echo(&[key]);
+            return None;
+        }
+        if key == self.rest[3] || key == 8 {
+            if self.count > self.ready {
+                self.count -= 1;
+                self.echo(b"\x08 \x08");
+            }
+        } else if key == self.rest[4] {
+            while self.count > self.ready {
+                self.count -= 1;
+                self.echo(b"\x08 \x08");
+            }
+        } else if key == self.rest[5] {
+            if self.count == 0 {
+                self.has_ended = true;
+            }
+            self.ready = self.count;
+        } else {
+            self.push(key);
+            self.echo(&[key]);
+            if key == b'\n' {
+                self.ready = self.count;
+            }
+        }
+        None
+    }
+
+    fn push(&mut self, key: u8) {
+        self.typed[self.count] = key;
+        self.count += 1;
+    }
+
+    fn echo(&mut self, bytes: &[u8]) {
+        if self.local & ECHO != 0 {
+            self.write(bytes);
+        }
+    }
+}
+
+/// `room` is how many bytes the port still takes without being asked.
+fn send(byte: u8, room: &mut usize) {
+    if *room == 0 {
+        while os::read_port(LINE_STATUS) & IS_EMPTY == 0 {}
+        *room = FIFO;
+    }
+    os::write_port(DATA, byte);
+    *room -= 1;
+}

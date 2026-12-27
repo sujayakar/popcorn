@@ -1,0 +1,198 @@
+//! The kernel's calls, as the Linux server sees them. `../../../README.md` has them all.
+//!
+//! Rattle's compiler knows the names of Linux's calls and no others, so the two here borrow the names of `read` and
+//! `getsid`. `../../../link` has the code behind them.
+
+#![targets("x86_64-linux")]
+
+use core::ptr;
+
+/// Where a process has its first page.
+pub const START: usize = 0x800_0000;
+
+/// How many places for pages a process has, of 4 KiB each.
+pub const PLACES: usize = 4096;
+
+pub const PAGE: usize = 4096;
+
+/// The place of a child's registers.
+const REGISTERS: usize = PLACES;
+
+/// Why a call has done nothing.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// There is no such page or child, or no room or budget.
+    Refused,
+    /// The child hasn't trapped yet.
+    Busy,
+}
+
+/// A page that this process has, at this place. There is one of these for each such page, so whoever has it may use the
+/// page. Losing one is safe, but then nobody ever uses that page or that place again.
+#[derive(Drop)]
+pub struct Page {
+    place: usize,
+}
+
+/// A place without a page.
+#[derive(Drop)]
+pub struct Place {
+    place: usize,
+}
+
+/// A process that this one has made and supervises.
+#[derive(Drop)]
+pub struct Child {
+    number: usize,
+}
+
+/// The places from `first` on, which the program itself doesn't use.
+///
+/// # Safety
+///
+/// Nobody may ask for the same place twice, and nothing may be there.
+pub const unsafe fn place(place: usize) -> Place {
+    Place { place }
+}
+
+impl Page {
+    pub fn bytes(&self) -> &[u8; PAGE] {
+        let page: *const [u8; PAGE] = ptr::without_provenance(START + PAGE * self.place);
+        unsafe { &*page }
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8; PAGE] {
+        let page: *mut [u8; PAGE] = ptr::without_provenance_mut(START + PAGE * self.place);
+        unsafe { &mut *page }
+    }
+
+    pub fn words(&self) -> &[u64; 512] {
+        let page: *const [u64; 512] = ptr::without_provenance(START + PAGE * self.place);
+        unsafe { &*page }
+    }
+
+    pub fn words_mut(&mut self) -> &mut [u64; 512] {
+        let page: *mut [u64; 512] = ptr::without_provenance_mut(START + PAGE * self.place);
+        unsafe { &mut *page }
+    }
+}
+
+/// A blank page at this place.
+pub fn allocate(at: Place) -> Result<Page, Place> {
+    let Place { place } = at;
+    match call(0x16, [place as u64, 0, 0, 0, 0, 0, 0]) {
+        (0, _) => Ok(Page { place }),
+        _ => Err(Place { place }),
+    }
+}
+
+pub fn free(page: Page) -> Place {
+    let Page { place } = page;
+    call(0x17, [place as u64, 0, 0, 0, 0, 0, 0]);
+    Place { place }
+}
+
+/// Makes a process that this one supervises. It has no pages and no registers yet, so it stands still.
+pub fn spawn() -> Option<Child> {
+    match call(0x14, [1, 0, 0, 0, 0, 0, 0]) {
+        (0, words) => Some(Child { number: words[0] as usize }),
+        _ => None,
+    }
+}
+
+impl Child {
+    /// Moves a page to a child that stands still, at a place that is empty.
+    pub fn give(&mut self, page: Page, its: usize) -> Result<Place, Page> {
+        let Page { place } = page;
+        match call(0x18, [self.number as u64, place as u64, its as u64, 0, 0, 0, 0]) {
+            (0, _) => Ok(Place { place }),
+            _ => Err(Page { place }),
+        }
+    }
+
+    /// Moves a page here from a child that stands still.
+    pub fn take(&mut self, its: usize, at: Place) -> Result<Page, Place> {
+        let Place { place } = at;
+        match call(0x19, [self.number as u64, its as u64, place as u64, 0, 0, 0, 0]) {
+            (0, _) => Ok(Page { place }),
+            _ => Err(Place { place }),
+        }
+    }
+
+    /// The child goes on with these registers.
+    pub fn resume(&mut self, registers: Page) -> Result<Place, Page> {
+        self.give(registers, REGISTERS)
+    }
+
+    /// Its registers, once it has trapped. From then on it stands still.
+    pub fn stopped(&mut self, at: Place) -> Result<Page, (Place, Refusal)> {
+        let Place { place } = at;
+        match call(0x19, [self.number as u64, REGISTERS as u64, place as u64, 0, 0, 0, 0]) {
+            (0, _) => Ok(Page { place }),
+            (3, _) => Err((Place { place }, Refusal::Busy)),
+            _ => Err((Place { place }, Refusal::Refused)),
+        }
+    }
+
+    /// Has it stop as if it had trapped.
+    pub fn stop(&mut self) {
+        call(0x1a, [self.number as u64, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Ends it. It has to stand still. Its pages come back to this process's budget.
+    pub fn end(self) {
+        let Child { number } = self;
+        call(0x15, [number as u64, 0, 0, 0, 0, 0, 0]);
+    }
+}
+
+pub fn read_port(port: u16) -> u8 {
+    let (_, words) = call(0x1b, [port as u64, 0, 0, 0, 0, 0, 0]);
+    (words[0] % 0x100) as u8
+}
+
+pub fn write_port(port: u16, value: u8) {
+    call(0x1c, [port as u64, value as u64, 0, 0, 0, 0, 0]);
+}
+
+/// What the image came with, behind the program. `../../../image.py` puts it there.
+#[derive(Clone, Copy)]
+pub struct Boot {
+    /// Files, as `cpio -H newc` writes them.
+    pub archive: &'static [u8],
+    /// When the machine was started, in seconds since 1970.
+    pub time: u64,
+    /// How fast `ticks` counts.
+    pub ticks_per_millisecond: u64,
+}
+
+const BOOT: usize = START + 0x80_0000;
+
+pub fn boot() -> Boot {
+    let words: *const [u64; 4] = ptr::without_provenance(BOOT);
+    let words = unsafe { &*words };
+    let first: *const u8 = ptr::without_provenance(BOOT + 32);
+    Boot {
+        archive: unsafe { core::slice::from_raw_parts(first, words[0] as usize) },
+        time: words[1],
+        ticks_per_millisecond: words[2],
+    }
+}
+
+/// The processor's own count, which any process may read.
+pub fn ticks() -> u64 {
+    (unsafe { raw_ticks(0) }) as u64
+}
+
+/// The words are rdi, rsi, rdx, r10, r8, r9 and rbx, before and after. The result is `rax`.
+fn call(number: u32, words: [u64; 7]) -> (isize, [u64; 7]) {
+    let mut words = words;
+    let status = unsafe { raw_call(number, &raw mut words as *mut u8, 56) };
+    (status, words)
+}
+
+#[system_call = "read"]
+unsafe fn raw_call(number: u32, words: *mut u8, size: usize) -> isize;
+
+#[system_call = "getsid"]
+unsafe fn raw_ticks(nothing: u32) -> isize;

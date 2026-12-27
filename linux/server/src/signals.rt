@@ -1,0 +1,120 @@
+//! Signals: which wait for a program, and what it does with each.
+
+pub const SIGINT: u32 = 2;
+pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5;
+pub const SIGFPE: u32 = 8;
+pub const SIGKILL: u32 = 9;
+pub const SIGSEGV: u32 = 11;
+pub const SIGPIPE: u32 = 13;
+pub const SIGCHLD: u32 = 17;
+
+/// `sa_flags`
+pub const RESTARTS: u64 = 0x1000_0000;
+const DEFERS_NOTHING: u64 = 0x4000_0000;
+const IS_FOR_ONCE: u64 = 0x8000_0000;
+
+const DEFAULT: u64 = 0;
+const IGNORE: u64 = 1;
+
+/// Linux's `struct sigaction`, as the call takes it
+#[derive(Clone, Copy)]
+pub struct Action {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Signals {
+    /// By number, less one.
+    pub actions: [Action; 64],
+    pub blocked: u64,
+    pub waiting: u64,
+    /// What was blocked before `sigsuspend` changed that
+    pub before: Option<u64>,
+}
+
+pub enum Effect {
+    Nothing,
+    Ends,
+    Calls(Action),
+}
+
+fn bit(signal: u32) -> u64 {
+    1 << (signal - 1)
+}
+
+impl Signals {
+    pub fn new() -> Signals {
+        let nothing = Action { handler: DEFAULT, flags: 0, restorer: 0, mask: 0 };
+        Signals { actions: [nothing; 64], blocked: 0, waiting: 0, before: None }
+    }
+
+    /// Those that a new program has. It has none of the old one's handlers.
+    pub fn after_exec(&mut self) {
+        for action in &mut self.actions {
+            if action.handler != IGNORE {
+                action.handler = DEFAULT;
+            }
+        }
+    }
+
+    pub fn set_blocked(&mut self, blocked: u64) {
+        self.blocked = blocked & !bit(SIGKILL);
+    }
+
+    /// Whoever ignores a signal never hears of it.
+    pub fn raise(&mut self, signal: u32) {
+        let action = &self.actions[signal as usize - 1];
+        let is_ignored = action.handler == IGNORE || (action.handler == DEFAULT && is_harmless(signal));
+        if !is_ignored || signal == SIGKILL {
+            self.waiting |= bit(signal);
+        }
+    }
+
+    /// One that the program itself has caused, so it can't go on without.
+    pub fn force(&mut self, signal: u32) {
+        let action = &mut self.actions[signal as usize - 1];
+        if action.handler == IGNORE || self.blocked & bit(signal) != 0 {
+            action.handler = DEFAULT;
+        }
+        self.blocked &= !bit(signal);
+        self.waiting |= bit(signal);
+    }
+
+    pub fn has_one(&self) -> bool {
+        self.waiting & !self.blocked != 0
+    }
+
+    /// Takes the next one, and says what to do about it. What to block again after a handler comes with it.
+    pub fn next(&mut self) -> Option<(u32, Effect, u64)> {
+        let ready = self.waiting & !self.blocked;
+        if ready == 0 {
+            return None;
+        }
+        let signal = ready.trailing_zeros() + 1;
+        self.waiting &= !bit(signal);
+        let action = self.actions[signal as usize - 1];
+        if signal == SIGKILL || (action.handler == DEFAULT && !is_harmless(signal)) {
+            return Some((signal, Effect::Ends, 0));
+        }
+        if action.handler == DEFAULT || action.handler == IGNORE {
+            return Some((signal, Effect::Nothing, 0));
+        }
+        let before = self.before.take().unwrap_or(self.blocked);
+        let own = if action.flags & DEFERS_NOTHING != 0 { 0 } else { bit(signal) };
+        self.set_blocked(self.blocked | action.mask | own);
+        if action.flags & IS_FOR_ONCE != 0 {
+            self.actions[signal as usize - 1].handler = DEFAULT;
+        }
+        Some((signal, Effect::Calls(action), before))
+    }
+}
+
+/// `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH` do nothing by themselves. Those that would stop a program do nothing here
+/// either.
+fn is_harmless(signal: u32) -> bool {
+    matches!(signal, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
+}

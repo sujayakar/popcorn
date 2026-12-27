@@ -1,0 +1,507 @@
+//! The files of the box, all of them in memory. Those that the image came with stay in its archive until someone writes
+//! to them.
+
+use crate::errors::*;
+use crate::names::{Name, Text};
+use core::array::from_fn;
+use os::{PAGE, Page, Place};
+
+/// How many files, folders and links there can be.
+pub const NODES: usize = 768;
+
+/// How many pages all files can have that aren't in the archive.
+pub const BLOCKS: usize = 864;
+
+/// How many pages one of them can have.
+const MOST: usize = 256;
+
+/// How many files can have pages at once.
+const LISTS: usize = 128;
+
+pub const ROOT: usize = 0;
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Free,
+    Folder,
+    File,
+    Link,
+    Console,
+    Null,
+    Zero,
+}
+
+/// Where the bytes of a file are.
+#[derive(Clone, Copy)]
+enum Content {
+    Nowhere,
+    /// In the archive, from here on.
+    Archive(usize),
+    /// In blocks. This is the number of the list that has theirs.
+    Blocks(usize),
+}
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub kind: Kind,
+    /// The folder that it is in.
+    pub folder: usize,
+    name: Name,
+    /// Whether a folder still has it.
+    pub is_linked: bool,
+    /// How many open files are of this one.
+    opens: usize,
+    pub mode: u32,
+    pub size: usize,
+    /// In seconds since 1970.
+    pub time: u64,
+    content: Content,
+}
+
+const NOTHING: Node = Node {
+    kind: Kind::Free,
+    folder: 0,
+    name: Name { bytes: [0; 48], length: 0 },
+    is_linked: false,
+    opens: 0,
+    mode: 0,
+    size: 0,
+    time: 0,
+    content: Content::Nowhere,
+};
+
+/// Each block has a place in the server's memory, with a page there or not.
+enum Block {
+    Free(Place),
+    Used(Page),
+    /// Only while the server is changing it.
+    Between,
+}
+
+/// The pages of one file, as numbers of blocks. A 0 is for a page of zeros that has no block, and any other number is
+/// one more than the block's.
+#[derive(Clone, Copy)]
+struct List {
+    is_used: bool,
+    blocks: [u16; MOST],
+}
+
+/// Where a path leads.
+pub struct Found {
+    pub folder: usize,
+    pub name: Name,
+    pub node: Option<usize>,
+}
+
+pub struct Files {
+    pub nodes: [Node; NODES],
+    lists: [List; LISTS],
+    blocks: [Block; BLOCKS],
+    archive: &'static [u8],
+}
+
+impl Files {
+    /// `first` is the first of the places for blocks.
+    pub fn new(archive: &'static [u8], first: usize, time: u64) -> Files {
+        let mut nodes = [NOTHING; NODES];
+        nodes[ROOT] = Node { kind: Kind::Folder, is_linked: true, mode: 0o755, time, ..NOTHING };
+        let mut files = Files {
+            nodes,
+            lists: [List { is_used: false, blocks: [0; MOST] }; LISTS],
+            // Each place is asked for once.
+            blocks: from_fn(|i: usize| Block::Free(unsafe { os::place(first + i) })),
+            archive,
+        };
+        files.unpack(time);
+        files
+    }
+
+    /// Makes a node for everything in the archive, which has each folder before what is in it.
+    fn unpack(&mut self, time: u64) {
+        let archive = self.archive;
+        let mut at = 0;
+        while at + 110 <= archive.len() {
+            let mode = hex(archive, at + 14) as u32;
+            let size = hex(archive, at + 54);
+            let name_size = hex(archive, at + 94);
+            let device = hex(archive, at + 78) * 256 + hex(archive, at + 86);
+            let name = &archive[at + 110..at + 110 + name_size - 1];
+            let start = (at + 110 + name_size).next_multiple_of(4);
+            at = (start + size).next_multiple_of(4);
+            if crate::names::same(name, b"TRAILER!!!") {
+                return;
+            }
+            let kind = match mode >> 12 {
+                0o04 => Kind::Folder,
+                0o10 => Kind::File,
+                0o12 => Kind::Link,
+                0o02 if device == 256 + 3 => Kind::Null,
+                0o02 if device == 256 + 5 => Kind::Zero,
+                0o02 => Kind::Console,
+                _ => continue,
+            };
+            let Ok(found) = self.find(ROOT, name, false) else { continue };
+            if found.node.is_some() {
+                continue;
+            }
+            if let Ok(node) = self.make(&found, kind, mode & 0o777, time) {
+                self.nodes[node].size = size;
+                self.nodes[node].content = Content::Archive(start);
+            }
+        }
+    }
+
+    // ## Folders
+
+    pub fn look(&self, folder: usize, name: &[u8]) -> Option<usize> {
+        for at in 1..NODES {
+            let node = &self.nodes[at];
+            if node.is_linked && node.folder == folder && node.name.is(name) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Follows a path from this folder on. If only its last part isn't there, that is no failure.
+    pub fn find(&self, from: usize, path: &[u8], follows_last: bool) -> Result<Found, Stop> {
+        self.find_within(from, path, follows_last, 8)
+    }
+
+    fn find_within(&self, from: usize, path: &[u8], follows_last: bool, links: usize) -> Result<Found, Stop> {
+        if path.is_empty() {
+            return fail(ENOENT);
+        }
+        let mut folder = if path[0] == b'/' { ROOT } else { from };
+        let mut at = 0;
+        loop {
+            while at < path.len() && path[at] == b'/' {
+                at += 1;
+            }
+            let start = at;
+            while at < path.len() && path[at] != b'/' {
+                at += 1;
+            }
+            let part = &path[start..at];
+            let mut next = at;
+            while next < path.len() && path[next] == b'/' {
+                next += 1;
+            }
+            let is_last = next == path.len();
+            if !matches!(self.nodes[folder].kind, Kind::Folder) {
+                return fail(ENOTDIR);
+            }
+            let node = if part.is_empty() || crate::names::same(part, b".") {
+                Some(folder)
+            } else if crate::names::same(part, b"..") {
+                Some(self.nodes[folder].folder)
+            } else {
+                self.look(folder, part)
+            };
+            // A slash at the end asks for what the link leads to.
+            let follows = !is_last || follows_last || next > at;
+            if let Some(it) = node {
+                if matches!(self.nodes[it].kind, Kind::Link) && follows {
+                    if links == 0 {
+                        return fail(ELOOP);
+                    }
+                    let target = self.target(it)?;
+                    let found = self.find_within(folder, target.as_bytes(), true, links - 1)?;
+                    if is_last {
+                        return Ok(found);
+                    }
+                    let Some(there) = found.node else { return fail(ENOENT) };
+                    folder = there;
+                    continue;
+                }
+            }
+            if is_last {
+                return Ok(Found { folder, name: Name::of(part)?, node });
+            }
+            let Some(there) = node else { return fail(ENOENT) };
+            folder = there;
+        }
+    }
+
+    /// What a link says.
+    pub fn target(&self, link: usize) -> Result<Text, Stop> {
+        let mut text = Text::new();
+        if self.nodes[link].size > text.bytes.len() {
+            return fail(ENAMETOOLONG);
+        }
+        text.length = self.read(link, 0, &mut text.bytes);
+        Ok(text)
+    }
+
+    pub fn make(&mut self, at: &Found, kind: Kind, mode: u32, time: u64) -> Result<usize, Stop> {
+        if at.node.is_some() {
+            return fail(EEXIST);
+        }
+        if !self.nodes[at.folder].is_linked {
+            return fail(ENOENT);
+        }
+        for node in 1..NODES {
+            if matches!(self.nodes[node].kind, Kind::Free) {
+                self.nodes[node] =
+                    Node { kind, folder: at.folder, name: at.name, is_linked: true, mode, time, ..NOTHING };
+                self.nodes[at.folder].time = time;
+                return Ok(node);
+            }
+        }
+        fail(ENOSPC)
+    }
+
+    /// The first thing in this folder at `from` or after, with its name.
+    pub fn next_in(&self, folder: usize, from: usize) -> Option<(usize, &[u8])> {
+        for at in from.max(1)..NODES {
+            if self.nodes[at].is_linked && self.nodes[at].folder == folder {
+                return Some((at, self.nodes[at].name.as_bytes()));
+            }
+        }
+        None
+    }
+
+    /// Takes it out of its folder. It goes once nobody has it open.
+    pub fn remove(&mut self, node: usize) {
+        self.nodes[node].is_linked = false;
+        self.forget_unused(node);
+    }
+
+    pub fn rename(&mut self, node: usize, to: &Found) -> Result<(), Stop> {
+        let mut above = to.folder;
+        while above != ROOT {
+            if above == node {
+                return fail(EINVAL);
+            }
+            above = self.nodes[above].folder;
+        }
+        if let Some(old) = to.node {
+            if old == node {
+                return Ok(());
+            }
+            match (self.nodes[old].kind, self.nodes[node].kind) {
+                (Kind::Folder, Kind::Folder) => {
+                    if self.next_in(old, 0).is_some() {
+                        return fail(ENOTEMPTY);
+                    }
+                }
+                (Kind::Folder, _) => return fail(EISDIR),
+                (_, Kind::Folder) => return fail(ENOTDIR),
+                _ => {}
+            }
+            self.remove(old);
+        }
+        self.nodes[node].folder = to.folder;
+        self.nodes[node].name = to.name;
+        Ok(())
+    }
+
+    /// The path of a folder.
+    pub fn path_of(&self, folder: usize) -> Result<Text, Stop> {
+        if folder == ROOT {
+            return Text::of(b"/");
+        }
+        let mut path = Text::new();
+        let mut depth = 0;
+        let mut it = folder;
+        while it != ROOT {
+            depth += 1;
+            it = self.nodes[it].folder;
+        }
+        while depth > 0 {
+            depth -= 1;
+            let mut it = folder;
+            for _ in 0..depth {
+                it = self.nodes[it].folder;
+            }
+            path.push(b"/")?;
+            path.push(self.nodes[it].name.as_bytes())?;
+        }
+        Ok(path)
+    }
+
+    // ## Opening
+
+    pub fn open(&mut self, node: usize) {
+        self.nodes[node].opens += 1;
+    }
+
+    pub fn close(&mut self, node: usize) {
+        self.nodes[node].opens -= 1;
+        self.forget_unused(node);
+    }
+
+    fn forget_unused(&mut self, node: usize) {
+        if !self.nodes[node].is_linked && self.nodes[node].opens == 0 {
+            self.give_up_blocks(node, 0);
+            if let Content::Blocks(list) = self.nodes[node].content {
+                self.lists[list].is_used = false;
+            }
+            self.nodes[node] = NOTHING;
+        }
+    }
+
+    // ## Contents
+
+    /// Reads what there is from this offset on.
+    pub fn read(&self, node: usize, from: usize, into: &mut [u8]) -> usize {
+        let it = &self.nodes[node];
+        if from >= it.size {
+            return 0;
+        }
+        let count = into.len().min(it.size - from);
+        match it.content {
+            Content::Nowhere => into[..count].fill(0),
+            Content::Archive(start) => {
+                into[..count].copy_from_slice(&self.archive[start + from..start + from + count]);
+            }
+            Content::Blocks(list) => {
+                let mut done = 0;
+                while done < count {
+                    let start = (from + done) % PAGE;
+                    let some = (PAGE - start).min(count - done);
+                    match self.lists[list].blocks[(from + done) / PAGE] {
+                        0 => into[done..done + some].fill(0),
+                        number => {
+                            if let Block::Used(page) = &self.blocks[number as usize - 1] {
+                                into[done..done + some].copy_from_slice(&page.bytes()[start..start + some]);
+                            }
+                        }
+                    }
+                    done += some;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn write(&mut self, node: usize, to: usize, from: &[u8], time: u64) -> Result<usize, Stop> {
+        if to.saturating_add(from.len()) > MOST * PAGE {
+            return fail(EFBIG);
+        }
+        let list = self.own(node)?;
+        let mut done = 0;
+        while done < from.len() {
+            let start = (to + done) % PAGE;
+            let some = (PAGE - start).min(from.len() - done);
+            let block = match self.lists[list].blocks[(to + done) / PAGE] {
+                0 => {
+                    let Some(block) = self.new_block() else { break };
+                    self.lists[list].blocks[(to + done) / PAGE] = block as u16 + 1;
+                    block
+                }
+                number => number as usize - 1,
+            };
+            if let Block::Used(page) = &mut self.blocks[block] {
+                page.bytes_mut()[start..start + some].copy_from_slice(&from[done..done + some]);
+            }
+            done += some;
+        }
+        if done == 0 && !from.is_empty() {
+            return fail(ENOSPC);
+        }
+        let it = &mut self.nodes[node];
+        it.size = it.size.max(to + done);
+        it.time = time;
+        Ok(done)
+    }
+
+    pub fn resize(&mut self, node: usize, size: usize, time: u64) -> Result<(), Stop> {
+        if size > MOST * PAGE {
+            return fail(EFBIG);
+        }
+        if size == 0 && !matches!(self.nodes[node].content, Content::Blocks(_)) {
+            self.nodes[node].content = Content::Nowhere;
+        } else {
+            let list = self.own(node)?;
+            self.give_up_blocks(node, size.div_ceil(PAGE));
+            // Whoever makes the file longer again finds zeros there.
+            if size % PAGE != 0 && self.lists[list].blocks[size / PAGE] != 0 {
+                if let Block::Used(page) = &mut self.blocks[self.lists[list].blocks[size / PAGE] as usize - 1] {
+                    page.bytes_mut()[size % PAGE..].fill(0);
+                }
+            }
+        }
+        self.nodes[node].size = size;
+        self.nodes[node].time = time;
+        Ok(())
+    }
+
+    /// Sees to it that the file is in blocks, and gives their list.
+    fn own(&mut self, node: usize) -> Result<usize, Stop> {
+        let old = self.nodes[node];
+        if let Content::Blocks(list) = old.content {
+            return Ok(list);
+        }
+        if old.size > MOST * PAGE {
+            return fail(EFBIG);
+        }
+        let mut list = 0;
+        while list < LISTS && self.lists[list].is_used {
+            list += 1;
+        }
+        if list == LISTS {
+            return fail(ENOSPC);
+        }
+        self.lists[list] = List { is_used: true, blocks: [0; MOST] };
+        self.nodes[node].content = Content::Blocks(list);
+        if let Content::Archive(start) = old.content {
+            let archive = self.archive;
+            let mut done = 0;
+            while done < old.size {
+                let some = PAGE.min(old.size - done);
+                self.write(node, done, &archive[start + done..start + done + some], old.time)?;
+                done += some;
+            }
+        }
+        Ok(list)
+    }
+
+    fn new_block(&mut self) -> Option<usize> {
+        for i in 0..BLOCKS {
+            if let Block::Free(_) = &self.blocks[i] {
+                let Block::Free(place) = core::mem::replace(&mut self.blocks[i], Block::Between) else { return None };
+                match os::allocate(place) {
+                    Ok(page) => {
+                        self.blocks[i] = Block::Used(page);
+                        return Some(i);
+                    }
+                    Err(place) => {
+                        self.blocks[i] = Block::Free(place);
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Frees all of the file's blocks from this one on.
+    fn give_up_blocks(&mut self, node: usize, from: usize) {
+        let Content::Blocks(list) = self.nodes[node].content else { return };
+        for i in from..MOST {
+            let number = self.lists[list].blocks[i] as usize;
+            if number != 0 {
+                self.lists[list].blocks[i] = 0;
+                if let Block::Used(page) = core::mem::replace(&mut self.blocks[number - 1], Block::Between) {
+                    self.blocks[number - 1] = Block::Free(os::free(page));
+                }
+            }
+        }
+    }
+}
+
+/// Eight digits of the archive.
+fn hex(bytes: &[u8], at: usize) -> usize {
+    let mut number = 0;
+    for i in at..at + 8 {
+        let digit = match bytes[i] {
+            it @ b'0'..=b'9' => it - b'0',
+            it @ b'a'..=b'f' => it - b'a' + 10,
+            it @ b'A'..=b'F' => it - b'A' + 10,
+            _ => 0,
+        };
+        number = number * 16 + digit as usize;
+    }
+    number
+}
