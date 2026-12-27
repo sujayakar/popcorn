@@ -2,7 +2,9 @@
 -- `../../stubs/src/lib.rt` has it.
 
 from PopcornModel.X86 use listed
-from PopcornUserCalls.Rows use close_name, letter_size, receive_name, send_name, user_calls
+from PopcornUserCalls.Goal use nowhere
+from PopcornUserCalls.Rows use
+    answer_for, close_name, letter_size, receive_name, report_name, send_name, user_calls
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from Rattle.x86_processor.specs.Instruction use
@@ -10,7 +12,7 @@ from Rattle.x86_processor.specs.Instruction use
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleFunction.Processor use Cpu, Image, Rights
-from RattleIntegers.Integer use pos, ℤ
+from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Range, range
 from RattleThreads.Kernel use Kernel, Service, Transfer, ends_process, finds_transfer
 from RattleThreads.Machine use Host as Executable
@@ -39,20 +41,18 @@ word_in registers it = toNat (Table.get registers.gpr it)
 abbrev pub bytes_of : ℕ → List ℕ
 bytes_of number = listed 8 λ i. number / 2 ^ (8 * i) % 256
 
--- As a letter would have it, if it had these six words
+-- As a letter would have it, if it had these four words
 abbrev pub letter_in : Registers → List ℕ
 letter_in registers =
     bytes_of (word_in registers Gpr.r10)
     ++ bytes_of (word_in registers Gpr.r8)
-    ++ bytes_of (word_in registers Gpr.r9)
-    ++ bytes_of (word_in registers Gpr.rbx)
     ++ bytes_of (word_in registers Gpr.rdx)
     ++ bytes_of (word_in registers Gpr.rsi)
 
 abbrev pub letter_at : Registers → Range
 letter_at registers = range (word_in registers Gpr.r11) letter_size
 
-abbrev call_of : (name : String) (arguments : List ℕ) (sent filled : List Range) → Transfer
+abbrev pub call_of : (name : String) (arguments : List ℕ) (sent filled : List Range) → Transfer
 call_of name arguments sent filled = record {
   name = name;
   arguments = arguments;
@@ -64,24 +64,34 @@ call_of name arguments sent filled = record {
 
 abbrev pub send_call : Registers → Transfer
 send_call registers =
-    call_of send_name [ word_in registers Gpr.rdi, word_in registers Gpr.r10,
-        word_in registers Gpr.r8, word_in registers Gpr.r9, word_in registers Gpr.rbx,
-        word_in registers Gpr.rdx ]
+    call_of send_name [ word_in registers Gpr.rdi, word_in registers Gpr.rdx,
+        word_in registers Gpr.r10, word_in registers Gpr.r8 ]
       [] []
 
 abbrev pub receive_call : Registers → Transfer
 receive_call registers =
-    call_of receive_name [ word_in registers Gpr.rdi, letter_size ] [] [ letter_at registers ]
+    call_of receive_name [ word_in registers Gpr.rdi ] [] [ letter_at registers ]
 
 abbrev pub close_call : Registers → Transfer
 close_call registers = call_of close_name [ word_in registers Gpr.rdi ] [] []
 
+-- A panic's message comes with a handle that no process has.
+abbrev pub report_call : Registers → Transfer
+report_call registers =
+    call_of report_name [ word_in registers Gpr.rsi ]
+      [ range (word_in registers Gpr.r11) (word_in registers Gpr.rsi) ] []
+
+abbrev pub closing_call : Registers → Transfer
+closing_call registers =
+    cond (eqb (word_in registers Gpr.rdi) nowhere) (report_call registers) (close_call registers)
+
 -- The source has one word for what goes with the letter, and the kernel gets two. So the second has to follow from the
--- first.
+-- first. Nor does the source say the message's last two words.
 abbrev pub passes_as_said : Registers → Bool
 passes_as_said registers =
-    eqb (word_in registers Gpr.rdx) 0
-    || eqb (word_in registers Gpr.rsi + 1) (word_in registers Gpr.rdx)
+    (eqb (word_in registers Gpr.rdx) 0
+      || eqb (word_in registers Gpr.rsi + 1) (word_in registers Gpr.rdx))
+    && (eqb (word_in registers Gpr.r9) 0 && eqb (word_in registers Gpr.rbx) 0)
 
 abbrev pub finds_letter : Registers → (bytes : ℕ → ℕ) → Option Transfer
 finds_letter registers _ = cond (passes_as_said registers) (some (send_call registers)) none
@@ -117,7 +127,7 @@ mod _ (image : Image) (taking : Taking) where
   service_for registers number = cond (eqb number 0x10) (finds_transfer (finds_letter registers)) (
       cond (eqb number 0x11 && eqb (toNat registers.rip) taking.asks_at)
         (asks_for (receive_call registers))
-        (cond (eqb number 0x12) (asks_for (close_call registers)) (
+        (cond (eqb number 0x12) (asks_for (closing_call registers)) (
           cond (eqb number 0) (ends_process (exited (word_in registers Gpr.rdi % 256)))
             (cond (eqb number 1) (ends_process overflowed) (ends_process panicked)))))
 
@@ -138,7 +148,7 @@ mod _ (image : Image) (taking : Taking) where
     gpr = Table.ofFn λ it. cond (is_rax it) (result # 64) (Table.get before.gpr it);
   }
 
-  -- The letter's six words have changed too.
+  -- The letter's words have changed too.
   pub record HasTaken (before : Registers) (result : ℕ) (after : Registers) : Type 0 where
     pub rip : toNat after.rip ≡ taking.done_at
     pub rax : word_in after Gpr.rax ≡ result
@@ -152,14 +162,15 @@ mod _ (image : Image) (taking : Taking) where
     pub copies_forward : after.flags.df ≡ false
     pub resumes : after.resumes ≡ false
 
+  -- `rax` has the kernel's number. The stub makes of that what the source gets.
   pub data Resumes (before : Registers) : ℤ → Registers → Type 0 where
-    goes_on : (result : ℕ)
+    goes_on : (number : ℕ)
         → is_receiving before ≡ false
-        → Resumes before (pos result) (with_result before (toNat before.rip + 2) result)
-    has_taken : {result : ℕ} {after : Registers}
+        → Resumes before (answer_for number) (with_result before (toNat before.rip + 2) number)
+    has_taken : {number : ℕ} {after : Registers}
         → is_receiving before ≡ true
-        → HasTaken before result after
-        → Resumes before (pos result) after
+        → HasTaken before number after
+        → Resumes before (answer_for number) after
 
   mod _ {chip : Chip} {abi : Abi} where
     -- A process has one thread.
