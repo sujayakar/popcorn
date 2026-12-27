@@ -49,7 +49,7 @@ There is one idea: **a process's registers are a page, and whoever has that page
 
 So the server reads a program's memory by taking the page, looking at it and giving it back. `fork` takes each page, copies it and gives both away. Restarting a driver or debugging a program would need nothing more.
 
-The agreed design said that the maker copies to and from the child's memory. Here pages move instead, and the server does the copying. That does the same, with less in the kernel: there are no lengths, no addresses that may be bad halfway through, and no page is ever in two processes.
+**Decided:** pages move. The first design had the maker copy to and from the child's memory through the kernel. Here pages move instead, and the server does the copying, which the owner has agreed to. That does the same, with less in the kernel: there are no lengths, no addresses that may be bad halfway through, and no page is ever in two processes.
 
 ### The calls
 
