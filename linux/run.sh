@@ -15,18 +15,18 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # `//klink/quick` may only be used by the top package, but anyone may name it here.
-bazel build --jobs=3 //linux/kernel:mir //linux/server:mir //linux/link //klink/quick
+bazel build --jobs=3 //linux/kernel:mir //linux/server:mir //linux/linker //klink/quick
 files_of() { bazel cquery --output=files "$1" 2> /dev/null; }
 mapfile -t kernel < <(files_of //linux/kernel:mir)
 mapfile -t server < <(files_of //linux/server:mir)
 bazel-bin/klink/quick/quick kernel "$work/kernel" "${kernel[@]}"
-entry=$(bazel-bin/linux/link/link server "$work/server" "${server[@]}")
+entry=$(bazel-bin/linux/linker/linker server "$work/server" "${server[@]}")
 
 stubs=()
 for core in 0 1 2 3; do
     region=$((core * 0x800000))
     as --64 --defsym REGION=$region -o "$work/boot.o" linux/boot/boot.S
-    ld -m elf_x86_64 -Ttext=$((region + 0x100000)) -e begin --oformat binary -o "$work/boot$core" "$work/boot.o"
+    ld -m elf_x86_64 -Ttext="$(printf 0x%x $((region + 0x100000)))" -e begin --oformat binary -o "$work/boot$core" "$work/boot.o"
     stubs+=("$work/boot$core")
 done
 
