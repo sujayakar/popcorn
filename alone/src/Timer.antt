@@ -1,0 +1,123 @@
+-- What the kernel knows of its interrupt controller, whatever the timer and the other signals do to that
+-- meanwhile.
+
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86.State.Apic use
+    Apic, ApicMessage, Countdown, LvtEntry, LvtSource, VectorSet, eqLvtSource
+use X86.Std.Option
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- How the timer counts
+pub data Counts : Type 0 where
+  deadline : Counts
+  counting : (periodic : Bool) → Counts
+  -- Again and again, from the number that the stub sets
+  running : Counts
+
+pub record Setting : Type 0 where
+  pub bsp : Bool
+  pub x2 : Bool
+  pub on : Bool
+  -- Its register for spurious interrupts is as the stub sets it: they would have vector 255. It also says that
+  -- the other controllers hear of the end of each of their interrupts, of which there are none.
+  pub broadcasts : Bool
+  -- Errors don't interrupt.
+  pub errors_off : Bool
+  -- The timer doesn't.
+  pub masked : Bool
+  -- Its vector is 32.
+  pub aimed : Bool
+  pub counts : Counts
+  -- An interrupt of the timer has been taken, and the controller hasn't been told that it was dealt with.
+  pub serving : Bool
+  -- The messages that it has still to send to other processors, in this order. It sends no others.
+  pub posts : List ApicMessage
+
+-- As the kernel wants it, but for whether an interrupt of the timer is being served
+abbrev pub ready : (bsp serving : Bool) → Setting
+ready bsp serving = record {
+  bsp = bsp;
+  x2 = true;
+  on = true;
+  broadcasts = true;
+  errors_off = true;
+  masked = false;
+  aimed = true;
+  counts = Counts.running;
+  serving = serving;
+  posts = [];
+}
+
+-- `PERIOD` in `boot.S`
+abbrev pub period : Bits 32
+period = 50000000 # 32
+
+-- Vector 32 alone
+abbrev pub ticks : VectorSet
+ticks = 0x1_0000_0000 # 256
+
+abbrev pub vector : Bits 8
+vector = 32 # 8
+
+abbrev pub first_of : Countdown → Bits 32
+first_of (Countdown.counting _ first _) = first
+first_of (Countdown.deadline _) = 0 # 32
+
+abbrev pub now_of : Countdown → Bits 32
+now_of (Countdown.counting _ _ now) = now
+now_of (Countdown.deadline _) = 0 # 32
+
+abbrev pub time_of : Countdown → Bits 64
+time_of (Countdown.counting _ _ _) = 0 # 64
+time_of (Countdown.deadline time) = time
+
+abbrev pub at_least_1 : Bits 32 → Bits 32
+at_least_1 x = cond (x == 0 # 32) (1 # 32) x
+
+abbrev pub shaped : Counts → Countdown → Countdown
+shaped Counts.deadline c = Countdown.deadline (time_of c)
+shaped (Counts.counting p) c = Countdown.counting p (first_of c) (now_of c)
+shaped Counts.running c = Countdown.counting true period (at_least_1 (now_of c))
+
+abbrev pub only_ticks : VectorSet → VectorSet
+only_ticks x = cond (x == 0 # 256) (0 # 256) ticks
+
+abbrev pub only_tick : Option (Bits 8) → Option (Bits 8)
+only_tick o = cond (Option.isSome o) (some vector) none
+
+abbrev pub without_errors : Table LvtSource LvtEntry → Table LvtSource LvtEntry
+without_errors t =
+    Table.set t LvtSource.error (record (Table.get t LvtSource.error) { masked = true })
+
+-- `a`, but for what doesn't fit `s`
+abbrev pub form : Setting → Apic → Apic
+form s a = record a {
+  irr = cond s.masked (0 # 256) (only_ticks a.irr);
+  isr = cond s.serving ticks (0 # 256);
+  tmr = 0 # 256;
+  extIntPending = none;
+  nmiPending = false;
+  initPending = false;
+  bsp = s.bsp;
+  x2Mode = s.x2;
+  enabled = s.on;
+  suppressEoiBroadcast = cond s.broadcasts false a.suppressEoiBroadcast;
+  spuriousVector = cond s.broadcasts (0xff # 8) a.spuriousVector;
+  priorityRaced = false;
+  timer = record {
+    countdown = shaped s.counts a.timer.countdown;
+    vector = cond (s.aimed || not s.masked) vector a.timer.vector;
+    masked = s.masked;
+  };
+  timerPending = cond s.masked none (only_tick a.timerPending);
+  lvt = cond s.errors_off (without_errors a.lvt) a.lvt;
+}
+
+abbrev pub IsTuned : Setting → Apic → Type 0
+IsTuned s a = form s a ≡ a

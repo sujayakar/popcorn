@@ -4,8 +4,9 @@
 -- machine code, however the processor runs it, whatever the kernel answers, and so next to any other processes.
 -- `PopcornUser.Keeping` takes it from there to the whole system, and `../../../session` to the machine's ports.
 
+from Alone.ByItself use Real
+from Alone.Home use Home
 from Alone.Host use IsHost
-from Microkernel.ByItself use Real
 from PopcornModel.Facts use running
 from PopcornModel.Names use Name
 from PopcornModel.Promises use Known
@@ -13,8 +14,9 @@ from PopcornModel.System use Answer, Call, Message
 from PopcornModel.Tables use look
 from PopcornModel.X86 use IsRun, listed, or_zero, starting
 from PopcornUser.Lives use Lives, Spoken
+from PopcornUserCalls.Answers use IsPlain
 from PopcornUserCalls.Rows use
-    close_name, closed, done, letter_size, receive_name, refused, send_name, user_calls
+    answer_for, close_name, closed, done, receive_name, refused, report_name, send_name, user_calls
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Platform use Event, Exchange
 from RattleGuarantees.Calls use calls_of
@@ -24,6 +26,7 @@ from RattleGuarantees.Verified use IsVerified, Loader
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Target use x86_64
 from X86.Config.Config use Config
+from X86.Init use Fin
 from native.Bool use eqb
 from native.List use get_elem?, get_or, length
 from std.Bool use cond, false, true
@@ -39,28 +42,33 @@ bytes_of number = listed 8 λ i. number / 2 ^ (8 * i) % 256
 abbrev word : List ℕ → ℕ → ℕ
 word words i = or_zero (get_elem? words i)
 
+-- Of a message's words, a letter has the first two.
 abbrev pub letter_with : (words last : List ℕ) → List ℕ
-letter_with words last =
-    bytes_of (word words 0)
-    ++ bytes_of (word words 1)
-    ++ bytes_of (word words 2)
-    ++ bytes_of (word words 3)
-    ++ last
+letter_with words last = bytes_of (word words 0) ++ bytes_of (word words 1) ++ last
 
--- It passes something if its fifth word isn't 0. If that is 0, the sixth is whatever the kernel left there.
+-- It passes something if its third word isn't 0. If that is 0, the fourth is whatever the kernel left there.
 pub record IsLetterOf (words : List ℕ) (passed : Option ℕ) (bytes : List ℕ) : Type 0 where
   pub flag : ℕ
   pub place : ℕ
   pub same : bytes ≡ letter_with words (bytes_of flag ++ bytes_of place)
   pub passes : passed ≡ cond (eqb flag 0) none (some place)
+  pub flag_fits : flag < 2
+  -- A table of handles has 16 places.
+  pub place_fits : (place : ℕ) → passed ≡ some place → place < 16
 
 -- What a process sends is all in the call's arguments.
 pub record IsSending (handle : ℕ) (words : List ℕ) (passed : Option ℕ) (arguments : List ℕ)
     : Type 0 where
   pub last : ℕ
-  pub are_four : length words ≡ 4
-  pub same : arguments ≡ handle ∷ words ++ [ last ]
+  pub first : ℕ
+  pub second : ℕ
+  pub same : arguments ≡ [ handle, last, first, second ]
+  pub says : words ≡ [ first, second, 0, 0 ]
   pub passes : passed ≡ cond (eqb last 0) none (some (last - 1))
+
+-- No process has a handle here.
+abbrev pub nowhere : ℕ
+nowhere = 2 ^ 64 - 1
 
 -- How the source sees one call. Its start code allocates the stack, and that isn't in the source, so neither is it here.
 pub data Shows : Spoken running → List Exchange → Type 0 where
@@ -70,7 +78,7 @@ pub data Shows : Spoken running → List Exchange → Type 0 where
       → IsLetterOf words passed bytes
       → Shows (record { call = Call.receive handle; answer = Answer.received words passed }) [
         record {
-          request = record { name = receive_name; arguments = [ handle, letter_size ]; sent = [] };
+          request = record { name = receive_name; arguments = [ handle ]; sent = [] };
           received = [ bytes ];
           result = done;
         },
@@ -78,7 +86,7 @@ pub data Shows : Spoken running → List Exchange → Type 0 where
   not_received : {handle : ℕ}
       → Shows (record { call = Call.receive handle; answer = Answer.refused }) [
         record {
-          request = record { name = receive_name; arguments = [ handle, letter_size ]; sent = [] };
+          request = record { name = receive_name; arguments = [ handle ]; sent = [] };
           received = [];
           result = refused;
         },
@@ -86,7 +94,7 @@ pub data Shows : Spoken running → List Exchange → Type 0 where
   none_to_receive : {handle : ℕ}
       → Shows (record { call = Call.receive handle; answer = Answer.closed }) [
         record {
-          request = record { name = receive_name; arguments = [ handle, letter_size ]; sent = [] };
+          request = record { name = receive_name; arguments = [ handle ]; sent = [] };
           received = [];
           result = closed;
         },
@@ -134,6 +142,16 @@ pub data Shows : Spoken running → List Exchange → Type 0 where
           result = refused;
         },
       ]
+  -- A panic's message goes nowhere. Its stub closes a handle that no process can have.
+  reported : {arguments : List ℕ} {sent : List (List ℕ)} {number : ℕ} {answer : Answer (List ℕ)}
+      → IsPlain answer number
+      → Shows (record { call = Call.close nowhere; answer = answer }) [
+        record {
+          request = record { name = report_name; arguments = arguments; sent = sent };
+          received = [];
+          result = answer_for number;
+        },
+      ]
 
 pub data AllShow : List (Spoken running) → List Exchange → Type 0 where
   nothing : AllShow [] []
@@ -177,10 +195,13 @@ IsRight limits crates main piece =
     → claim.may_panic ≡ false
     → (code : List ℕ) → Has code piece
     → (cores : ℕ) (machine : Config (suc cores)) → IsHost machine
+    -- Where each core runs its processes
+    → (home_on : Fin (suc cores) → Home) → ((core : _) → (home_on core).core < 4)
     → (May : Name → Message (List ℕ) → Type 0) (self : Name) (start : Known running)
     → Starts code start
     -- Each turn may be on another core.
     → (said : List (Spoken running)) (now : Known running)
-    → Lives May (IsRun λ before after. (k : _) × Real (machine.cpu k) before after) self start said
-        now
+    → Lives May
+        (IsRun λ before after. (k : _) × Real ⦃home = home_on k⦄ (machine.cpu k) before after)
+        self start said now
     → ∥ ((events : List Event) × claim.always events × AllShow said (calls_of events)) ∥₁

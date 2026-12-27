@@ -1,9 +1,15 @@
 //! The kernel's calls, as a program sees them.
 //!
-//! Rattle's compiler knows the names of Linux's calls and no others. So these borrow three of them, as the kernel's own
-//! `os` crate does. `../../stubs` has the code behind each name.
+//! Rattle's compiler knows the names of Linux's calls and no others. So these borrow three whose signatures fit, as the
+//! kernel's own `os` crate does. `../../stubs` has the code behind each name.
+//!
+//! The kernel's messages have four words. No such signature has room for that many, so here they have two.
+//!
+//! Each contract says which call was made, and what comes of the kernel's answer to it. No call is sure to return, as some
+//! wait for another process.
 
 #![targets("x86_64-linux")]
+#![never_panics]
 
 /// A place in the process's table of ends.
 #[derive(Clone, Copy)]
@@ -20,51 +26,124 @@ pub enum Refusal {
     Closed,
 }
 
-/// Four words, and then what goes with them: 0, or 1 and the place of a handle.
-type Letter = [u64; 6];
+/// Four words: the message's, and then 0, or 1 and the place of a handle.
+type Letter = [u8; 32];
 
 /// Waits until there is a message, and gives its words, with the end that came with them.
-pub fn receive(from: Handle) -> Result<([u64; 4], Option<Handle>), Refusal> {
-    let mut letter: Letter = [0; 6];
-    let status = unsafe { raw_receive(from.place, &raw mut letter as *mut u8, 48) };
+pub fn receive(from: Handle) -> Result<([u64; 2], Option<Handle>), Refusal>
+    always io { specs.Own (specs.Receives from io.old) io.log }
+    ensures io { (it : specs.Receives from io.old io.new) × (result ≡ specs.heard it.call) }
+{
+    let mut letter: Letter = [0; 32];
+    let status = ask_for_letter(from.place, &mut letter);
     check(status)?;
-    let passed = if letter[4] == 0 { None } else { Some(Handle { place: letter[5] as u32 }) };
-    Ok(([letter[0], letter[1], letter[2], letter[3]], passed))
+    let passed = if word(&letter, 2) == 0 {
+        None
+    } else {
+        Some(Handle { place: low_half(word(&letter, 3)) })
+    };
+    Ok(([word(&letter, 0), word(&letter, 1)], passed))
 }
 
 /// Waits until there is room for it. Whoever passes a handle no longer has it.
-pub fn send(to: Handle, words: [u64; 4], passed: Option<Handle>) -> Result<(), Refusal> {
+pub fn send(to: Handle, words: [u64; 2], passed: Option<Handle>) -> Result<(), Refusal>
+    always io { specs.Own (specs.Sends to words passed io.old) io.log }
+    ensures io { (it : specs.Sends to words passed io.old io.new) × (result ≡ specs.outcome it.call.result tt) }
+{
+    let [first, second] = words;
     let passed = match passed {
-        Some(it) => it.place as u64 + 1,
+        Some(it) => it.place.wrapping_add(1),
         None => 0,
     };
-    check(unsafe { raw_send(to.place, words[0], words[1], words[2], words[3], passed) })
+    check(offer(to.place, passed, first as usize, second as usize))
 }
 
-pub fn close(handle: Handle) -> Result<(), Refusal> {
-    check(unsafe { raw_close(handle.place) })
+pub fn close(handle: Handle) -> Result<(), Refusal>
+    always io { specs.Own (specs.Closes handle io.old) io.log }
+    ensures io { (it : specs.Closes handle io.old io.new) × (result ≡ specs.outcome it.call.result tt) }
+{
+    check(give_up(handle.place))
 }
 
-fn check(status: isize) -> Result<(), Refusal> {
+#[total]
+fn check(status: isize) -> Result<(), Refusal>
+    ensures { result ≡ specs.outcome status tt }
+{
     match status {
         0 => Ok(()),
-        2 => Err(Refusal::Closed),
+        -2 => Err(Refusal::Closed),
         _ => Err(Refusal::Refused),
     }
 }
 
-#[system_call = "read"]
-unsafe fn raw_receive(handle: u32, letter: *mut u8, size: usize) -> isize;
+/// Eight bytes make a word, the lowest first.
+#[total]
+fn word(letter: &Letter, i: usize) -> u64
+    requires { i < 4 }
+    ensures { result ≡ specs.word_of letter.now i }
+{
+    let at = 8 * i;
+    u64::from_le_bytes([
+        letter[at],
+        letter[at + 1],
+        letter[at + 2],
+        letter[at + 3],
+        letter[at + 4],
+        letter[at + 5],
+        letter[at + 6],
+        letter[at + 7],
+    ])
+}
 
-#[system_call = "write"]
-unsafe fn raw_send(
-    handle: u32,
-    first: u64,
-    second: u64,
-    third: u64,
-    fourth: u64,
-    passed: u64,
-) -> isize;
+#[total]
+fn low_half(word: u64) -> u32
+    ensures { result ≡ word % 2 ^ 32 }
+{
+    (word % 0x1_0000_0000) as u32
+}
+
+// ---- The calls themselves
+
+fn ask_for_letter(handle: u32, letter: &mut Letter) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _. call_named "timerfd_gettime") this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking "timerfd_gettime" [ handle ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking "timerfd_gettime" [ handle ]) io.old io.new)
+        × (result ≡ it.call.result) × (letter.new ≡ specs.filled letter.old (specs.received_first it.call))
+    }
+{
+    unsafe { raw_receive(handle, &raw mut *letter as *mut u8) }
+}
+
+fn offer(handle: u32, passed: u32, first: usize, second: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _ _. call_named "fallocate") this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking "fallocate" [ handle, passed, first, second ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking "fallocate" [ handle, passed, first, second ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_send(handle, passed, first, second) }
+}
+
+fn give_up(handle: u32) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _. call_named "close") this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking "close" [ handle ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking "close" [ handle ]) io.old io.new) × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_close(handle) }
+}
+
+#[system_call = "timerfd_gettime"]
+unsafe fn raw_receive(handle: u32, letter: *mut u8) -> isize;
+
+#[system_call = "fallocate"]
+unsafe fn raw_send(handle: u32, passed: u32, first: usize, second: usize) -> isize;
 
 #[system_call = "close"]
 unsafe fn raw_close(handle: u32) -> isize;

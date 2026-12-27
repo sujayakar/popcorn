@@ -1,8 +1,8 @@
-"""The source of Rattle's checker of whole programs, which also takes a program for a machine without Linux.
+"""The source of Rattle's checker of whole programs, which also takes a kernel and a program that a process runs.
 
 Rattle's own names Linux in the theorem that it states. This is a copy of its last step. If that is to write MIR, which only
-a kernel here asks for, it names `../calls/src/Host.antt` instead of Linux. For an executable, such as klink, nothing is
-different. AnTT checks whichever it states.
+programs without Linux here ask for, it names `../calls/src/Host.antt` instead of Linux, or `../user/host/src/Host.antt` if
+the program's logic has that. For an executable, such as klink, nothing is different. AnTT checks whichever it states.
 """
 
 _PROVER = "compiler/proving/prover"
@@ -11,13 +11,20 @@ _COMMAND = "compiler/cli/rattle"
 def _cite(library, module, name):
     return 'cite("%s", "%s", "%s")' % (library, module, name)
 
-# What it cites of Linux, and what takes its place for a kernel.
+# What it cites of Linux, and what takes its place for a kernel and for a process.
 _NAMES = {
-    _cite("RattleLinux", "SystemCalls", "linux_calls"): _cite("KernelCalls", "Rows", "port_calls"),
-    _cite("RattleLinuxHost", "Host", "linux_host"): _cite("KernelCalls", "Host", "this_machine"),
-    _cite("RattleLinuxHost", "Loading", "known_linux_loader"): _cite("KernelCalls", "Host", "known_loader"),
-    _cite("RattleLinuxHost", "Proofs", "known_linux"): _cite("KernelCalls", "Host", "known_machine"),
-    _cite("RattleLinuxInputs", "Inputs", "linux_loader"): _cite("KernelCalls", "Host", "no_input_loader"),
+    _cite("RattleLinux", "SystemCalls", "linux_calls"): [
+        _cite("KernelCalls", "Rows", "port_calls"),
+        _cite("PopcornUserCalls", "Rows", "user_calls"),
+    ],
+} | {
+    linux: [_cite(library, "Host", name) for library in ["KernelCalls", "PopcornUserHost"]]
+    for linux, name in {
+        _cite("RattleLinuxHost", "Host", "linux_host"): "this_machine",
+        _cite("RattleLinuxHost", "Loading", "known_linux_loader"): "known_loader",
+        _cite("RattleLinuxHost", "Proofs", "known_linux"): "known_machine",
+        _cite("RattleLinuxInputs", "Inputs", "linux_loader"): "no_input_loader",
+    }.items()
 }
 
 _GUARANTEE = '.apply(Term::global(&contracts, "main-guarantee"))'
@@ -25,45 +32,65 @@ _TABLE = '    program.unfold(ItemPath::root("RattleLinux").child("Proofs"), "cal
 _START = "    let (prover, known) = start(arguments)?;\n    let (theorems, proved, ids)"
 _CHANGES = {
     "prover/src/verdict.rt": {
-        _GUARANTEE: """.apply(if is_for_a_kernel() {
-            %s.apply(Term::global(&contracts, "main-guarantee"))
-        } else {
-            Term::global(&contracts, "main-guarantee")
-        })""" % _cite("KernelCalls", "Host", "given_nothing"),
+        _GUARANTEE: """.apply(match its_machine() {
+            Its::Linux => Term::global(&contracts, "main-guarantee"),
+            Its::Kernel => %s.apply(Term::global(&contracts, "main-guarantee")),
+            Its::Process => %s.apply(Term::global(&contracts, "main-guarantee")),
+        })""" % tuple([_cite(it, "Host", "given_nothing") for it in ["KernelCalls", "PopcornUserHost"]]),
         "impl Prover {\n": """impl Prover {
-    /// The programs that it checks from now on run on a kernel's machine.
-    pub fn take_kernels(&self) {
-        crate::verdict::staged::FOR_A_KERNEL.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// The programs that it checks from now on run without Linux, as a kernel or in one of its processes.
+    pub fn leave_linux(&self, for_a_process: bool) {
+        let its = if for_a_process { 2 } else { 1 };
+        crate::verdict::staged::ITS_MACHINE.store(its, std::sync::atomic::Ordering::Relaxed);
     }
 
 """,
-        "use crate::verdict::staged::{": "use crate::verdict::staged::{is_for_a_kernel, on_either, ",
+        "use crate::verdict::staged::{": "use crate::verdict::staged::{Its, its_machine, on_its_machine, ",
     },
     "prover/src/verdict/staged.rt": {
         # Linux's table is long, so its proofs are about a shorter form of it. Ours is short.
-        _TABLE: "    if !is_for_a_kernel() {\n    " + _TABLE + "    }\n",
-        "/// What a program is linked for.\n": """pub static FOR_A_KERNEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        _TABLE: "    if matches!(its_machine(), Its::Linux) {\n    " + _TABLE + "    }\n",
+        "/// What a program is linked for.\n": """pub static ITS_MACHINE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-pub fn is_for_a_kernel() -> bool {
-    FOR_A_KERNEL.load(std::sync::atomic::Ordering::Relaxed)
+#[derive(Clone, Copy)]
+pub enum Its {
+    Linux,
+    Kernel,
+    Process,
 }
 
-pub fn on_either(linux: Term, kernel: Term) -> Term {
-    if is_for_a_kernel() { kernel } else { linux }
+pub fn its_machine() -> Its {
+    match ITS_MACHINE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Its::Linux,
+        1 => Its::Kernel,
+        _ => Its::Process,
+    }
+}
+
+pub fn on_its_machine(linux: Term, kernel: Term, process: Term) -> Term {
+    match its_machine() {
+        Its::Linux => linux,
+        Its::Kernel => kernel,
+        Its::Process => process,
+    }
 }
 
 /// What a program is linked for.
 """,
     },
     "rattle/src/proofs.rt": {
-        _START: _START.replace("?;\n", "?;\n    if arguments.writes_mir {\n        prover.take_kernels();\n    }\n", 1),
+        _START: _START.replace("?;\n", """?;
+    if arguments.writes_mir {
+        prover.leave_linux(arguments.logic.iter().any(|it| it.starts_with("PopcornUserHost=")));
+    }
+""", 1),
     },
 }
 
 def _change(ctx, path, changes):
     text = ctx.read(path)
     for old, new in _NAMES.items():
-        text = text.replace(old, "on_either(%s, %s)" % (old, new))
+        text = text.replace(old, "on_its_machine(%s, %s)" % (old, ", ".join(new)))
     for old, new in changes.items():
         if old not in text:
             fail("%s no longer has `%s`" % (path, old))

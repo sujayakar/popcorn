@@ -1,14 +1,15 @@
 """Has antt-core check everything again that the theorem about our boot image rests on, and prints that theorem.
 
-    recheck.py ANTT ANTT_CORE MIR OUTPUT --kernel CACHE... --klink CACHE...
+    recheck.py ANTT ANTT_CORE KERNEL_MIR WORKER_MIR OUTPUT --klink CACHE... --shows CACHE... --kernel CACHE...
+        --worker CACHE... --ulink CACHE...
 
 Each CACHE is a folder of proofs that the checker has left. antt-core doesn't trust them: it reads each definition and
 checks it from nothing. So it doesn't matter who wrote them, or what is done to them here.
 
-For antt-core each name has to be one thing. But the kernel and klink were checked as two programs. Both have a crate
-named `os`, since only that name may declare system calls. Each has its own part of Rattle's `core`, and its own theorem
-in `Program`. So wherever the two differ, the kernel's gets another name here. That is as long as the old one, to leave
-the rest of the file as it is.
+For antt-core each name has to be one thing. But these were checked as four programs. Each has a crate named `os`, since
+only that name may declare system calls, its own part of Rattle's `core`, and its own theorem in `Program`. So wherever a
+program differs from those before it, its own gets another name here. That is as long as the old one, to leave the rest of
+the file as it is.
 """
 
 import os
@@ -20,7 +21,23 @@ import tempfile
 
 import theorem
 
-NEW = {b"Program": b"Popcorn", b"Quoted-": b"Kernel-", b"Rattle-": b"Kernel-"}
+# The last is that of names like `RattlePassed-building-mir`.
+OLD = [b"Program", b"Quoted-", b"Rattle-", b"RattleP"]
+# `shows` is no program, but what puts them together, so it has nothing to rename.
+NEW = {
+    "klink": [],
+    "shows": [],
+    "kernel": [b"TheKern", b"Kernel-", b"Kernel-", b"KernelP"],
+    "worker": [b"TheWork", b"Worker-", b"Worker-", b"WorkerP"],
+    "ulink": [b"TheLink", b"Linker-", b"Linker-", b"LinkerP"],
+}
+ROOTS = {
+    "klink": ["Program", "Rattle-klink-crate-proofs.File"],
+    "shows": ["PopcornWhole.Shows"],
+    "kernel": ["Program", "KernelCalls.Host"],
+    "worker": ["Program", "PopcornUserHost.Host"],
+    "ulink": ["Program", "Rattle-ulink-crate-proofs.File"],
+}
 MASK = (1 << 64) - 1
 
 
@@ -97,7 +114,8 @@ def resting_on(named, is_wanted):
 def content(path):
     """A file without what depends on how it was made."""
     with open(path, "rb") as file:
-        made = (b"--@ digest", b"--@ kernel", b"--@ seal")
+        # `stands` has what may be unfolded where, in an order that varies, and `head` is a checksum of all this.
+        made = (b"--@ digest", b"--@ head", b"--@ kernel", b"--@ seal", b"--@ stands")
         return b"".join(line for line in file if not line.startswith(made))
 
 
@@ -106,27 +124,43 @@ def family(name):
     return name.partition(".")[0]
 
 
-def clashes(kernel, kernel_named, klink, klink_named):
-    """The families of modules to rename, and all of the kernel's modules that rest on them."""
-    both = [it for it in kernel_named if it in klink_named and not os.path.samefile(kernel[it], klink[it])]
-    families, more = set(), {family(it) for it in both if content(kernel[it]) != content(klink[it])}
+def clashes(found, named, placed):
+    """The families of modules to rename, and all of the program's modules that rest on them. `placed` has the files of
+    the programs before it."""
+    both = [it for it in named if it in placed and not os.path.samefile(found[it], placed[it])]
+    families, more, own = set(), {family(it) for it in both if content(found[it]) != content(placed[it])}, set()
     while more - families:
         families |= more
-        own = resting_on(kernel_named, lambda name: family(name) in families)
-        more = {family(it) for it in own if it in klink_named}
+        own = resting_on(named, lambda name: family(name) in families)
+        more = {family(it) for it in own if it in placed}
     return families, own
 
 
-def renamer(families):
+def is_program(data, at, modules):
+    """Whether what reads `Program` here is that module, and not the end of `RattleDenotation.Program`, say."""
+    before = data[max(at - 200, 0) : at]
+    # A dot or a letter may be the length of what starts here. Those of other programs' modules end in a module's name,
+    if before.endswith(b"."):
+        before = re.sub(rb"Rattle\.([^.]*)\.specs\b", rb"Rattle-\1-specs", before)
+        return not any(before[start:-1] in modules for start in range(len(before) - 1))
+    # and only the pieces of a module have names so long that their length is a letter.
+    return data.startswith(b"Program.piece'", at) or not re.search(rb"[A-Za-z_]$", before)
+
+
+def renamer(families, new, modules):
     """A module's name stands right behind its length, or before a dot, or alone in a line at the start of the file."""
     words = []
     for name in sorted(families, key=len, reverse=True):
-        # `RattleDenotation.Program` is another than `Program`, and so is a word that ends that way.
-        alone = rb"(?<![A-Za-z]\.)(?<![A-Za-z_])" if name == "Program" else b""
         word = re.escape(name.encode())
-        words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, alone + word + rb"(?=[.\s\x00-\x1f])"]
-    names = re.compile(b"|".join(words))
-    return lambda data: names.sub(lambda it: NEW[it[0][:7]] + it[0][7:], data)
+        words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, word + rb"(?=[.\s\x00-\x1f])"]
+    names, known = re.compile(b"|".join(words)), dict(zip(OLD, new))
+
+    def new_name(it):
+        if it[0] == b"Program" and not is_program(it.string, it.start(), modules):
+            return it[0]
+        return known[it[0][:7]] + it[0][7:]
+
+    return lambda data: names.sub(new_name, data) if words else data
 
 
 def rotate(value, by):
@@ -198,7 +232,7 @@ def theorem_in(antt, paths):
 
 
 def check(antt_core, work, inputs, names):
-    """What antt-core prints, but for the code of klink, which is too long to read."""
+    """What antt-core prints, but for the code of the two linkers, which is too long to read."""
     limits = ["--step-limit", "800000000000", "--memory-limit", "10GiB", "--process-memory", "13GiB"]
     # AnTT's own library declares these two axioms. The listing says after each theorem whether that uses them.
     allowed = ["--allow-native-ext", "nat,char,string", "--allow-axioms", "Prim.Axiom.lem,Prim.Axiom.ac"]
@@ -208,7 +242,7 @@ def check(antt_core, work, inputs, names):
     with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, encoding="utf-8") as process:
         for line in process.stdout:
             if line[0] not in " \n":
-                is_left_out = re.match(r'(sealed |symbol )?"Quoted-', line) is not None
+                is_left_out = re.match(r'(sealed |symbol )?"(Quoted|Linker)-', line) is not None
             if not is_left_out:
                 listing.append(line)
     text = "".join(listing)
@@ -218,44 +252,58 @@ def check(antt_core, work, inputs, names):
 
 
 def main():
-    antt, antt_core, mir, output, *rest = sys.argv[1:]
-    split = rest.index("--klink")
-    kernel, klink = modules(rest[1:split]), modules(rest[split + 1 :])
-    kernel_named = below(kernel, ["Program", "KernelCalls.Host"])
-    klink_named = below(klink, ["Program", theorem.FILE])
-    families, own = clashes(kernel, kernel_named, klink, klink_named)
-    rename = renamer(families)
+    antt, antt_core, kernel_mir, worker_mir, output, *rest = sys.argv[1:]
+    starts = [rest.index(f"--{it}") for it in NEW] + [len(rest)]
+    caches = {it: rest[starts[at] + 1 : starts[at + 1]] for at, it in enumerate(NEW)}
 
     with tempfile.TemporaryDirectory() as work:
-        inputs = ["shared", "kernel", "klink", "last.core.antt"]
-        shared, theirs, klinks, last = [f"{work}/{it}" for it in inputs]
-        for folder in [shared, theirs, klinks]:
-            os.mkdir(folder)
-        programs = []
-        for number, name in enumerate(kernel_named):
-            if name not in own:
-                os.symlink(os.path.realpath(kernel[name]), f"{shared}/{number}.oantt")
-                continue
-            with open(kernel[name], "rb") as file:
-                data = renamed(file.read(), rename)
-            with open(f"{theirs}/{number}.oantt", "wb") as file:
-                file.write(data)
-            if family(name) == "Program":
-                programs.append(f"{theirs}/{number}.oantt")
-        for number, name in enumerate(klink_named):
-            if name not in kernel_named or name in own:
-                os.symlink(os.path.realpath(klink[name]), f"{klinks}/{number}.oantt")
+        placed, renames, theorems = {}, {}, {}
+        for program, new in NEW.items():
+            found = modules(caches[program])
+            named = below(found, ROOTS[program])
+            families, own = clashes(found, named, placed)
+            shared = sorted(it for it in families if not new or it.encode()[:7] not in OLD)
+            if shared:
+                sys.exit(f"{program} was checked with other versions of {shared}")
+            all_names = {".".join(it.split(".")[:end]).encode() for it in found for end in range(1, it.count(".") + 2)}
+            rename = renames[program] = renamer(families, new, all_names)
+            os.mkdir(f"{work}/{program}")
+            programs = []
+            for number, name in enumerate(named):
+                path = f"{work}/{program}/{number}.oantt"
+                if name in own:
+                    with open(found[name], "rb") as file:
+                        data = renamed(file.read(), rename)
+                    with open(path, "wb") as file:
+                        file.write(data)
+                    # It may have kept its own name, and only have others' names changed in it.
+                    if family(name) not in families:
+                        placed[name] = path
+                elif name not in placed:
+                    os.symlink(os.path.realpath(found[name]), path)
+                    placed[name] = found[name]
+                if family(name) == "Program":
+                    programs.append(path)
+            if programs:
+                theorems[program] = theorem_in(antt, programs)
 
-        with open(mir, "rb") as file:
-            mir = file.read()
-        with open(last, "w", encoding="utf-8") as file:
-            file.write(theorem.text(mir, theorem_in(antt, programs)))
+        def called(program, name):
+            """A module's name, with that of its family changed as in the files."""
+            return renames[program](name.encode() + b".")[:-1].decode()
 
-        of_klink = theorem_in(antt, [path for name, path in klink.items() if family(name) == "Program"])
-        names = [of_klink.split('"')[1], "Popcorn.image_is_correct"]
-        listing = check(antt_core, work, inputs, names)
-    if theorem.bytes_shown(listing) != mir:
-        sys.exit("the theorem is about another file")
+        mirs = {}
+        for name, path in [("kernel", kernel_mir), ("worker", worker_mir)]:
+            with open(path, "rb") as file:
+                mirs[name] = file.read()
+        with open(f"{work}/last.core.antt", "w", encoding="utf-8") as file:
+            file.write(theorem.text(*[(mirs[it], theorems[it]) for it in mirs], called))
+
+        names = [theorems[it].split('"')[1] for it in ["klink", "ulink"]]
+        names += ["Popcorn.image_is_correct", "Popcorn.worker_is_right", "Popcorn.never_shows_odd"]
+        listing = check(antt_core, work, [*NEW, "last.core.antt"], names)
+    for name, mir in mirs.items():
+        if theorem.bytes_shown(listing, name) != mir:
+            sys.exit("the theorem is about another file")
     with open(output, "w", encoding="utf-8") as file:
         file.write(listing)
 

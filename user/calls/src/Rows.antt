@@ -1,14 +1,16 @@
--- The table of a user program's system calls, in place of Linux's. So far it has the three that `../../os` uses.
+-- The table of a user program's system calls, in place of Linux's. So far it has the three that `../../os` uses, and
+-- how a panic would report itself.
 --
--- The compiler knows no names but those of Linux's calls, so these go by three of them. They share nothing else.
+-- Rattle's compiler has every call's signature built in, and only for Linux's calls. So these go by the names of ones
+-- with signatures that fit. The names are all that they share with Linux's.
 
 from PopcornModel.X86 use number_in
-from Prim.Native.Nat use ℕ, ◌*◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌
 from Prim.Native.String use String
 from RattleDenotation.Intrinsics use null
 from RattleDenotation.Platform use Buffer, Footprint, SystemCall
 from RattleGuarantees.Calls use is_named
-from RattleIntegers.Integer use pos, ℤ
+from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use u32, u64
 from RattleLanguage.Value use Value, int, ptr
 from native.Bool use eqb, ltb
@@ -18,21 +20,31 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl
 
+-- It takes a handle and 32 bytes to fill, and answers 0 or an error.
 abbrev pub receive_name : String
-receive_name = "read"
+receive_name = "timerfd_gettime"
 
+-- It takes two numbers of 32 bits and two of 64, and answers 0 or an error.
 abbrev pub send_name : String
-send_name = "write"
+send_name = "fallocate"
 
+-- It takes a handle, and answers 0 or an error.
 abbrev pub close_name : String
 close_name = "close"
 
+-- `core` calls this for a panic's message.
+abbrev pub report_name : String
+report_name = "report"
+
 -- ## Letters
 
--- What a process gets has six words of 8 bytes: a message's four, 0 or 1 for whether something goes with it, and the place of
--- that in the table of handles.
+-- What a process gets has four words of 8 bytes: the first two of a message, 0 or 1 for whether something goes with it, and the
+-- place of that in the table of handles.
+--
+-- The kernel's messages have two words more. No signature for sending has room for those. So programs in Rattle send
+-- zeros there, and don't see what others do.
 abbrev pub letter_size : ℕ
-letter_size = 48
+letter_size = 32
 
 abbrev pub word_of : (bytes : List ℕ) (i : ℕ) → ℕ
 word_of bytes i = number_in (take 8 (drop (8 * i) bytes))
@@ -40,7 +52,7 @@ word_of bytes i = number_in (take 8 (drop (8 * i) bytes))
 abbrev pub is_letter : (bytes : List ℕ) → Bool
 is_letter bytes =
     eqb (length bytes) letter_size
-    && (eqb (word_of bytes 4) 0 || eqb (word_of bytes 4) 1 && ltb (word_of bytes 5) 16)
+    && (eqb (word_of bytes 2) 0 || eqb (word_of bytes 2) 1 && ltb (word_of bytes 3) 16)
 
 abbrev pub is_one_letter : List (List ℕ) → Bool
 is_one_letter [ bytes ] = is_letter bytes
@@ -52,17 +64,30 @@ abbrev pub done : ℤ
 done = pos 0
 
 abbrev pub refused : ℤ
-refused = pos 1
+refused = negsuc 0
 
 abbrev pub closed : ℤ
-closed = pos 2
+closed = negsuc 1
 
-abbrev pub is_result : (expected : ℕ) → ℤ → Bool
-is_result expected (pos result) = eqb result expected
-is_result _ _ = false
+-- The kernel has a number for each: 0, 1 or 2.
+abbrev pub answer_for : (number : ℕ) → ℤ
+answer_for zero = pos 0
+answer_for (suc error) = negsuc error
+
+abbrev pub is_done : ℤ → Bool
+is_done (pos result) = eqb result 0
+is_done (negsuc _) = false
+
+abbrev pub is_refused : ℤ → Bool
+is_refused (negsuc error) = eqb error 0
+is_refused (pos _) = false
+
+abbrev pub is_closed : ℤ → Bool
+is_closed (negsuc error) = eqb error 1
+is_closed (pos _) = false
 
 abbrev pub has_failed : ℤ → Bool
-has_failed result = is_result 1 result || is_result 2 result
+has_failed result = is_refused result || is_closed result
 
 -- ## The rows
 
@@ -70,31 +95,33 @@ abbrev no_buffer : Buffer
 no_buffer = record { start = null; size = 0 }
 
 abbrev pub receive_footprint : List Value → Option Footprint
-receive_footprint [ int u32 (pos handle), ptr start, int u64 (pos size) ] =
-    cond (eqb size letter_size)
-      (some (record {
-        arguments = [ handle, size ];
-        sent = [];
-        filled = [ record { start = start; size = size } ];
-      }))
-      none
+receive_footprint [ int u32 (pos handle), ptr start ] = some (record {
+  arguments = [ handle ];
+  sent = [];
+  filled = [ record { start = start; size = letter_size } ];
+})
 receive_footprint _ = none
 
--- It takes the four words of a message, and 0, or 1 more than the place of the handle that goes with them.
+-- It takes 0, or 1 more than the place of the handle that goes with the message, and two words.
 abbrev pub send_footprint : List Value → Option Footprint
-send_footprint [ int u32 (pos handle), int u64 (pos first), int u64 (pos second),
-        int u64 (pos third), int u64 (pos fourth), int u64 (pos passed) ] =
-    some (record {
-      arguments = [ handle, first, second, third, fourth, passed ];
-      sent = [];
-      filled = [];
-    })
+send_footprint
+      [ int u32 (pos handle), int u32 (pos passed), int u64 (pos first), int u64 (pos second) ] =
+    some (record { arguments = [ handle, passed, first, second ]; sent = []; filled = [] })
 send_footprint _ = none
 
 abbrev pub close_footprint : List Value → Option Footprint
 close_footprint [ int u32 (pos handle) ] =
     some (record { arguments = [ handle ]; sent = []; filled = [] })
 close_footprint _ = none
+
+abbrev pub report_footprint : List Value → Option Footprint
+report_footprint [ ptr start, int u64 (pos size) ] =
+    some (record {
+      arguments = [ size ];
+      sent = [ record { start = start; size = size } ];
+      filled = [];
+    })
+report_footprint _ = none
 
 abbrev pub close_row : SystemCall
 close_row = record {
@@ -103,14 +130,14 @@ close_row = record {
   footprint = λ _ _. close_footprint;
   accepts = λ _. true;
   exits = false;
-  allows = λ _ it. is_result 0 it.result || is_result 1 it.result;
+  allows = λ _ it. is_done it.result || is_refused it.result;
   can_answer = λ _ _. (refused, refl, refl);
 }
 
 abbrev pub send_row : SystemCall
 send_row = record close_row {
   footprint = λ _ _. send_footprint;
-  allows = λ _ it. is_result 0 it.result || has_failed it.result;
+  allows = λ _ it. is_done it.result || has_failed it.result;
   can_answer = λ _ _. (refused, refl, refl);
 }
 
@@ -118,12 +145,16 @@ send_row = record close_row {
 abbrev pub receive_row : SystemCall
 receive_row = record close_row {
   footprint = λ _ _. receive_footprint;
-  allows = λ _ it. is_result 0 it.result && is_one_letter it.received || has_failed it.result;
+  allows = λ _ it. is_done it.result && is_one_letter it.received || has_failed it.result;
   can_answer = λ _ _. (refused, refl, refl);
 }
 
--- A panic has no way to report itself yet, so a verified program can't have one.
+-- Nobody sees the message. The answer says so, or that it showed none of its bytes.
+abbrev pub report_row : SystemCall
+report_row = record close_row { footprint = λ _ _. report_footprint }
+
 abbrev pub user_calls : (name : String) → Option SystemCall
 user_calls name = cond (is_named receive_name name) (some receive_row) (
-    cond (is_named send_name name) (some send_row)
-      (cond (is_named close_name name) (some close_row) none))
+    cond (is_named send_name name) (some send_row) (
+      cond (is_named close_name name) (some close_row)
+        (cond (is_named report_name name) (some report_row) none)))
