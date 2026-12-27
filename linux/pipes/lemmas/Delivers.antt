@@ -1,0 +1,112 @@
+-- A pipe delivers what was written, in order: nothing is lost, repeated or made up.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.pipes.specs.Steps use Pipe, can_read, opened, read, room, without_reader, without_writer, write
+from Rattle.pipes.types use Refusal
+from RattleGenerated.Prelude use Err, Ok, Result, min
+from native.Bool use leb, ltb
+from native.List use drop, length, length-take_of_le, take, take-append-drop, take_left
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What the server may do to an open pipe, in any order. A read has the reader's memory, as it is before.
+pub data Step : Type 0 where
+  reads : (into : List ℕ) → Step
+  writes : (from : List ℕ) (whole : Bool) → Step
+  closes_reader : Step
+  closes_writer : Step
+
+abbrev pub after : Step → Pipe → Pipe
+after (reads into) it = (read it into).1
+after (writes from whole) it = (write it from whole).1
+after closes_reader it = without_reader it
+after closes_writer it = without_writer it
+
+-- As much of this memory as the answer says. If there is an error, that is none.
+abbrev pub counted : Result ℕ Refusal → List ℕ → List ℕ
+counted (Ok count) memory = take count memory
+counted (Err _) _ = []
+
+-- What a step brings to the reader, and what it takes from the writer. This looks only at what those two see.
+abbrev pub brings : Step → Pipe → List ℕ
+brings (reads into) it = counted (read it into).0 (read it into).2
+brings (writes _ _) _ = []
+brings closes_reader _ = []
+brings closes_writer _ = []
+
+abbrev pub takes : Step → Pipe → List ℕ
+takes (reads _) _ = []
+takes (writes from whole) it = counted (write it from whole).0 from
+takes closes_reader _ = []
+takes closes_writer _ = []
+
+least_fits : (a b : ℕ) → min a b ≤ a
+least_fits a b = grind only
+
+read_part : (n : ℕ) (waiting rest : List ℕ) → n ≤ length waiting → take n (take n waiting ++ rest) ≡ take n waiting
+read_part n waiting rest fits =
+    ap (λ k. take k (take n waiting ++ rest)) (sym (length-take_of_le n waiting fits))
+    ∙ take_left (take n waiting) rest
+
+one_step : (step : Step) (it : Pipe) → brings step it ++ (after step it).waiting ≡ it.waiting ++ takes step it
+one_step (reads into) it = by_test (can_read it) refl
+  where
+    n : ℕ
+    n = min (length it.waiting) (length into)
+
+    by_test : (can : Bool)
+        → can_read it ≡ can
+        → counted (read it into).0 (read it into).2 ++ (read it into).1.waiting ≡ it.waiting ++ []
+    by_test true can = rw can (
+        ap (λ front. front ++ drop n it.waiting)
+            (read_part n it.waiting (drop n into) (least_fits (length it.waiting) (length into)))
+        ∙ take-append-drop n it.waiting
+        ∙ sym (append-nil it.waiting))
+    by_test false can = rw can (sym (append-nil it.waiting))
+one_step (writes from whole) it = by_reader it.has_reader refl
+  where
+    is_full : Bool
+    is_full = leb (room it) 0 || (whole && ltb (room it) (length from))
+
+    by_room : (full : Bool)
+        → is_full ≡ full
+        → it.has_reader ≡ true
+        → (write it from whole).1.waiting ≡ it.waiting ++ counted (write it from whole).0 from
+    by_room true full has = rw (has, full) (sym (append-nil it.waiting))
+    by_room false full has = rw (has, full) refl
+
+    by_reader : (has_reader : Bool)
+        → it.has_reader ≡ has_reader
+        → (write it from whole).1.waiting ≡ it.waiting ++ counted (write it from whole).0 from
+    by_reader true has = by_room is_full refl has
+    by_reader false has = rw has (sym (append-nil it.waiting))
+one_step closes_reader it = sym (append-nil it.waiting)
+one_step closes_writer it = sym (append-nil it.waiting)
+
+abbrev pub last : List Step → Pipe → Pipe
+last [] it = it
+last (step ∷ rest) it = last rest (after step it)
+
+abbrev pub came_out : List Step → Pipe → List ℕ
+came_out [] _ = []
+came_out (step ∷ rest) it = brings step it ++ came_out rest (after step it)
+
+abbrev pub went_in : List Step → Pipe → List ℕ
+went_in [] _ = []
+went_in (step ∷ rest) it = takes step it ++ went_in rest (after step it)
+
+pub keeps_order : (steps : List Step) (it : Pipe)
+    → came_out steps it ++ (last steps it).waiting ≡ it.waiting ++ went_in steps it
+keeps_order [] it = sym (append-nil it.waiting)
+keeps_order (step ∷ rest) it =
+    append_assoc (brings step it) (came_out rest (after step it)) (last rest (after step it)).waiting
+    ∙ ap (λ more. brings step it ++ more) (keeps_order rest (after step it))
+    ∙ sym (append_assoc (brings step it) (after step it).waiting (went_in rest (after step it)))
+    ∙ ap (λ front. front ++ went_in rest (after step it)) (one_step step it)
+    ∙ append_assoc it.waiting (takes step it) (went_in rest (after step it))
+
+-- From when a pipe is opened, whatever its readers and writers do, what came out so far and what still waits is what
+-- went in, byte for byte.
+pub delivers : (steps : List Step) → came_out steps opened ++ (last steps opened).waiting ≡ went_in steps opened
+delivers steps = keeps_order steps opened

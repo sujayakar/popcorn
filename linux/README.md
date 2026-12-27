@@ -1,10 +1,10 @@
 # popcorn-linux
 
-Linux programs on popcorn, up to an unmodified BusyBox with an interactive shell. **None of this is proved**: not the kernel here, its boot stub, the server or the linker. It is a prototype, to find out what the kernel needs before that is proved. The verified kernel, in the rest of this repository, is unchanged.
+Linux programs on popcorn, up to an unmodified BusyBox with an interactive shell. **Almost none of this is proved**: not the kernel here, its boot stub, the linker, or the server but for its [pipes](#proving-the-server). It began as a prototype, to find out what the kernel needs. Now the server is being proved here, and the kernel elsewhere. The verified kernel, in the rest of this repository, is unchanged.
 
 ```
 $ linux/run.sh shell
-BusyBox on popcorn. Nothing of this is proved.
+BusyBox on popcorn. Almost nothing of this is proved yet.
 ~ # ls | wc
         5         5        21
 ~ # awk 'BEGIN { printf "%.6f\n", atan2(1,1)*4 }'
@@ -31,6 +31,7 @@ linux/check.sh kernel  # check the kernel's types in a second, without Bazel. Th
 | `boot/boot.S` | today's stub with page tables for each process, and vector registers in ring 3 |
 | `user/os/` | the kernel's calls, as the server sees them |
 | `server/` | the Linux box: one process that supervises all Linux programs in it |
+| `pipes/` | the server's pipes, which are proved |
 | `linker/` | links the server for a process, as `user/quick` does |
 | `image.py` | puts the kernel, our stubs, the server and the files into one image |
 | `programs/` | our own Linux programs, in C without a library |
@@ -79,6 +80,30 @@ It is in Rattle, in the Rust dialect, where an overflow or a bad index panics. I
 It goes round all programs. A call that has to wait, such as reading an empty pipe, is just made again on the next round. A program's memory is only ever reached through pages that the server has taken, so a bad address gives `EFAULT`.
 
 It has about 100 calls: files, folders, links, pipes, `fork`, `exec`, `wait`, signals with handlers, process groups, `mmap` and `brk`, clocks, and a terminal with line editing.
+
+## Proving the server
+
+The parts of the server that stand by themselves move into crates of their own, one after the other, and are proved there. The server uses each from then on.
+
+| | Proved |
+|---|---|
+| [`pipes/`](pipes/src/lib.rt) | It never panics or leaves its buffer, always ends, and does what [`Steps.antt`](pipes/specs/Steps.antt) says. By `delivers` in [`Delivers.antt`](pipes/lemmas/Delivers.antt), whatever reads, writes and closings follow the opening of a pipe, the bytes that came out and then those that still wait are the bytes that went in, in order. |
+| all else | nothing yet |
+
+That is about the crate by itself. That the rest of the server uses the right pipe, and hands on the right bytes, isn't proved.
+
+What is to be proved of the whole server, in this order:
+
+1. **No program can end the server.** It never panics and never leaves its arrays, whatever the kernel answers and whatever is in the registers and the memory of the programs.
+2. **Programs meet only where they asked to.** Take two runs of the box that differ only in what one program has in its memory and registers. The others can't tell which one they are in, unless that program makes a call that is for them: it writes to a file or a pipe, changes a folder, sends a signal, starts a program or ends.
+
+The second one is a proposal, and its wording will change once it is a definition. It leaves out:
+
+- **Time.** A program that computes for long, or makes many calls, slows the others down.
+- **What runs out.** All programs share the tables for files, pages and processes, so one can use them up, and another sees that its call fails. It also sees process numbers, which count up.
+- **The terminal**, which everyone in the box may use.
+- **Permissions.** Everyone is the superuser, so any program may change any file and end any other program. The box protects what is outside it and not what is within.
+- **That it is Linux.** Neither claim says that a call does what Linux's would.
 
 ## Choices, and what is missing
 

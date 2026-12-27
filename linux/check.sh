@@ -7,7 +7,8 @@ rattle=third_party/rattle/rattle
 crates=(core=$rattle/library/core/src/lib.rt)
 case "$1" in
     kernel) crates+=(os=linux/kernel/os/src/lib.rt,core system=system/src/lib.rt,core kernel=linux/kernel/src/main.rt,core,os,system) ;;
-    server) crates+=(os=linux/user/os/src/lib.rt,core server=linux/server/src/main.rt,core,os) ;;
+    server) crates+=(os=linux/user/os/src/lib.rt,core pipes=linux/pipes/src/lib.rt,core \
+        server=linux/server/src/main.rt,core,os,pipes) ;;
 esac
 output=$(mktemp)
 trap 'rm -f "$output"' EXIT

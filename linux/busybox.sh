@@ -46,7 +46,7 @@ cp "$OLDPWD/busybox" box/bin/busybox
 while read -r path; do ln -sf busybox "box/bin/$(basename "$path")"; done < "$OLDPWD/busybox.links"
 cat > box/init <<'I'
 #!/bin/sh
-echo "BusyBox on popcorn. Nothing of this is proved."
+echo "BusyBox on popcorn. Almost nothing of this is proved yet."
 export PS1='\w \$ '
 exec sh -i
 I

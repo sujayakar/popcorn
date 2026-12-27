@@ -1,0 +1,120 @@
+//! The pipes of the Linux box. This much of the server is proved: what comes out of a pipe is what went in, in order,
+//! with nothing lost, repeated or made up. `specs/Steps.antt` has what each step does, and `delivers` in
+//! `lemmas/Delivers.antt` the claim about whole runs.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+
+ghost { from native.List use drop, take };
+
+pub const ROOM: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub struct Pipe {
+    /// Those that wait come first, the oldest before all others. What follows them means nothing.
+    bytes: [u8; ROOM],
+    count: usize,
+    /// Whether some open file reads from it, and whether one writes to it.
+    has_reader: bool,
+    has_writer: bool,
+    ghost fits: { count ≤ 4096 },
+}
+
+impl Model for Pipe {
+    ghost Value = { specs.Pipe };
+    ghost Pipe = {
+        λ bytes count has_reader has_writer.
+          record { waiting = take count bytes; has_reader = has_reader; has_writer = has_writer }
+    };
+}
+
+/// Why nothing was read or written.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// There may be something to do later.
+    Wait,
+    /// Nobody will ever read it.
+    Broken,
+}
+
+impl Pipe {
+    /// Nobody has it yet.
+    pub fn new() -> Pipe
+        ensures { result ≡ specs.unused }
+    {
+        Pipe { bytes: [0; ROOM], count: 0, has_reader: false, has_writer: false }
+    }
+
+    pub fn is_free(&self) -> bool
+        ensures { result ≡ specs.is_free self.now }
+    {
+        !self.has_reader && !self.has_writer
+    }
+
+    pub fn open(&mut self)
+        ensures { self.new ≡ specs.opened }
+    {
+        self.count = 0;
+        self.has_reader = true;
+        self.has_writer = true;
+    }
+
+    pub fn close_reader(&mut self)
+        ensures { self.new ≡ specs.without_reader self.old }
+    {
+        self.has_reader = false;
+    }
+
+    pub fn close_writer(&mut self)
+        ensures { self.new ≡ specs.without_writer self.old }
+    {
+        self.has_writer = false;
+    }
+
+    /// Whether a read wouldn't wait.
+    pub fn can_read(&self) -> bool
+        ensures { result ≡ specs.can_read self.now }
+    {
+        self.count > 0 || !self.has_writer
+    }
+
+    /// Whether a write of one byte wouldn't wait.
+    pub fn can_write(&self) -> bool
+        ensures { result ≡ specs.can_write self.now }
+    {
+        self.count < ROOM || !self.has_reader
+    }
+
+    /// Takes the oldest bytes, as many as there are and fit. There are none only once nobody can write any more.
+    pub fn read(&mut self, into: &mut [u8]) -> Result<usize, Refusal>
+        ensures { (result, self.new, into.new) ≡ specs.read self.old into.old }
+    {
+        if self.count == 0 && self.has_writer {
+            return Err(Refusal::Wait);
+        }
+        let count = if self.count < into.len() { self.count } else { into.len() };
+        into[..count].copy_from_slice(&self.bytes[..count]);
+        self.bytes.copy_within(count..self.count, 0);
+        self.count -= count;
+        Ok(count)
+    }
+
+    /// Adds as many bytes as there is room for. `whole` asks for all or none, so that nobody else's come in between.
+    pub fn write(&mut self, from: &[u8], whole: bool) -> Result<usize, Refusal>
+        ensures { (result, self.new) ≡ specs.write self.old from.now whole }
+    {
+        if !self.has_reader {
+            return Err(Refusal::Broken);
+        }
+        let room = ROOM - self.count;
+        if room == 0 || (whole && room < from.len()) {
+            return Err(Refusal::Wait);
+        }
+        let count = if room < from.len() { room } else { from.len() };
+        self.bytes[self.count..self.count + count].copy_from_slice(&from[..count]);
+        self.count += count;
+        Ok(count)
+    }
+}
