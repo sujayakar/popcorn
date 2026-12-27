@@ -74,7 +74,7 @@ The kernel's memory is still fixed. Pages come from the 94 MiB between 32 and 12
 
 ### The server
 
-It is in Rattle, in the Rust dialect, where an overflow or a bad index panics. It has arrays of fixed size and no heap. Its own memory accesses are safe code, but for a few lines in `user/os`.
+It is in Rattle, in the Rust dialect, where an overflow or a bad index panics. It has arrays of fixed size and no heap. The only unsafe code that it needs is in `user/os`, and where it says which places are its own.
 
 It goes round all programs. A call that has to wait, such as reading an empty pipe, is just made again on the next round. A program's memory is only ever reached through pages that the server has taken, so a bad address gives `EFAULT`.
 
@@ -85,7 +85,7 @@ It has about 100 calls: files, folders, links, pipes, `fork`, `exec`, `wait`, si
 - **No threads and no shared mappings**, as agreed. `clone` with shared memory works only for starting a program, and then copies.
 - **Programs have to be static**, and either position-independent or linked for `0x8000000` or above. The kernel has the address that programs are usually linked for. `busybox.sh` leaves the source as it is and links with `-static-pie`.
 - **Sizes are fixed**: 16 programs at once, 16 MiB for each, 128 KiB of it stack, 1024 arguments, 768 files, 1 MiB for a file that isn't in the image. Stacks can't grow, as the kernel doesn't say which address a program missed.
-- **Simplified**: everyone is the superuser, `Ctrl-Z` does nothing, a handler can't see the registers that it interrupted, hard links become symbolic, and there is no `/proc`, so `ps` doesn't work. `getrandom` isn't fit for secrets.
+- **Simplified**: everyone is the superuser, `Ctrl-Z` stops nothing, a handler can't see the registers that it interrupted, there are no hard links, and there is no `/proc`, so `ps` doesn't work. `getrandom` isn't fit for secrets.
 - **The clock** is the processor's own count, whose speed `image.py` takes from the machine that it runs on. On another one, or with KVM, times are wrong.
 - **The first core runs only the server.** The others run the programs. Otherwise the server would wait for a program's turn to end. That turn is 5 ms here, and not 50, since each of a program's calls may have to wait for one.
 - **It polls**, for keys and for children, so an idle box keeps the machine busy.
@@ -113,6 +113,6 @@ It has about 100 calls: files, folders, links, pipes, `fork`, `exec`, `wait`, si
 - **The gate.** Ring 3 now has x87, SSE, AVX and the base of `fs`, which the proof has as switched off. They are saved and loaded on each turn. The maker can write anything to them, so the stub has to clean what `xrstor` or `wrmsr` would trap on. `ByItself.antt` then has more registers.
 - **The machine.** `IsHost` has memory up to 32 MiB, and this uses 128 MiB.
 - **The end.** The kernel no longer ends after half a minute, but when the first process does. So `finishes` can only say that each core comes back from ring 3. `Session.antt` can only say that the kernel uses the serial port as the first process asks, and `never_shows_odd` is about a demo that isn't here.
-- **The contracts** are left out of the copied files, since they would no longer be true. The ledger is, too. The kernel still takes the locks of all that a turn is about, and changes that at one moment, so `commit` can go back in the same places. Only `take`'s 3 is new, which has no lock on the child.
+- **The contracts** are left out of the copied files, since they would no longer be true. The ledger is, too. The kernel still takes the locks of all that a turn is about, and changes that at one moment, so `commit` can go back in the same places. Two things are new there. `take`'s 3 may come without the lock of the child. And `wait` may end a child and take it back in one turn, which are two turns in today's model.
 
 The programs that are proved in `user/` start with a call that is as it was (`allocate`). But whoever starts them would have to use the new `spawn`, and give them their code as pages.
