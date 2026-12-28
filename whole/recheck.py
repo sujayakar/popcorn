@@ -6,10 +6,11 @@
 Each CACHE is a folder of proofs that the checker has left. antt-core doesn't trust them: it reads each definition and
 checks it from nothing. So it doesn't matter who wrote them, or what is done to them here.
 
-For antt-core each name has to be one thing. But these were checked as four programs. Each has a crate named `os`, since
-only that name may declare system calls, its own part of Rattle's `core`, and its own theorem in `Program`. So wherever a
-program differs from those before it, its own gets another name here. That is as long as the old one, to leave the rest of
-the file as it is.
+For antt-core each name has to be one thing. But these were checked as four programs. Each has its own code, with its own
+part of Rattle's `core`, and its own theorem in `Program`. The kernel and the worker also each have a crate named `os`,
+since only that name may declare system calls. So wherever a program differs from those before it, its own gets another
+name here. That is as long as the old one, to leave the rest of the file as it is. All else is there once, such as what we
+assume of Rattle, which both linkers' theorems have to share.
 """
 
 import os
@@ -124,11 +125,22 @@ def family(name):
     return name.partition(".")[0]
 
 
+def defines_nothing(path):
+    """Whether a module only passes on names of others. Each check writes such a list of what it uses of a crate below, so
+    they differ, but antt-core needs none of them: each definition names the module that really has what it uses."""
+    return lines(path, b"items") == ["0"] and lines(path, b"declarations") == ["0"]
+
+
 def clashes(found, named, placed):
     """The families of modules to rename, and all of the program's modules that rest on them. `placed` has the files of
     the programs before it."""
+
+    def differ(it):
+        paths = [found[it], placed[it]]
+        return content(paths[0]) != content(paths[1]) and not all(map(defines_nothing, paths))
+
     both = [it for it in named if it in placed and not os.path.samefile(found[it], placed[it])]
-    families, more, own = set(), {family(it) for it in both if content(found[it]) != content(placed[it])}, set()
+    families, more, own = set(), {family(it) for it in both if differ(it)}, set()
     while more - families:
         families |= more
         own = resting_on(named, lambda name: family(name) in families)
@@ -308,7 +320,7 @@ def main():
             with open(path, "rb") as file:
                 mirs[name] = file.read()
         with open(f"{work}/last.core.antt", "w", encoding="utf-8") as file:
-            file.write(theorem.text(*[(mirs[it], theorems[it]) for it in mirs], called))
+            file.write(theorem.text(theorems, mirs["kernel"], mirs["worker"], called))
 
         names = [theorems[it].split('"')[1] for it in ["klink", "ulink"]]
         names += ["Popcorn.image_is_correct", "Popcorn.worker_is_right", "Popcorn.never_shows_odd"]

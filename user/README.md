@@ -56,7 +56,7 @@ The linker's theorem rests on Rattle's own about compiled programs, `follows_onc
 
 ### What is proved
 
-- `IsRight`, as the contract of `building::build`. So nothing that the linker does with the program has to be trusted.
+- `IsRight`, as the contract of `user_building::build`. So nothing that the linker does with the program has to be trusted.
 - `Exits` in `link/specs/Linking.antt`, as the contract of `ulink`'s `main`: if it exits with 0, it has read all of its input, no call failed, and what it wrote is right in that sense for the program whose object it read.
 - `keeps_to`, for any program and any promises.
 - `is_reliable` in `theory/src/Worker.antt`: if the worker's calls follow its protocol, then all that it sends is even, next to processes that run any code.
@@ -66,7 +66,7 @@ The linker's theorem rests on Rattle's own about compiled programs, `follows_onc
 ### What isn't
 
 - **That a program gets anything done.** If it is stuck or starved, or gives up for want of memory, that is no breach of any of this. It says what a program may do, and not that it does it.
-- **That the object is the program.** That Rattle's executable compiles as its source is proved to is a premise of the last theorem. [The main README](../README.md#what-is-proved) has more.
+- **That Rattle's executable does what its source is proved to do.** The last theorem has this as its one premise about Rattle, for the worker's object and for `ulink` itself. [The main README](../README.md#the-assumption-about-rattle) has more.
 - **Programs that may panic.** `IsRight` asks for a proof that the program never does.
 - **Which constants `ulink` leaves out.** See above.
 

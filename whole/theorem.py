@@ -1,11 +1,13 @@
-"""The last step of the proof, as antt's core text: the MIR of our two programs, byte for byte, and the theorems about
-what the linkers write when they read its objects. That the objects are this MIR, compiled, is their one premise about
-Rattle.
+"""The last step of the proof, as antt's core text: the MIR of our two programs, byte for byte, the code of the two linkers,
+and the theorems about what those write. They have one premise about Rattle, `RattleIsVerified` in
+`../toolchain/specs/Builds.antt`. The others only say what was done: which files Rattle wrote, and what the linkers' runs
+read and wrote.
 
 Nothing here is trusted. If any of it is wrong, antt-core refuses it, or shows another theorem than the one wanted.
 """
 
 import re
+import sys
 
 PAGE = 4096
 CONTENTS = "Rattle-mir_file-specs.Lemmas.Contents"
@@ -59,11 +61,22 @@ def _by_computing(name, kind, left, right, reading):
     ])
 
 
+def _limits(depth):
+    return f"(record {{max_type_depth = {_nat(depth)}}})"
+
+
+def _crates(statement):
+    """The code of all crates that the theorem about a program is about, in its order."""
+    code = f'"RattleGenerated.Terms.nil" {{0}} {CODE}'
+    for it in reversed(re.findall(r'"(?:Kernel|Worker|Linker|Quoted)-[^"]*\.code"', statement)):
+        code = f'"RattleGenerated.Terms.cons" {{0}} {CODE} {it} ({code})'
+    return code
+
+
 def _file(name, mir, statement, contents):
     """The file of MIR `name`, whose bytes are `mir`, and what it has. `statement` is the line of the theorem about that program
     in what `antt print` shows."""
-    codes = re.findall(r'"(?:Kernel|Worker|Quoted)-[^"]*\.code"', statement)
-    limits = f"(record {{max_type_depth = {_nat(int.from_bytes(mir[:4], 'little'))}}})"
+    limits = _limits(int.from_bytes(mir[:4], "little"))
     main = _nat(int.from_bytes(mir[4:12], "little"))
     body, end = mir[:-8], mir[-8:]
 
@@ -77,10 +90,7 @@ def _file(name, mir, statement, contents):
     parts.append(_define(f"{name}.end", _list(NAT), _numbers(end)))
     parts.append(_define(f"{name}.file", _list(NAT), _append(f'"Popcorn.{name}.body"', f'"Popcorn.{name}.end"')))
 
-    code = f'"RattleGenerated.Terms.nil" {{0}} {CODE}'
-    for it in reversed(codes):
-        code = f'"RattleGenerated.Terms.cons" {{0}} {CODE} {it} ({code})'
-    parts.append(_define(f"{name}.code", _list(CODE), code))
+    parts.append(_define(f"{name}.code", _list(CODE), _crates(statement)))
 
     checksum = f'"{contents}.checksum" "Popcorn.{name}.body"'
     parts.append(_by_computing(f"{name}.has_its_checksum", _list(NAT), checksum, f'"Popcorn.{name}.end"', contents))
@@ -92,77 +102,101 @@ def _file(name, mir, statement, contents):
     return parts, limits, main, (given, f'"Popcorn.{name}.has_its_checksum" "Popcorn.{name}.has_the_code"')
 
 
+def _linker(name, statement, code):
+    """The code of a linker, from the theorem about it. It may have any sizes of stacks."""
+    number = r"\(lit nat \[([0-9a-f ]+)\]\)"
+    depth, main = [
+        int.from_bytes(bytes.fromhex(re.search(it, statement)[1]), "little")
+        for it in [r"\(max_type_depth " + number, number + r"\) \(\(\(def \"RattlePlatform\.Platform\.claim_on\""]
+    ]
+    return _define(
+        name,
+        f'"RattleBehavior.Budget.RuntimeConfig" → {code}',
+        f"λ config. record {{limits = {_limits(depth)}; config = config; crates = {_crates(statement)};"
+        f" main = {_nat(main)}}}",
+    )
+
+
 def _theorem(statement):
     return re.match(r'sealed ("[^"]*\.theorem")', statement)[1]
 
 
-def text(kernel, worker, called):
-    """`kernel` and `worker` are each a file and the theorem about it. `called` has the names of modules in the check of
-    one program, as they are here."""
-    parts, limits, main, of_kernel = _file("kernel", *kernel, called("klink", CONTENTS))
-    more, its_limits, its_main, of_worker = _file("worker", *worker, called("ulink", CONTENTS))
+def text(theorems, kernel, worker, called):
+    """`theorems` has the line of the theorem about each program, and `kernel` and `worker` are their files. `called` has the
+    names of modules in the check of one program, as they are here."""
+    parts, limits, main, of_kernel = _file("kernel", kernel, theorems["kernel"], called("klink", CONTENTS))
+    more, its_limits, its_main, of_worker = _file("worker", worker, theorems["worker"], called("ulink", CONTENTS))
     parts += more
 
-    calls = _list('"RattleDenotation.Platform.Exchange"')
+    # Both linkers' theorems have to be about the same assumption, and the same runs.
+    builds, runs = "Rattle-toolchain-specs.Builds", "Rattle-toolchain-specs.Runs"
+    for it in [builds, runs]:
+        if not called("klink", it) == called("ulink", it) == it:
+            sys.exit(f"there are two of {it}")
+    parts += [_linker(it, theorems[it], f'"{builds}.Code"') for it in ["klink", "ulink"]]
+
     compiled = f'"{called("kernel", "Rattle-compiled-specs")}.the_worker"'
     parts.append(_define("worker.words", _list(NAT), f"{compiled}.code"))
-
-    def run(linker):
-        """That a linker has read a file and exited with 0, and what it wrote."""
-        io, linking = called(linker, "Rattle-std-specs.System.Io"), called(linker, f"Rattle-{linker}-specs.Linking")
-        return f'"{linking}.Exits" {_nat(0)}', f'"{io}.bytes_in" {_nat(0)}', f'"{io}.bytes_out" {_nat(1)}'
-
-    def compiles(linker, name):
-        """The premise: what the linker read is this program's MIR, compiled."""
-        return f'"{called(linker, "Rattle-bare_object-specs.Files")}.Compiles" {_named(f"{name}.file")}'
-
-    exits, reads, writes = run("klink")
-    file = f'"{called("klink", "Rattle-klink-crate-proofs.File")}.is_correct_for"'
-    parts.append(_define(
-        "image_is_correct",
-        f'(object : {_list(NAT)}) → {compiles("klink", "kernel")} object'
-        f' → (calls : {calls}) → {exits} calls → {_equal(_list(NAT), f"{reads} calls", "object")}'
-        f' → "Cores.Session.IsCorrect" {compiled} ({writes} calls)',
-        f"λ object compiled calls exits is. {file} {{1}} {TARGET} {compiled} calls {of_kernel[0]} object"
-        f" {of_kernel[1]} ({_theorem(kernel[1])} {{0}}) compiled exits is",
-    ))
-
-    exits, reads, writes = run("ulink")
-    file = f'"{called("ulink", "Rattle-ulink-crate-proofs.File")}.is_right_for"'
+    written = '("PopcornWhole.Spelled.as_bytes" "Popcorn.worker.words")'
     in_code = '"Popcorn.worker.code"'
-    right = f'"PopcornUserCalls.Goal.IsRight" {its_limits} {in_code} {its_main}'
-    parts.append(_define(
-        "worker_is_right",
-        f'(object : {_list(NAT)}) → {compiles("ulink", "worker")} object'
-        f' → (calls : {calls}) → {exits} calls → {_equal(_list(NAT), f"{reads} calls", "object")}'
-        f" → {right} ({writes} calls)",
-        f"λ object compiled calls exits is. {file} {{1}} {TARGET} calls {of_worker[0]} object {of_worker[1]}"
-        " compiled exits is",
-    ))
 
-    ulinks, (ran, read, wrote) = "(links : " + calls + ")", run("ulink")
-    klinks, (runs, reads, writes) = "(joins : " + calls + ")", run("klink")
+    file = lambda it: f"({it} : {_list(NAT)})"
+    executable = lambda it: f'("{builds}.executable" ({_named(it)} {it}s_sizes))'
+    an_object = lambda it: f'("{builds}.object" {_named(f"{it}.file")})'
+    ran = lambda it, *files: f'"{runs}.Ran" ({_named(it)} {it}s_sizes) {" ".join(files)}'
+    a_proof_of = lambda it, level: f'"Prim.∥◌∥₁" {{{level}}} ({it})'
+    rattle_is_verified = [
+        f'(Wrote : "{builds}.Build" → {_list(NAT)} → Type 0)',
+        f'(rattle : "{builds}.RattleIsVerified" Wrote)',
+    ]
+
+    def runs_of(linker, program, output):
+        """That a linker, as Rattle wrote it, has read the object that Rattle wrote for a program, and what it wrote."""
+        return [
+            f'({linker}s_sizes : "RattleBehavior.Budget.RuntimeConfig")',
+            file(linker), f"(wrote_{linker} : Wrote {executable(linker)} {linker})",
+            file(program), f"(wrote_{program} : Wrote {an_object(program)} {program})",
+            f"(ran_{linker} : {ran(linker, linker, program, output)})",
+        ]
+
+    def theorem(name, premises, goal, proof, level=0):
+        names = " ".join(re.match(r"\((\w+) :", it)[1] for it in premises)
+        parts.append(_define(name, " → ".join([*premises, a_proof_of(goal, level)]), f"λ {names}. {proof}"))
+
+    is_correct = f'"Cores.Session.IsCorrect" {compiled} image'
+    theorem(
+        "image_is_correct",
+        [*rattle_is_verified, file("image"), *runs_of("klink", "kernel", "image")],
+        is_correct,
+        f'"{called("klink", "Rattle-klink-crate-proofs.File")}.is_correct_for" {{1}} {TARGET} {compiled} Wrote'
+        f' {of_kernel[0]} ("Popcorn.klink" klinks_sizes) klink kernel image rattle {of_kernel[1]}'
+        f" ({_theorem(theorems['kernel'])} {{0}}) ({_theorem(theorems['klink'])} {{0}}) wrote_klink wrote_kernel ran_klink",
+    )
+
+    theorem(
+        "worker_is_right",
+        [*rattle_is_verified, file("piece"), *runs_of("ulink", "worker", "piece")],
+        f'"PopcornUserCalls.Goal.IsRight" {its_limits} {in_code} {its_main} piece',
+        f'"{called("ulink", "Rattle-ulink-crate-proofs.File")}.is_right_for" {{1}} {TARGET} Wrote'
+        f' {of_worker[0]} ("Popcorn.ulink" ulinks_sizes) ulink worker piece rattle {of_worker[1]}'
+        f" ({_theorem(theorems['ulink'])} {{0}}) wrote_ulink wrote_worker ran_ulink",
+        level=1,
+    )
+
     guarantee = f'"{called("worker", "Rattle-worker-contracts")}.main-guarantee"'
     claim = f'({guarantee} {{0}} {TARGET} "RattleLinuxInputs.Inputs.no_inputs")'
-    bytes_are = '"PopcornWhole.Spelled.as_bytes" "Popcorn.worker.words"'
     refl = lambda kind, it: f'("std.Path.refl" {{0}} {kind} {it})'
     # klink made the image of the very kernel whose proof this is, with the very worker that ulink made.
-    parts.append(_define(
+    theorem(
         "never_shows_odd",
-        f'(worker : {_list(NAT)}) → {compiles("ulink", "worker")} worker'
-        f' → (kernel : {_list(NAT)}) → {compiles("klink", "kernel")} kernel'
-        f" → {ulinks} → {ran} links"
-        f' → {_equal(_list(NAT), f"{read} links", "worker")}'
-        f" → {_equal(_list(NAT), f'{wrote} links', bytes_are)}"
-        f" → {klinks} → {runs} joins"
-        f' → {_equal(_list(NAT), f"{reads} joins", "kernel")}'
-        f' → "Cores.Screen.NeverShowsOdd" {compiled} ({writes} joins)',
-        'λ worker of_worker kernel of_kernel links ran read wrote joins runs reads. "PopcornWhole.Shows.all_of_it"'
-        f" {its_limits} {in_code} {its_main} {claim}"
-        f' ({_theorem(worker[1])} {{0}}) {refl(BOOL, FALSE)} (λ events it. it) "Popcorn.worker.words" ({wrote} links)'
-        f' ({writes} joins) {refl(BOOL, TRUE)} wrote ("Popcorn.worker_is_right" worker of_worker links ran read)'
-        f' ("Popcorn.image_is_correct" kernel of_kernel joins runs reads)',
-    ))
+        [*rattle_is_verified, *runs_of("ulink", "worker", written), file("image"), *runs_of("klink", "kernel", "image")],
+        f'"Cores.Screen.NeverShowsOdd" {compiled} image',
+        f'"PopcornWhole.Shows.all_of_it" {its_limits} {in_code} {its_main} {claim}'
+        f" ({_theorem(theorems['worker'])} {{0}}) {refl(BOOL, FALSE)} (λ events it. it)"
+        f' "Popcorn.worker.words" image {refl(BOOL, TRUE)}'
+        f' ("Popcorn.worker_is_right" Wrote rattle {written} ulinks_sizes ulink wrote_ulink worker wrote_worker ran_ulink)'
+        ' ("Popcorn.image_is_correct" Wrote rattle image klinks_sizes klink wrote_klink kernel wrote_kernel ran_klink)',
+    )
     return "\n".join(parts)
 
 
