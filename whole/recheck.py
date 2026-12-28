@@ -142,25 +142,37 @@ def is_program(data, at, modules):
     # A dot or a letter may be the length of what starts here. Those of other programs' modules end in a module's name,
     if before.endswith(b"."):
         before = re.sub(rb"Rattle\.([^.]*)\.specs\b", rb"Rattle-\1-specs", before)
+        before = re.sub(rb"Rattle\.([^.]*)\.crate\.(\w+)", rb"Rattle-\1-crate-\2", before)
         return not any(before[start:-1] in modules for start in range(len(before) - 1))
-    # and only the pieces of a module have names so long that their length is a letter.
-    return data.startswith(b"Program.piece'", at) or not re.search(rb"[A-Za-z_]$", before)
+    # and only the pieces of a module have names so long that their length is a letter or a hyphen.
+    return data.startswith(b"Program.piece'", at) or not re.search(rb"[A-Za-z_-]$", before)
 
 
 def renamer(families, new, modules):
     """A module's name stands right behind its length, or before a dot, or alone in a line at the start of the file."""
-    words = []
-    for name in sorted(families, key=len, reverse=True):
-        word = re.escape(name.encode())
-        words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, word + rb"(?=[.\s\x00-\x1f])"]
-    names = re.compile(b"|".join(words))
+    names = {name.encode() for name in families}
+    lengths = sorted({len(name) for name in names}, reverse=True)
+    starts, known = re.compile(b"|".join(map(re.escape, OLD))), dict(zip(OLD, new))
 
-    def new_name(it):
-        if it[0] == b"Program" and not is_program(it.string, it.start(), modules):
-            return it[0]
-        return next(its + it[0][len(old) :] for old, its in zip(OLD, new) if it[0].startswith(old))
+    def name_at(data, at):
+        for length in lengths:
+            end = at + length
+            if data[at:end] in names:
+                if data[at - 1 : at] == bytes([length]) or re.match(rb"[.\s\x00-\x1f]", data[end : end + 1]):
+                    return data[at:end]
+        return None
 
-    return lambda data: names.sub(new_name, data) if words else data
+    def rename(data):
+        parts, copied, seen = [], 0, 0
+        for it in starts.finditer(data):
+            at = it.start()
+            name = name_at(data, at) if at >= seen else None
+            if name and (name != b"Program" or is_program(data, at, modules)):
+                parts += [data[copied:at], known[it[0]]]
+                copied, seen = it.end(), at + len(name)
+        return b"".join(parts) + data[copied:]
+
+    return rename if names else lambda data: data
 
 
 def rotate(value, by):
