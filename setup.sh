@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 release=https://github.com/sujayakar/rattle/releases/download/toolchain
 # The release moves when the compiler changes, so this has to change with the submodule.
-sha256=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+sha256=40e8df86e0dbcdbcdff4946a397878be952088a233e31d8782d8bcb7fe3e3008
 compiler=third_party/rattle/rattle/build/rattle
 
 git submodule update --init third_party/rattle

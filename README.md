@@ -18,7 +18,7 @@ It isn't a whole microkernel yet: programs are built into the kernel or typed, a
 This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, QEMU 9 or later, and [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`.
 
 ```sh
-./setup.sh         # get our fork of Rattle and the prebuilt compiler that builds it
+./setup.sh         # get our fork of Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
 ./run.sh --unverified  # the same without the kernel's proofs, but the worker's and its linker's are checked
 bazel build //...  # check our proofs
@@ -27,7 +27,7 @@ bazel test //klink/image:linker_proofs  # check the proofs of the compiler's lin
 bazel build //whole  # check all that our image rests on once more, with antt-core
 ```
 
-The first build also builds the fork's own compiler, proof checker and linker, and checks the logic that the proofs are in. That takes far longer than any later build. If it runs out of memory, add `--jobs=2` to `bazel`.
+The first build also builds the proof checker and our linkers, and checks the logic that the proofs are in. That takes far longer than any later build. If it runs out of memory, add `--jobs=2` to `bazel`.
 
 ## Breaking it
 
@@ -155,7 +155,7 @@ The ports, the gate and the other cores are system calls and threads to Rattle. 
 
 The fork also lets a program be for a *platform* other than Linux. A platform says which calls there are, which of them return, and what a program starts with. We have two: the machine is the kernel's, in `calls/`, and the kernel is that of a program in ring 3, in `user/host/`. For either, Rattle checks the whole program and writes an object, which has all of it but the platform's own code: the start, the end and the calls. Our two linkers have that code, in `klink/stubs/` and `user/stubs/`, and make a boot image and a piece of a process out of it. Neither compiles anything. klink and ulink themselves are for Linux, and Rattle checks and links them as it does any program.
 
-The linkers rest on two promises that the fork adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. The prebuilt compiler accepts only the logic that it was built with. So here it builds nothing but the fork's compiler, and that one checks and compiles all the rest.
+The linkers rest on two promises that the fork adds to the contract of the compiler's linker: that the program is in place wherever a loader puts the file, and what the file's headers are. The compiler accepts only the logic that it was built with, so it has to be the one that belongs to the fork's commit. `setup.sh` gets it.
 
 ## The microkernel
 
