@@ -21,15 +21,15 @@ import tempfile
 
 import theorem
 
-# The last is that of names like `RattlePassed-building-mir`.
-OLD = [b"Program", b"Quoted-", b"Rattle-", b"RattleP"]
+# How the names start that each program has for itself.
+OLD = [b"Program", b"Quoted-", b"Rattle-", b"RattlePassed-", b"RattleGathered-"]
 # `shows` is no program, but what puts them together, so it has nothing to rename.
 NEW = {
     "klink": [],
     "shows": [],
-    "kernel": [b"TheKern", b"Kernel-", b"Kernel-", b"KernelP"],
-    "worker": [b"TheWork", b"Worker-", b"Worker-", b"WorkerP"],
-    "ulink": [b"TheLink", b"Linker-", b"Linker-", b"LinkerP"],
+    "kernel": [b"TheKern", b"Kernel-", b"Kernel-", b"KernelPassed-", b"KernelGathered-"],
+    "worker": [b"TheWork", b"Worker-", b"Worker-", b"WorkerPassed-", b"WorkerGathered-"],
+    "ulink": [b"TheLink", b"Linker-", b"Linker-", b"LinkerPassed-", b"LinkerGathered-"],
 }
 ROOTS = {
     "klink": ["Program", "Rattle-klink-crate-proofs.File"],
@@ -59,7 +59,7 @@ def modules(caches):
                 is_crates = name.startswith(f"Rattle-{crate}-")
                 if is_crates and step == "contracts.cache":
                     rank = 0
-                elif step in ["mir.cache", "verdict.cache"]:
+                elif step in ["object.cache", "verdict.cache"]:
                     rank = 1
                 else:
                     rank = 2 if is_crates else 3
@@ -153,12 +153,12 @@ def renamer(families, new, modules):
     for name in sorted(families, key=len, reverse=True):
         word = re.escape(name.encode())
         words += [b"(?<=" + re.escape(bytes([len(name)])) + b")" + word, word + rb"(?=[.\s\x00-\x1f])"]
-    names, known = re.compile(b"|".join(words)), dict(zip(OLD, new))
+    names = re.compile(b"|".join(words))
 
     def new_name(it):
         if it[0] == b"Program" and not is_program(it.string, it.start(), modules):
             return it[0]
-        return known[it[0][:7]] + it[0][7:]
+        return next(its + it[0][len(old) :] for old, its in zip(OLD, new) if it[0].startswith(old))
 
     return lambda data: names.sub(new_name, data) if words else data
 
@@ -242,7 +242,7 @@ def check(antt_core, work, inputs, names):
     with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, encoding="utf-8") as process:
         for line in process.stdout:
             if line[0] not in " \n":
-                is_left_out = re.match(r'(sealed |symbol )?"(Quoted|Linker)-', line) is not None
+                is_left_out = re.match(r'(sealed |symbol )?"(Quoted|Linker)(Passed|Gathered)?-', line) is not None
             if not is_left_out:
                 listing.append(line)
     text = "".join(listing)
@@ -262,7 +262,7 @@ def main():
             found = modules(caches[program])
             named = below(found, ROOTS[program])
             families, own = clashes(found, named, placed)
-            shared = sorted(it for it in families if not new or it.encode()[:7] not in OLD)
+            shared = sorted(it for it in families if not new or not it.encode().startswith(tuple(OLD)))
             if shared:
                 sys.exit(f"{program} was checked with other versions of {shared}")
             all_names = {".".join(it.split(".")[:end]).encode() for it in found for end in range(1, it.count(".") + 2)}

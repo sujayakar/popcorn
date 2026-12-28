@@ -1,23 +1,19 @@
-//! Builds a kernel's boot image from the MIR of its crates. All of klink that has a theorem is here, or in what this uses.
+//! Builds a kernel's boot image from the object that Rattle made of it. All of klink that has a theorem is here, or in what
+//! this uses.
 //!
-//! If that MIR is proved to keep `main`'s contract, the image boots into it and does only what the
-//! contract allows. `verdict/` writes the MIR that it has checked, so nothing between the two needs
-//! to be trusted. `specs/Building.antt` has the statement.
+//! If the object is a verified kernel's, the image boots into it and does only what `main`'s contract allows. Rattle writes
+//! the object, once it has checked the proofs. `specs/Building.antt` has the statement.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
 ghost { from Rattle.building.specs.Building use Boots };
-ghost { from Rattle.building.specs.Internal use AreStubs, IsRoutineFrom };
-ghost { from Rattle.codegen.specs.Internal.Definitions use HasByteRoutines };
-ghost { from Rattle.object.types use symbol-Symbol as Symbols };
+ghost { from Rattle.building.specs.Internal use AreStubs };
 ghost { from RattleLemmas.Results use IfOk };
 
-use base::{ItemId, Name};
-use codegen::Unit;
+use bare_object::BareObject;
 use errors::Error;
-use limits::CompilationConfig;
-use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+use object::Object;
 use pool::Pool;
 
 /// Room for the tables that generic code builds as it runs. A program for Linux has 256 MiB.
@@ -26,26 +22,15 @@ const TABLE_BYTES: u64 = 64 << 10;
 /// What a thread's own frames may take. `boot.S` has 0x1f0000 bytes for that and what goes with it.
 const STACK_BYTES: u64 = 0x1e_0000;
 
-pub fn build<level l>(
-    stub: &[u8],
-    crates: &[Unit],
-    main: ItemId,
-    limits: CompilationConfig,
-    pool: &Pool,
-) -> Result<Vec<u8>, Error>
+pub fn build<level l>(stub: &[u8], kernel: &BareObject, pool: &Pool) -> Result<Vec<u8>, Error>
 where
     l >= 1,
     logic l
-    ensures { IfOk result (Boots stub.now limits crates.now main) }
+    ensures { IfOk result (Boots stub.now kernel.now) }
 {
-    let own = match compiling::compile(crates, &[], main, limits, true, pool) {
-        Ok(own) => own,
-        Err(error) => return Err(Error::Compile(error)),
-    };
-    let first = stubs(compiling::declared(&own, main), main);
-    let all = match compiling::complete(first, own, byte_routines(), limits) {
+    let all = match kernel.with(stubs(kernel), Vec::new()) {
         Ok(all) => all,
-        Err(error) => return Err(Error::Compile(error)),
+        Err(error) => return Err(Error::Object(error)),
     };
     match boot_image::link(stub, &all, pool) {
         Ok(image) => Ok(image),
@@ -53,28 +38,9 @@ where
     }
 }
 
-fn stubs(declared: Declaration, main: ItemId) -> Object
-    requires { declared.symbol ≡ Symbols.Function main }
-    ensures { AreStubs main result }
+fn stubs(kernel: &BareObject) -> Object
+    ensures { AreStubs kernel.now.main result }
 {
     let reserve = tables::stack_reserve() as i32;
-    stubs::object(declared, STACK_BYTES, TABLE_BYTES, reserve)
-}
-
-fn byte_routines() -> Object
-    ensures { HasByteRoutines result.definitions }
-{
-    let mut all = Vec::new();
-    all.push(routine(Runtime::Copy, "rattle_copy", x64_backend::copy_routine()));
-    all.push(routine(Runtime::Fill, "rattle_fill", x64_backend::fill_routine()));
-    all.push(routine(Runtime::Compare, "rattle_compare", x64_backend::compare_routine()));
-    all.push(routine(Runtime::Remainder, "rattle_remainder", x64_backend::remainder_routine()));
-    Object::new(all, Vec::new())
-}
-
-fn routine(symbol: Runtime, name: &str, code: Code) -> Definition
-    ensures { IsRoutineFrom symbol code result }
-{
-    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
-    Definition::new(declaration, Contents::Code(code))
+    stubs::object(kernel.main(), STACK_BYTES, TABLE_BYTES, reserve)
 }

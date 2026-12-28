@@ -1,5 +1,6 @@
-"""The last step of the proof, as antt's core text: the two files that the linkers read, byte for byte, and the theorems
-about them.
+"""The last step of the proof, as antt's core text: the MIR of our two programs, byte for byte, and the theorems about
+what the linkers write when they read its objects. That the objects are this MIR, compiled, is their one premise about
+Rattle.
 
 Nothing here is trusted. If any of it is wrong, antt-core refuses it, or shows another theorem than the one wanted.
 """
@@ -59,7 +60,7 @@ def _by_computing(name, kind, left, right, reading):
 
 
 def _file(name, mir, statement, contents):
-    """The file `name`, whose bytes are `mir`, and what it has. `statement` is the line of the theorem about that program
+    """The file of MIR `name`, whose bytes are `mir`, and what it has. `statement` is the line of the theorem about that program
     in what `antt print` shows."""
     codes = re.findall(r'"(?:Kernel|Worker|Quoted)-[^"]*\.code"', statement)
     limits = f"(record {{max_type_depth = {_nat(int.from_bytes(mir[:4], 'little'))}}})"
@@ -88,7 +89,7 @@ def _file(name, mir, statement, contents):
     has = f'"std.Option.some" (record {{0 = record {{0 = {limits}; 1 = {main}}}; 1 = "Popcorn.{name}.code"}})'
     parts.append(_by_computing(f"{name}.has_the_code", found, code_from, has, contents))
     given = f'"Popcorn.{name}.body" "Popcorn.{name}.end" {limits} {main} "Popcorn.{name}.code"'
-    return parts, limits, main, f'{given} "Popcorn.{name}.has_its_checksum" "Popcorn.{name}.has_the_code"'
+    return parts, limits, main, (given, f'"Popcorn.{name}.has_its_checksum" "Popcorn.{name}.has_the_code"')
 
 
 def _theorem(statement):
@@ -111,13 +112,19 @@ def text(kernel, worker, called):
         io, linking = called(linker, "Rattle-std-specs.System.Io"), called(linker, f"Rattle-{linker}-specs.Linking")
         return f'"{linking}.Exits" {_nat(0)}', f'"{io}.bytes_in" {_nat(0)}', f'"{io}.bytes_out" {_nat(1)}'
 
+    def compiles(linker, name):
+        """The premise: what the linker read is this program's MIR, compiled."""
+        return f'"{called(linker, "Rattle-bare_object-specs.Files")}.Compiles" {_named(f"{name}.file")}'
+
     exits, reads, writes = run("klink")
     file = f'"{called("klink", "Rattle-klink-crate-proofs.File")}.is_correct_for"'
     parts.append(_define(
         "image_is_correct",
-        f'(calls : {calls}) → {exits} calls → {_equal(_list(NAT), f"{reads} calls", _named("kernel.file"))}'
+        f'(object : {_list(NAT)}) → {compiles("klink", "kernel")} object'
+        f' → (calls : {calls}) → {exits} calls → {_equal(_list(NAT), f"{reads} calls", "object")}'
         f' → "Cores.Session.IsCorrect" {compiled} ({writes} calls)',
-        f"λ calls exits is. {file} {{0}} {TARGET} {compiled} calls {of_kernel} ({_theorem(kernel[1])} {{0}}) exits is",
+        f"λ object compiled calls exits is. {file} {{1}} {TARGET} {compiled} calls {of_kernel[0]} object"
+        f" {of_kernel[1]} ({_theorem(kernel[1])} {{0}}) compiled exits is",
     ))
 
     exits, reads, writes = run("ulink")
@@ -126,9 +133,11 @@ def text(kernel, worker, called):
     right = f'"PopcornUserCalls.Goal.IsRight" {its_limits} {in_code} {its_main}'
     parts.append(_define(
         "worker_is_right",
-        f'(calls : {calls}) → {exits} calls → {_equal(_list(NAT), f"{reads} calls", _named("worker.file"))}'
+        f'(object : {_list(NAT)}) → {compiles("ulink", "worker")} object'
+        f' → (calls : {calls}) → {exits} calls → {_equal(_list(NAT), f"{reads} calls", "object")}'
         f" → {right} ({writes} calls)",
-        f"λ calls exits is. {file} {{1}} {TARGET} calls {of_worker} exits is",
+        f"λ object compiled calls exits is. {file} {{1}} {TARGET} calls {of_worker[0]} object {of_worker[1]}"
+        " compiled exits is",
     ))
 
     ulinks, (ran, read, wrote) = "(links : " + calls + ")", run("ulink")
@@ -140,17 +149,19 @@ def text(kernel, worker, called):
     # klink made the image of the very kernel whose proof this is, with the very worker that ulink made.
     parts.append(_define(
         "never_shows_odd",
-        f"{ulinks} → {ran} links"
-        f' → {_equal(_list(NAT), f"{read} links", _named("worker.file"))}'
+        f'(worker : {_list(NAT)}) → {compiles("ulink", "worker")} worker'
+        f' → (kernel : {_list(NAT)}) → {compiles("klink", "kernel")} kernel'
+        f" → {ulinks} → {ran} links"
+        f' → {_equal(_list(NAT), f"{read} links", "worker")}'
         f" → {_equal(_list(NAT), f'{wrote} links', bytes_are)}"
         f" → {klinks} → {runs} joins"
-        f' → {_equal(_list(NAT), f"{reads} joins", _named("kernel.file"))}'
+        f' → {_equal(_list(NAT), f"{reads} joins", "kernel")}'
         f' → "Cores.Screen.NeverShowsOdd" {compiled} ({writes} joins)',
-        'λ links ran read wrote joins runs reads. "PopcornWhole.Shows.all_of_it"'
+        'λ worker of_worker kernel of_kernel links ran read wrote joins runs reads. "PopcornWhole.Shows.all_of_it"'
         f" {its_limits} {in_code} {its_main} {claim}"
         f' ({_theorem(worker[1])} {{0}}) {refl(BOOL, FALSE)} (λ events it. it) "Popcorn.worker.words" ({wrote} links)'
-        f' ({writes} joins) {refl(BOOL, TRUE)} wrote ("Popcorn.worker_is_right" links ran read)'
-        f' ("Popcorn.image_is_correct" joins runs reads)',
+        f' ({writes} joins) {refl(BOOL, TRUE)} wrote ("Popcorn.worker_is_right" worker of_worker links ran read)'
+        f' ("Popcorn.image_is_correct" kernel of_kernel joins runs reads)',
     ))
     return "\n".join(parts)
 

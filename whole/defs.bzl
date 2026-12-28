@@ -42,7 +42,7 @@ def _image_theorem_impl(ctx):
         "--worker": ctx.attr.worker[CachesInfo].caches,
         "--ulink": ctx.attr.ulink[CachesInfo].caches,
     }
-    files = [ctx.file.kernel, ctx.file.worker]
+    files = ctx.attr.kernel[OutputGroupInfo].mir.to_list() + ctx.attr.worker[OutputGroupInfo].mir.to_list()
     arguments = ctx.actions.args()
     arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core] + files + [output])
     for name, its in caches.items():
@@ -64,11 +64,11 @@ image_theorem = rule(
     doc = "The theorem about the image that klink makes of our kernel, with the worker from ulink in it, as antt-core prints it.",
     implementation = _image_theorem_impl,
     attrs = {
-        "kernel": attr.label(mandatory = True, allow_single_file = [".mir"], aspects = [_caches]),
+        "kernel": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "klink": attr.label(mandatory = True, aspects = [_caches]),
         "shows": attr.label(mandatory = True, providers = [LogicInfo]),
         "ulink": attr.label(mandatory = True, aspects = [_caches]),
-        "worker": attr.label(mandatory = True, allow_single_file = [".mir"], aspects = [_caches]),
+        "worker": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "_antt": attr.label(default = "@rattle//bazel:antt", executable = True, cfg = "target"),
         "_antt_core": attr.label(default = "@rattle//bazel:antt_core", executable = True, cfg = "target"),
         "_script": attr.label(default = ":recheck.py", allow_single_file = True),
