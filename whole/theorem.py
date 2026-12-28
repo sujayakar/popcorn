@@ -134,7 +134,7 @@ def text(kernel, worker, called):
     ulinks, (ran, read, wrote) = "(links : " + calls + ")", run("ulink")
     klinks, (runs, reads, writes) = "(joins : " + calls + ")", run("klink")
     guarantee = f'"{called("worker", "Rattle-worker-contracts")}.main-guarantee"'
-    claim = f'({guarantee} {{0}} {TARGET} ("RattleLinuxHost.Loading.no_inputs" {{0}}))'
+    claim = f'({guarantee} {{0}} {TARGET} "RattleLinuxInputs.Inputs.no_inputs")'
     bytes_are = '"PopcornWhole.Spelled.as_bytes" "Popcorn.worker.words"'
     refl = lambda kind, it: f'("std.Path.refl" {{0}} {kind} {it})'
     # klink made the image of the very kernel whose proof this is, with the very worker that ulink made.

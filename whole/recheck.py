@@ -34,8 +34,8 @@ NEW = {
 ROOTS = {
     "klink": ["Program", "Rattle-klink-crate-proofs.File"],
     "shows": ["PopcornWhole.Shows"],
-    "kernel": ["Program", "KernelCalls.Host"],
-    "worker": ["Program", "PopcornUserHost.Host"],
+    "kernel": ["Program", "KernelCalls.Platform"],
+    "worker": ["Program", "PopcornUserHost.Platform"],
     "ulink": ["Program", "Rattle-ulink-crate-proofs.File"],
 }
 MASK = (1 << 64) - 1

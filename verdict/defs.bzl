@@ -43,6 +43,7 @@ def _verdict_impl(ctx):
     arguments.add("verdict")
     arguments.add("--crate-name", crate.label.name)
     arguments.add("--mir")
+    arguments.add("--platform", ctx.attr.platform)
     arguments.add("--output", output.path)
     arguments.add("--threads", 4)
     arguments.add("--logic-hashes", logic.hashes)
@@ -69,6 +70,7 @@ program_verdict = rule(
     attrs = {
         "crate": attr.label(mandatory = True, providers = [ProofInfo], cfg = _by_checker),
         "logic": attr.label(mandatory = True, providers = [LogicInfo], cfg = _by_checker),
+        "platform": attr.string(mandatory = True, doc = "The library of the logic that says what the program runs on."),
         "_checker": attr.label(default = _CHECKER, executable = True, cfg = "target"),
     },
 )
