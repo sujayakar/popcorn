@@ -1,8 +1,8 @@
-//! The image of a process, as ring 3 has it: the code of its program, its memory, and its registers.
+//! The image of a process, as ring 3 has it: its code, its memory, and its registers.
 //!
 //! `../../boot/boot.S` has the other side of this.
 
-use crate::kept::{Kept, PAGE};
+use crate::kept::{Kept, PAGE, Pages};
 use core::array::from_fn;
 use core::cell::Seen;
 use ledger::Part;
@@ -25,16 +25,17 @@ pub const VECTOR: usize = 15;
 pub const RIP: usize = 17;
 pub const RSP: usize = 20;
 
-/// Where a process has the code of its program. It starts there.
+/// Where a process has its code. It starts there.
 pub const START: u64 = 0x800_0000;
 
 /// Where its memory ends, which comes right after the code.
 pub const TOP: u64 = 0x803_0000;
 
-/// Where these two start in an image. The code is at its start.
-pub const MEMORY: usize = 16384;
-pub const FRAME: usize = 24576;
-const WORDS: usize = 24598;
+/// Where its memory starts in an image, in words. The code is at the start.
+const MEMORY: usize = 16384;
+
+/// And its registers
+const FRAME: usize = 24576;
 
 impl Kept {
     /// Runs the process until it traps, or its time is up. That is a turn of its own.
@@ -44,7 +45,6 @@ impl Kept {
         requires is_mine { part.old ≡ slot at (Some self.old) }
         requires not_the_console { session.old.id ≢ 1 }
         ensures { part.new ≡ slot at (Some self.new) }
-        ensures same_programs { self.new.programs ≡ self.old.programs }
         ensures { session.new.id ≡ session.old.id }
     {
         let old = Seen::of(self);
@@ -59,62 +59,57 @@ impl Kept {
         ensures is_image { specs.image_in result ≡ specs.image_held self.now }
     {
         let mut image = [0; IMAGE];
-        for i in 0..WORDS {
-            put_word(&mut image, i, self.word(i));
+        lay_out(&self.code, &mut image, 0);
+        lay_out(&self.memory, &mut image, MEMORY);
+        for i in 0..REGISTERS {
+            put_word(&mut image, FRAME + i, self.registers.word(i));
         }
         image
-    }
-
-    fn word(&self, i: usize) -> u64
-        requires { i < 24598 }
-        ensures { result ≡ specs.word_at self.now i }
-    {
-        if i < MEMORY {
-            self.registers.word_of_code(i)
-        } else if i < FRAME {
-            self.word_of_memory(i - MEMORY)
-        } else {
-            self.registers.word(i - FRAME)
-        }
-    }
-
-    /// What isn't there is blank.
-    fn word_of_memory(&self, i: usize) -> u64
-        ensures { result ≡ specs.flat (specs.memory self.now) i }
-    {
-        match self.pages.get(i / PAGE) {
-            Some(page) => page.words[i % PAGE],
-            None => 0,
-        }
     }
 
     /// The process goes on from here. What it wrote where it has no page is lost.
     fn take(&mut self, image: &[u8; IMAGE])
         ensures { kept_of self.new ≡ specs.after_run (kept_of self.old) (specs.image_in image.now) }
     {
-        for place in 0..self.pages.places() {
-            if let Some(page) = self.pages.get_mut(place) {
-                page.words = words_from(image, MEMORY + PAGE * place);
+        for place in 0..self.memory.places() {
+            if let Some(page) = self.memory.get_mut(place) {
+                let start = 8 * MEMORY + PAGE * place;
+                page.bytes.copy_from_slice(&image[start..start + PAGE]);
             }
         }
         self.registers.words = words_from(image, FRAME);
     }
 }
 
+/// Copies the pages to where they are in the image, one after another from this word on. Where there is no page, the image
+/// stays as it is.
+fn lay_out<const N: usize>(pages: &Pages<N>, image: &mut [u8; IMAGE], first: usize)
+    requires { first + 512 * N ≤ 24598 }
+    ensures { specs.AreLaidOut N first (specs.bytes_in pages.now) image.old image.new }
+{
+    for place in 0..N {
+        if let Some(page) = pages.get(place) {
+            let at = 8 * first + PAGE * place;
+            image[at..at + PAGE].copy_from_slice(&page.bytes);
+        }
+    }
+}
+
 /// Eight bytes make a word, the lowest first.
-fn put_word(image: &mut [u8; IMAGE], i: usize, word: u64)
-    requires { i < 24598 }
-    ensures { specs.HasPut i word image.old image.new }
+pub fn put_word(bytes: &mut [u8], i: usize, word: u64)
+    requires { 8 * i + 8 ≤ length bytes.old }
+    ensures same_length { length bytes.new ≡ length bytes.old }
+    ensures has_put { specs.HasPut i word bytes.old bytes.new }
 {
     let at = 8 * i;
-    image[at] = (word % 0x100) as u8;
-    image[at + 1] = ((word >> 8) % 0x100) as u8;
-    image[at + 2] = ((word >> 16) % 0x100) as u8;
-    image[at + 3] = ((word >> 24) % 0x100) as u8;
-    image[at + 4] = ((word >> 32) % 0x100) as u8;
-    image[at + 5] = ((word >> 40) % 0x100) as u8;
-    image[at + 6] = ((word >> 48) % 0x100) as u8;
-    image[at + 7] = ((word >> 56) % 0x100) as u8;
+    bytes[at] = (word % 0x100) as u8;
+    bytes[at + 1] = ((word >> 8) % 0x100) as u8;
+    bytes[at + 2] = ((word >> 16) % 0x100) as u8;
+    bytes[at + 3] = ((word >> 24) % 0x100) as u8;
+    bytes[at + 4] = ((word >> 32) % 0x100) as u8;
+    bytes[at + 5] = ((word >> 40) % 0x100) as u8;
+    bytes[at + 6] = ((word >> 48) % 0x100) as u8;
+    bytes[at + 7] = ((word >> 56) % 0x100) as u8;
 }
 
 fn words_from<const N: usize>(image: &[u8; IMAGE], start: usize) -> [u64; N]
@@ -155,18 +150,4 @@ fn commit_run(part: &mut Part, old: &Seen<Kept>, now: &Kept, before: &Seen<[u8; 
     ensures { part.new ≡ slot at (Some now.now) }
 {
     part.commit(&mut Part::nothing());
-}
-
-/// The words that these bytes make.
-pub fn from_bytes<const N: usize>(bytes: &[u8]) -> [u64; N]
-    requires { length bytes.now ≡ 8 * N }
-    ensures { result ≡ specs.words_in bytes.now }
-{
-    from_fn(|i: usize| -> u64
-        requires { i < N }
-        requires { length bytes.now ≡ 8 * N }
-        ensures { result ≡ specs.word_in bytes.now i }
-    {
-        word_in(bytes, i)
-    })
 }

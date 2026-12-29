@@ -1,0 +1,310 @@
+-- For a program that reads others from a disk, and has the kernel load them. The disk is a range of ports that it holds,
+-- and it may do anything to that. What it loads is all that changes, of what the program holds.
+
+from PopcornModel.Names use Name
+from PopcornModel.Promises use When
+from PopcornModel.Programs use running
+from PopcornModel.System use Device, held, port_in
+from PopcornModel.Tables use Table, look, set
+from PopcornModel.X86 use Page
+from PopcornPlay.Claims use Comes, Holds, PlaysFair, first_bytes
+from PopcornPlay.Telling use Knows, learns, one_fair
+from PopcornUser.Game use Game
+from PopcornUser.Sha256 use sha256
+from PopcornUser.Sizes use look_elsewhere, look_there, same_all_over, set_there
+from PopcornUserCalls.Rows use fill_name, load_name, read_name, write_name
+from PopcornUserHost.Seen use Adds, asking, filled, received_first, sending_page
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.List use drop, drop_of_length-le, get_or, get_or-append, length, length-append, take
+from std.Bool use true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The digest of the page at this place, in a list of the words of all of them
+abbrev pub digest_at : (digests : List ℕ) (place : ℕ) → List ℕ
+digest_at digests place = take 8 (drop (8 * place) digests)
+
+-- ## The calls
+
+-- `at` is the place of the right to the disk's ports.
+mod _ (at : ℕ) where
+  -- One more call, that doesn't load anything. It is about the disk, or the kernel has refused to load a page.
+  pub data Talks (before after : List Exchange) : Type 0 where
+    writes : {offset count a b : ℕ} → Adds (asking write_name [ at, offset, count, a, b ]) before after → Talks before after
+    reads : {offset count : ℕ} → Adds (asking read_name [ at, offset, count ]) before after → Talks before after
+    fills : Adds (asking fill_name [ at, 0 ]) before after → Talks before after
+    isnt_loaded : {place : ℕ} {bytes : List ℕ} {news : ℕ}
+        → (it : Adds (sending_page load_name [ place ] bytes) before after)
+        → it.call.result ≡ negsuc news
+        → Talks before after
+
+  -- Any number of these
+  pub data Talked (before : List Exchange) : List Exchange → Type 0 where
+    not_yet : Talked before before
+    more : {between after : List Exchange} → Talked before between → Talks between after → Talked before after
+
+  -- What is so after each call of these.
+  abbrev pub IsTalking : (before after : List Exchange) → Type 0
+  IsTalking before after = (between : List Exchange) × Talked before between × Talks between after
+
+  -- One more call, that loads this page at this place. It is what the disk has said in the call before, which has filled a
+  -- whole page of whatever was there.
+  pub record LoadsPage (place : ℕ) (bytes : List ℕ) (before after : List Exchange) : Type 0 where
+    pub is_inside : place < 32
+    pub between : List Exchange
+    pub fill : Adds (asking fill_name [ at, 0 ]) before between
+    pub was_filled : (number : ℕ) × (fill.call.result ≡ pos number)
+    pub old : List ℕ
+    pub is_whole : length old ≡ 4096
+    pub is_what_came : filled old (received_first fill.call) ≡ bytes
+    pub load : Adds (sending_page load_name [ place ] bytes) between after
+    pub was_loaded : (number : ℕ) × (load.call.result ≡ pos number)
+
+  -- Some calls that load pages with these digests at the first places, one after the other.
+  pub data Loads (before : List Exchange) : (digests : List (List ℕ)) → List Exchange → Type 0 where
+    nothing_yet : Loads before [] before
+    talks : {digests : List (List ℕ)} {between after : List Exchange}
+        → Loads before digests between
+        → Talks between after
+        → Loads before digests after
+    page : {digests : List (List ℕ)} {between after : List Exchange} {bytes : List ℕ}
+        → Loads before digests between
+        → LoadsPage (length digests) bytes between after
+        → Loads before (digests ++ [ sha256 bytes ]) after
+
+  -- What is so after each call of these.
+  pub data IsLoading (before after : List Exchange) : Type 0 where
+    talking : {digests : List (List ℕ)} {between : List Exchange}
+        → Loads before digests between
+        → Talks between after
+        → IsLoading before after
+    loading : {digests : List (List ℕ)} {between : List Exchange} {place : ℕ} {bytes : List ℕ}
+        → Loads before digests between
+        → Adds (sending_page load_name [ place ] bytes) between after
+        → IsLoading before after
+
+mod _ {at : ℕ} {before : List Exchange} where
+  pub talked_too : {between after : List Exchange} → Talked at before between → Talked at between after → Talked at before after
+  talked_too earlier Talked.not_yet = earlier
+  talked_too earlier (Talked.more some_calls it) = Talked.more (talked_too earlier some_calls) it
+
+  pub talks_too : {between after : List Exchange}
+      → Talked at before between
+      → IsTalking at between after
+      → IsTalking at before after
+  talks_too earlier (last, some_calls, it) = (last, talked_too earlier some_calls, it)
+
+mod _ {at : ℕ} {before : List Exchange} {digests : List (List ℕ)} where
+  pub talked_on : {between after : List Exchange}
+      → Loads at before digests between
+      → Talked at between after
+      → Loads at before digests after
+  talked_on earlier Talked.not_yet = earlier
+  talked_on earlier (Talked.more some_calls it) = Loads.talks (talked_on earlier some_calls) it
+
+  pub talks_on : {between after : List Exchange}
+      → Loads at before digests between
+      → IsTalking at between after
+      → IsLoading at before after
+  talks_on earlier (_, some_calls, it) = IsLoading.talking (talked_on earlier some_calls) it
+
+-- ## What the program then knows
+
+-- What it holds, but for what it has loaded
+abbrev pub with_loaded : Table Page → Holds → Holds
+with_loaded loaded now = record now { loaded = loaded }
+
+abbrev pub Ignores : (Fact : Name → Holds → Type 0) → Type 0
+Ignores Fact =
+    (self : Name) (now : Holds) (loaded : Table Page)
+    → length loaded ≡ length now.loaded
+    → Fact self now
+    → Fact self (with_loaded loaded now)
+
+last_one : (earlier : List (List ℕ)) {last : List ℕ} → get_or (earlier ++ [ last ]) (length earlier) [] ≡ last
+last_one [] = refl
+last_one (_ ∷ earlier) = last_one earlier
+
+-- As much as there was
+filled_all : (old got : List ℕ) → length got ≡ length old → filled old got ≡ got
+filled_all old got same =
+    ap (got ++◌) (drop_of_length-le old (omega same)) ∙ append-nil got
+
+is_same_place : (one other : ℕ) → (one ≡ other) ⊎ ¬ (one ≡ other)
+is_same_place zero zero = inl refl
+is_same_place zero (suc _) = inr λ never. omega never
+is_same_place (suc _) zero = inr λ never. omega never
+is_same_place (suc one) (suc other) = elim (is_same_place one other) [
+  | inl same ↦ inl (ap suc same)
+  | inr isnt ↦ inr λ same. isnt (omega same)
+]
+
+mod _ (game : Game) where
+  -- The page at each of the first places is one that the disk has said, and has this digest.
+  abbrev pub AreLoaded : (digests : List (List ℕ)) → Table Page → Type 0
+  AreLoaded digests loaded =
+      (place : ℕ)
+      → place < length digests
+      → (bytes : List ℕ) × (length bytes ≡ 4096) × game.Says bytes × (get_or digests place [] ≡ sha256 bytes)
+        × (look place loaded ≡ some (running.page_of bytes))
+
+  -- So a program is there, if only its own pages have its digests.
+  pub all_there : {digests : List (List ℕ)} {loaded code : Table Page}
+      → AreLoaded digests loaded
+      → length digests ≡ 32
+      → length loaded ≡ 32
+      → length code ≡ 32
+      → ((place : ℕ) (bytes : List ℕ)
+          → place < 32
+          → game.Says bytes
+          → get_or digests place [] ≡ sha256 bytes
+          → look place code ≡ some (running.page_of bytes))
+      → loaded ≡ code
+  all_there {loaded = loaded} {code = code} are all long long_too are_its =
+      same_all_over loaded code (long ∙ sym long_too) λ place inside.
+        let (bytes, _, says, digest, there) = are place (omega (all, long, inside)) in
+        there ∙ sym (are_its place bytes (omega only (long, inside)) says digest)
+
+mod _ (game : Game) (program at : ℕ) {device : Device}
+    (is_free : (offset port : ℕ) → port_in (some (held device)) offset ≡ some port → game.is_free port ≡ true)
+    {Fact : Name → Holds → Type 0} (ignores : Ignores Fact)
+    (has_disk : (self : Name) (now : Holds)
+      → Fact self now
+      → (look at now.rights ≡ some (held device)) × (length now.loaded ≡ 32)) where
+  abbrev pub HasLoaded : (digests : List (List ℕ)) → Name → Holds → Type 0
+  HasLoaded digests self now = Fact self now × AreLoaded game digests now.loaded
+
+  others_stay : {self : Name} {now next : Holds} {digests : List (List ℕ)}
+      → (loaded : Table Page)
+      → next ≡ with_loaded loaded now
+      → length loaded ≡ length now.loaded
+      → AreLoaded game digests loaded
+      → Fact self now
+      → HasLoaded digests self next
+  others_stay {self} {digests = digests} loaded same long are has =
+      subst⁻¹ (HasLoaded digests self) same (ignores self _ loaded long has, are)
+
+  unchanged : {self : Name} {now next : Holds} {digests : List (List ℕ)}
+      → next ≡ now
+      → HasLoaded digests self now
+      → HasLoaded digests self next
+  unchanged {self} {digests = digests} same = subst⁻¹ (HasLoaded digests self) same
+
+  mod _ {digests : List (List ℕ)} {before after : List Exchange} where
+    keeps_talking : Talks at before after
+        → Knows game program (HasLoaded digests) before
+        → Knows game program (HasLoaded digests) after
+    keeps_talking (Talks.writes {offset} {count} {a} {b} it) known =
+        learns game program it known λ self now next has comes.
+          unchanged {self = self} {now = now} {next = next} (kept {self = self} {received = it.call.received} it.call.result comes) has
+      where
+        kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+            → Comes game self (asking write_name [ at, offset, count, a, b ]) received result now next
+            → next ≡ now
+        kept (pos _) same = same
+        kept (negsuc _) (same, _) = same
+    keeps_talking (Talks.reads {offset} {count} it) known =
+        learns game program it known λ self now next has comes.
+          unchanged {self = self} {now = now} {next = next} (kept {self = self} {received = it.call.received} it.call.result comes) has
+      where
+        kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+            → Comes game self (asking read_name [ at, offset, count ]) received result now next
+            → next ≡ now
+        kept (pos _) same = same
+        kept (negsuc _) (same, _) = same
+    keeps_talking (Talks.fills it) known =
+        learns game program it known λ self now next has comes.
+          unchanged {self = self} {now = now} {next = next} (kept {self = self} {received = it.call.received} it.call.result comes) has
+      where
+        kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+            → Comes game self (asking fill_name [ at, 0 ]) received result now next
+            → next ≡ now
+        kept (pos _) (_, _, _, _, same) = same
+        kept (negsuc _) (same, _) = same
+    keeps_talking (Talks.isnt_loaded {place} {bytes} it was_refused) known =
+        learns game program it known λ self now next has comes.
+          let (same, _) =
+            subst (λ result. Comes game self (sending_page load_name [ place ] bytes) it.call.received result now next)
+              was_refused comes in
+          unchanged {self = self} {now = now} {next = next} same has
+
+    -- The disk has said this, and nothing is loaded yet.
+    HasRead : (bytes : List ℕ) → Name → Holds → Type 0
+    HasRead bytes self now = HasLoaded digests self now × (length bytes ≡ 4096) × game.Says bytes
+
+    loads_one : {bytes : List ℕ}
+        → LoadsPage at (length digests) bytes before after
+        → Knows game program (HasLoaded digests) before
+        → Knows game program (HasLoaded (digests ++ [ sha256 bytes ])) after
+    unfolding HasRead
+    loads_one {bytes} it known =
+        learns game program it.load has_read λ self now next ((has, are), full, says) comes.
+          let (sent, same_sent, same) =
+            subst (λ result. Comes game self (sending_page load_name [ length digests ] bytes) it.load.call.received result now next)
+              it.was_loaded.1 comes in
+          let is_it : sent ≡ bytes = sym (ap (λ all. get_or all 0 []) same_sent) in
+          others_stay {self = self} {now = now} {next = next}
+            (set (length digests) (some (running.page_of bytes)) now.loaded)
+            (same ∙ λ i. with_loaded (set (length digests) (some (running.page_of (is_it i))) now.loaded) now)
+            (set_there (length digests) _ now.loaded) (with_one now.loaded (has_disk self now has).1 are full says) has
+      where
+        has_read : Knows game program (HasRead bytes) it.between
+        has_read =
+            learns game program it.fill known λ self now next has comes.
+              let (said, same_said, full, says, same) =
+                subst (λ result. Comes game self (asking fill_name [ at, 0 ]) it.fill.call.received result now next)
+                  it.was_filled.1 comes in
+              let is_it : said ≡ bytes =
+                sym (filled_all it.old said (full ∙ sym it.is_whole))
+                ∙ sym (ap (λ all. filled it.old (get_or all 0 [])) same_said) ∙ it.is_what_came in
+              (unchanged {self = self} {now = now} {next = next} same has,
+                subst (λ bytes. length bytes ≡ 4096) is_it full, subst game.Says is_it says)
+
+        with_one : (loaded : Table Page)
+            → length loaded ≡ 32
+            → AreLoaded game digests loaded
+            → length bytes ≡ 4096
+            → game.Says bytes
+            → AreLoaded game (digests ++ [ sha256 bytes ]) (set (length digests) (some (running.page_of bytes)) loaded)
+        with_one loaded long are full says place inside =
+            elim (is_same_place place (length digests)) [
+              | inl is ↦
+                  (bytes, full, says, (λ i. get_or (digests ++ [ sha256 bytes ]) (is i) []) ∙ last_one digests,
+                    (λ i. look (is i) (set (length digests) (some (running.page_of bytes)) loaded))
+                    ∙ look_there (length digests) (running.page_of bytes) loaded (subst⁻¹ ((length digests) <◌) long it.is_inside))
+              | inr isnt ↦
+                  let earlier : place < length digests = omega (isnt, inside, length-append digests [ sha256 bytes ]) in
+                  let (said, its_size, was_said, digest, there) = are place earlier in
+                  (said, its_size, was_said, get_or-append digests [ sha256 bytes ] [] place earlier ∙ digest,
+                    look_elsewhere (length digests) place (some (running.page_of bytes)) loaded isnt ∙ there)
+            ]
+
+  -- **After some calls that load pages it holds what it did, and those.**
+  pub loads_all : {before : List Exchange} {digests : List (List ℕ)} {after : List Exchange}
+      → Loads at before digests after
+      → Knows game program Fact before
+      → Knows game program (HasLoaded digests) after
+  loads_all Loads.nothing_yet known =
+      λ self start planned same now reaches.
+        (known self start planned same now reaches, λ _ never. absurd (omega never))
+  loads_all (Loads.talks earlier it) known = keeps_talking it (loads_all earlier known)
+  loads_all (Loads.page earlier it) known = loads_one it (loads_all earlier known)
+
+  -- And each of the calls was fair.
+  pub all_fair : {before after : List Exchange}
+      → IsLoading at before after
+      → Knows game program Fact before
+      → PlaysFair game program after
+  all_fair (IsLoading.talking earlier (Talks.writes {offset} {count} {a} {b} it)) known =
+      one_fair game program it (loads_all earlier known) λ self now (has, _) port is.
+        subst⁻¹ (λ free. When free Unit (game.Tells port (first_bytes count [ a, b ])))
+          (is_free offset port (sym (ap (λ right. port_in right offset) (has_disk self now has).0) ∙ is)) tt
+  all_fair (IsLoading.talking earlier (Talks.reads it)) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
+  all_fair (IsLoading.talking earlier (Talks.fills it)) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
+  all_fair (IsLoading.talking earlier (Talks.isnt_loaded it _)) known =
+      one_fair game program it (loads_all earlier known) λ _ _ _. tt
+  all_fair (IsLoading.loading earlier it) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt

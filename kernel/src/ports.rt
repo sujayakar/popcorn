@@ -3,7 +3,7 @@
 //! That is also where a process waits for a line. The kernel asks the interrupt controller for it.
 
 use crate::controller;
-use crate::kept::Kept;
+use crate::kept::{Kept, PAGE};
 use crate::objects::{Console, Slot};
 use crate::shared::{SLOTS, Shared};
 use crate::turns::commit_at_ports;
@@ -14,7 +14,7 @@ use system::asking::{Answer, Ask, BYTES};
 use system::passing::PLACES;
 use system::table::is_chosen;
 
-ghost { from Rattle.ledger.specs.Held use slot };
+ghost { from Rattle.ledger.specs.Held use kept_of, slot };
 ghost { from native.List use take };
 
 /// What has happened at the ports for a process.
@@ -22,6 +22,8 @@ ghost { from native.List use take };
 pub enum Event {
     /// It has used one, and this is the answer.
     Used { answer: Answer },
+    /// A port has said these bytes, for this page of its memory.
+    Filled { place: usize, bytes: [u8; PAGE] },
     /// The kernel has looked at the line of this right, and the controller has said this byte. There is no answer as
     /// long as the line isn't up.
     Looked { right: usize, byte: u8, answer: Option<Answer> },
@@ -46,12 +48,12 @@ pub fn turn(slot: &mut Slot, console: &mut Console)
     requires { console.old.session.run ≡ this-call.ends }
     ensures { specs.IsSameConsole console.old console.new }
     ensures { slot.new.at ≡ slot.old.at }
-    ensures same_programs { specs.HasSamePrograms slot.new.body slot.old.body }
+    ensures stays { specs.StaysThere slot.old.body slot.new.body }
 {
     let Slot { at: _, body, part } = slot;
     if let Some(kept) = body {
         match kept.asks() {
-            Some(Ask::In { .. } | Ask::Out { .. }) => kept.turn_at_ports(0, part, console),
+            Some(Ask::In { .. } | Ask::Out { .. } | Ask::Fill { .. }) => kept.turn_at_ports(0, part, console),
             Some(Ask::Receive { .. }) => {
                 for right in 0..PLACES {
                     kept.turn_at_ports(right, part, console);
@@ -70,13 +72,12 @@ impl Kept {
         requires same_run { console.old.session.run ≡ this-call.ends }
         ensures same_console { specs.IsSameConsole console.old console.new }
         ensures { part.new ≡ slot at (Some self.new) }
-        ensures same_programs { self.new.programs ≡ self.old.programs }
     {
         part.count(&mut Part::nothing());
         let Console { session, part: ports } = console;
         if let Some(event) = self.at_ports(right, part, ports, session) {
             let old = Seen::of(self);
-            self.reply(event.answer());
+            self.finish(&event);
             commit_at_ports(part, &old, self, ports, &event);
         }
     }
@@ -106,6 +107,11 @@ impl Kept {
                 say(session, port as u16, count, &bytes);
                 Some(Event::Used { answer: Answer::Done })
             }
+            Ask::Fill { right, offset, place } => {
+                let port = self.port_to_fill(right, offset, place)?;
+                part.foresee(ports);
+                Some(Event::Filled { place, bytes: hear(session, port as u16, PAGE) })
+            }
             Ask::Receive { rights, .. } => {
                 if !is_chosen(rights, right) {
                     return None;
@@ -114,35 +120,36 @@ impl Kept {
                     return Some(Event::Looked { right, byte: 0, answer: Some(Answer::Refused) });
                 };
                 part.foresee(ports);
-                let byte = hear(session, controller::port_of(number), 1)[0];
+                let [byte] = hear(session, controller::port_of(number), 1);
                 let answer = if controller::is_up(number, byte) { Some(Answer::Rang { right }) } else { None };
                 Some(Event::Looked { right, byte, answer })
             }
             _ => None,
         }
     }
-}
 
-impl Event {
-    fn answer(self) -> Option<Answer>
-        ensures { result ≡ specs.answer_of self }
+    /// The process gets what the ports have for it.
+    fn finish(&mut self, event: &Event)
+        requires { specs.HasPageFor event.now self.old }
+        ensures { kept_of self.new ≡ specs.after_event event.now (kept_of self.old) }
     {
-        match self {
-            Event::Used { answer } => Some(answer),
-            Event::Looked { answer, .. } => answer,
+        match event {
+            Event::Used { answer } => self.reply(Some(*answer)),
+            Event::Looked { answer, .. } => self.reply(*answer),
+            Event::Filled { place, bytes } => self.fill(*place, bytes),
         }
     }
 }
 
 /// So many bytes from a port, one after another.
-fn hear(session: &mut Session, port: u16, count: usize) -> [u8; BYTES]
-    requires { count ≤ 16 }
+fn hear<const N: usize>(session: &mut Session, port: u16, count: usize) -> [u8; N]
+    requires { count ≤ N }
     requires is_port { specs.is_port port ≡ true }
     requires is_next { specs.MayHear port count session.old }
     ensures { specs.AreBytes (take count result) }
     ensures heard { specs.Does (specs.hears_all port (take count result)) session.old session.new }
 {
-    let mut bytes = [0; BYTES];
+    let mut bytes = [0; N];
     for i in 0..count {
         bytes[i] = session.inb(port);
     }

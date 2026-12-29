@@ -39,8 +39,14 @@ close_name = "close"
 abbrev pub connect_name : String
 connect_name = "connect"
 
--- It takes the number of a program, a bit for each handle to give away, a bit for each page, two budgets, and a bit for
--- each right to lend. It answers the child's place. The compiler doesn't know that a page can go, so a program may give none.
+-- It takes a page's place in the code of the next child, and where a page of the program's own memory starts. The kernel
+-- copies that one. It answers 0.
+abbrev pub load_name : String
+load_name = "load"
+
+-- It takes a bit for each handle to give away, a bit for each page, a bit for each right to lend, and two budgets. The child
+-- runs the code that has been loaded. It answers the child's place. The compiler doesn't know that a page can go, so a
+-- program may give none.
 abbrev pub spawn_name : String
 spawn_name = "spawn"
 
@@ -57,6 +63,11 @@ stop_name = "stop"
 -- one lowest.
 abbrev pub read_name : String
 read_name = "read_port"
+
+-- It takes a right's place, which port of the right's, and where a page of the program's own memory starts. It fills that
+-- with 4096 bytes from the port, one after another, and answers 0.
+abbrev pub fill_name : String
+fill_name = "fill"
 
 -- It takes a right's place, which port of the right's, how many bytes, up to 16, and two words that have them. It answers 0.
 abbrev pub write_name : String
@@ -79,9 +90,13 @@ letter_size = 32
 abbrev pub word_of : (bytes : List ℕ) (i : ℕ) → ℕ
 word_of bytes i = number_in (take 8 (drop (8 * i) bytes))
 
-abbrev pub is_one_letter : List (List ℕ) → Bool
-is_one_letter [ bytes ] = eqb (length bytes) letter_size
-is_one_letter _ = false
+-- One buffer has been filled, and has this size.
+abbrev pub is_one_of : (size : ℕ) → List (List ℕ) → Bool
+is_one_of size [ bytes ] = eqb (length bytes) size
+is_one_of _ _ = false
+
+abbrev pub page_size : ℕ
+page_size = 4096
 
 -- ## What a call answers
 
@@ -146,10 +161,9 @@ connect_footprint _ = none
 
 abbrev pub spawn_footprint : List Value → Option Footprint
 spawn_footprint [
-      int u64 (pos program), int u64 (pos handles), int u64 (pos pages),
-      int u64 (pos budget), int u64 (pos slots), int u64 (pos rights),
+      int u64 (pos handles), int u64 (pos pages), int u64 (pos rights), int u64 (pos budget), int u64 (pos slots),
     ] =
-    cond (eqb pages 0) (some (with_words [ program, handles, pages, budget, slots, rights ])) none
+    cond (eqb pages 0) (some (with_words [ handles, pages, rights, budget, slots ])) none
 spawn_footprint _ = none
 
 abbrev pub two_footprint : List Value → Option Footprint
@@ -160,6 +174,18 @@ abbrev pub read_footprint : List Value → Option Footprint
 read_footprint [ int u64 (pos right), int u64 (pos offset), int u64 (pos count) ] =
     some (with_words [ right, offset, count ])
 read_footprint _ = none
+
+-- To Rattle a pointer that is only read may be null, and an argument says whether it is. This one may not be.
+abbrev pub load_footprint : List Value → Option Footprint
+load_footprint [ int u64 (pos place), ptr start ] =
+    cond (eqb start.address 0) none
+      (some (record (with_words [ place, 1 ]) { sent = [ record { start = start; size = page_size } ] }))
+load_footprint _ = none
+
+abbrev pub fill_footprint : List Value → Option Footprint
+fill_footprint [ int u64 (pos right), int u64 (pos offset), ptr start ] =
+    some (record (with_words [ right, offset ]) { filled = [ record { start = start; size = page_size } ] })
+fill_footprint _ = none
 
 abbrev pub write_footprint : List Value → Option Footprint
 write_footprint [
@@ -196,6 +222,9 @@ connect_row = row_with connect_footprint (gives_below 256)
 abbrev pub spawn_row : SystemCall
 spawn_row = row_with spawn_footprint (gives_below 16)
 
+abbrev pub load_row : SystemCall
+load_row = row_with load_footprint (gives_below 1)
+
 abbrev pub wait_row : SystemCall
 wait_row = row_with one_footprint (gives_below 258)
 
@@ -214,7 +243,14 @@ split_row = row_with two_footprint (gives_below 16)
 -- A letter is there if it says so, and nothing is after any other answer.
 abbrev pub receive_row : SystemCall
 receive_row = record (row_with receive_footprint brings_none) {
-  allows = λ _ it. brings_none it.result || gives_below 512 it.result && is_one_letter it.received;
+  allows = λ _ it. brings_none it.result || gives_below 512 it.result && is_one_of letter_size it.received;
+  can_answer = λ _ _. (refused, refl, refl);
+}
+
+-- If it worked, the whole page is there.
+abbrev pub fill_row : SystemCall
+fill_row = record (row_with fill_footprint (gives_below 1)) {
+  allows = λ _ it. is_refused it.result || gives_below 1 it.result && is_one_of page_size it.received;
   can_answer = λ _ _. (refused, refl, refl);
 }
 
@@ -229,9 +265,11 @@ all_rows = [
   (close_name, close_row),
   (connect_name, connect_row),
   (spawn_name, spawn_row),
+  (load_name, load_row),
   (wait_name, wait_row),
   (stop_name, stop_row),
   (read_name, read_row),
+  (fill_name, fill_row),
   (write_name, write_row),
   (split_name, split_row),
   (report_name, report_row),

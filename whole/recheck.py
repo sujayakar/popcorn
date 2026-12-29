@@ -1,12 +1,12 @@
 """Has antt-core check everything again that the theorem about our boot image rests on, and prints that theorem.
 
-    recheck.py ANTT ANTT_CORE GAME KERNEL_MIR INIT_MIR SERVER_MIR CONSOLE_MIR OUTPUT --klink CACHE... --shows CACHE...
-        --kernel CACHE... --init CACHE... --server CACHE... --console CACHE... --ulink CACHE...
+    recheck.py ANTT ANTT_CORE GAME OUTPUT --files PROGRAM.mir=FILE... PROGRAM.code=FILE... --klink CACHE... --shows CACHE...
+        --kernel CACHE... --init CACHE... [--server CACHE... --console CACHE...] --ulink CACHE...
 
 Each CACHE is a folder of proofs that the checker has left. antt-core doesn't trust them: it reads each definition and
 checks it from nothing. So it doesn't matter who wrote them, or what is done to them here.
 
-For antt-core each name has to be one thing. But these were checked as six programs. Each has its own code, with its own
+For antt-core each name has to be one thing. But these were checked as several programs. Each has its own code, with its own
 part of Rattle's `core`, and its own theorem in `Program`. The kernel and the others also each have a crate named `os`,
 since only that name may declare system calls. So wherever a program differs from those before it, its own gets another
 name here. That is as long as the old one, to leave the rest of the file as it is. All else is there once, such as what we
@@ -280,14 +280,26 @@ def check(antt_core, work, inputs, names):
 
 
 def main():
-    antt, antt_core, game, kernel_mir, init_mir, server_mir, console_mir, output, *rest = sys.argv[1:]
-    starts = [rest.index(f"--{it}") for it in NEW] + [len(rest)]
-    caches = {it: rest[starts[at] + 1 : starts[at + 1]] for at, it in enumerate(NEW)}
+    antt, antt_core, game, output, *rest = sys.argv[1:]
+    given, name = {}, None
+    for it in rest:
+        if it.startswith("--"):
+            name = it[2:]
+            given[name] = []
+        else:
+            given[name].append(it)
+    files = {"mir": {}, "code": {}}
+    for it in given.pop("files"):
+        name, path = it.split("=", 1)
+        program, kind = name.split(".")
+        with open(path, "rb") as file:
+            files[kind][program] = file.read()
+    checked = {program: new for program, new in NEW.items() if program in given}
 
     with tempfile.TemporaryDirectory() as work:
         placed, renames, theorems = {}, {}, {}
-        for program, new in NEW.items():
-            found = modules(caches[program])
+        for program, new in checked.items():
+            found = modules(given[program])
             named = below(found, ROOTS[program])
             families, own = clashes(found, named, placed)
             shared = sorted(it for it in families if not new or not it.encode().startswith(tuple(OLD)))
@@ -319,21 +331,17 @@ def main():
             """A module's name, with that of its family changed as in the files."""
             return renames[program](name.encode() + b".")[:-1].decode()
 
-        mirs = {}
-        files = {"kernel": kernel_mir, "init": init_mir, "server": server_mir, "console": console_mir}
-        for name, path in files.items():
-            with open(path, "rb") as file:
-                mirs[name] = file.read()
         with open(f"{work}/last.core.antt", "w", encoding="utf-8") as file:
-            file.write(theorem.text(theorems, mirs, called, game))
+            file.write(theorem.text(theorems, files["mir"], files["code"], called, game))
 
         names = [theorems[it].split('"')[1] for it in ["klink", "ulink"]]
-        names += ["Popcorn.image_is_correct", *[f"Popcorn.{it}_is_right" for it in theorem.PROGRAMS]]
+        names += ["Popcorn.image_is_correct", *[f"Popcorn.{it}_is_right" for it in theorem.PROVED[game]]]
         names.append(f"Popcorn.{theorem.LAST[game]}")
-        listing = check(antt_core, work, [*NEW, "last.core.antt"], names)
-    for name, mir in mirs.items():
-        if theorem.bytes_shown(listing, name) != mir:
-            sys.exit("the theorem is about another file")
+        listing = check(antt_core, work, [*checked, "last.core.antt"], names)
+    shown = {**files["mir"], **{f"{name}_code": code for name, code in files["code"].items()}}
+    for name, data in shown.items():
+        if theorem.bytes_shown(listing, name) != data:
+            sys.exit(f"the theorem is about another file than {name}")
     with open(output, "w", encoding="utf-8") as file:
         file.write(listing)
 

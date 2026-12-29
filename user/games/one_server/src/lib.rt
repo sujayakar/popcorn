@@ -5,18 +5,20 @@
 
 ghost { from Rattle.os.specs use Own };
 
+use loader::{Digests, load_program};
 use os::{Child, Estate, Handle, Refusal, Right, close, connect, receive, send, spawn, wait};
 
-/// The programs, by their places in the kernel's image. Whatever was typed is there too.
-const TYPED: usize = 0;
-const SERVER: usize = 2;
-const CONSOLE: usize = 3;
+/// The programs, by their first pages on the disk
+const SERVER: usize = 0;
+const CONSOLE: usize = 32;
+const GUEST: usize = 64;
 
 // ---- Init
 
-/// The serial port, and the line that it interrupts on. Init has both from the start.
+/// Init has these from the start: the serial port, the line that it interrupts on, and the disk's ports.
 const SERIAL: Right = Right { place: 0 };
 const SERIAL_LINE: Right = Right { place: 1 };
+const DISK: Right = Right { place: 2 };
 
 /// What init needs once it has started the others.
 #[derive(Clone, Copy)]
@@ -28,28 +30,73 @@ pub struct Game {
     pub console: Child,
 }
 
-/// Starts the console, a server, and whatever was typed, which may only send the server requests.
+/// Starts the console, a server, and the guest, which may only send the server requests. All three come from the disk. This
+/// checks the server and the console by their digests, and the guest can be any program.
 ///
 /// This is fair in each of these games, so it needn't know which it is.
-pub fn start() -> Result<Game, Refusal>
+pub fn start(server: &Digests, console: &Digests) -> Result<Game, Refusal>
+    requires io { [] ≡ io.old }
+    always io { Own (specs.IsFairToStart server.now console.now) io.log }
+    ensures io { elim result [ Ok game ↦ specs.IsListening game.results game.lines io.new | Err _ ↦ ⊤ ] }
+{
+    let ends = connect_all()?;
+    let console = start_console(ends, console)?;
+    start_server(ends, server)?;
+    start_guest(ends)?;
+    Ok(Game { results: ends.results, lines: ends.lines, console })
+}
+
+/// Both ends of each channel
+#[derive(Clone, Copy)]
+struct Ends {
+    ask: Handle,
+    requests: Handle,
+    tell: Handle,
+    results: Handle,
+    lines: Handle,
+    to_show: Handle,
+}
+
+fn connect_all() -> Result<Ends, Refusal>
     requires io { [] ≡ io.old }
     always io { Own specs.IsFairForInit io.log }
-    ensures io { elim result [ Ok game ↦ specs.IsListening game.results game.lines io.new | Err _ ↦ ⊤ ] }
+    ensures io { elim result [ Ok ends ↦ specs.HasConnected ends io.new | Err _ ↦ ⊤ ] }
 {
     let (ask, requests) = connect()?;
     let (tell, results) = connect()?;
     let (lines, to_show) = connect()?;
+    Ok(Ends { ask, requests, tell, results, lines, to_show })
+}
 
-    let handles = to_show.bit();
+fn start_console(ends: Ends, digests: &Digests) -> Result<Child, Refusal>
+    requires io { specs.HasConnected ends io.old }
+    always io { Own (specs.IsFairIfKnown specs.console_one digests.now) io.log }
+    ensures io { elim result [ Ok _ ↦ specs.HasConsole ends io.new | Err _ ↦ ⊤ ] }
+{
+    load_program(DISK, CONSOLE, Some(digests))?;
+    let handles = ends.to_show.bit();
     let rights = SERIAL.bit() | SERIAL_LINE.bit();
-    let console = spawn(CONSOLE, Estate { handles, page_budget: 16, slot_budget: 0, rights })?;
+    spawn(Estate { handles, page_budget: 16, slot_budget: 0, rights })
+}
 
-    let handles = requests.bit() | tell.bit();
-    spawn(SERVER, Estate { handles, page_budget: 16, slot_budget: 0, rights: 0 })?;
+fn start_server(ends: Ends, digests: &Digests) -> Result<Child, Refusal>
+    requires io { specs.HasConsole ends io.old }
+    always io { Own (specs.IsFairIfKnown specs.server_one digests.now) io.log }
+    ensures io { elim result [ Ok _ ↦ specs.HasBoth ends io.new | Err _ ↦ ⊤ ] }
+{
+    load_program(DISK, SERVER, Some(digests))?;
+    let handles = ends.requests.bit() | ends.tell.bit();
+    spawn(Estate { handles, page_budget: 16, slot_budget: 0, rights: 0 })
+}
 
-    let handles = ask.bit();
-    spawn(TYPED, Estate { handles, page_budget: 64, slot_budget: 32, rights: 0 })?;
-    Ok(Game { results, lines, console })
+fn start_guest(ends: Ends) -> Result<Child, Refusal>
+    requires io { specs.HasBoth ends io.old }
+    always io { Own specs.IsFairForInit io.log }
+    ensures io { elim result [ Ok _ ↦ specs.IsListening ends.results ends.lines io.new | Err _ ↦ ⊤ ] }
+{
+    load_program(DISK, GUEST, None)?;
+    let handles = ends.ask.bit();
+    spawn(Estate { handles, page_budget: 64, slot_budget: 32, rights: 0 })
 }
 
 /// Has the console show this number, which has to be one that init may count on.

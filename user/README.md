@@ -2,19 +2,21 @@
 
 This compiles Rattle programs to run in ring 3 on popcorn. What Rattle proves of a program's source is also proved of the process, next to any others, down to the boot image.
 
-The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. The kernel has three such programs in its image: init, which is the first process, a server, and the driver for the screen. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts and that the screen only shows what the game allows.
+The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. There are three such programs in each game: init, which is the first process and is in the kernel's image, and a server and the driver for the screen, which init loads from a disk. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts and that the screen only shows what the game allows.
 
 ```sh
 bazel build //user/...                             # check the proofs, and build the rest
-bazel build //compiled:init.bin                    # what ulink makes of init, as the kernel has it
-bazel build //compiled:init.bin --define=game=gate # the same for another game
+bazel build //user/games:init_code                    # what ulink makes of init, as the kernel has it
+bazel build //user/games:init_code --define=game=gate # the same for another game
 ```
 
 | | |
 |---|---|
 | `os/` | the system calls, as a program sees them |
 | `theory/` | what a game is, and the proof in the model that nobody can make its init abort, or write to its ports what it doesn't allow |
-| `games/` | three games. Each has its rules in `games/src`, and an init that is proved to play by them. Two have a server too, which also is. All have the same driver, `games/console`, which is proved for any such game. In the third, what is typed is the driver at first, and a clock says for how long |
+| `games/` | three games. Each has its rules in `games/src`, and an init that is proved to play by them. Two have a server too, which also is. All have the same driver, `games/console`, which is proved for any such game. In the third, the guest is the driver at first, and a clock says for how long |
+| `loader/` | what an init reads a program from the disk with, a page at a time, and compares each page's digest |
+| `sha256/` | that digest, proved to be SHA-256 |
 | `play/` | the proof that a compiled program plays by a game's rules if its contract says so |
 | `calls/` | the calls' contracts, and `IsRight`, the linker's theorem |
 | `host/` | the kernel as a platform of Rattle's, for its check of a whole program |
@@ -25,21 +27,23 @@ bazel build //compiled:init.bin --define=game=gate # the same for another game
 | `building/` | all of that together, from the program's object to those bytes. Its contract is `IsRight` |
 | `link/` | `ulink`: `building/` as a program that reads a file and writes one, with a proof of that too |
 | `quick/` | the same linker without a proof, for programs that aren't verified |
-| `../compiled/` | the compiled programs, as constants of a crate that the kernel uses |
+| `../compiled/` | the compiled init, as constants of a crate that the kernel uses |
+| `defs.bzl` | `user_program`, which is all that a program's build file needs, and `digests`, which makes constants of what `ulink` wrote |
+| `disk.py` | writes the disk |
 
 ## What a program is
 
 **Source.** A crate with a `main`, which may use `os`. No other crate of ours may declare system calls.
 
-**System calls.** `receive`, `send`, `close`, `connect`, `spawn`, `wait` and `stop`, and for ports `read`, `write` and `split`. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. A program can receive from several handles at once, and wait for interrupt lines with them. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
+**System calls.** `receive`, `send`, `close`, `connect`, `spawn`, `wait` and `stop`, and for ports `read`, `write`, `fill` and `split`. `load` gives the next child a page of its code. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. A program can receive from several handles at once, and wait for interrupt lines with them. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `load` and `fill` are about a whole page of the program's memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
 
 Exiting is no call of `os`: a program ends when its `main` returns, and that is its exit status. Allocate and free are left out. A page that comes or goes while a program runs would need an owner in its contracts, and there is none for that yet. So a program has the memory that it starts with. Nor can it give pages to a child, only a budget to allocate them from.
 
-**Code.** `ulink` makes one piece of code that works at any address and starts at its first byte. Each program has 128 KiB of its own, and whoever spawns it gives its number.
+**Code.** `ulink` makes one piece of code that works at any address and starts at its first byte. Each program has 128 KiB of its own. Init loads all of that from the disk before it spawns the program.
 
 Most of the library's constants are tables that a program never reads. `ulink` puts those first and leaves them out. That it leaves out only such constants isn't proved. If a program did read one, the kernel would end it there. So the theorem still holds, as that is only about what a process does.
 
-**Memory.** A program starts with no pages. Its start code allocates the first 8 of its 16, calls `main`, and exits with what that returns. If it doesn't get them, it crashes, so that nobody takes it for an exit. So its maker has to give it a budget. These 32 KiB hold its variables, and above them its stack. `ulink` refuses a program whose variables leave no room for that.
+**Memory.** A program starts with no pages. Its start code allocates all 16, calls `main`, and exits with what that returns. If it doesn't get them, it crashes, so that nobody takes it for an exit. So its maker has to give it a budget. These 64 KiB hold its variables, and above them its stack. `ulink` refuses a program whose variables leave no room for that.
 
 ## The theorem
 
@@ -64,6 +68,7 @@ The linker's theorem rests on Rattle's own about compiled programs, `follows_onc
 - `init_never_aborts` in `theory/src/Game.antt`: in any game whose programs play by its rules, init's status is 0 if it exits, next to processes that run any code.
 - `obeys` in `play/src/Compiled.antt`: a compiled program plays by the rules, by its contract and `IsRight`. It is there once, for any program and any game.
 - `only_tells` in the same file: all that is ever written to a port of the game is pieces that the game allows there, unless the game says that the port is free for all.
+- `load_program` in `loader/`: if it says that it has loaded a program, each page has the digest it should. `loads_all` in `play/src/Loading.antt` goes on from there: if the disk isn't forged, those are the program's pages.
 - `shows_only_lines`, which `//whole` checks: all of that for the image that we build. [The main README](../README.md#what-is-proved) has it.
 
 ### What isn't

@@ -1,58 +1,21 @@
--- What the machine does, from the boot on. It asks at the serial port for the machine code of a process, which may be
--- any code. Then it runs init in ring 3, which may run that, and init has the devices. From there on, all that these
--- see is what the processes do to them. The machine ends with a code that says how init has ended.
+-- What the machine does, from the boot on. It runs init in ring 3, and init has the devices. All that these see is what
+-- the processes do to them. The machine ends with a code that says how init has ended.
 
-from KernelSession.Ports use PortEvent, Setup, wrote_byte
-from KernelSession.Protocol use Protocol, after_all, awaits, ends, gets, hears, sends
+from KernelSession.Ports use PortEvent, Setup, line_port, wrote_byte
+from KernelSession.Protocol use Protocol, after_all, ends, gets, sends
 from PopcornModel.Machine use budget_with
 from PopcornModel.Names use Name
-from PopcornModel.Programs use outcome, programs_with, seen
+from PopcornModel.Programs use outcome, paged, seen
+from PopcornModel.Tables use Table
 from PopcornModel.Promises use AreReal
 from PopcornModel.System use Device, Ending, Resource, Use, asked, line, ports, read as did_read, wrote
-from PopcornModel.X86 use Choice, IsRun, listed, words_in
-use Prim.Native.Char as Char
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
-from Prim.Native.String use String
-from native.Bool use eqb, leb, ltb
-from native.List use get_or
-from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from PopcornModel.X86 use Choice, IsRun, Page
+from Prim.Native.Nat use suc, zero, ℕ
+from native.Bool use ltb
+from std.Bool use cond
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
-
--- ## The serial port
-
-abbrev pub has_key : ℕ
-has_key = 0x01
-
-abbrev pub can_send : ℕ
-can_send = 0x20
-
-abbrev pub letters : String → List ℕ
-letters Prim.Native.String.[] = []
-letters (Prim.Native.String.◌∷◌ letter text) = Char.code letter ∷ letters text
-
--- ## What is typed
-
--- The value of a digit in hex.
-abbrev pub digit_of : (key : ℕ) → Option ℕ
-digit_of key =
-    cond (is_from 48 10) (some (key - 48))
-      (cond (is_from 97 6) (some (key - 87)) (cond (is_from 65 6) (some (key - 55)) none))
-  where
-    is_from : (first count : ℕ) → Bool
-    is_from first count = leb first key && ltb key (first + count)
-
--- Enter comes as either of these.
-abbrev pub ends_line : (key : ℕ) → Bool
-ends_line key = eqb key 10 || eqb key 13
-
--- Two digits make a byte. There is room for 256 of those, and what isn't typed is 0.
-abbrev pub bytes_of : (digits : List ℕ) → List ℕ
-bytes_of digits = listed 256 λ i. 16 * get_or digits (2 * i) 0 + get_or digits (2 * i + 1) 0
-
-abbrev pub greeting : String
-greeting = "Type the machine code of a process, in hex, for init to run:\n"
 
 -- ## How it ends
 
@@ -76,9 +39,13 @@ pub record Course : Type 0 where
 abbrev pub budget : Resource → ℕ
 budget = budget_with 256 63
 
--- It waits for a key, or until it can send, but not for ever. It gives up after so many reads, which take many years.
-abbrev pub patience : ℕ
-patience = 2 ^ 62
+-- Init has the ports of the serial line, of the first IDE disk and of the network card, and the lines that two of these
+-- interrupt on. The disk's driver doesn't wait for a line.
+abbrev pub devices : List Device
+devices = [
+  ports (record { first = line_port; size = 8 }), line 4, ports (record { first = 0x1f0; size = 8 }),
+  ports (record { first = 0x300; size = 32 }), line 5,
+]
 
 -- ## The interrupt controller
 
@@ -101,60 +68,20 @@ all_uses (asked number byte ∷ uses) then = gets (controller_of number) byte (a
 
 -- All of this is about the ports of one core.
 mod _ (here : Setup) where
-  -- What every process can run, once this is typed
-  abbrev pub programs_from : (digits : List ℕ) → List (List ℕ)
-  programs_from digits = programs_with here.compiled (words_in (bytes_of digits))
-
-  -- Init has all ports of the serial line, and the line that this interrupts on.
-  abbrev pub devices : List Device
-  devices = [ ports (record { first = here.line; size = 8 }), line 4 ]
-
-  -- ## Its parts
-
-  abbrev pub data_port : ℕ
-  data_port = here.line
-
-  abbrev pub line_status : ℕ
-  line_status = here.line + 5
-
-  -- Each of these is a part of a protocol. It takes what comes `then`.
-  abbrev pub sets_line : Protocol → Protocol
-  sets_line then = sends (here.line + 1) 0 (
-      sends (here.line + 3) 0x80 (
-        sends data_port 1 (
-          sends (here.line + 1) 0 (
-            sends (here.line + 3) 0x03
-              (sends (here.line + 2) 0x07 (sends (here.line + 4) 0x0b (sends (here.line + 1) 2 then)))))))
-
-  abbrev pub print_byte : ℕ → Protocol → Protocol
-  print_byte byte then = awaits line_status can_send patience (sends data_port byte then)
-
-  abbrev pub print : List ℕ → Protocol → Protocol
-  print [] then = then
-  print (byte ∷ bytes) then = print_byte byte (print bytes then)
-
-  -- It takes so many keys at most, until Enter. It shows what is typed, with a space for what is no digit.
-  -- What comes next depends on the digits.
-  unfoldable pub listen : (keys : ℕ) (typed : List ℕ) (then : List ℕ → Protocol) → Protocol
-  listen zero typed then = then typed
-  listen (suc keys) typed then = awaits line_status has_key patience (
-      hears data_port λ key. cond (ends_line key) (then typed) (elim (digit_of key) [
-        | some digit ↦ print_byte key (listen keys (typed ++ [ digit ]) then)
-        | none ↦ print_byte 32 (listen keys typed then)
-      ]))
-
   -- This says that it is done.
   abbrev pub last_write : (code : ℕ) → Protocol
   last_write code = sends here.exit code ends
 
-  -- After the last key.
-  abbrev pub runs : Course → (digits : List ℕ) → Protocol
-  runs course digits =
-      all_uses (seen (programs_from digits) budget devices course.order)
-        (last_write (code_of (outcome (programs_from digits) budget devices course.order)))
+  abbrev pub code : Table Page
+  code = paged here.init
+
+  -- Once the controllers are set, there is only what the processes do.
+  abbrev pub runs : Course → Protocol
+  runs course =
+      all_uses (seen code budget devices course.order) (last_write (code_of (outcome code budget devices course.order)))
 
   abbrev pub session : Course → Protocol
-  session course = sets_controllers (sets_line (print (letters greeting) (listen 1000 [] (runs course))))
+  session course = sets_controllers (runs course)
 
   mod _ (Real : (before after : List ℕ) → Type 0) where
     -- So far the ports have been used as `session` says, for some course that the processor can take.

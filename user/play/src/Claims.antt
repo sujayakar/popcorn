@@ -6,17 +6,18 @@ from PopcornModel.Names use Name
 from PopcornModel.Promises use HoldsOpen, PassesOpen, When
 use PopcornModel.System as Model
 from PopcornModel.System use End, Message, Right, Side, back_from, halves, lend, port_in, sender_of
-from PopcornModel.X86 use at_most
+from PopcornModel.Programs use running
+from PopcornModel.X86 use Page, at_most
 from PopcornModel.Tables use Table, add, look, pick, set
 from PopcornUser.Game use Game, Start, is_there
 from PopcornUserCalls.Goal use bytes_of, letter_of, word
-from PopcornUserCalls.Rows use close_name, connect_name, find_named, read_name, receive_name, send_name, spawn_name, split_name,
+from PopcornUserCalls.Rows use close_name, connect_name, fill_name, find_named, load_name, read_name, receive_name, send_name, spawn_name, split_name,
     stop_name, wait_name, write_name
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from RattleDenotation.Platform use Exchange, SystemRequest
 from RattleIntegers.Integer use negsuc, pos, ℤ
-from native.List use get_or, replicate, take
+from native.List use get_or, length, replicate, take
 from std.Bool use Bool, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
@@ -28,12 +29,20 @@ pub record Holds : Type 0 where
   pub handles : Table End
   pub children : Table ℕ
   pub rights : Table Right
+  -- The code that it has put together for its next child
+  pub loaded : Table Page
   -- How many channels and processes it has made
   pub made : ℕ
 
 abbrev pub at_first : Start → Holds
 at_first start =
-    record { handles = start.handles; children = replicate 16 none; rights = start.rights; made = 0 }
+    record {
+      handles = start.handles;
+      children = replicate 16 none;
+      rights = start.rights;
+      loaded = replicate 32 none;
+      made = 0;
+    }
 
 abbrev pub sending : Name → End
 sending channel = record { side = Side.sending; channel = channel }
@@ -87,38 +96,45 @@ mod _ (game : Game) (self : Name) where
   abbrev pub HasEnded : (child number : ℕ) → Type 0
   HasEnded child number = When (is_there (game.plan (child ∷ self))) ((number ≡ 0) ⊎ (256 ≤ number)) Unit
 
-  -- Each has the call's arguments, by their places.
+  -- Each has the call's arguments, by their places, and the bytes that it has sent.
   abbrev Learns : Type 1
   Learns =
-      (argument : ℕ → ℕ) (received : List (List ℕ)) (number : ℕ) (now next : Holds) → Type 0
+      (argument : ℕ → ℕ) (sent received : List (List ℕ)) (number : ℕ) (now next : Holds) → Type 0
 
   abbrev learned : List (String × Learns)
   learned = [
-    (receive_name, λ argument. Hears (argument 0)),
-    (send_name, λ argument _ _ now next.
+    (receive_name, λ argument _. Hears (argument 0)),
+    (send_name, λ argument _ _ _ now next.
         next ≡ record now { handles = without_passed (argument 1) now.handles }),
-    (close_name, λ argument _ _ now next.
+    (close_name, λ argument _ _ _ now next.
         next ≡ record now { handles = set (argument 0) none now.handles }),
-    (connect_name, λ _ _ number now next.
+    (connect_name, λ _ _ _ number now next.
         (some_handles handles : Table End)
         × (add (sending (now.made ∷ self)) now.handles ≡ some (number % 16, some_handles))
         × (add (receiving (now.made ∷ self)) some_handles ≡ some (number / 16, handles))
         × (next ≡ record now { handles = handles; made = now.made + 1 })),
-    (spawn_name, λ argument _ number now next.
+    (spawn_name, λ argument _ _ number now next.
         (children : Table ℕ) × (add now.made now.children ≡ some (number, children))
         × (next ≡ record {
-          handles = kept (argument 1) now.handles;
+          handles = kept (argument 0) now.handles;
           children = children;
-          rights = lend number (is_chosen (argument 5 % 2 ^ 16)) now.rights;
+          rights = lend number (is_chosen (argument 2 % 2 ^ 16)) now.rights;
+          loaded = pick (λ _. false) now.loaded;
           made = now.made + 1;
         })),
-    (wait_name, λ argument _ number now next.
+    (load_name, λ argument sent _ _ now next.
+        (bytes : List ℕ) × (sent ≡ [ bytes ])
+        × (next ≡ record now { loaded = set (argument 0) (some (running.page_of bytes)) now.loaded })),
+    -- These bytes are from a device, and the game says what it supposes of them.
+    (fill_name, λ _ _ received _ now next.
+        (bytes : List ℕ) × (received ≡ [ bytes ]) × (length bytes ≡ 4096) × game.Says bytes × (next ≡ now)),
+    (wait_name, λ argument _ _ number now next.
         (child : ℕ) × (look (argument 0) now.children ≡ some child) × HasEnded child number
         × (next ≡ record now {
           children = set (argument 0) none now.children;
           rights = back_from (argument 0) now.rights;
         })),
-    (split_name, λ argument _ number now next.
+    (split_name, λ argument _ _ number now next.
         (rights : Table Right)
         × (halves (argument 0) (argument 1) (look (argument 0) now.rights) now.rights ≡ some (number, rights))
         × (next ≡ record now { rights = rights })),
@@ -142,15 +158,16 @@ mod _ (game : Game) (self : Name) where
 
   -- An answer below 0 changes nothing that it holds.
   abbrev Follows : Option Learns → Learns
-  Follows none _ _ _ now next = next ≡ now
-  Follows (some Does) argument received number now next = Does argument received number now next
+  Follows none _ _ _ _ now next = next ≡ now
+  Follows (some Does) argument sent received number now next = Does argument sent received number now next
 
   abbrev pub is_sure : SystemRequest → Holds → Bool
   is_sure request = IsSure (find_named sure request.name) (by_place request.arguments)
 
   abbrev pub Comes : SystemRequest → List (List ℕ) → ℤ → (now next : Holds) → Type 0
   Comes request received (pos number) now next =
-      Follows (find_named learned request.name) (by_place request.arguments) received number now next
+      Follows (find_named learned request.name) (by_place request.arguments) request.sent received number
+        now next
   Comes request _ (negsuc _) now next = (next ≡ now) × (is_sure request now ≡ false)
 
   -- All that it can hold after these calls.
@@ -173,10 +190,10 @@ mod _ (game : Game) (self : Name) where
   MayTell port bytes = When (game.is_free port) Unit (game.Tells port bytes)
 
   -- One that is to be proved has to be as the game says. Any other may have only open channels, and only free ports.
-  abbrev pub MayStart : Option Start → (program : ℕ) → Table End → Table Right → Type 0
+  abbrev pub MayStart : Option Start → (code : Table Page) → Table End → Table Right → Type 0
   MayStart none _ handles rights = HoldsOpen game.is_open game.is_free handles rights
-  MayStart (some start) program handles rights =
-      (program ≡ start.program) × (handles ≡ start.handles) × (rights ≡ start.rights)
+  MayStart (some start) code handles rights =
+      (code ≡ game.code start.program) × (handles ≡ start.handles) × (rights ≡ start.rights)
 
   abbrev Rule : Type 1
   Rule = (argument : ℕ → ℕ) (now : Holds) → Type 0
@@ -188,8 +205,8 @@ mod _ (game : Game) (self : Name) where
         → look (argument 0) now.handles ≡ some (sending channel)
         → MaySend (argument 1) [ argument 2, argument 3, argument 4, argument 5 ] channel now),
     (spawn_name, λ argument now.
-        MayStart (game.plan (now.made ∷ self)) (argument 0) (given (argument 1) now.handles)
-          (granted (argument 5) now.rights)),
+        MayStart (game.plan (now.made ∷ self)) now.loaded (given (argument 0) now.handles)
+          (granted (argument 2) now.rights)),
     (write_name, λ argument now.
         (port : ℕ)
         → port_in (look (argument 0) now.rights) (argument 1) ≡ some port

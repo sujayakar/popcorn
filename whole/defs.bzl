@@ -40,23 +40,28 @@ def _image_theorem_impl(ctx):
         "--shows": depset([ctx.attr.shows[LogicInfo].checked]),
         "--kernel": ctx.attr.kernel[CachesInfo].caches,
         "--init": ctx.attr.init[CachesInfo].caches,
-        "--server": ctx.attr.server[CachesInfo].caches,
-        "--console": ctx.attr.console[CachesInfo].caches,
-        "--ulink": ctx.attr.ulink[CachesInfo].caches,
     }
-    files = [
-        file
-        for program in [ctx.attr.kernel, ctx.attr.init, ctx.attr.server, ctx.attr.console]
-        for file in program[OutputGroupInfo].mir.to_list()
-    ]
+    programs = {"kernel": ctx.attr.kernel, "init": ctx.attr.init}
+    for program, name in ctx.attr.checked.items():
+        programs[name] = program
+        caches["--" + name] = program[CachesInfo].caches
+    caches["--ulink"] = ctx.attr.ulink[CachesInfo].caches
+
+    # What is proved is the MIR of each, and what is loaded is their code.
+    files = ["%s.mir=%s" % (name, file.path) for name, it in programs.items() for file in it[OutputGroupInfo].mir.to_list()]
+    files += ["%s.code=%s" % (name, it.files.to_list()[0].path) for it, name in ctx.attr.code.items()]
+    inputs = [it[OutputGroupInfo].mir for it in programs.values()] + [it.files for it in ctx.attr.code]
+
     arguments = ctx.actions.args()
-    arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core, ctx.attr.game] + files + [output])
+    arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core, ctx.attr.game, output])
+    arguments.add("--files")
+    arguments.add_all(files)
     for name, its in caches.items():
         arguments.add_all(name, its, expand_directories = False)
     ctx.actions.run(
         executable = "python3",
         arguments = [arguments],
-        inputs = depset(files + [ctx.file._script, ctx.file._theorem], transitive = caches.values()),
+        inputs = depset([ctx.file._script, ctx.file._theorem], transitive = inputs + caches.values()),
         tools = [ctx.executable._antt, ctx.executable._antt_core],
         outputs = [output],
         execution_requirements = {"cpu:4": "", "resources:memory:11000": ""},
@@ -67,17 +72,20 @@ def _image_theorem_impl(ctx):
     return [DefaultInfo(files = depset([output]))]
 
 image_theorem = rule(
-    doc = "The theorem about the image that klink makes of our kernel, with the programs from ulink in it, as antt-core prints it.",
+    doc = "The theorem about the image that klink makes of our kernel, with init from ulink in it, as antt-core prints it.",
     implementation = _image_theorem_impl,
     attrs = {
-        "console": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
+        "checked": attr.label_keyed_string_dict(
+            doc = "The rattle_object of each program that init only runs if it has the right digests.",
+            aspects = [_caches],
+        ),
+        "code": attr.label_keyed_string_dict(doc = "What ulink makes of those.", allow_files = True),
         "game": attr.string(mandatory = True, doc = "The module of `//user/games` that has the game's rules."),
         "init": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "kernel": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "klink": attr.label(mandatory = True, aspects = [_caches]),
         "shows": attr.label(mandatory = True, providers = [LogicInfo]),
         "ulink": attr.label(mandatory = True, aspects = [_caches]),
-        "server": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "_antt": attr.label(default = "@rattle//bazel:antt", executable = True, cfg = "target"),
         "_antt_core": attr.label(default = "@rattle//bazel:antt_core", executable = True, cfg = "target"),
         "_script": attr.label(default = ":recheck.py", allow_single_file = True),

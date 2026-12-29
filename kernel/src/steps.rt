@@ -9,7 +9,6 @@
 //! `handle`. It means nothing for what else a process may ask.
 
 use crate::kept::Kept;
-use crate::registers::Registers;
 use crate::shared::Shared;
 use system::asking::{Answer, Ask};
 use system::channel::{Channel, End, Side};
@@ -17,6 +16,7 @@ use system::passing::PLACES;
 use system::process::Ending;
 use system::table::is_chosen;
 
+ghost { from Rattle.system.specs.Process use Process };
 ghost { from Rattle.ledger.specs.Held use Held, kept_of, line, nothing, slot };
 
 /// What a process needs for its next turn.
@@ -79,7 +79,7 @@ impl Kept {
     }
 
     /// What it asks for, if it is its turn to.
-    pub fn asks(&self) -> Option<Ask<Registers>>
+    pub fn asks(&self) -> Option<Ask>
         ensures { specs.Asks self.now result }
         ensures { specs.AreShort result }
     {
@@ -127,6 +127,7 @@ impl Kept {
                     shared.give_page(page);
                 }
             }
+            Ask::Load { place, from } => return self.load(place, from, shared),
             Ask::Free { place } => {
                 if let Some(page) = self.free(place) {
                     shared.give_page(page);
@@ -140,8 +141,36 @@ impl Kept {
                 }
                 self.reply(Some(Answer::Refused));
             }
+            Ask::Fill { right, offset, place } => {
+                if self.port_to_fill(right, offset, place).is_some() {
+                    return false;
+                }
+                self.reply(Some(Answer::Refused));
+            }
             Ask::Split { right, size } => self.split(right, size),
             Ask::Connect | Ask::Spawn { .. } => return false,
+        }
+        true
+    }
+
+    /// The port that this right means, if there is a page at that place to fill from it.
+    pub fn port_to_fill(&self, right: usize, offset: usize, place: usize) -> Option<usize>
+        requires { specs.AreSmall (Process.rights (Held.process self.now)) }
+        ensures { result ≡ specs.port_to_fill (kept_of self.now) right offset place }
+    {
+        self.memory.get(place)?;
+        self.process.port(right, offset)
+    }
+
+    /// Copies that page into the next child's code, if there is one for it or one can be had.
+    fn load(&mut self, place: usize, from: usize, shared: &Shared) -> bool
+        ensures { specs.MayHaveLoaded result self.old place from self.new }
+    {
+        if !self.load_again(place, from) {
+            let Some(page) = shared.free_page() else { return false };
+            if let Some(page) = self.load_new(place, from, page) {
+                shared.give_page(page);
+            }
         }
         true
     }
@@ -151,12 +180,10 @@ impl Kept {
         requires { specs.has_room_for_pages (Held.process self.old) (specs.pages_held self.old) }
         ensures { kept_of self.new ≡ specs.exited ending (kept_of self.old) }
     {
-        let mut pages = self.end(ending);
-        for place in 0..pages.places() {
-            if let Some(page) = pages.take(place) {
-                shared.give_page(page);
-            }
-        }
+        let (code, memory, loaded) = self.end(ending);
+        shared.give_pages(code);
+        shared.give_pages(memory);
+        shared.give_pages(loaded);
     }
 
     /// A turn with the line at this place.
@@ -247,8 +274,8 @@ impl Kept {
         }
         let Some(ask) = self.asks() else { return false };
         match (ask, body) {
-            (Ask::Spawn { registers, estate }, body @ None) => {
-                *body = self.spawn(registers, estate, at);
+            (Ask::Spawn { estate }, body @ None) => {
+                *body = self.spawn(estate, at);
                 true
             }
             (Ask::Wait { child }, body @ Some(_)) => {

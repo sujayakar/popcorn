@@ -1,8 +1,9 @@
-//! Init, for the game where whoever types is the driver. It lends what was typed the serial port, and the line that this
-//! interrupts on. When a clock has run out, or what was typed has ended, it stops that and takes the port back. It sets
-//! the port up again, as anything may have been done to it, and starts another driver.
+//! Init, for the game where the guest is the driver. It lends the guest the serial port, and the line that this interrupts
+//! on. When a clock has run out, or the guest has ended, it stops that and takes the port back. It sets the port up again,
+//! as anything may have been done to it, and starts another driver.
 //!
-//! **It aborts if it doesn't get the port back.** So whoever types has won if they can keep it.
+//! **It aborts if it doesn't get the port back.** So whoever writes the guest has won if they can keep it. All other programs
+//! come from the disk, and this doesn't even check them.
 //!
 //! The rules are in `../../../src/Driver.antt`. If the kernel refuses init something else then nobody has broken a rule.
 
@@ -11,22 +12,24 @@
 
 ghost { from Rattle.os.specs use Own };
 ghost { from PopcornGames.Driver use game };
-ghost { from PopcornModel.Programs use init_one };
-ghost { from PopcornPlay.Claims use EndsFair, PlaysFair };
+ghost { from PopcornGames.Fair use IsFair, IsFairAtLast };
+ghost { from PopcornUser.Game use init_one };
 ghost { from RattleDescriptions.Io.Sessions use all_calls };
 
+use loader::load_program;
 use os::{Child, Ending, Estate, Handle, Refusal, Right, close, connect, next, send, spawn, stop, wait, write};
 
 const DONE: u8 = 0;
 const ABORT: u8 = 1;
 
-/// The programs, by their places in the kernel's image. Whatever was typed is there too.
-const TYPED: usize = 0;
-const CLOCK: usize = 2;
-const CONSOLE: usize = 3;
+/// The programs, by their first pages on the disk
+const CLOCK: usize = 0;
+const CONSOLE: usize = 32;
+const GUEST: usize = 64;
 
-/// The serial port, and the line that it interrupts on. Init has both from the start.
+/// Init has these from the start: the serial port, the line that it interrupts on, and the disk's ports.
 const SERIAL: Right = Right { place: 0 };
+const DISK: Right = Right { place: 2 };
 const SERIAL_AND_LINE: usize = 3;
 
 /// What is left to use, once the driver runs.
@@ -41,8 +44,8 @@ struct Screen {
 }
 
 fn main() -> u8
-    always io { Own (PlaysFair game init_one) io.log }
-    ensures io { EndsFair game init_one result (all_calls io.log) }
+    always io { Own (IsFair game init_one) io.log }
+    ensures io { IsFairAtLast game init_one result (all_calls io.log) }
 {
     let Ok((driver, screen)) = start() else { return DONE };
     // It doesn't matter which of the two it is.
@@ -66,15 +69,17 @@ fn start() -> Result<(Child, Screen), Refusal>
     let (alive, over) = connect()?;
     let (lines, to_show) = connect()?;
 
+    load_program(DISK, CLOCK, None)?;
     let handles = tick.bit();
-    spawn(CLOCK, Estate { handles, page_budget: 16, slot_budget: 0, rights: 0 })?;
+    spawn(Estate { handles, page_budget: 16, slot_budget: 0, rights: 0 })?;
 
+    load_program(DISK, GUEST, None)?;
     let handles = alive.bit();
-    let driver = spawn(TYPED, Estate { handles, page_budget: 64, slot_budget: 32, rights: SERIAL_AND_LINE })?;
+    let driver = spawn(Estate { handles, page_budget: 64, slot_budget: 32, rights: SERIAL_AND_LINE })?;
     Ok((driver, Screen { news: time.bit() | over.bit(), lines, to_show }))
 }
 
-/// The same as the kernel does as it boots: 115200 baud, eight bits, and the line is up when there is room for 16 bytes.
+/// Turns the line off and sets the speed to 115200 baud. The console sets up the rest.
 fn set_up() -> Result<(), Refusal>
     requires io { specs.HasTheDevices io.old }
     always io { Own specs.IsFair io.log }
@@ -84,10 +89,7 @@ fn set_up() -> Result<(), Refusal>
     set(3, 0x80)?;
     set(0, 1)?;
     set(1, 0)?;
-    set(3, 0x03)?;
-    set(2, 0x07)?;
-    set(4, 0x0b)?;
-    set(1, 2)
+    set(3, 0x03)
 }
 
 /// Writes a byte to one of the port's eight registers.
@@ -104,8 +106,9 @@ fn set(register: usize, byte: u64) -> Result<(), Refusal>
 fn show(screen: Screen, ending: Ending) -> Result<(), Refusal>
     always io { Own specs.IsFair io.log }
 {
+    load_program(DISK, CONSOLE, None)?;
     let handles = screen.to_show.bit();
-    let console = spawn(CONSOLE, Estate { handles, page_budget: 16, slot_budget: 0, rights: SERIAL_AND_LINE })?;
+    let console = spawn(Estate { handles, page_budget: 16, slot_budget: 0, rights: SERIAL_AND_LINE })?;
 
     say(screen.lines, match ending {
         Ending::Exited(_) => *b"\nIt has exited. ",

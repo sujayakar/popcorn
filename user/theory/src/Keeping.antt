@@ -3,10 +3,10 @@
 
 from PopcornModel.Names use Name
 from PopcornModel.Promises use
-    After, AfterCall, AfterClosing, AfterConnecting, AfterFreeing, AfterListening, AfterMessage, AfterOpening, AfterPassing,
+    After, AfterCall, AfterClosing, AfterConnecting, AfterCopying, AfterFilling, AfterFreeing, AfterListening, AfterLoading, AfterMessage, AfterOpening, AfterPassing,
     AfterReading, AfterReceiving, AfterSending, AfterSpawning, AfterSplitting, AfterStopping, AfterTaking, AfterWaiting, AfterWriting, KeepsTo, Known,
     Promises
-from PopcornModel.System use Call, End, Estate, Message, Move, Processor, Right, Side, given, halves, line_in, port_in,
+from PopcornModel.System use Call, End, Estate, Message, Move, Processor, Right, Side, given, halves, if_there, line_in, port_in,
     sender_of
 from PopcornModel.Tables use Table, add, look, pick
 from PopcornUser.Lives use Comes, Lives, Spoken, is_there
@@ -18,7 +18,7 @@ from std.Path use ap, refl, ◌≡◌
 
 mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
   -- What the others rely on, when a process makes this call.
-  abbrev pub SaysWell : (me : Known cpu) → Call cpu.Registers cpu.Words → Type 0
+  abbrev pub SaysWell : (me : Known cpu) → Call cpu.Words → Type 0
   SaysWell me (Call.send handle words none) =
       (channel : Name)
       → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
@@ -32,8 +32,10 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
       (place : ℕ) (children : Table ℕ)
       → add me.made me.children ≡ some (place, children)
       → promises.Is (me.made ∷ self) (record {
-        registers = estate.registers;
+        registers = cpu.at_start;
+        code = me.loaded;
         memory = pick estate.pages me.memory;
+        loaded = pick (λ _. false) me.loaded;
         handles = pick estate.handles me.handles;
         rights = given estate.rights me.rights;
         children = pick (λ _. false) me.children;
@@ -49,7 +51,7 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
     abbrev StaysSo : Move cpu.Registers cpu.Page cpu.Words → Type 0
     StaysSo move =
         (said : List (Spoken cpu)) (next : Known cpu)
-        → Comes promises.May promises.Exits self me move said next
+        → Comes promises.May promises.Says promises.Exits self me move said next
         → promises.Is self next
 
     after_passing : (handle : ℕ) (words : cpu.Words) (place : ℕ) (channel : Name)
@@ -143,7 +145,7 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
     after_connecting stays (some (sender, handles)) one =
         after_opening sender handles one stays _ refl
 
-    after_spawning : (estate : Estate cpu.Registers)
+    after_spawning : (estate : Estate)
         → SaysWell me (Call.spawn estate)
         → StaysSo (Move.call (Call.spawn estate))
         → (it : Option (ℕ × Table ℕ)) → add me.made me.children ≡ it
@@ -173,6 +175,31 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
     after_freeing place stays none _ = stays _ _ (Comes.refuses _ refl)
     after_freeing place stays (some _) is_there = stays _ _ (Comes.frees is_there)
 
+    after_loading : (place from : ℕ) (it : cpu.Page)
+        → look from me.memory ≡ some it
+        → StaysSo (Move.call (Call.load place from))
+        → (old : Option cpu.Page)
+        → AfterLoading promises self me place it old
+    after_loading place from it is_there stays none =
+        (stays _ _ (Comes.refuses _ refl), stays _ _ (Comes.loads is_there))
+    after_loading place from it is_there stays (some _) = stays _ _ (Comes.loads is_there)
+
+    after_copying : (place from : ℕ)
+        → StaysSo (Move.call (Call.load place from))
+        → (it : Option cpu.Page) → look from me.memory ≡ it
+        → AfterCopying promises self me place it
+    after_copying place from stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_copying place from stays (some it) is_there =
+        after_loading place from it is_there stays (look place me.loaded)
+
+    after_filling : (right offset place : ℕ)
+        → StaysSo (Move.call (Call.fill right offset place))
+        → (it : Option ℕ)
+        → if_there (look place me.memory) (port_in (look right me.rights) offset) ≡ it
+        → AfterFilling promises self me place it
+    after_filling right offset place stays none _ = stays _ _ (Comes.refuses _ refl)
+    after_filling right offset place stays (some _) is_there = λ bytes says. stays _ _ (Comes.fills bytes is_there says)
+
     after_reading : (right offset count : ℕ)
         → StaysSo (Move.call (Call.read_port right offset count))
         → (it : Option ℕ) → port_in (look right me.rights) offset ≡ it
@@ -196,7 +223,7 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
     after_splitting right size stays none _ = stays _ _ (Comes.refuses _ refl)
     after_splitting right size stays (some _) fits = stays _ _ (Comes.splits fits)
 
-    after_call : (call : Call cpu.Registers cpu.Words)
+    after_call : (call : Call cpu.Words)
         → SaysWell me call
         → StaysSo (Move.call call)
         → AfterCall promises self me call
@@ -213,13 +240,15 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
     after_call (Call.stop place) _ stays = after_stopping place stays _ refl
     after_call (Call.allocate place) _ stays = (stays _ _ (Comes.refuses _ refl), stays _ _ Comes.allocates)
     after_call (Call.free place) _ stays = after_freeing place stays _ refl
+    after_call (Call.load place from) _ stays = after_copying place from stays _ refl
     after_call (Call.exit _) says _ = says
     after_call (Call.read_port right offset count) _ stays = after_reading right offset count stays _ refl
     after_call (Call.write_port right offset bytes) says stays = after_writing right offset bytes says stays _ refl
+    after_call (Call.fill right offset place) _ stays = after_filling right offset place stays _ refl
     after_call (Call.split right size) _ stays = after_splitting right size stays _ refl
 
     after_move : (move : Move cpu.Registers cpu.Page cpu.Words)
-        → ((call : Call cpu.Registers cpu.Words) → move ≡ Move.call call → SaysWell me call)
+        → ((call : Call cpu.Words) → move ≡ Move.call call → SaysWell me call)
         → StaysSo move
         → After promises self me move
     after_move (Move.compute _ _) _ stays = stays _ _ Comes.computes
@@ -232,11 +261,11 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
     abbrev pub AlwaysSaysWell : (start : Known cpu) → Type 0
     AlwaysSaysWell start =
         (said : List (Spoken cpu)) (me : Known cpu)
-        → Lives promises.May promises.Exits Real self start said me
+        → Lives promises.May promises.Says promises.Exits Real self start said me
         → (choice : cpu.Choice)
         → Real choice
-        → (call : Call cpu.Registers cpu.Words)
-        → cpu.next choice me.registers me.memory ≡ Move.call call
+        → (call : Call cpu.Words)
+        → cpu.next choice me.registers me.code me.memory ≡ Move.call call
         → SaysWell me call
 
     mod _ (IsNew : Known cpu → Type 0) where
@@ -244,7 +273,7 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
       abbrev pub IsAlive : Known cpu → Type 0
       IsAlive me =
           (start : Known cpu) × IsNew start
-          × (said : List (Spoken cpu)) × Lives promises.May promises.Exits Real self start said me
+          × (said : List (Spoken cpu)) × Lives promises.May promises.Says promises.Exits Real self start said me
 
       -- Then it is enough that the others know no more of it than that it is alive.
       pub keeps_to :
@@ -254,6 +283,6 @@ mod _ {cpu : Processor} (promises : Promises cpu) (self : Name) where
           → KeepsTo promises Real self
       keeps_to is_alive is_so says choice real me it =
           let (start, is_new, _, lived) = is_alive me it in
-          after_move me (cpu.next choice me.registers me.memory)
+          after_move me (cpu.next choice me.registers me.code me.memory)
             (says start is_new _ _ lived choice real)
             λ _ _ comes. is_so _ (start, is_new, _, Lives.then_comes choice lived real comes)

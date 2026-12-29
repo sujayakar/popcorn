@@ -1,0 +1,280 @@
+-- **A moment in the middle of a run is almost the end of a shorter one.** Of the turn that it is in, the devices have seen
+-- a part. A turn either only reads or only writes. If it reads, the shorter run stops before it. If it writes, the shorter run
+-- ends with it, and some of what it writes is still to come. So whoever knows only what has been seen knows all that the
+-- devices have said in the shorter run.
+
+from PopcornModel.Holdings use written_at
+from PopcornModel.Isolation use Each
+from PopcornModel.Names use Name
+from PopcornModel.Programs use running
+from PopcornModel.Promises use AreReal, SaysOnly
+from PopcornModel.System use Call, End, Glance, Move, Right, System, Turn, Use, at_handle, at_right, if_there, line_in, port_in
+use PopcornModel.System as Model
+from PopcornModel.Tables use Table, listed, look
+from PopcornModel.X86 use Choice, Page
+from Prim.Native.Nat use suc, ℕ
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+append_twice : {A : Type 0} (one two three : List A) → one ++ two ++ three ≡ one ++ (two ++ three)
+append_twice [] _ _ = refl
+append_twice (first ∷ one) two three = ap (first ∷◌) (append_twice one two three)
+
+-- Two ways to cut a list in two: one of them cuts it first.
+data Cuts {A : Type 0} (a b c d : List A) : Type 0 where
+  second_first : (between : List A) → a ≡ c ++ between → d ≡ between ++ b → Cuts a b c d
+  first_first : (between : List A) → c ≡ a ++ between → b ≡ between ++ d → Cuts a b c d
+
+cuts : {A : Type 0} (a b c d : List A) → a ++ b ≡ c ++ d → Cuts a b c d
+cuts a _ [] _ same = Cuts.second_first a refl (sym same)
+cuts [] _ (first ∷ c) _ same = Cuts.first_first (first ∷ c) refl same
+cuts (first ∷ a) b (other ∷ c) d same =
+    let is_first : first ≡ other = grind_qf only same in
+    let rest : a ++ b ≡ c ++ d = grind_qf only same in
+    elim (cuts a b c d rest) [
+      | Cuts.second_first between is last ↦ Cuts.second_first between (λ i. is_first i ∷ is i) last
+      | Cuts.first_first between is last ↦ Cuts.first_first between (λ i. sym is_first i ∷ is i) last
+    ]
+
+pub each_first : {A : Type 0} {P : A → Type 0} (one two : List A) → Each P (one ++ two) → Each P one
+each_first [] _ _ = tt
+each_first (_ ∷ one) two (first, rest) = (first, each_first one two rest)
+
+each_last : {A : Type 0} {P : A → Type 0} (one two : List A) → Each P (one ++ two) → Each P two
+each_last [] _ all = all
+each_last (_ ∷ one) two (_, rest) = each_last one two rest
+
+-- ## What one turn does
+
+abbrev Reads : Use → Type 0
+Reads (Model.wrote _ _) = ⊥
+Reads _ = Unit
+
+abbrev Writes : Use → Type 0
+Writes (Model.wrote _ _) = Unit
+Writes _ = ⊥
+
+data OneWay (uses : List Use) : Type 0 where
+  only_reads : Each Reads uses → OneWay uses
+  only_writes : Each Writes uses → OneWay uses
+
+all_read : (port : ℕ) (bytes : List ℕ) → Each Reads (Model.all_read port bytes)
+unfolding Model.all_read
+all_read _ [] = tt
+all_read port (_ ∷ bytes) = (tt, all_read port bytes)
+
+all_written : (port : ℕ) (bytes : List ℕ) → Each Writes (Model.all_wrote port bytes)
+unfolding Model.all_wrote
+all_written _ [] = tt
+all_written port (_ ∷ bytes) = (tt, all_written port bytes)
+
+reading : (bytes : List ℕ) (found : Option ℕ) → OneWay (Model.uses_port (λ port. Model.all_read port bytes) found)
+reading _ none = OneWay.only_reads tt
+reading bytes (some port) = OneWay.only_reads (all_read port bytes)
+
+writing : (bytes : List ℕ) (found : Option ℕ) → OneWay (Model.uses_port (λ port. Model.all_wrote port bytes) found)
+writing _ none = OneWay.only_reads tt
+writing bytes (some port) = OneWay.only_writes (all_written port bytes)
+
+asking : (chosen : ℕ → Bool) (rights : Table Right) (byte : ℕ) (glance : Glance)
+    → OneWay (Model.uses_line running chosen rights byte glance)
+asking _ _ _ (at_handle _) = OneWay.only_reads tt
+asking chosen rights byte (at_right place) = by_test (chosen place) (line_in (look place rights))
+  where
+    by_test : (test : Bool) (found : Option ℕ)
+        → OneWay (cond test (Model.uses_port (λ number. [ Use.asked number byte ]) found) [])
+    by_test true none = OneWay.only_reads tt
+    by_test true (some _) = OneWay.only_reads (tt, tt)
+    by_test false _ = OneWay.only_reads tt
+
+mod _ (bytes : ℕ → ℕ) (glance : Glance) (rights : Table Right) (memory : Table Page) where
+  of_call : (it : Call (List ℕ)) → OneWay (Model.uses_of running bytes glance rights memory (Move.call it))
+  of_call (Call.read_port right offset count) = reading (listed count bytes) (port_in (look right rights) offset)
+  of_call (Call.fill right offset place) =
+      reading (listed 4096 bytes) (if_there (look place memory) (port_in (look right rights) offset))
+  of_call (Call.write_port right offset written) = writing written (port_in (look right rights) offset)
+  of_call (Call.receive _ chosen) = asking chosen rights (bytes 0) glance
+  of_call (Call.send _ _ _) = OneWay.only_reads tt
+  of_call (Call.close _) = OneWay.only_reads tt
+  of_call Call.connect = OneWay.only_reads tt
+  of_call (Call.spawn _) = OneWay.only_reads tt
+  of_call (Call.wait _) = OneWay.only_reads tt
+  of_call (Call.stop _) = OneWay.only_reads tt
+  of_call (Call.allocate _) = OneWay.only_reads tt
+  of_call (Call.free _) = OneWay.only_reads tt
+  of_call (Call.load _ _) = OneWay.only_reads tt
+  of_call (Call.exit _) = OneWay.only_reads tt
+  of_call (Call.split _ _) = OneWay.only_reads tt
+
+  of_move : (it : Move (ℕ → ℕ) Page (List ℕ)) → OneWay (Model.uses_of running bytes glance rights memory it)
+  of_move (Move.compute _ _) = OneWay.only_reads tt
+  of_move Move.fault = OneWay.only_reads tt
+  of_move (Move.call it) = of_call it
+
+one_way : (choice : Choice) (self : Name) (old : System running) → OneWay (Model.uses_by running choice self old)
+unfolding Model.uses_by Model.uses_on_turn
+one_way choice self old = by_closing (old.processes self).closing
+  where
+    me : Model.Process running
+    me = old.processes self
+
+    by_test : (test : Bool)
+        → OneWay (
+            cond test
+              (Model.uses_of running (running.hears choice) (running.looks choice) me.rights me.memory
+                (running.next choice me.registers me.code me.memory))
+              [])
+    by_test true =
+        of_move (running.hears choice) (running.looks choice) me.rights me.memory
+          (running.next choice me.registers me.code me.memory)
+    by_test false = OneWay.only_reads tt
+
+    by_closing : (closing : List End) → OneWay (Model.uses_on_turn running choice me closing)
+    by_closing [] = by_test me.is_running
+    by_closing (_ ∷ _) = OneWay.only_reads tt
+
+-- ## The shorter run
+
+data Almost (seen all : List Use) : Type 0 where
+  has_more : (more : List Use) → Each Reads more → seen ≡ all ++ more → Almost seen all
+  has_less : (less : List Use) → Each Writes less → all ≡ seen ++ less → Almost seen all
+
+pub record Shorter (Real : Choice → Type 0) (old : System running) (seen : List Use) : Type 0 where
+  pub turns : List (Turn running)
+  pub are_real : AreReal Real turns
+  is_almost : Almost seen (Model.log running turns old)
+
+pub shorter : {Real : Choice → Type 0} (order : List (Turn running)) → AreReal Real order
+    → (old : System running) (seen rest : List Use)
+    → seen ++ rest ≡ Model.log running order old
+    → Shorter Real old seen
+unfolding Model.log
+shorter [] _ old seen rest same = record {
+  turns = [];
+  are_real = tt;
+  is_almost = Almost.has_more seen (each_first seen rest (subst (Each Reads) (sym same) tt)) refl;
+}
+shorter ((self, choice) ∷ later) (first, others_too) old seen rest same =
+    let now = Model.uses_by running choice self old in
+    let next = Model.turn running choice self old in
+    elim (cuts seen rest now (Model.log running later next) same) [
+      | Cuts.second_first more is others ↦
+          let it = shorter later others_too next more rest (sym others) in
+          record {
+            turns = (self, choice) ∷ it.turns;
+            are_real = (first, it.are_real);
+            is_almost =
+              elim it.is_almost [
+                | Almost.has_more extra reads same ↦
+                    Almost.has_more extra reads
+                      (is ∙ (ap (now ++◌) same ∙ sym (append_twice now (Model.log running it.turns next) extra)))
+                | Almost.has_less missing writes same ↦
+                    Almost.has_less missing writes
+                      (ap (now ++◌) same ∙ (sym (append_twice now more missing) ∙ ap (◌++ missing) (sym is)))
+              ];
+          }
+      | Cuts.first_first missing is _ ↦
+          elim (one_way choice self old) [
+            | OneWay.only_reads all ↦ record {
+                  turns = [];
+                  are_real = tt;
+                  is_almost = Almost.has_more seen (each_first seen missing (subst (Each Reads) is all)) refl;
+                }
+            | OneWay.only_writes all ↦ record {
+                  turns = [ (self, choice) ];
+                  are_real = (first, tt);
+                  is_almost =
+                    Almost.has_less missing (each_last seen missing (subst (Each Writes) is all)) (append-nil now ∙ is);
+                }
+          ]
+    ]
+
+-- ## What can be known of it
+
+nothing_written : (port : ℕ) (uses : List Use) → Each Reads uses → written_at port uses ≡ []
+nothing_written _ [] _ = refl
+nothing_written _ (Model.wrote _ _ ∷ _) (never, _) = absurd never
+nothing_written port (Model.read _ _ ∷ uses) (_, all) = nothing_written port uses all
+nothing_written port (Model.asked _ _ ∷ uses) (_, all) = nothing_written port uses all
+
+written_both : (port : ℕ) (first second : List Use)
+    → written_at port (first ++ second) ≡ written_at port first ++ written_at port second
+written_both _ [] _ = refl
+written_both port (Model.wrote its byte ∷ first) second = by_test (eqb its port) (written_both port first second)
+  where
+    by_test : (test : Bool)
+        → written_at port (first ++ second) ≡ written_at port first ++ written_at port second
+        → cond test (byte ∷ written_at port (first ++ second)) (written_at port (first ++ second))
+          ≡ cond test (byte ∷ written_at port first) (written_at port first) ++ written_at port second
+    by_test true same = ap (byte ∷◌) same
+    by_test false same = same
+written_both port (Model.read _ _ ∷ first) second = written_both port first second
+written_both port (Model.asked _ _ ∷ first) second = written_both port first second
+
+-- One can't only read and only write, unless it does nothing.
+neither : (uses : List Use) → Each Reads uses → Each Writes uses → uses ≡ []
+neither [] _ _ = refl
+neither (Model.wrote _ _ ∷ _) (never, _) _ = absurd never
+neither (Model.read _ _ ∷ _) _ (never, _) = absurd never
+neither (Model.asked _ _ ∷ _) _ (never, _) = absurd never
+
+read_none : (port : ℕ) (bytes : List ℕ) → Model.all_read port bytes ≡ [] → length bytes ≡ 0
+unfolding Model.all_read
+read_none _ [] _ = refl
+read_none _ (_ ∷ _) never = absurd (grind_qf only never)
+
+mod _ {Real : Choice → Type 0} {old : System running} {seen : List Use} (it : Shorter Real old seen) where
+  abbrev all : List Use
+  all = Model.log running it.turns old
+
+  -- All that a port gets in it has been seen, but for the last of it.
+  pub is_shown : (port : ℕ) → (to_come : List ℕ) × (written_at port seen ++ to_come ≡ written_at port all)
+  is_shown port = elim it.is_almost [
+    | Almost.has_more more reads same ↦
+        ([],
+          append-nil (written_at port seen)
+          ∙ (ap (written_at port) same
+            ∙ (written_both port all more
+              ∙ (ap (written_at port all ++◌) (nothing_written port more reads) ∙ append-nil (written_at port all)))))
+    | Almost.has_less less _ same ↦
+        (written_at port less, sym (ap (written_at port) same ∙ written_both port seen less))
+  ]
+
+  -- And whatever the devices say in it, they have been seen to say.
+  pub are_said : {Says : List ℕ → Type 0} {size : ℕ} → SaysOnly Says (suc size) seen → SaysOnly Says (suc size) all
+  are_said {Says} {size} says before later port bytes is long = elim it.is_almost [
+    | Almost.has_more more _ same ↦
+        says before (later ++ more) port bytes
+          (same ∙ (ap (◌++ more) is ∙ append_twice (before ++ Model.all_read port bytes) later more)) long
+    | Almost.has_less less writes same ↦
+        let found = not_cut less writes (sym is ∙ same) in says before found.0 port bytes found.1 long
+  ]
+    where
+      not_cut : (less : List Use)
+          → Each Writes less
+          → before ++ Model.all_read port bytes ++ later ≡ seen ++ less
+          → (rest : List Use) × (seen ≡ before ++ Model.all_read port bytes ++ rest)
+      not_cut less writes same = elim (cuts (before ++ Model.all_read port bytes) later seen less same) [
+        | Cuts.first_first between is _ ↦ (between, is)
+        | Cuts.second_first between is others ↦
+            let only_writes = each_first between later (subst (Each Writes) others writes) in
+            elim (cuts before (Model.all_read port bytes) seen between is) [
+              | Cuts.second_first more _ last ↦
+                  let reads = all_read port bytes in
+                  let nothing = neither (Model.all_read port bytes) reads (each_last more (Model.all_read port bytes) (subst (Each Writes) last only_writes)) in
+                  absurd (omega only (read_none port bytes nothing, long))
+              | Cuts.first_first more at_first last ↦
+                  let reads = each_last more between (subst (Each Reads) last (all_read port bytes)) in
+                  let nothing = neither between reads only_writes in
+                  ([],
+                    at_first
+                    ∙ (ap (before ++◌) (sym (last ∙ (ap (more ++◌) nothing ∙ append-nil more)))
+                      ∙ sym (append-nil (before ++ Model.all_read port bytes))))
+            ]
+      ]

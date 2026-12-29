@@ -4,14 +4,14 @@
 --
 -- What a run can do to an image isn't said here. `IsRun` leaves that open, and `../../spec` has what it is.
 
-from PopcornModel.Machine use Ask, Machine
 from PopcornModel.Isolation use Each
-from PopcornModel.System use Glance, at_handle, at_right, Answer, Ending
+from PopcornModel.Machine use Ask, Machine
+from PopcornModel.System use Answer, Ending, Glance, at_handle, at_right
 from PopcornModel.Tables use Table, look
 unfoldable pub from PopcornModel.Tables use listed
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
-from native.Bool use eqb, ltb
-from native.List use get_elem?, get_or, take
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -40,10 +40,6 @@ are_same [] [] = true
 are_same (one ∷ ones) (other ∷ others) = eqb one other && are_same ones others
 are_same _ _ = false
 
-abbrev pub or_zero : Option ℕ → ℕ
-or_zero none = 0
-or_zero (some word) = word
-
 -- The least significant byte comes first.
 abbrev pub number_in : (bytes : List ℕ) → ℕ
 number_in [] = 0
@@ -59,20 +55,9 @@ words_in _ = []
 
 -- ## What it takes to go on with a process
 
--- There are programs that a process can run, and it runs the one with this number. Its registers are by their
--- places in its image.
-pub record Frame : Type 0 where
-  pub programs : List (List ℕ)
-  pub program : ℕ
-  pub words : ℕ → ℕ
-
--- As a process has the code of this program: 32 pages, and zeros after the program's end. If there is no such
--- program, that is all zeros.
-abbrev pub code_in : (programs : List (List ℕ)) (program : ℕ) → List ℕ
-code_in programs program = listed 16384 λ i. get_or (get_or programs program []) i 0
-
-abbrev pub code_of : Frame → List ℕ
-code_of it = code_in it.programs it.program
+-- Its registers, by their places in its image
+abbrev pub Registers : Type 0
+Registers = ℕ → ℕ
 
 -- A call has its number here, and here it is answered.
 abbrev pub rax : ℕ
@@ -109,11 +94,11 @@ abbrev pub rsp : ℕ
 rsp = 20
 
 -- The timer's interrupt. That is no reason not to go on.
-abbrev pub is_running : (registers : ℕ → ℕ) → Bool
+abbrev pub is_running : Registers → Bool
 is_running registers = eqb (registers trap) 32
 
 -- The trap of `ud2`, which is how a process makes a call.
-abbrev pub is_calling : (registers : ℕ → ℕ) → Bool
+abbrev pub is_calling : Registers → Bool
 is_calling registers = eqb (registers trap) 6
 
 -- ## Its image
@@ -128,25 +113,34 @@ memory_start = 0x802_0000
 abbrev pub memory_end : ℕ
 memory_end = 0x803_0000
 
--- A program starts at its first byte.
-abbrev pub starting : (programs : List (List ℕ)) (program : ℕ) → Frame
-starting programs program = record {
-  programs = programs;
-  program = program;
-  words = with_word trap 32 (with_word rip code_start (with_word rsp memory_end no_words));
-}
+-- A new process starts at the first byte of its code.
+abbrev pub starting : Registers
+starting = with_word trap 32 (with_word rip code_start (with_word rsp memory_end no_words))
 
 -- One page after another. What isn't there is blank, and what a process writes there is lost.
 abbrev pub flat : Table Page → ℕ → ℕ
 flat pages i = contents_now pages (i / 512) (i % 512)
 
-abbrev pub image_of : (code : List ℕ) (registers : ℕ → ℕ) → Table Page → List ℕ
-image_of code registers pages = code ++ (listed 8192 (flat pages) ++ listed 22 registers)
+-- There are 32 pages of code.
+abbrev pub code_of : Table Page → List ℕ
+code_of code = listed 16384 (flat code)
+
+abbrev pub image_of : (code memory : Table Page) → Registers → List ℕ
+image_of code memory registers = code_of code ++ (listed 8192 (flat memory) ++ listed 22 registers)
+
+-- Eight of these bytes, which are the word at that place
+abbrev pub word_from : (bytes : List ℕ) (place : ℕ) → ℕ
+word_from bytes place = number_in (listed 8 λ i. get_or bytes (8 * place + i) 0)
+
+-- Which page of a process's memory starts at this address. If none does, that is a place where there never is one.
+abbrev pub page_at : (address : ℕ) → ℕ
+page_at address =
+    cond (leb memory_start address && eqb (address % 4096) 0) ((address - memory_start) / 4096) 16
 
 abbrev pub word_at : List ℕ → ℕ → ℕ
 word_at image i = get_or image i 0
 
-abbrev pub registers_in : (image : List ℕ) → ℕ → ℕ
+abbrev pub registers_in : (image : List ℕ) → Registers
 registers_in image i = cond (ltb i 22) (word_at image (24576 + i)) 0
 
 abbrev pub page_in : (image : List ℕ) (place : ℕ) → Page
@@ -171,9 +165,9 @@ pick_call default ((first, it) ∷ rest) number =
 abbrev pub at_most : (limit count : ℕ) → ℕ
 at_most limit count = cond (ltb count limit) count limit
 
--- A process that it makes can run any of the same programs. One call reads up to 4 bytes from a port, and writes up to 16.
-abbrev pub call_of : Frame → (number : ℕ) → Ask Frame Page
-call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.crash [
+-- One call reads up to 4 bytes from a port, or a page of them, and writes up to 16.
+abbrev pub call_of : Registers → (number : ℕ) → Ask Registers Page
+call_of registers = pick_call Ask.crash [
   (0x10,
       Ask.send (registers rdi) [ registers rdx, registers r10, registers r8, registers r9 ]
         (number_or_none (registers rsi))),
@@ -181,10 +175,10 @@ call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.
   (0x12, Ask.close (registers rdi)),
   (0x13, Ask.connect),
   (0x14,
-      Ask.spawn (starting programs (registers rdi)) (record {
-        handles = registers rsi % 2 ^ 16;
-        pages = registers rdx % 2 ^ 16;
-        rights = registers r9 % 2 ^ 16;
+      Ask.spawn (record {
+        handles = registers rdi % 2 ^ 16;
+        pages = registers rsi % 2 ^ 16;
+        rights = registers rdx % 2 ^ 16;
         page_budget = registers r10;
         slot_budget = registers r8;
       })),
@@ -198,11 +192,13 @@ call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.
         (take (at_most 16 (registers rdx)) (bytes_of (registers r10) ++ bytes_of (registers r8)))),
   (0x1b, Ask.split (registers rdi) (registers rsi)),
   (0x1c, Ask.stop (registers rdi)),
+  (0x1d, Ask.load (registers rdi) (page_at (registers rsi))),
+  (0x1e, Ask.fill (registers rdi) (registers rsi) (page_at (registers rdx))),
 ]
 
 -- Any other trap is the end of a process.
-abbrev pub asks : Frame → Ask Frame Page
-asks it = cond (is_calling it.words) (call_of it (it.words rax)) Ask.crash
+abbrev pub asks : Registers → Ask Registers Page
+asks registers = cond (is_calling registers) (call_of registers (registers rax)) Ask.crash
 
 -- A status is one byte, so nothing else can be mistaken for one.
 abbrev pub ending_number : Ending → ℕ
@@ -233,21 +229,21 @@ answer_number (Answer.ended ending) = ending_number ending
 answer_number (Answer.heard bytes) = number_in bytes % 2 ^ 32
 answer_number (Answer.placed right) = right
 
-abbrev pub with_message : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
-with_message (Answer.received _ words _) old =
-    with_word r9 (or_zero (get_elem? words 3)) (
-      with_word r8 (or_zero (get_elem? words 2))
-        (with_word r10 (or_zero (get_elem? words 1)) (with_word rdx (or_zero (get_elem? words 0)) old)))
-with_message _ old = old
+abbrev pub with_words : (one two three four : ℕ) → Registers → Registers
+with_words one two three four old =
+    with_word r9 four (with_word r8 three (with_word r10 two (with_word rdx one old)))
+
+abbrev pub with_message : Answer (List ℕ) → Registers → Registers
+with_message (Answer.received _ words _) =
+    with_words (get_or words 0 0) (get_or words 1 0) (get_or words 2 0) (get_or words 3 0)
+with_message _ = λ old. old
 
 abbrev pub answered : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
 answered it old = with_word rax (answer_number it) (with_message it old)
 
 -- It goes on after its `ud2`.
-abbrev pub resumed : (old : Frame) → Answer (List ℕ) → Frame
-resumed old it = record old {
-  words = with_word rip ((old.words rip + 2) % 2 ^ 64) (with_word trap 32 (answered it old.words));
-}
+abbrev pub resumed : (old : Registers) → Answer (List ℕ) → Registers
+resumed old it = with_word rip ((old rip + 2) % 2 ^ 64) (with_word trap 32 (answered it old))
 
 -- ## The machine
 
@@ -256,8 +252,8 @@ pub record Run : Type 0 where
   pub before : List ℕ
   pub after : List ℕ
 
-abbrev pub went : Frame → (after : List ℕ) → Ask Frame Page
-went it after = Ask.compute (record it { words = registers_in after }) (page_in after)
+abbrev pub went : (after : List ℕ) → Ask Registers Page
+went after = Ask.compute (registers_in after) (page_in after)
 
 -- What the hardware makes of a turn
 pub data Choice : Type 0 where
@@ -270,14 +266,14 @@ pub data Choice : Type 0 where
   at_line : (right byte : ℕ) → Choice
 
 -- If it isn't a run of this process as it is now, nothing happens.
-abbrev pub after_run : Choice → Frame → Table Page → Ask Frame Page
-after_run nothing it pages = Ask.compute it (contents_now pages)
-after_run (said _) it pages = Ask.compute it (contents_now pages)
-after_run (at_channel _) it pages = Ask.compute it (contents_now pages)
-after_run (at_line _ _) it pages = Ask.compute it (contents_now pages)
-after_run (ran run) it pages =
-    cond (are_same (image_of (code_of it) it.words pages) run.before)
-      (went it run.after) (Ask.compute it (contents_now pages))
+abbrev pub after_run : Choice → Registers → (code memory : Table Page) → Ask Registers Page
+after_run nothing it _ memory = Ask.compute it (contents_now memory)
+after_run (said _) it _ memory = Ask.compute it (contents_now memory)
+after_run (at_channel _) it _ memory = Ask.compute it (contents_now memory)
+after_run (at_line _ _) it _ memory = Ask.compute it (contents_now memory)
+after_run (ran run) it code memory =
+    cond (are_same (image_of code memory it) run.before) (went run.after)
+      (Ask.compute it (contents_now memory))
 
 abbrev pub bytes_said : Choice → ℕ → ℕ
 bytes_said nothing _ = 0
@@ -293,15 +289,17 @@ looked_at (said _) = at_handle 0
 looked_at (at_channel handle) = at_handle handle
 looked_at (at_line right _) = at_right right
 
-abbrev pub next_for : Choice → Frame → Table Page → Ask Frame Page
-next_for choice it pages = cond (is_running it.words) (after_run choice it pages) (asks it)
+abbrev pub next_for : Choice → Registers → (code memory : Table Page) → Ask Registers Page
+next_for choice it code memory = cond (is_running it) (after_run choice it code memory) (asks it)
 
 abbrev pub x86 : Machine
 x86 = record {
-  Registers = Frame;
+  Registers = Registers;
   Page = Page;
   blank = no_words;
-  no_registers = record { programs = []; program = 0; words = no_words };
+  page_size = 4096;
+  page_of = word_from;
+  at_start = starting;
   Choice = Choice;
   next = next_for;
   hears = bytes_said;

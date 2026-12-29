@@ -1,6 +1,6 @@
 -- What a turn does to what the core holds is what a turn of the model does.
 
-from PopcornModel.Holdings use Thing, AreOnce, how_often, is_kept, is_open_to, times_held, times_usable
+from PopcornModel.Holdings use Thing, AreOnce, how_often, is_kept, is_open_to, pages_held, times_held, times_usable
 from PopcornModel.Machine use is_chosen
 from PopcornModel.Names use Name, put
 from PopcornModel.Programs use rights_to
@@ -36,7 +36,7 @@ from Rattle.system.specs.Table use mapped, on_some
 from Rattle.system.specs.Turn use
     After, Beside, Kept, Reply, allocated, alone, asked, at_port, closed_at, closed_one, connected, connected_with,
     exited, free_at, halted, if_open, line, listen_to, looked_back, may_allocate, nobody, on_free_line, on_free_slot,
-    on_line, on_slot, on_with, receive_any, receive_from, received, refused, says as answered, send_to, sent, slot,
+    fill_at, loaded_from, loaded_into, may_load, on_line, on_slot, on_with, with_page, receive_any, receive_from, received, refused, says as answered, send_to, sent, slot,
     spawned_with as spawned_by, split_with, stop_at, stopped, taken_back, wait_for
 from Rattle.system.types use
     channel-End as End, channel-Side as Side, process-Budget as Budget, process-Estate as Estate
@@ -441,9 +441,11 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
             same_contents (end_of places) me.handles)
           (leads_alone beside is_so
             (record me {
+              code = pick (λ _. false) me.code;
               memory = pick (λ _. false) me.memory;
+              loaded = pick (λ _. false) me.loaded;
               handles = pick (λ _. false) me.handles;
-              budget = Model.gains (cpu machine) Resource.page (length (contents me.memory)) me.budget;
+              budget = Model.gains (cpu machine) Resource.page (pages_held (cpu machine) me) me.budget;
               is_running = false;
               ending = ending;
               closing = contents me.handles;
@@ -453,8 +455,7 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
     pub computes_lead : (registers : machine.Registers) (writes : ℕ → machine.Page)
         → Leads
             (alone machine
-              (record {
-                process = its.process;
+              (record its {
                 registers = registers;
                 memory = Model.rewrite (cpu machine) writes me.memory;
               })
@@ -512,6 +513,53 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
                 budget = Model.gains (cpu machine) Resource.page 1 me.budget;
               })
               refl
+
+    pub loads_lead : (place from : ℕ)
+        → Leads (alone machine (loaded_from machine its place (look from me.memory)) beside)
+            (Model.load_from (cpu machine) me place (look from me.memory))
+    unfolding Model.load_from Model.load_at Model.with_page Model.refuse Model.answer Model.pays
+    loads_lead place from = by_source (look from me.memory)
+      where
+        with_it : machine.Page → Model.Process (cpu machine)
+        with_it it = record (Model.answer (cpu machine) me Answer.done) { loaded = set place (some it) me.loaded }
+
+        by_page : (it : machine.Page) (found : Option machine.Page)
+            → Leads (alone machine (loaded_into machine its place it found) beside)
+                (Model.load_at (cpu machine) me place it found)
+        by_page it (some _) = leads_alone beside is_so (with_it it) refl
+        by_page it none = by_test (may_load machine its place)
+          where
+            new : Model.Process (cpu machine)
+            new = record (with_it it) { budget = Model.pays (cpu machine) Resource.page 1 me.budget }
+
+            by_test : (test : Bool)
+                → Leads
+                    (alone machine
+                      (cond test
+                        (record (with_page machine its place it) { process = Process.with_less_pages its.process 1 })
+                        (answered machine Answer.refused its))
+                      beside)
+                    (cond test (Model.Effect.alone new)
+                      (Model.Effect.alone (Model.answer (cpu machine) me Answer.refused)))
+            by_test true = leads_alone beside is_so new refl
+            by_test false = answers Answer.refused
+
+        by_source : (found : Option machine.Page)
+            → Leads (alone machine (loaded_from machine its place found) beside)
+                (Model.load_from (cpu machine) me place found)
+        by_source none = answers Answer.refused
+        by_source (some it) = by_page it (look place me.loaded)
+
+    pub fills_lead : (place : ℕ) (bytes : List ℕ) (found : Option ℕ)
+        → Leads (fill_at machine its beside place bytes found) (Model.fill_at (cpu machine) me place bytes found)
+    unfolding Model.fill_at Model.refuse Model.answer
+    fills_lead _ _ none = answers Answer.refused
+    fills_lead place bytes (some _) =
+        leads_alone beside is_so
+          (record (Model.answer (cpu machine) me Answer.done) {
+            memory = set place (some (machine.page_of bytes)) me.memory;
+          })
+          refl
 
     pub uses_lead : (it : Answer (List ℕ)) (right offset : ℕ)
         → Leads (at_port machine its beside it (port_in (look right me.rights) offset))
@@ -695,13 +743,15 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
                 handles = mapped (end_of places) (pick (λ _. false) its_child.handles);
                 rights = its_child.rights;
                 children = mapped (λ child'. places.process (child' ∷ child ∷ self)) its_child.children;
-                budget = budget_of (Model.gains (cpu machine) Resource.page (length (contents its_child.memory)) its_child.budget);
+                budget = budget_of (Model.gains (cpu machine) Resource.page (pages_held (cpu machine) its_child) its_child.budget);
                 is_running = false;
                 ending = ending_from Model.Ending.stopped;
                 closing = each (end_of places) (contents its_child.handles);
               };
               registers = its_child.registers;
+              code = pick (λ _. false) its_child.code;
               memory = pick (λ _. false) its_child.memory;
+              loaded = pick (λ _. false) its_child.loaded;
             }
 
         by_tests : (runs idle : Bool)
@@ -924,12 +974,12 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
         by_test true = connects_sender _
         by_test false = refuses
 
-  mod _ (registers : machine.Registers) (gift : Gift) (spot : ℕ) (free : state.processes spot ≡ none) where
+  mod _ (gift : Gift) (spot : ℕ) (free : state.processes spot ≡ none) where
     abbrev estate : Estate
     estate = estate_from gift
 
-    abbrev given : Model.Estate machine.Registers
-    given = estate_with machine registers gift
+    abbrev given : Model.Estate
+    given = estate_with gift
 
     abbrev also : Places
     also = record places {
@@ -942,7 +992,7 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
 
     abbrev Spawns : Option (ℕ × Process) × Process → Effect (cpu machine) → Type 0
     Spawns after effect =
-        let done = spawned_by machine maker registers gift.pages after in
+        let done = spawned_by machine maker gift.pages after in
         Follows done.0 (slot spot done.1) effect
 
     cant : Spawns (none, maker.process) (Model.refuse (cpu machine) me)
@@ -992,7 +1042,7 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
         no_children _ = rw (none_picked me.children, nursery) refl
 
     abbrev done_by : Kept machine → Kept machine × Option (Kept machine)
-    done_by it = spawned_by machine it registers gift.pages (Process.spawned it.process estate spot)
+    done_by it = spawned_by machine it gift.pages (Process.spawned it.process estate spot)
 
     spawns_there : Follows (done_by its).0 (slot spot (done_by its).1) (Model.spawn_new (cpu machine) me given)
     unfolding Model.spawn_new
@@ -1030,11 +1080,11 @@ mod _ (machine : Machine) (pages slots : ℕ) (devices : List Device) (places : 
         Leads (on_free_line machine (connected machine its) beside) (Model.open_new (cpu machine) me new)
     connects_lead = leads_on_free_line beside is_so (connected machine its) connects_there
 
-    pub spawns_lead : (bytes : ℕ → ℕ) (glance : Glance) (registers : machine.Registers) (gift : Gift)
-        → Leads (asked machine bytes glance its beside (Ask.spawn registers gift))
-            (Model.spawn_new (cpu machine) me (estate_with machine registers gift))
-    spawns_lead _ _ registers gift =
+    pub spawns_lead : (bytes : ℕ → ℕ) (glance : Glance) (gift : Gift)
+        → Leads (asked machine bytes glance its beside (Ask.spawn gift))
+            (Model.spawn_new (cpu machine) me (estate_with gift))
+    spawns_lead _ _ gift =
         leads_on_free_slot beside is_so
-          (λ at. spawned_by machine its registers gift.pages
+          (λ at. spawned_by machine its gift.pages
             (Process.spawned its.process (estate_from gift) at))
-          (spawns_there registers gift)
+          (spawns_there gift)
