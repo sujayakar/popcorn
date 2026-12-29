@@ -36,4 +36,12 @@ if (( status % 2 == 0 )); then
     echo "QEMU ended with status $status, and not by the kernel" >&2
     exit 1
 fi
+echo
+case $(( status / 2 )) in
+    0) echo "Init has exited with status 0." ;;
+    1) echo "Init has aborted. You win!" ;;
+    2) echo "Init has crashed." ;;
+    3) echo "Time is up, and init still runs." ;;
+    *) echo "The kernel has ended with status $(( status / 2 ))." ;;
+esac
 exit $(( status / 2 ))

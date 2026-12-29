@@ -1,0 +1,118 @@
+//! The rights of a process to the machine's ports. Nobody ever has a copy of one: a process splits it, or lends it to a
+//! child until that has ended.
+
+use crate::passing::PLACES;
+use crate::table::Table;
+use core::marker::Model;
+
+ghost { use PopcornModel.System as model };
+ghost { from PopcornModel.Tables use look };
+
+/// These ports, one after another.
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub first: usize,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Right {
+    Held(Range),
+    /// The child at this place has it.
+    Lent(usize, Range),
+}
+
+#[derive(Drop)]
+pub struct Rights {
+    places: Table<Right, PLACES>,
+}
+
+impl Model for Rights {
+    ghost Value = { specs.rights.Rights };
+    ghost Rights = { λ places. specs.rights.all_rights places };
+}
+
+impl Rights {
+    pub fn new() -> Rights
+        ensures { result ≡ specs.table.empty 16 }
+    {
+        Rights { places: Table::new() }
+    }
+
+    /// To all of these ports, at the first place.
+    pub fn of(range: Range) -> Rights
+        ensures { result ≡ specs.rights.just (specs.rights.to_range range) }
+    {
+        let mut places = Table::new();
+        places.replace(0, Right::Held(range));
+        Rights { places }
+    }
+
+    /// The port that is so far behind the first one of that right, if the process may use it.
+    pub fn port(&self, right: usize, offset: usize) -> Option<usize>
+        requires { specs.rights.AreSmall self.now }
+        ensures { result ≡ model.port_in (look right self.now) offset }
+    {
+        match self.places.look(right) {
+            Some(Right::Held(range)) if offset < range.size => Some(range.first + offset),
+            _ => None,
+        }
+    }
+
+    /// Leaves the first so many ports at that place, and says where the others are.
+    pub fn split(&mut self, right: usize, size: usize) -> Option<usize>
+        requires { specs.rights.AreSmall self.old }
+        ensures {
+            specs.rights.after_split self.old (model.halves right size (look right self.old) self.old)
+              ≡ (result, self.new)
+        }
+    {
+        let Some(Right::Held(range)) = self.places.look(right) else { return None };
+        if size == 0 || size >= range.size {
+            return None;
+        }
+        self.places.replace(right, Right::Held(Range { first: range.first, size }));
+        let others = Range { first: range.first + size, size: range.size - size };
+        let place = self.places.add(Right::Held(others));
+        if let None = place {
+            self.places.replace(right, Right::Held(range));
+        }
+        place
+    }
+
+    /// What the child at this place gets. Bit `n` of `chosen` is for place `n`.
+    pub fn lend(&mut self, chosen: u16, child: usize) -> Rights
+        ensures { result ≡ model.given (specs.table.is_chosen chosen) self.old }
+        ensures { self.new ≡ model.lend child (specs.table.is_chosen chosen) self.old }
+    {
+        let mut given = Table::new();
+        let count = self.places.places();
+        let mut place = 0;
+        while place < count {
+            if (chosen >> place) & 1 == 1 {
+                if let Some(Right::Held(range)) = self.places.look(place) {
+                    given.replace(place, Right::Held(range));
+                    self.places.replace(place, Right::Lent(child, range));
+                }
+            }
+            place += 1;
+        }
+        Rights { places: given }
+    }
+
+    /// That child has ended.
+    pub fn take_back(&mut self, child: usize)
+        ensures { self.new ≡ model.back_from child self.old }
+    {
+        let count = self.places.places();
+        let mut place = 0;
+        while place < count {
+            if let Some(Right::Lent(to, range)) = self.places.look(place) {
+                if to == child {
+                    self.places.replace(place, Right::Held(range));
+                }
+            }
+            place += 1;
+        }
+    }
+}

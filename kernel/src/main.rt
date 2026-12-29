@@ -1,7 +1,7 @@
 //! The kernel. It runs in ring 0, on every core that `../boot` sets up, and there is one of it.
 //!
-//! It asks for the machine code of a process. Then it runs init in ring 3, which may run that, and at the end it says how
-//! init has ended.
+//! It asks for the machine code of a process. Then it runs init in ring 3, which may run that, and gives init the serial
+//! port. It ends the machine with a code that says how init has ended.
 
 #![total]
 #![targets("x86_64-linux")]
@@ -10,8 +10,8 @@ mod image;
 mod kept;
 mod memory;
 mod objects;
+mod ports;
 mod registers;
-mod report;
 mod serial;
 mod shared;
 mod steps;
@@ -22,16 +22,16 @@ use core::mem::forget_linear;
 use kept::Kept;
 use ledger::Part;
 use memory::MEMORY;
-use objects::Slot;
+use objects::{Console, Slot};
 use os::session::{self, Session};
 use os::threads::{self, Work};
 use shared::{SHARED, Shared};
 use system::process::Ending;
 
 ghost { from Rattle.ledger.specs.Held use first_held, slot };
-ghost { from Rattle.ledger.specs.Cells use Shows };
 
-/// The first core stops once init has ended, or after so much work. It counts one for each time that it goes through all the processes,
+/// The first core stops once init has ended, or after so much work. It counts one for each time that it goes through all
+/// the processes,
 const WORK: usize = 300_000;
 
 /// and this much for each turn of one in ring 3, which may take 50 ms. So the end comes after
@@ -53,45 +53,53 @@ fn main() -> u8
         "Type the machine code of a process, in hex, for init to run:\n".as_bytes(),
     );
     let typed = typing::read_code(&mut console);
-    let init = run(Kept::init(typed));
-    let code = report::write(&mut console, how_ended(&init));
+    let (code, console) = run(Kept::init(typed), console);
     console.end();
     code
 }
 
-/// Runs it, with all the processes that it makes, on all the cores. This gives what it is in the end.
+/// Runs it, with all the processes that it makes, on all the cores. This gives what the machine ends with, and the
+/// console back.
 ///
 /// Only the first call can have the memory for that. If there were another, no process would have a turn.
-fn run(init: Kept) -> Option<Kept>
+fn run(init: Kept, session: Session) -> (u8, Session)
     requires starts { init ≡ first_held init.programs }
+    requires same_run { session.run ≡ this-call.ends }
+    requires is_ready { specs.CanShow init.programs [] session }
     requires io { 0 < length io.old }
     always io { specs.Keeps {0} io.log }
-    ensures shows { specs.IsLast this-call.ends init.programs result }
+    ensures same_run { result.1.run ≡ this-call.ends }
+    ensures is_last { specs.IsLast init.programs result.0 result.1 }
 {
-    let Some(memory) = MEMORY.take() else { return Some(init) };
+    let Some(memory) = MEMORY.take() else { return (code_for(&Some(init)), session) };
     let mut part = Part::nothing();
+    let mut ports = Part::nothing();
     let mut others = Part::nothing();
-    if !ledger::open(&mut part, &mut others) {
-        return Some(init);
+    if !ledger::open(&mut part, &mut ports, &mut others) {
+        return (code_for(&Some(init)), session);
     }
     if let Err(unused) = SHARED.set(memory.open(others)) {
         // Nobody else sets it.
         unsafe { forget_linear(unused) };
     }
-    let Some(shared) = SHARED.get() else { return Some(init) };
+    let Some(shared) = SHARED.get() else { return (code_for(&Some(init)), session) };
     let mut slot = Slot { at: 0, body: Some(init), part };
+    let mut console = Console { session, part: ports };
     if let Some(core) = shared.core() {
-        rounds(&mut slot, shared, &mut core.session);
+        rounds(&mut slot, shared, &mut core.session, &mut console);
         shared.give_core(core);
     }
     let Slot { at: _, body, mut part } = slot;
-    part.know();
-    body
+    let Console { session, part: mut ports } = console;
+    part.know(&mut ports);
+    (code_for(&body), session)
 }
 
-fn rounds(init: &mut Slot, shared: &Shared, session: &mut Session)
+fn rounds(init: &mut Slot, shared: &Shared, session: &mut Session, console: &mut Console)
     requires { session.old.id ≢ 1 }
+    requires { console.old.session.run ≡ this-call.ends }
     ensures { session.new.id ≡ session.old.id }
+    ensures { specs.IsSameConsole console.old console.new }
     ensures { init.new.at ≡ init.old.at }
     ensures same_programs { specs.HasSamePrograms init.new.body init.old.body }
 {
@@ -102,10 +110,12 @@ fn rounds(init: &mut Slot, shared: &Shared, session: &mut Session)
         if turns::turn(init, shared, session) {
             work += TURN;
         }
+        ports::turn(init, console);
         if let Some(kept) = &init.body && !kept.process.is_running() {
             return;
         }
         work += 1 + TURN * turns::round(shared, session);
+        ports::round(shared, console);
         if work >= WORK {
             return;
         }
@@ -126,10 +136,17 @@ impl Work for Helper {
     }
 }
 
-/// This is nothing while it runs.
-fn how_ended(init: &Option<Kept>) -> Option<Ending>
-    ensures { specs.seen_ending result ≡ specs.how_ended init.now }
+/// What the machine ends with if init is this. `run.sh` says what each means.
+fn code_for(init: &Option<Kept>) -> u8
+    ensures { result ≡ specs.code_for init.now }
 {
-    let Some(kept) = init else { return None };
-    if kept.process.is_running() { None } else { Some(kept.process.ending()) }
+    let Some(kept) = init else { return 3 };
+    if kept.process.is_running() {
+        return 3;
+    }
+    match kept.process.ending() {
+        Ending::Exited { status: 0 } => 0,
+        Ending::Exited { .. } => 1,
+        Ending::Crashed => 2,
+    }
 }

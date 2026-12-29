@@ -1,21 +1,26 @@
 -- Whatever is typed, a correct boot image shows what `Shown.antt` says, if the compiled programs in it are right.
+
 from KernelSession.Ports use Programs
 mod Screen ⦃the_programs : Programs⦄ where
 from Alone.Host use IsHost
 from Cores.Boots use Boots, IsGood, IsWell
 from Cores.Session use IsCorrect, on_any
-from Cores.Shown use HasShown, InitNeverAborts, are_echo, exits_with, is_echo, sent
+from Cores.Shown use HasShown, ShowsWell, are_echo, exits_with, has_aborted, is_echo, sent
 from Cores.Words use
-    Allows, data_port, exit_port, last_write, line_status, listen, print, print_byte, runs, session, sets_line
+    Allows, data_port, exit_port, last_write, line_ports, line_status, listen, print, print_byte, runs, session, sets_line
 from KernelSession.Ports use PortEvent, first_core, overflow_port, read, wrote, wrote_byte
-from KernelSession.Protocol use Protocol, after_all, awaits, ends, has_bit, hears, sends
+from KernelSession.Protocol use Protocol, after_all, awaits, ends, gets, has_bit, hears, once_read, sends
 from KernelSession.Session use
-    Course, Finishes, budget, bytes_of, can_send, code_of, digit_of, ends_line, greeting, has_key, letters, programs_from,
-    report_of
-from KernelSession.Session use Allows as May, Answers
-from PopcornModel.Programs use outcome, programs_with, running
+    Course, Finishes, all_uses, budget, bytes_of, can_send, code_of, digit_of, ends_line, greeting, has_key, letters,
+    patience, programs_from
+from KernelSession.Session use Allows as May
+from PopcornModel.Holdings use covers, port_of, written_at
+from PopcornModel.Isolation use Each
+from PopcornModel.Programs use outcome, programs_with, running, seen
 from PopcornModel.Promises use AreReal
-from PopcornModel.System use Ending, Resource, Turn
+from PopcornModel.Started use only_its_ports
+from PopcornModel.System use Ending, Turn, Use
+use PopcornModel.System as Model
 from PopcornModel.X86 use IsRun, words_in
 from Prim.Native.Nat use suc, zero, ℕ
 from X86.Base.Size use Size32Down
@@ -25,246 +30,426 @@ from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use ∥∥₁_map
-from std.Option use Option, none, some
+from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- **What is asked of the programs in the image.** Whatever else runs next to them, init never exits with a status but 0.
-abbrev pub NeverAborts : (Real : (before after : List ℕ) → Type 0) → Type 0
-NeverAborts Real =
-    (typed : List ℕ) (budget : Resource → ℕ) (order : List (Turn running))
-    → AreReal (IsRun Real) order
-    → (status : ℕ)
-    → outcome (programs_with the_programs.compiled typed) budget order ≡ some (Ending.exited status)
-    → status ≡ 0
+-- **What is asked of the programs in the image.** Whatever else runs next to them, init never exits with a status but 0,
+-- and the serial port only gets what they promise.
+pub record KeepWord (Says : List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0) (typed : List ℕ)
+    (order : List (Turn running)) : Type 0 where
+  pub never_aborts : (status : ℕ)
+      → outcome (programs_with the_programs.compiled typed) budget line_ports order ≡ some (Ending.exited status)
+      → status ≡ 0
+  pub says : Says (written_at data_port (seen (programs_with the_programs.compiled typed) budget line_ports order))
 
-mod _ (code : ℕ) where
-  abbrev Finished : Protocol → List PortEvent → Type 0
-  Finished protocol events =
-      ((left : Protocol) × (after_all protocol events ≡ some left)) × (exits_with events ≡ some code)
+abbrev pub AlwaysKeepWord : (Says : List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0) → Type 0
+AlwaysKeepWord Says Real =
+    (typed : List ℕ) (order : List (Turn running)) → AreReal (IsRun Real) order → KeepWord Says Real typed order
 
-  -- Whoever does the first to its end does the second to its end, after sending the text.
-  record Sends (text : List ℕ) (first second : Protocol) : Type 0 where
-    does : (events : List PortEvent)
-        → Finished first events
-        → (later : List PortEvent) × Finished second later × (sent events ≡ text ++ sent later)
+-- Whoever is to do the first has come as far as the second, after sending the text, or it stops before that.
+data Does (text : List ℕ) (second : Protocol) (events : List PortEvent) : Type 0 where
+  arrives : (later : List PortEvent) (left : Protocol)
+      → after_all second later ≡ some left
+      → sent events ≡ text ++ sent later
+      → exits_with events ≡ exits_with later
+      → Does text second events
+  stops : (to_come : List ℕ)
+      → sent events ++ to_come ≡ text
+      → exits_with events ≡ none
+      → Does text second events
 
-  abbrev after_that : Option Protocol → List PortEvent → Option Protocol
-  after_that found events = elim found [ some next ↦ after_all next events | none ↦ none ]
+record Sends (text : List ℕ) (first second : Protocol) : Type 0 where
+  does : (events : List PortEvent) (left : Protocol) → after_all first events ≡ some left → Does text second events
 
-  append_twice : (one two three : List ℕ) → one ++ two ++ three ≡ one ++ (two ++ three)
-  append_twice [] _ _ = refl
-  append_twice (first ∷ one) two three = ap (first ∷◌) (append_twice one two three)
+abbrev after_that : Option Protocol → List PortEvent → Option Protocol
+after_that found events = elim found [ some next ↦ after_all next events | none ↦ none ]
 
-  and_then : {one two : List ℕ} {first second third : Protocol}
-      → Sends one first second
-      → Sends two second third
-      → Sends (one ++ two) first third
-  and_then {one} {two} early late = record {
-    does = λ events done.
-        let (middle, more, same) = early.does events done in
-        let (rest, last, same_too) = late.does middle more in
-        (rest, last, same ∙ (ap (one ++◌) same_too ∙ sym (append_twice one two (sent rest))));
+append_twice : (one two three : List ℕ) → one ++ two ++ three ≡ one ++ (two ++ three)
+append_twice [] _ _ = refl
+append_twice (first ∷ one) two three = ap (first ∷◌) (append_twice one two three)
+
+and_then : {one two : List ℕ} {first second third : Protocol}
+    → Sends one first second
+    → Sends two second third
+    → Sends (one ++ two) first third
+and_then {one} {two} {third = third} early late = record {
+  does = λ events left done. elim (early.does events left done) [
+    | Does.arrives middle left more same same_exit ↦ elim (late.does middle left more) [
+        | Does.arrives rest left last same_too exits_too ↦
+            Does.arrives rest left last (same ∙ (ap (one ++◌) same_too ∙ sym (append_twice one two (sent rest))))
+              (same_exit ∙ exits_too)
+        | Does.stops to_come is none_yet ↦
+            Does.stops to_come
+              (ap (◌++ to_come) same ∙ (append_twice one (sent middle) to_come ∙ ap (one ++◌) is))
+              (same_exit ∙ none_yet)
+      ]
+    | Does.stops to_come is none_yet ↦
+        Does.stops (to_come ++ two) (sym (append_twice (sent events) to_come two) ∙ ap (◌++ two) is) none_yet
+  ];
+}
+
+nothing_sent : (protocol : Protocol) → Sends [] protocol protocol
+nothing_sent _ = record { does = λ events left done. Does.arrives events left done refl refl }
+
+-- ## One use of a port
+
+abbrev text_for : (port value : ℕ) → List ℕ
+text_for port value = cond (eqb port data_port) [ value ] []
+
+both_true : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
+both_true true _ both = (refl, both)
+both_true false _ never = absurd (cc only never)
+
+-- What is done after a test that has to be passed.
+is_passed : (test : Bool) (next : Protocol) (events : List PortEvent) {left : Protocol}
+    → after_that (cond test (some next) none) events ≡ some left
+    → (test ≡ true) × (after_all next events ≡ some left)
+is_passed true _ _ done = (refl, done)
+is_passed false _ _ never = absurd (cc only never)
+
+-- What it reads isn't sent.
+after_read : {text : List ℕ} {second : Protocol} {events : List PortEvent} (port : ℕ) (size : Size32Down) (byte : ℕ)
+    → Does text second events
+    → Does text second (read port size byte ∷ events)
+after_read _ _ _ (Does.arrives later left done same exits) = Does.arrives later left done same exits
+after_read _ _ _ (Does.stops to_come is none_yet) = Does.stops to_come is none_yet
+
+mod _ (port : ℕ) where
+  after_sending : (value : ℕ) (then : Protocol) (events : List PortEvent) (left : Protocol)
+      → eqb port exit_port ≡ false
+      → after_all (sends port value then) events ≡ some left
+      → Does (text_for port value) then events
+  after_sending value _ [] _ _ _ = Does.stops (text_for port value) refl refl
+  after_sending value then (wrote its Size32Down.b8 byte ∷ events) left is_other done =
+      let (passed, after_it) = is_passed (eqb its port && eqb byte value) then events done in
+      let (same_port, same_value) = both_true (eqb its port) (eqb byte value) passed in
+      let is_port : its ≡ port = grind_qf only same_port in
+      let is_value : byte ≡ value = grind_qf only same_value in
+      Does.arrives events left after_it (rw (is_port, is_value) (as_text (eqb port data_port)))
+        (rw (is_port, is_other) refl)
+    where
+      as_text : (test : Bool)
+          → cond test (value ∷ sent events) (sent events) ≡ cond test [ value ] [] ++ sent events
+      as_text true = refl
+      as_text false = refl
+  after_sending _ _ (wrote _ Size32Down.b16 _ ∷ _) _ _ never = absurd (cc only never)
+  after_sending _ _ (wrote _ Size32Down.b32 _ ∷ _) _ _ never = absurd (cc only never)
+  after_sending _ _ (read _ _ _ ∷ _) _ _ never = absurd (cc only never)
+
+  after_waiting : (weight more : ℕ) (then : Protocol) (events : List PortEvent) (left : Protocol)
+      → after_all (awaits port weight more then) events ≡ some left
+      → Does [] then events
+  after_waiting _ _ _ [] _ _ = Does.stops [] refl refl
+  after_waiting weight more then (read its Size32Down.b8 byte ∷ events) left done =
+      after_read its Size32Down.b8 byte
+        (by_bit more (has_bit byte weight) (λ more. after_waiting weight more then events left)
+          (is_passed (eqb its port) (once_read port weight more then (has_bit byte weight)) events done).1)
+    where
+      by_bit : (more : ℕ) (bit : Bool)
+          → ((more : ℕ) → after_all (awaits port weight more then) events ≡ some left → Does [] then events)
+          → after_all (once_read port weight more then bit) events ≡ some left
+          → Does [] then events
+      by_bit _ true _ after_it = Does.arrives events left after_it refl refl
+      by_bit zero false _ after_it = Does.arrives events left after_it refl refl
+      by_bit (suc less) false later still = later less still
+  after_waiting _ _ _ (read _ Size32Down.b16 _ ∷ _) _ never = absurd (cc only never)
+  after_waiting _ _ _ (read _ Size32Down.b32 _ ∷ _) _ never = absurd (cc only never)
+  after_waiting _ _ _ (wrote _ _ _ ∷ _) _ never = absurd (cc only never)
+
+  after_getting : (value : ℕ) (then : Protocol) (events : List PortEvent) (left : Protocol)
+      → after_all (gets port value then) events ≡ some left
+      → Does [] then events
+  after_getting _ _ [] _ _ = Does.stops [] refl refl
+  after_getting value then (read its Size32Down.b8 byte ∷ events) left done =
+      Does.arrives events left (is_passed (eqb its port && eqb byte value) then events done).1 refl refl
+  after_getting _ _ (read _ Size32Down.b16 _ ∷ _) _ never = absurd (cc only never)
+  after_getting _ _ (read _ Size32Down.b32 _ ∷ _) _ never = absurd (cc only never)
+  after_getting _ _ (wrote _ _ _ ∷ _) _ never = absurd (cc only never)
+
+  sends_it : (value : ℕ) (then : Protocol)
+      → eqb port exit_port ≡ false
+      → Sends (text_for port value) (sends port value then) then
+  sends_it value then is_other = record {
+    does = λ events left. after_sending value then events left is_other;
   }
 
-  -- ## One use of a port
+  awaits_it : (weight more : ℕ) (then : Protocol) → Sends [] (awaits port weight more then) then
+  awaits_it weight more then = record { does = after_waiting weight more then }
 
-  abbrev text_for : (port value : ℕ) → List ℕ
-  text_for port value = cond (eqb port data_port) [ value ] []
+  gets_it : (value : ℕ) (then : Protocol) → Sends [] (gets port value then) then
+  gets_it value then = record { does = after_getting value then }
 
-  both_true : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
-  both_true true _ both = (refl, both)
-  both_true false _ never = absurd (cc only never)
+-- ## The parts of a session
 
-  -- What is done after a test that has to be passed.
-  is_passed : (test : Bool) (next : Protocol) (events : List PortEvent) {left : Protocol}
-      → after_that (cond test (some next) none) events ≡ some left
-      → (test ≡ true) × (after_all next events ≡ some left)
-  is_passed true _ _ done = (refl, done)
-  is_passed false _ _ never = absurd (cc only never)
+sets_the_line : (then : Protocol) → Sends [ 1 ] (sets_line then) then
+sets_the_line then = and_then (sends_it 0x3f9 0 _ refl) (
+    and_then (sends_it 0x3fb 0x80 _ refl) (
+      and_then (sends_it data_port 1 _ refl) (
+        and_then (sends_it 0x3f9 0 _ refl) (
+          and_then (sends_it 0x3fb 0x03 _ refl)
+            (and_then (sends_it 0x3fa 0x07 _ refl) (sends_it 0x3fc 0x03 then refl))))))
 
-  mod _ (port : ℕ) where
-    after_sending : (value : ℕ) (then : Protocol) (events : List PortEvent)
-        → eqb port exit_port ≡ false
-        → Finished (sends port value then) events
-        → (later : List PortEvent) × Finished then later
-          × (sent events ≡ text_for port value ++ sent later)
-    after_sending _ _ [] _ (_, never) = absurd (cc only never)
-    after_sending value then (wrote its Size32Down.b8 byte ∷ events) is_other ((left, done), exits) =
-        let (passed, after_it) = is_passed (eqb its port && eqb byte value) then events done in
-        let (same_port, same_value) = both_true (eqb its port) (eqb byte value) passed in
-        let is_port : its ≡ port = grind_qf only same_port in
-        let is_value : byte ≡ value = grind_qf only same_value in
-        let exits_later : exits_with events ≡ some code =
-          sym (rw (is_port, is_other) refl) ∙ exits in
-        (events, ((left, after_it), exits_later),
-          rw (is_port, is_value) (as_text (eqb port data_port)))
+prints_byte : (byte : ℕ) (then : Protocol) → Sends [ byte ] (print_byte byte then) then
+prints_byte byte then =
+    and_then (awaits_it line_status can_send patience _) (sends_it data_port byte then refl)
+
+prints : (bytes : List ℕ) (then : Protocol) → Sends bytes (print bytes then) then
+prints [] then = nothing_sent then
+prints (byte ∷ bytes) then = and_then (prints_byte byte _) (prints bytes then)
+
+-- What processes do at the ports. They never end the machine.
+uses_all : (uses : List Use) (then : Protocol)
+    → Each (λ it. port_of it ≡ exit_port → ⊥) uses
+    → Sends (written_at data_port uses) (all_uses uses then) then
+uses_all [] then _ = nothing_sent then
+uses_all (Model.wrote port byte ∷ uses) then (is_other, others) =
+    subst (λ text. Sends text (sends port byte (all_uses uses then)) then) (as_one (eqb port data_port))
+      (and_then (sends_it port byte _ (differs port is_other)) (uses_all uses then others))
+  where
+    as_one : (test : Bool)
+        → cond test [ byte ] [] ++ written_at data_port uses
+          ≡ cond test (byte ∷ written_at data_port uses) (written_at data_port uses)
+    as_one true = refl
+    as_one false = refl
+
+    differs : (port : ℕ) → (port ≡ exit_port → ⊥) → eqb port exit_port ≡ false
+    differs port is_other = by_test (eqb port exit_port) refl
       where
-        as_text : (test : Bool)
-            → cond test (value ∷ sent events) (sent events) ≡ cond test [ value ] [] ++ sent events
-        as_text true = refl
-        as_text false = refl
-    after_sending _ _ (wrote _ Size32Down.b16 _ ∷ _) _ ((_, never), _) = absurd (cc only never)
-    after_sending _ _ (wrote _ Size32Down.b32 _ ∷ _) _ ((_, never), _) = absurd (cc only never)
-    after_sending _ _ (read _ _ _ ∷ _) _ ((_, never), _) = absurd (cc only never)
+        by_test : (test : Bool) → eqb port exit_port ≡ test → eqb port exit_port ≡ false
+        by_test true same = absurd (is_other ((eqb-eq-true_iff port exit_port).0 same))
+        by_test false differ = differ
+uses_all (Model.read port byte ∷ uses) then (_, others) =
+    and_then (gets_it port byte _) (uses_all uses then others)
 
-    -- What it reads isn't sent.
-    after_waiting : (weight : ℕ) (then : Protocol) (events : List PortEvent)
-        → Finished (awaits port weight then) events
-        → (later : List PortEvent) × Finished then later × (sent events ≡ sent later)
-    after_waiting _ _ [] (_, never) = absurd (cc only never)
-    after_waiting weight then (read its Size32Down.b8 byte ∷ events) ((left, done), exits) =
-        by_bit (has_bit byte weight) (after_waiting weight then events) ((left,
-            (is_passed (eqb its port) (cond (has_bit byte weight) then (awaits port weight then))
-              events done).1),
-          exits)
-      where
-        by_bit : (bit : Bool)
-            → (Finished (awaits port weight then) events
-                → (later : List PortEvent) × Finished then later × (sent events ≡ sent later))
-            → Finished (cond bit then (awaits port weight then)) events
-            → (later : List PortEvent) × Finished then later × (sent events ≡ sent later)
-        by_bit true _ after_it = (events, after_it, refl)
-        by_bit false later still = later still
-    after_waiting _ _ (read _ Size32Down.b16 _ ∷ _) ((_, never), _) = absurd (cc only never)
-    after_waiting _ _ (read _ Size32Down.b32 _ ∷ _) ((_, never), _) = absurd (cc only never)
-    after_waiting _ _ (wrote _ _ _ ∷ _) ((_, never), _) = absurd (cc only never)
-
-    hears_it : (then : ℕ → Protocol) (events : List PortEvent)
-        → Finished (hears port then) events
-        → (key : ℕ) × (later : List PortEvent) × Finished (then key) later
-          × (sent events ≡ sent later)
-    hears_it _ [] (_, never) = absurd (cc only never)
-    hears_it then (read its Size32Down.b8 byte ∷ events) ((left, done), exits) =
-        (byte, events, ((left, (is_passed (eqb its port) (then byte) events done).1), exits), refl)
-    hears_it _ (read _ Size32Down.b16 _ ∷ _) ((_, never), _) = absurd (cc only never)
-    hears_it _ (read _ Size32Down.b32 _ ∷ _) ((_, never), _) = absurd (cc only never)
-    hears_it _ (wrote _ _ _ ∷ _) ((_, never), _) = absurd (cc only never)
-
-    sends_it : (value : ℕ) (then : Protocol)
-        → eqb port exit_port ≡ false
-        → Sends (text_for port value) (sends port value then) then
-    sends_it value then is_other = record {
-      does = λ events. after_sending value then events is_other;
-    }
-
-    awaits_it : (weight : ℕ) (then : Protocol) → Sends [] (awaits port weight then) then
-    awaits_it weight then = record { does = after_waiting weight then }
-
-  -- ## The parts of a session
-
-  sets_the_line : (then : Protocol) → Sends [ 1 ] (sets_line then) then
-  sets_the_line then = and_then (sends_it 0x3f9 0 _ refl) (
-      and_then (sends_it 0x3fb 0x80 _ refl) (
-        and_then (sends_it data_port 1 _ refl) (
-          and_then (sends_it 0x3f9 0 _ refl) (
-            and_then (sends_it 0x3fb 0x03 _ refl)
-              (and_then (sends_it 0x3fa 0x07 _ refl) (sends_it 0x3fc 0x03 then refl))))))
-
-  prints_byte : (byte : ℕ) (then : Protocol) → Sends [ byte ] (print_byte byte then) then
-  prints_byte byte then =
-      and_then (awaits_it line_status can_send _) (sends_it data_port byte then refl)
-
-  prints : (bytes : List ℕ) (then : Protocol) → Sends bytes (print bytes then) then
-  prints [] _ = record { does = λ events done. (events, done, refl) }
-  prints (byte ∷ bytes) then = and_then (prints_byte byte _) (prints bytes then)
-
-  -- After some digits, and nothing but echo.
-  abbrev Hears : (then : List ℕ → Protocol) (events : List PortEvent) → Type 0
-  Hears then events =
-      (digits echo : List ℕ) × (later : List PortEvent) × Finished (then digits) later
-      × (sent events ≡ echo ++ sent later)
-      × (are_echo echo ≡ true)
-
-  either : (test : Bool) → test || true ≡ true
-  either true = refl
-  either false = refl
-
-  by_key : (typed : List ℕ) (then : List ℕ → Protocol) (rest : (typed : List ℕ) → Protocol)
-      → ((typed : List ℕ) (events : List PortEvent)
-          → Finished (rest typed) events
-          → Hears then events)
-      → (key : ℕ) (is_end : Bool) (digit : Option ℕ) (events : List PortEvent) → digit_of key ≡ digit
-      → Finished
-          (cond is_end (then typed) (elim digit [
-            | some digit ↦ print_byte key (rest (typed ++ [ digit ]))
-            | none ↦ print_byte 32 (rest typed)
-          ]))
-          events
+-- It has some digits, after nothing but echo, or it still waits for more.
+data Hears (then : List ℕ → Protocol) (events : List PortEvent) : Type 0 where
+  has_heard : (digits echo : List ℕ) (later : List PortEvent) (left : Protocol)
+      → after_all (then digits) later ≡ some left
+      → sent events ≡ echo ++ sent later
+      → exits_with events ≡ exits_with later
+      → are_echo echo ≡ true
       → Hears then events
-  by_key typed _ _ _ _ true _ events _ done = (typed, [], events, done, refl, refl)
-  by_key typed _ _ later_keys key false (some digit) events is done =
-      let (left, more, same) = (prints_byte key _).does events done in
-      let (digits, echo, later, last, shows, are_digits) =
-        later_keys (typed ++ [ digit ]) left more in
-      (digits, key ∷ echo, later, last, same ∙ ap (key ∷◌) shows,
-        let is_shown : is_echo key ≡ true = rw is (either (eqb key 32)) in
-          rw (is_shown, are_digits) refl)
-  by_key typed _ _ later_keys _ false none events _ done =
-      let (left, more, same) = (prints_byte 32 _).does events done in
-      let (digits, echo, later, last, shows, are_digits) = later_keys typed left more in
-      (digits, 32 ∷ echo, later, last, same ∙ ap (32 ∷◌) shows, are_digits)
-
-  listens : (keys : ℕ) (typed : List ℕ) (then : List ℕ → Protocol) (events : List PortEvent)
-      → Finished (listen keys typed then) events
+  still_hears : (echo to_come : List ℕ)
+      → sent events ++ to_come ≡ echo
+      → exits_with events ≡ none
+      → are_echo echo ≡ true
       → Hears then events
-  unfolding KernelSession.Session.listen
-  listens zero typed _ events done = (typed, [], events, done, refl, refl)
-  listens (suc keys) typed then events done =
-      let (waited, ready, same) = after_waiting line_status has_key _ events done in
-      let (key, left, more, as_well) = hears_it data_port _ waited ready in
-      let (digits, echo, later, last, shows, are_digits) =
-        by_key typed then (λ typed. listen keys typed then) (λ typed. listens keys typed then) key
-          (ends_line key) (digit_of key) left refl more in
-      (digits, echo, later, last, same ∙ (as_well ∙ shows), are_digits)
 
-  nothing_more : (events : List PortEvent) {left : Protocol}
-      → after_all ends events ≡ some left
-      → sent events ≡ []
-  nothing_more [] _ = refl
-  nothing_more (_ ∷ _) never = absurd (cc only never)
+-- It has read, waited or shown a key before.
+hears_after : {then : List ℕ → Protocol} (shown : List ℕ) {events later : List PortEvent}
+    → sent events ≡ shown ++ sent later
+    → exits_with events ≡ exits_with later
+    → ((echo : List ℕ) → are_echo echo ≡ true → are_echo (shown ++ echo) ≡ true)
+    → Hears then later
+    → Hears then events
+hears_after shown same same_exit is_echo_too (Hears.has_heard digits echo later left done shows exits are_digits) =
+    Hears.has_heard digits (shown ++ echo) later left done
+      (same ∙ (ap (shown ++◌) shows ∙ sym (append_twice shown echo (sent later)))) (same_exit ∙ exits)
+      (is_echo_too echo are_digits)
+hears_after shown {later = later} same same_exit is_echo_too (Hears.still_hears echo to_come is none_yet are_digits) =
+    Hears.still_hears (shown ++ echo) to_come
+      (ap (◌++ to_come) same ∙ (append_twice shown (sent later) to_come ∙ ap (shown ++◌) is)) (same_exit ∙ none_yet)
+      (is_echo_too echo are_digits)
 
-  ends_it : (last : ℕ) (events : List PortEvent)
-      → Finished (last_write last) events
-      → (sent events ≡ []) × (code ≡ last)
-  ends_it _ [] (_, never) = absurd (cc only never)
-  ends_it last (wrote its Size32Down.b8 byte ∷ events) ((left, done), exits) =
-      let (passed, after_it) = is_passed (eqb its exit_port && eqb byte last) ends events done in
-      let (same_port, same_code) = both_true (eqb its exit_port) (eqb byte last) passed in
-      let is_port : its ≡ exit_port = (eqb-eq-true_iff its exit_port).0 same_port in
-      let is_it : some byte ≡ some code =
-        sym (ap (λ port. exits_with (wrote port Size32Down.b8 byte ∷ events)) is_port) ∙ exits in
-      (rw is_port (nothing_more events after_it),
+either : (test : Bool) → test || true ≡ true
+either true = refl
+either false = refl
+
+-- It shows this for a key, and goes on.
+shows_key : {then : List ℕ → Protocol} (byte : ℕ) (rest : Protocol) (events : List PortEvent) (left : Protocol)
+    → is_echo byte ≡ true
+    → ((events : List PortEvent) (left : Protocol) → after_all rest events ≡ some left → Hears then events)
+    → after_all (print_byte byte rest) events ≡ some left
+    → Hears then events
+shows_key byte rest events left is_shown later_keys done = elim ((prints_byte byte rest).does events left done) [
+  | Does.arrives later left more same exits ↦
+      hears_after [ byte ] same exits (λ echo are_digits. rw (is_shown, are_digits) refl) (later_keys later left more)
+  | Does.stops to_come is none_yet ↦ Hears.still_hears [ byte ] to_come is none_yet (rw is_shown refl)
+]
+
+by_key : (typed : List ℕ) (then : List ℕ → Protocol) (rest : (typed : List ℕ) → Protocol)
+    → ((typed : List ℕ) (events : List PortEvent) (left : Protocol)
+        → after_all (rest typed) events ≡ some left
+        → Hears then events)
+    → (key : ℕ) (is_end : Bool) (digit : Option ℕ) (events : List PortEvent) (left : Protocol) → digit_of key ≡ digit
+    → after_all
+        (cond is_end (then typed) (elim digit [
+          | some digit ↦ print_byte key (rest (typed ++ [ digit ]))
+          | none ↦ print_byte 32 (rest typed)
+        ]))
+        events
+      ≡ some left
+    → Hears then events
+by_key typed _ _ _ _ true _ events left _ done = Hears.has_heard typed [] events left done refl refl refl
+by_key typed _ rest later_keys key false (some digit) events left is done =
+    shows_key key (rest (typed ++ [ digit ])) events left (rw is (either (eqb key 32)))
+      (later_keys (typed ++ [ digit ])) done
+by_key typed _ rest later_keys _ false none events left _ done =
+    shows_key 32 (rest typed) events left refl (later_keys typed) done
+
+hears_key : (keys : ℕ) (typed : List ℕ) (then : List ℕ → Protocol)
+    → ((typed : List ℕ) (then : List ℕ → Protocol) (events : List PortEvent) (left : Protocol)
+        → after_all (listen keys typed then) events ≡ some left
+        → Hears then events)
+    → (events : List PortEvent) (left : Protocol)
+    → after_all
+        (hears data_port λ key. cond (ends_line key) (then typed) (elim (digit_of key) [
+          | some digit ↦ print_byte key (listen keys (typed ++ [ digit ]) then)
+          | none ↦ print_byte 32 (listen keys typed then)
+        ]))
+        events
+      ≡ some left
+    → Hears then events
+hears_key _ _ _ _ [] _ _ = Hears.still_hears [] [] refl refl refl
+hears_key keys typed then later_keys (read its Size32Down.b8 key ∷ events) left done =
+    hears_after [] refl refl (λ _ are_digits. are_digits)
+      (by_key typed then (λ typed. listen keys typed then) (λ typed. later_keys typed then) key (ends_line key)
+        (digit_of key) events left refl (is_passed (eqb its data_port) _ events done).1)
+hears_key _ _ _ _ (read _ Size32Down.b16 _ ∷ _) _ never = absurd (cc only never)
+hears_key _ _ _ _ (read _ Size32Down.b32 _ ∷ _) _ never = absurd (cc only never)
+hears_key _ _ _ _ (wrote _ _ _ ∷ _) _ never = absurd (cc only never)
+
+listens : (keys : ℕ) (typed : List ℕ) (then : List ℕ → Protocol) (events : List PortEvent) (left : Protocol)
+    → after_all (listen keys typed then) events ≡ some left
+    → Hears then events
+unfolding KernelSession.Session.listen
+listens zero typed _ events left done = Hears.has_heard typed [] events left done refl refl refl
+listens (suc keys) typed then events left done =
+    elim (after_waiting line_status has_key patience _ events left done) [
+      | Does.arrives waited left ready same exits ↦
+          hears_after [] same exits (λ _ are_digits. are_digits) (hears_key keys typed then (listens keys) waited left ready)
+      | Does.stops to_come is none_yet ↦ Hears.still_hears [] to_come is none_yet refl
+    ]
+
+nothing_more : (events : List PortEvent) {left : Protocol}
+    → after_all ends events ≡ some left
+    → sent events ≡ []
+nothing_more [] _ = refl
+nothing_more (_ ∷ _) never = absurd (cc only never)
+
+ends_it : (last : ℕ) (events : List PortEvent) (left : Protocol)
+    → after_all (last_write last) events ≡ some left
+    → (sent events ≡ []) × ((code : ℕ) → exits_with events ≡ some code → code ≡ last)
+ends_it _ [] _ _ = (refl, λ _ never. absurd (none-ne-some _ never))
+ends_it last (wrote its Size32Down.b8 byte ∷ events) _ done =
+    let (passed, after_it) = is_passed (eqb its exit_port && eqb byte last) ends events done in
+    let (same_port, same_code) = both_true (eqb its exit_port) (eqb byte last) passed in
+    let is_port : its ≡ exit_port = (eqb-eq-true_iff its exit_port).0 same_port in
+    (rw is_port (nothing_more events after_it), λ code exits.
+        let is_it : some byte ≡ some code =
+          sym (ap (λ port. exits_with (wrote port Size32Down.b8 byte ∷ events)) is_port) ∙ exits in
         grind_qf only (is_it, (eqb-eq-true_iff byte last).0 same_code))
-  ends_it _ (wrote _ Size32Down.b16 _ ∷ _) ((_, never), _) = absurd (cc only never)
-  ends_it _ (wrote _ Size32Down.b32 _ ∷ _) ((_, never), _) = absurd (cc only never)
-  ends_it _ (read _ _ _ ∷ _) ((_, never), _) = absurd (cc only never)
+ends_it _ (wrote _ Size32Down.b16 _ ∷ _) _ never = absurd (cc only never)
+ends_it _ (wrote _ Size32Down.b32 _ ∷ _) _ never = absurd (cc only never)
+ends_it _ (read _ _ _ ∷ _) _ never = absurd (cc only never)
 
-  -- All of a session is known by how init ends.
-  shows_all : (course : Course) (events : List PortEvent)
-      → Finished (session course) events
-      → (digits echo : List ℕ)
-        × (are_echo echo ≡ true)
-        × (let how = outcome (programs_from first_core digits) budget course.order in
-          (sent events ≡ 1 ∷ (letters greeting ++ echo ++ letters (report_of how))) × (code ≡ code_of how))
-  shows_all course events done =
-      let (at_greeting, greets, one) = (sets_the_line _).does events done in
-      let (at_keys, hears_keys, two) = (prints (letters greeting) _).does at_greeting greets in
-      let (digits, echo, at_last, tells, three, are_digits) =
-        listens 1000 [] (runs course) at_keys hears_keys in
-      let how = outcome (programs_from first_core digits) budget course.order in
-      let (at_end, last, four) =
-        (prints (letters (report_of how)) (last_write (code_of how))).does at_last tells in
-      let (no_more, is_code) = ends_it (code_of how) at_end last in
-      (digits, echo, are_digits,
-        (one
-          ∙ ap (1 ∷◌) (
-              two
-              ∙ (ap (letters greeting ++◌) (
-                    three
-                    ∙ ap (echo ++◌)
-                        (four ∙ (ap (letters (report_of how) ++◌) no_more ∙ append-nil _)))
-                  ∙ sym (append_twice (letters greeting) echo (letters (report_of how))))),
-        is_code))
+mod _ (course : Course) where
+  abbrev text_from : (digits : List ℕ) → List ℕ
+  text_from digits =
+      written_at data_port (seen (programs_from first_core digits) budget line_ports course.order)
+
+  abbrev code_from : (digits : List ℕ) → ℕ
+  code_from digits = code_of (outcome (programs_from first_core digits) budget line_ports course.order)
+
+  -- What there is to see from here on, after `front`. Some of it may still be to come, but not once the machine has ended
+  -- itself.
+  record Follows (front : List ℕ) (events : List PortEvent) : Type 0 where
+    digits : List ℕ
+    echo : List ℕ
+    to_come : List ℕ
+    are_digits : are_echo echo ≡ true
+    is_shown : sent events ++ to_come ≡ front ++ (echo ++ text_from digits)
+    at_the_end : (code : ℕ) → exits_with events ≡ some code → (to_come ≡ []) × (code ≡ code_from digits)
+
+  not_yet : {A : ℕ → Type 0} {events : List PortEvent}
+      → exits_with events ≡ none
+      → (code : ℕ) → exits_with events ≡ some code → A code
+  not_yet none_yet code exits = absurd (none-ne-some code (sym none_yet ∙ exits))
+
+  -- It is sure what comes, except for what will be typed.
+  waits : {front : List ℕ} {events : List PortEvent} (echo rest to_come : List ℕ)
+      → are_echo echo ≡ true
+      → sent events ++ to_come ≡ rest
+      → rest ++ text_from [] ≡ front ++ (echo ++ text_from [])
+      → exits_with events ≡ none
+      → Follows front events
+  waits {events = events} echo rest to_come are_digits is same none_yet = record {
+    digits = [];
+    echo = echo;
+    to_come = to_come ++ text_from [];
+    are_digits = are_digits;
+    is_shown = sym (append_twice (sent events) to_come (text_from [])) ∙ (ap (◌++ text_from []) is ∙ same);
+    at_the_end = not_yet {A = λ code. (to_come ++ text_from [] ≡ []) × (code ≡ code_from [])} {events = events} none_yet;
+  }
+
+  before : (front more : List ℕ) {second : Protocol} {events : List PortEvent}
+      → Does front second events
+      → ((later : List PortEvent) (left : Protocol) → after_all second later ≡ some left → Follows more later)
+      → Follows (front ++ more) events
+  before front more {events = events} (Does.arrives later left done same exits) follows =
+      let then = follows later left done in
+      let rest = then.echo ++ text_from then.digits in
+      record {
+        digits = then.digits;
+        echo = then.echo;
+        to_come = then.to_come;
+        are_digits = then.are_digits;
+        is_shown =
+          ap (◌++ then.to_come) same
+          ∙ (append_twice front (sent later) then.to_come
+            ∙ (ap (front ++◌) then.is_shown ∙ sym (append_twice front more rest)));
+        at_the_end = λ code ends. then.at_the_end code (sym exits ∙ ends);
+      }
+  before front more {events = events} (Does.stops to_come is none_yet) _ =
+      waits [] (front ++ more) (to_come ++ more) refl
+        (sym (append_twice (sent events) to_come more) ∙ ap (◌++ more) is) refl none_yet
+
+  runs_on : (events : List PortEvent) (left : Protocol)
+      → (digits : List ℕ)
+      → after_all (runs course digits) events ≡ some left
+      → (to_come : List ℕ) × (sent events ++ to_come ≡ text_from digits)
+        × ((code : ℕ) → exits_with events ≡ some code → (to_come ≡ []) × (code ≡ code_from digits))
+  runs_on events left digits done =
+      let programs = programs_from first_core digits in
+      let uses = seen programs budget line_ports course.order in
+      let last = code_from digits in
+      let sends =
+        uses_all uses (last_write last)
+          (only_its_ports programs budget line_ports course.order exit_port (unfold covers in refl)) in
+      elim (sends.does events left done) [
+        | Does.arrives at_end left does_last same exits ↦
+            let (no_more, is_code) = ends_it last at_end left does_last in
+            ([], append-nil _ ∙ (same ∙ (ap (text_from digits ++◌) no_more ∙ append-nil _)),
+              λ code ends. (refl, is_code code (sym exits ∙ ends)))
+        | Does.stops to_come is none_yet ↦
+            (to_come, is, not_yet {A = λ code. (to_come ≡ []) × (code ≡ last)} {events = events} none_yet)
+      ]
+
+  after_the_greeting : (events : List PortEvent) (left : Protocol)
+      → after_all (listen 1000 [] (runs course)) events ≡ some left
+      → Follows [] events
+  after_the_greeting events left done = elim (listens 1000 [] (runs course) events left done) [
+    | Hears.has_heard digits echo later left more same exits are_digits ↦
+        let (to_come, is, at_the_end) = runs_on later left digits more in
+        record {
+          digits = digits;
+          echo = echo;
+          to_come = to_come;
+          are_digits = are_digits;
+          is_shown = ap (◌++ to_come) same ∙ (append_twice echo (sent later) to_come ∙ ap (echo ++◌) is);
+          at_the_end = λ code ends. at_the_end code (sym exits ∙ ends);
+        }
+    | Hears.still_hears echo to_come is none_yet are_digits ↦ waits echo echo to_come are_digits is refl none_yet
+  ]
+
+  -- All of a session is known by what the processes do.
+  shows_all : (events : List PortEvent) (left : Protocol)
+      → after_all (session course) events ≡ some left
+      → Follows (1 ∷ letters greeting) events
+  shows_all events left done =
+      before [ 1 ] (letters greeting) ((sets_the_line _).does events left done) λ later left more.
+        subst (λ front. Follows front later) (append-nil (letters greeting))
+          (before (letters greeting) [] ((prints (letters greeting) _).does later left more) after_the_greeting)
 
 -- ## The screen
 
@@ -277,48 +462,74 @@ stays_shown (wrote port _ value ∷ early) code =
     let (exits, shows) = stays_shown early code in (rw exits refl, rw shows refl)
 stays_shown (read _ _ _ ∷ early) code = stays_shown early code
 
-mod _ (Real : (before after : List ℕ) → Type 0) (never_aborts : NeverAborts Real) where
-  after_a_session : (code : ℕ) (course : Course)
+shown_as_well : (Says : List ℕ → Type 0) {early events : List PortEvent}
+    → sent events ≡ sent early
+    → exits_with events ≡ exits_with early
+    → HasShown Says early
+    → HasShown Says events
+shown_as_well _ same same_exit it = record {
+  echo = it.echo;
+  is_typed = it.is_typed;
+  text = it.text;
+  is_said = it.is_said;
+  to_come = it.to_come;
+  is_shown = ap (◌++ it.to_come) same ∙ it.is_shown;
+  at_the_end = λ code ends. it.at_the_end code (sym same_exit ∙ ends);
+}
+
+only_aborting : (how : Option Ending)
+    → ((status : ℕ) → how ≡ some (Ending.exited status) → status ≡ 0)
+    → code_of how ≡ has_aborted → ⊥
+only_aborting none _ never = cc only never
+only_aborting (some (Ending.exited zero)) _ never = cc only never
+only_aborting (some (Ending.exited (suc status))) is_zero _ =
+    let never = is_zero (suc status) refl in cc only never
+only_aborting (some Ending.crashed) _ never = cc only never
+
+mod _ (Says : List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0) (keep_word : AlwaysKeepWord Says Real) where
+  in_a_session : (course : Course)
       → AreReal (IsRun Real) course.order
-      → (events : List PortEvent) → Finished code (session course) events
-      → HasShown code (sent events)
-  after_a_session code course are_real events done =
-      let (digits, echo, are_digits, (shows, is_code)) = shows_all code course events done in
+      → (events : List PortEvent) (left : Protocol) → after_all (session course) events ≡ some left
+      → HasShown Says events
+  in_a_session course are_real events left done =
+      let it = shows_all course events left done in
+      let kept = keep_word (words_in (bytes_of it.digits)) course.order are_real in
+      let text = text_from course it.digits in
       record {
-        echo = echo;
-        is_typed = are_digits;
-        how = outcome (programs_from first_core digits) budget course.order;
-        is_shown = shows;
-        is_code = is_code;
-        is_well = never_aborts (words_in (bytes_of digits)) budget course.order are_real;
+        echo = it.echo;
+        is_typed = it.are_digits;
+        text = text;
+        is_said = kept.says;
+        to_come = it.to_come;
+        is_shown = it.is_shown ∙ ap (1 ∷◌) (sym (append_twice (letters greeting) it.echo text));
+        at_the_end = λ code ends.
+            let (no_more, is_code) = it.at_the_end code ends in
+            (no_more, λ same. only_aborting _ kept.never_aborts (sym is_code ∙ same));
       }
 
-  pub shows_no_abort : (events : List PortEvent) → Allows Real events → InitNeverAborts events
-  shows_no_abort events (May.goes_on course) = λ code exits.
-      ∥∥₁_map course λ (course, left, are_real, same).
-        after_a_session code course are_real events ((left, same), exits)
-  shows_no_abort _ (May.ran_out early last course is_it) = subst InitNeverAborts is_it λ code exits.
+  pub shows_only_that : (events : List PortEvent) → Allows Real events → ShowsWell Says events
+  shows_only_that events (May.goes_on course) =
+      ∥∥₁_map course λ (course, left, are_real, same). in_a_session course are_real events left same
+  shows_only_that _ (May.ran_out early last course is_it) = subst (ShowsWell Says) is_it (
       let (same_exit, same_text) = stays_shown early last in
       ∥∥₁_map course λ (course, left, are_real, same).
-        subst (HasShown code) (sym same_text)
-          (after_a_session code course are_real early ((left, same), sym same_exit ∙ exits))
+        shown_as_well Says same_text same_exit (in_a_session course are_real early left same))
 
 -- This is what is asked of the compiled programs, on any processors that do as x86 ones may.
-abbrev pub AreRight : Type 0
-AreRight = (cfg : Config 4) → IsHost cfg → NeverAborts (on_any cfg)
+abbrev pub AreRight : (Says : List ℕ → Type 0) → Type 0
+AreRight Says = (cfg : Config 4) → IsHost cfg → AlwaysKeepWord Says (on_any cfg)
 
 -- The same as `IsCorrect`, but that it says of the ports only what whoever sits there has seen.
-abbrev pub NeverShowsAbort : (image : List ℕ) → Type 0
-NeverShowsAbort =
-    Boots (first 3) (Answers first_core) (λ _. InitNeverAborts) (λ cfg. Finishes first_core (on_any cfg))
+abbrev pub ShowsOnly : (Says : List ℕ → Type 0) (image : List ℕ) → Type 0
+ShowsOnly Says = Boots (first 3) (λ _. ShowsWell Says) (λ cfg. Finishes first_core (on_any cfg))
 
--- **So a correct boot image never says that init has aborted**, whatever machine code was typed, on however many processors
--- that runs, and whatever order their steps come in.
-pub never_shows_abort : (image : List ℕ) → IsCorrect image → AreRight → NeverShowsAbort image
-never_shows_abort _ boots are_right = record {
+-- **So a correct boot image only shows what its programs promise, and its init never aborts**, whatever machine code was
+-- typed, on however many processors that runs, and whatever order their steps come in.
+pub shows_only : (Says : List ℕ → Type 0) (image : List ℕ) → IsCorrect image → AreRight Says → ShowsOnly Says image
+shows_only Says _ boots are_right = record {
   has_header = boots.has_header;
   is_safe = λ cfg s host loaded labels t steps.
-      let shows = shows_no_abort (on_any cfg) (are_right cfg host) in
+      let shows = shows_only_that Says (on_any cfg) (are_right cfg host) in
       elim (boots.is_safe cfg s host loaded labels t steps) [
         | IsWell.goes_on good ↦
             IsWell.goes_on (record {

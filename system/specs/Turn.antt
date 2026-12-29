@@ -2,10 +2,10 @@
 -- line, which is room for a channel, or another slot, which is room for a process. All that a turn does is said
 -- in terms of those two.
 
-pub from PopcornModel.Machine use Machine, cpu, is_chosen
+pub from PopcornModel.Machine use Machine, cpu, is_chosen, move_of
 use PopcornModel.System as Model
-from PopcornModel.System use Answer, rewrite
-from PopcornModel.Tables use Table, contents, first_in, is_empty_at, look, pick, set
+from PopcornModel.System use Answer, Use, port_in, rewrite
+from PopcornModel.Tables use Table, contents, first_in, is_empty_at, listed, look, pick, set
 from Prim.Native.Nat use ℕ
 from Rattle.system.specs.Asking use Ask, estate_from, to_ending
 use Rattle.system.specs.Channel as Channel
@@ -198,29 +198,47 @@ mod _ (machine : Machine) where
   free_at me beside _ none = refused me beside
   free_at me beside place (some _) = alone (freed me place) beside
 
+  -- ## Rights
+
+  -- It may use this port, or it means none.
+  abbrev pub at_port : Kept → Beside → Answer (List ℕ) → Option ℕ → After
+  at_port me beside _ none = refused me beside
+  at_port me beside it (some _) = alone (says it me) beside
+
+  abbrev pub split_with : Kept → Option ℕ × Process → Kept
+  split_with me (none, after) = on_with (some Answer.refused) after me
+  split_with me (some place, after) = on_with (some (Answer.placed place)) after me
+
   -- ## Turns
 
-  abbrev pub asked : Kept → Beside → Ask machine.Registers machine.Page → After
-  asked me beside (Ask.compute registers writes) = alone (record {
+  -- What a device says comes from outside.
+  abbrev pub asked : (from_device : ℕ → ℕ) → Kept → Beside → Ask machine.Registers machine.Page → After
+  asked _ me beside (Ask.compute registers writes) = alone (record {
       process = me.process;
       registers = registers;
       memory = rewrite (cpu machine) writes me.memory;
     }) beside
-  asked me beside (Ask.send handle words passed) =
+  asked _ me beside (Ask.send handle words passed) =
       send_to me beside words passed (look handle me.process.handles)
-  asked me beside (Ask.receive handle) = receive_from me beside (look handle me.process.handles)
-  asked me beside (Ask.close handle) =
+  asked _ me beside (Ask.receive handle) = receive_from me beside (look handle me.process.handles)
+  asked _ me beside (Ask.close handle) =
       alone (closed_at me (Process.with_closing me.process handle)) beside
-  asked me beside Ask.connect = on_free_line (connected me) beside
-  asked me beside (Ask.spawn registers gift) =
+  asked _ me beside Ask.connect = on_free_line (connected me) beside
+  asked _ me beside (Ask.spawn registers gift) =
       on_free_slot
         (λ at. spawned_with me registers gift.pages (Process.spawned me.process (estate_from gift) at)) beside
-  asked me beside (Ask.wait child) = wait_for me beside child (look child me.process.children)
-  asked me beside (Ask.allocate place) =
+  asked _ me beside (Ask.wait child) = wait_for me beside child (look child me.process.children)
+  asked _ me beside (Ask.allocate place) =
       cond (may_allocate me place) (alone (allocated me place) beside) (refused me beside)
-  asked me beside (Ask.free place) = free_at me beside place (look place me.memory)
-  asked me beside (Ask.exit status) = alone (exited (Ending.Exited status) me) beside
-  asked me beside Ask.crash = alone (exited Ending.Crashed me) beside
+  asked _ me beside (Ask.free place) = free_at me beside place (look place me.memory)
+  asked _ me beside (Ask.exit status) = alone (exited (Ending.Exited status) me) beside
+  asked bytes me beside (Ask.read_port right offset count) =
+      at_port me beside (Answer.heard (listed count bytes)) (port_in (look right me.process.rights) offset)
+  asked _ me beside (Ask.write_port right offset _) =
+      at_port me beside Answer.done (port_in (look right me.process.rights) offset)
+  asked _ me beside (Ask.split right size) =
+      alone (split_with me (Process.with_split me.process right size)) beside
+  asked _ me beside Ask.crash = alone (exited Ending.Crashed me) beside
 
   -- The kernel first closes what is left to close, one end on each turn.
   abbrev pub closed_one : Kept → Waiting → Kept × Option Waiting
@@ -236,8 +254,20 @@ mod _ (machine : Machine) where
   abbrev pub turned_after : machine.Choice → Kept → Beside → (closing : List End) → After
   turned_after _ me beside (end ∷ _) = on_line end.channel (closed_one me) beside
   turned_after choice me beside [] =
-      cond me.process.is_running (asked me beside (machine.next choice me.registers me.memory))
+      cond me.process.is_running (asked (machine.hears choice) me beside (machine.next choice me.registers me.memory))
         (looked_back me beside (first_in me.process.children))
 
   abbrev pub turned : machine.Choice → Kept → Beside → After
   turned choice me beside = turned_after choice me beside me.process.closing
+
+  -- What the devices see of that turn
+  abbrev pub used : machine.Choice → Kept → List Use
+  used choice me = used_after me.process.closing
+    where
+      used_after : (closing : List End) → List Use
+      used_after (_ ∷ _) = []
+      used_after [] =
+          cond me.process.is_running
+            (Model.uses_of (cpu machine) (machine.hears choice) me.process.rights
+              (move_of machine (machine.next choice me.registers me.memory)))
+            []

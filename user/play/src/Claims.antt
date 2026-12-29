@@ -1,21 +1,23 @@
 -- What the source of a program claims, if it is one of a game's proved ones: `main` says so in its `always io` and
 -- `ensures io`. It is the same for every program of every game.
 
-from PopcornModel.Isolation use Each
 from PopcornModel.Machine use is_chosen
 from PopcornModel.Names use Name
-from PopcornModel.Promises use PassesOpen, When
-from PopcornModel.System use End, Message, Side, sender_of
-from PopcornModel.Tables use Table, add, contents, look, pick, set
+from PopcornModel.Promises use HoldsOpen, PassesOpen, When
+use PopcornModel.System as Model
+from PopcornModel.System use End, Message, Right, Side, back_from, halves, lend, port_in, sender_of
+from PopcornModel.X86 use at_most
+from PopcornModel.Tables use Table, add, look, pick, set
 from PopcornUser.Game use Game, Start, is_there
-from PopcornUserCalls.Goal use letter_of
-from PopcornUserCalls.Rows use close_name, connect_name, find_named, receive_name, send_name, spawn_name, wait_name
+from PopcornUserCalls.Goal use bytes_of, letter_of, word
+from PopcornUserCalls.Rows use close_name, connect_name, find_named, receive_name, send_name, spawn_name, split_name, wait_name,
+    write_name
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from RattleDenotation.Platform use Exchange, SystemRequest
 from RattleIntegers.Integer use negsuc, pos, ℤ
-from native.List use get_or, replicate
-from std.Bool use not, true
+from native.List use get_or, replicate, take
+from std.Bool use not
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
@@ -25,11 +27,13 @@ from std.Path use ◌≡◌
 pub record Holds : Type 0 where
   pub handles : Table End
   pub children : Table ℕ
+  pub rights : Table Right
   -- How many channels and processes it has made
   pub made : ℕ
 
 abbrev pub at_first : Start → Holds
-at_first start = record { handles = start.handles; children = replicate 16 none; made = 0 }
+at_first start =
+    record { handles = start.handles; children = replicate 16 none; rights = start.rights; made = 0 }
 
 abbrev pub sending : Name → End
 sending channel = record { side = Side.sending; channel = channel }
@@ -42,6 +46,13 @@ given handles = pick (is_chosen (handles % 2 ^ 16))
 
 abbrev pub kept : (handles : ℕ) → Table End → Table End
 kept handles = pick λ place. not (is_chosen (handles % 2 ^ 16) place)
+
+abbrev pub granted : (rights : ℕ) → Table Right → Table Right
+granted rights = Model.given (is_chosen (rights % 2 ^ 16))
+
+-- What a call writes that is given these words
+abbrev pub first_bytes : (count : ℕ) (words : List ℕ) → List ℕ
+first_bytes count words = take (at_most 16 count) (bytes_of (word words 0) ++ bytes_of (word words 1))
 
 mod _ (game : Game) (self : Name) where
   -- What may be on a channel. Anybody may use the open ones, and pass on ends of these.
@@ -96,11 +107,19 @@ mod _ (game : Game) (self : Name) where
         × (next ≡ record {
           handles = kept (argument 1) now.handles;
           children = children;
+          rights = lend number (is_chosen (argument 5 % 2 ^ 16)) now.rights;
           made = now.made + 1;
         })),
     (wait_name, λ argument _ number now next.
         (child : ℕ) × (look (argument 0) now.children ≡ some child) × HasEnded child number
-        × (next ≡ record now { children = set (argument 0) none now.children })),
+        × (next ≡ record now {
+          children = set (argument 0) none now.children;
+          rights = back_from (argument 0) now.rights;
+        })),
+    (split_name, λ argument _ number now next.
+        (rights : Table Right)
+        × (halves (argument 0) (argument 1) (look (argument 0) now.rights) now.rights ≡ some (number, rights))
+        × (next ≡ record now { rights = rights })),
   ]
 
   abbrev by_place : List ℕ → ℕ → ℕ
@@ -131,10 +150,15 @@ mod _ (game : Game) (self : Name) where
       → look place now.handles ≡ some (sending other)
       → MayBeOn channel (record { words = words; passed = some other })
 
-  -- One that is to be proved has to be as the game says. Any other may have only open channels.
-  abbrev pub MayStart : Option Start → (program : ℕ) → Table End → Type 0
-  MayStart none _ handles = Each (λ (it : End). game.is_open it.channel ≡ true) (contents handles)
-  MayStart (some start) program handles = (program ≡ start.program) × (handles ≡ start.handles)
+  -- What may be written to a port at once. Anybody may write anything to the free ones.
+  abbrev pub MayTell : (port : ℕ) → (bytes : List ℕ) → Type 0
+  MayTell port bytes = When (game.is_free port) Unit (game.Tells port bytes)
+
+  -- One that is to be proved has to be as the game says. Any other may have only open channels, and only free ports.
+  abbrev pub MayStart : Option Start → (program : ℕ) → Table End → Table Right → Type 0
+  MayStart none _ handles rights = HoldsOpen game.is_open game.is_free handles rights
+  MayStart (some start) program handles rights =
+      (program ≡ start.program) × (handles ≡ start.handles) × (rights ≡ start.rights)
 
   abbrev Rule : Type 1
   Rule = (argument : ℕ → ℕ) (now : Holds) → Type 0
@@ -146,7 +170,12 @@ mod _ (game : Game) (self : Name) where
         → look (argument 0) now.handles ≡ some (sending channel)
         → MaySend (argument 1) [ argument 2, argument 3, argument 4, argument 5 ] channel now),
     (spawn_name, λ argument now.
-        MayStart (game.plan (now.made ∷ self)) (argument 0) (given (argument 1) now.handles)),
+        MayStart (game.plan (now.made ∷ self)) (argument 0) (given (argument 1) now.handles)
+          (granted (argument 5) now.rights)),
+    (write_name, λ argument now.
+        (port : ℕ)
+        → port_in (look (argument 0) now.rights) (argument 1) ≡ some port
+        → MayTell port (first_bytes (argument 2) [ argument 3, argument 4 ])),
   ]
 
   abbrev IsBound : Option Rule → Rule

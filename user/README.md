@@ -2,7 +2,7 @@
 
 This compiles Rattle programs to run in ring 3 on popcorn. What Rattle proves of a program's source is also proved of the process, next to any others, down to the boot image.
 
-The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. The kernel has two such programs in its image: init, which is the first process, and a server. Both play a *game*: rules for what may be on their channels, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts.
+The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. The kernel has three such programs in its image: init, which is the first process, a server, and the driver for the screen. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts and that the screen only shows what the game allows.
 
 ```sh
 bazel build //user/...                             # check the proofs, and build the rest
@@ -13,8 +13,8 @@ bazel build //compiled:init.bin --define=game=gate # the same for the other game
 | | |
 |---|---|
 | `os/` | the system calls, as a program sees them |
-| `theory/` | what a game is, and the proof in the model that nobody can make its init abort |
-| `games/` | two games. Each has its rules, as a few lines in `games/src`, and an init and a server that are proved to play by them |
+| `theory/` | what a game is, and the proof in the model that nobody can make its init abort, or write to its ports what it doesn't allow |
+| `games/` | two games. Each has its rules, as a few lines in `games/src`, and an init and a server that are proved to play by them. Both have the same driver, `games/console`, which is proved for any such game |
 | `play/` | the proof that a compiled program plays by a game's rules if its contract says so |
 | `calls/` | the calls' contracts, and `IsRight`, the linker's theorem |
 | `host/` | the kernel as a platform of Rattle's, for its check of a whole program |
@@ -31,7 +31,7 @@ bazel build //compiled:init.bin --define=game=gate # the same for the other game
 
 **Source.** A crate with a `main`, which may use `os`. No other crate of ours may declare system calls.
 
-**System calls.** `receive`, `send`, `close`, `connect`, `spawn` and `wait`. Each is a function of `os` with types of its own, such as `Handle` and `Refusal`. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
+**System calls.** `receive`, `send`, `close`, `connect`, `spawn` and `wait`, and for ports `read`, `write` and `split`. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
 
 Exiting is no call of `os`: a program ends when its `main` returns, and that is its exit status. Allocate and free are left out. A page that comes or goes while a program runs would need an owner in its contracts, and there is none for that yet. So a program has the memory that it starts with. Nor can it give pages to a child, only a budget to allocate them from.
 
@@ -63,7 +63,8 @@ The linker's theorem rests on Rattle's own about compiled programs, `follows_onc
 - `keeps_to`, for any program and any promises.
 - `init_never_aborts` in `theory/src/Game.antt`: in any game whose programs play by its rules, init's status is 0 if it exits, next to processes that run any code.
 - `obeys` in `play/src/Compiled.antt`: a compiled program plays by the rules, by its contract and `IsRight`. It is there once, for any program and any game.
-- `never_shows_abort`, which `//whole` checks: all of that for the image that we build. [The main README](../README.md#what-is-proved) has it.
+- `only_tells` in the same file: all that is ever written to a port of the game is pieces that the game allows there, unless the game says that the port is free for all.
+- `shows_only_lines`, which `//whole` checks: all of that for the image that we build. [The main README](../README.md#what-is-proved) has it.
 
 ### What isn't
 
@@ -77,7 +78,7 @@ The linker's theorem rests on Rattle's own about compiled programs, `follows_onc
 | | The kernel has | A compiled program needs |
 |---|---|---|
 | Memory | 16 pages of 4 KiB for each process | 4112 bytes of stack beyond what its own frames take, for the compiler's theorem to say anything |
-| Code and constants | 128 KiB for each program, of which the last 4 KiB are always filler | about 48 KiB for init or the server, filler included |
+| Code and constants | 128 KiB for each program, of which the last 4 KiB are always filler | about 48 KiB for each of ours, filler included |
 | Variables | pages that start as zeros | any that the program has |
 
 - **Code.** Most of it isn't the program's own. It brings all of the runtime for generic code, about 27 KiB, which the compiler's theorem asks for whether a program needs it or not. It is also compiled without optimizing.

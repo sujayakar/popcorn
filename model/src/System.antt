@@ -4,11 +4,14 @@
 -- Each process has its own memory, and a table of the ends of channels that it holds. An end is
 -- never copied: whoever sends it no longer has it. So a channel always has at most one sender and one
 -- receiver, and the ends that a process holds are all that it can affect.
+--
+-- It is the same with the ports of the machine's devices. A process may have the right to some, and no other process
+-- can use those. It can only give such a right to a process that it makes, and has it back once that has ended.
 
 from PopcornModel.Names use Name, put
-from PopcornModel.Tables use Table, add, contents, first_in, is_empty_at, look, pick, set
+from PopcornModel.Tables use Table, add, contents, first_in, is_empty_at, listed, look, pick, set
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
-from native.Bool use leb
+from native.Bool use eqb, leb, ltb
 from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -44,6 +47,81 @@ pub record Channel (Words : Type 0) : Type 0 where
   pub has_sender : Bool
   pub has_receiver : Bool
 
+-- ### Devices
+
+-- These ports, one after another.
+pub record Range : Type 0 where
+  pub first : ℕ
+  pub size : ℕ
+
+pub data Right : Type 0 where
+  held : Range → Right
+  -- The child at this place has it now, or has given it to a child of its own. This keeps the place for it.
+  lent : (child : ℕ) → Range → Right
+
+-- What a device sees of a process: it has written a byte to a port, or has read one that the device chose.
+pub data Use : Type 0 where
+  wrote : (port byte : ℕ) → Use
+  read : (port byte : ℕ) → Use
+
+-- What each process does with its table of them.
+
+unfoldable pub if_held : Option Right → Option Right
+if_held (some (held range)) = some (held range)
+if_held _ = none
+
+-- What a new process gets of its maker's.
+unfoldable pub given : (chosen : ℕ → Bool) → Table Right → Table Right
+given _ [] = []
+given chosen (it ∷ rest) =
+    cond (chosen 0) (if_held it) none ∷ given (λ place. chosen (place + 1)) rest
+
+unfoldable pub as_lent : (child : ℕ) → Option Right → Option Right
+as_lent child (some (held range)) = some (lent child range)
+as_lent _ it = it
+
+-- And what its maker still has.
+unfoldable pub lend : (child : ℕ) (chosen : ℕ → Bool) → Table Right → Table Right
+lend _ _ [] = []
+lend child chosen (it ∷ rest) =
+    cond (chosen 0) (as_lent child it) it ∷ lend child (λ place. chosen (place + 1)) rest
+
+unfoldable pub if_back : (child : ℕ) → Option Right → Option Right
+if_back child (some (lent to range)) = some (cond (eqb to child) (held range) (lent to range))
+if_back _ it = it
+
+-- Once that child has ended.
+unfoldable pub back_from : (child : ℕ) → Table Right → Table Right
+back_from _ [] = []
+back_from child (it ∷ rest) = if_back child it ∷ back_from child rest
+
+-- The port that a process means, if it may use that.
+unfoldable pub port_in : Option Right → (offset : ℕ) → Option ℕ
+port_in (some (held range)) offset = cond (ltb offset range.size) (some (range.first + offset)) none
+port_in _ _ = none
+
+-- The table with the first so many ports at that place, and the others in the first empty one, and which that is.
+unfoldable pub halves : (place size : ℕ) → Option Right → Table Right → Option (ℕ × Table Right)
+halves place size (some (held range)) rights =
+    cond (leb 1 size && ltb size range.size)
+      (add (held (record { first = range.first + size; size = range.size - size }))
+        (set place (some (held (record { first = range.first; size = size }))) rights))
+      none
+halves _ _ _ _ = none
+
+unfoldable pub all_read : (port : ℕ) (bytes : List ℕ) → List Use
+all_read _ [] = []
+all_read port (byte ∷ rest) = read port byte ∷ all_read port rest
+
+unfoldable pub all_wrote : (port : ℕ) (bytes : List ℕ) → List Use
+all_wrote _ [] = []
+all_wrote port (byte ∷ rest) = wrote port byte ∷ all_wrote port rest
+
+-- It asks for a port that it may use.
+abbrev pub uses_port : (ℕ → List Use) → Option ℕ → List Use
+uses_port _ none = []
+uses_port how (some port) = how port
+
 -- ## What a process may ask for
 
 pub record Estate (Registers : Type 0) : Type 0 where
@@ -51,6 +129,8 @@ pub record Estate (Registers : Type 0) : Type 0 where
   -- The new process gets these places of its maker's tables, and its maker loses them.
   pub pages : ℕ → Bool
   pub handles : ℕ → Bool
+  -- It has these until the new process has ended. Then they are its maker's again.
+  pub rights : ℕ → Bool
   pub budget : Resource → ℕ
 
 -- A handle is a place in the table of ends.
@@ -67,6 +147,12 @@ pub data Call (Registers Words : Type 0) : Type 0 where
   allocate : (place : ℕ) → Call Registers Words
   free : (place : ℕ) → Call Registers Words
   exit : (status : ℕ) → Call Registers Words
+  -- A right is a place in the table of rights, and a port is so far behind its first. All the bytes go through that one
+  -- port, one after another.
+  read_port : (right offset count : ℕ) → Call Registers Words
+  write_port : (right offset : ℕ) (bytes : List ℕ) → Call Registers Words
+  -- Makes two rights of one. The first keeps its place, and has so many ports.
+  split : (right size : ℕ) → Call Registers Words
 
 -- How a process has ended.
 pub data Ending : Type 0 where
@@ -86,6 +172,10 @@ pub data Answer (Words : Type 0) : Type 0 where
   received : Words → (passed : Option ℕ) → Answer Words
   -- The child has ended like this.
   ended : Ending → Answer Words
+  -- The device has answered these.
+  heard : (bytes : List ℕ) → Answer Words
+  -- The second right is at this place.
+  placed : (right : ℕ) → Answer Words
 
 -- A process runs whatever is in its memory. All that is said of the code is that it can only read
 -- and write its own registers and pages, and make calls.
@@ -107,6 +197,8 @@ pub record Processor : Type 1 where
   -- interrupted. A choice stands for all of that.
   pub Choice : Type 0
   pub next : Choice → Registers → Table Page → Move Registers Page Words
+  -- The bytes that a device says if this turn asks one, as many as it asks for.
+  pub hears : Choice → ℕ → ℕ
   pub resume : Registers → Answer Words → Registers
   -- How many messages a channel holds.
   pub capacity : ℕ
@@ -118,6 +210,7 @@ mod _ (cpu : Processor) where
     pub registers : cpu.Registers
     pub memory : Table cpu.Page
     pub handles : Table End
+    pub rights : Table Right
     -- What it may still use or give away.
     pub budget : Resource → ℕ
     -- How many processes and channels it has made.
@@ -258,6 +351,17 @@ mod _ (cpu : Processor) where
       cond (leb 1 (me.budget Resource.slot))
         (open_one me name (add (record { side = sending; channel = name }) me.handles)) (refuse me)
 
+  -- ### Rights
+
+  unfoldable pub answer_port : Process → Answer cpu.Words → Option ℕ → Effect
+  answer_port me _ none = refuse me
+  answer_port me it (some _) = alone (answer me it)
+
+  unfoldable pub split_into : Process → Option (ℕ × Table Right) → Effect
+  split_into me none = refuse me
+  split_into me (some (place, rights)) =
+      alone (record (answer me (placed place)) { rights = rights })
+
   -- ### Processes
 
   unfoldable pub child_of : Process → Estate cpu.Registers → Process
@@ -265,6 +369,7 @@ mod _ (cpu : Processor) where
     registers = estate.registers;
     memory = pick estate.pages me.memory;
     handles = pick estate.handles me.handles;
+    rights = given estate.rights me.rights;
     budget = estate.budget;
     made = 0;
     children = pick (λ _. false) me.children;
@@ -277,6 +382,7 @@ mod _ (cpu : Processor) where
   left_after me estate place children = record (answer me (spawned place)) {
     memory = pick (λ place. not (estate.pages place)) me.memory;
     handles = pick (λ place. not (estate.handles place)) me.handles;
+    rights = lend place estate.rights me.rights;
     budget =
         pays Resource.page (estate.budget Resource.page)
           (pays Resource.slot (estate.budget Resource.slot + 1) me.budget);
@@ -310,6 +416,7 @@ mod _ (cpu : Processor) where
         gains Resource.page (it.budget Resource.page)
           (gains Resource.slot (it.budget Resource.slot + 1) me.budget);
     children = set place none me.children;
+    rights = back_from place me.rights;
   }
 
   unfoldable pub wait_for : Process → (place : ℕ) → (ℕ → Process) → Option ℕ → Effect
@@ -355,34 +462,41 @@ mod _ (cpu : Processor) where
   -- ### Turns
 
   unfoldable pub on_call :
-      Name
+      (from_device : ℕ → ℕ)
+      → Name
       → Process
       → (Name → Channel cpu.Words)
       → (ℕ → Process)
       → Call cpu.Registers cpu.Words
       → Effect
-  on_call _ me channels _ (Call.send handle words passed) =
+  on_call _ _ me channels _ (Call.send handle words passed) =
       send_to me channels words passed (look handle me.handles)
-  on_call _ me channels _ (Call.receive handle) = receive_from me channels (look handle me.handles)
-  on_call _ me _ _ (Call.close handle) = close_at me handle (look handle me.handles)
-  on_call self me _ _ Call.connect = open_new me (me.made ∷ self)
-  on_call _ me _ _ (Call.spawn estate) = spawn_new me estate
-  on_call _ me _ children (Call.wait place) = wait_for me place children (look place me.children)
-  on_call _ me _ _ (Call.allocate place) = allocate_at me place
-  on_call _ me _ _ (Call.free place) = free_at me place (look place me.memory)
-  on_call _ me _ _ (Call.exit status) = end_it me (exited status)
+  on_call _ _ me channels _ (Call.receive handle) = receive_from me channels (look handle me.handles)
+  on_call _ _ me _ _ (Call.close handle) = close_at me handle (look handle me.handles)
+  on_call _ self me _ _ Call.connect = open_new me (me.made ∷ self)
+  on_call _ _ me _ _ (Call.spawn estate) = spawn_new me estate
+  on_call _ _ me _ children (Call.wait place) = wait_for me place children (look place me.children)
+  on_call _ _ me _ _ (Call.allocate place) = allocate_at me place
+  on_call _ _ me _ _ (Call.free place) = free_at me place (look place me.memory)
+  on_call _ _ me _ _ (Call.exit status) = end_it me (exited status)
+  on_call bytes _ me _ _ (Call.read_port right offset count) =
+      answer_port me (heard (listed count bytes)) (port_in (look right me.rights) offset)
+  on_call _ _ me _ _ (Call.write_port right offset _) =
+      answer_port me done (port_in (look right me.rights) offset)
+  on_call _ _ me _ _ (Call.split right size) = split_into me (halves right size (look right me.rights) me.rights)
 
   unfoldable pub on_move :
-      Name
+      (from_device : ℕ → ℕ)
+      → Name
       → Process
       → (Name → Channel cpu.Words)
       → (ℕ → Process)
       → Move cpu.Registers cpu.Page cpu.Words
       → Effect
-  on_move _ me _ _ (Move.compute registers writes) =
+  on_move _ _ me _ _ (Move.compute registers writes) =
       alone (record me { registers = registers; memory = rewrite writes me.memory })
-  on_move self me channels children (Move.call it) = on_call self me channels children it
-  on_move _ me _ _ Move.fault = end_it me crashed
+  on_move bytes self me channels children (Move.call it) = on_call bytes self me channels children it
+  on_move _ _ me _ _ Move.fault = end_it me crashed
 
   -- A process that has ended takes back what its children had, once they have ended too.
   unfoldable pub on_end : Process → (ℕ → Process) → Option (ℕ × ℕ) → Effect
@@ -394,7 +508,7 @@ mod _ (cpu : Processor) where
       cpu.Choice → Name → Process → (Name → Channel cpu.Words) → (ℕ → Process) → List End → Effect
   on_turn choice self me channels children [] =
       cond me.is_running
-        (on_move self me channels children (cpu.next choice me.registers me.memory))
+        (on_move (cpu.hears choice) self me channels children (cpu.next choice me.registers me.memory))
         (on_end me children (first_in me.children))
   on_turn _ _ me channels _ (it ∷ rest) = close_one me channels it rest
 
@@ -424,6 +538,28 @@ mod _ (cpu : Processor) where
   run [] old = old
   run ((self, choice) ∷ later) old = run later (turn choice self old)
 
+  -- ### What the devices see
+
+  abbrev pub uses_of : (from_device : ℕ → ℕ) → Table Right → Move cpu.Registers cpu.Page cpu.Words → List Use
+  uses_of bytes rights (Move.call (Call.read_port right offset count)) =
+      uses_port (λ port. all_read port (listed count bytes)) (port_in (look right rights) offset)
+  uses_of _ rights (Move.call (Call.write_port right offset bytes)) =
+      uses_port (λ port. all_wrote port bytes) (port_in (look right rights) offset)
+  uses_of _ _ _ = []
+
+  unfoldable pub uses_on_turn : cpu.Choice → Process → List End → List Use
+  uses_on_turn choice me [] =
+      cond me.is_running (uses_of (cpu.hears choice) me.rights (cpu.next choice me.registers me.memory)) []
+  uses_on_turn _ _ (_ ∷ _) = []
+
+  unfoldable pub uses_by : cpu.Choice → Name → System → List Use
+  uses_by choice self old = uses_on_turn choice (old.processes self) (old.processes self).closing
+
+  -- All that these turns do to the ports, in order.
+  unfoldable pub log : List Turn → System → List Use
+  log [] _ = []
+  log ((self, choice) ∷ later) old = uses_by choice self old ++ log later (turn choice self old)
+
   -- ### The start
 
   unfoldable pub nobody : Process
@@ -431,6 +567,7 @@ mod _ (cpu : Processor) where
     registers = cpu.no_registers;
     memory = [];
     handles = [];
+    rights = [];
     budget = λ _. 0;
     made = 0;
     children = [];

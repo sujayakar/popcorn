@@ -41,11 +41,12 @@ def _image_theorem_impl(ctx):
         "--kernel": ctx.attr.kernel[CachesInfo].caches,
         "--init": ctx.attr.init[CachesInfo].caches,
         "--server": ctx.attr.server[CachesInfo].caches,
+        "--console": ctx.attr.console[CachesInfo].caches,
         "--ulink": ctx.attr.ulink[CachesInfo].caches,
     }
     files = [
         file
-        for program in [ctx.attr.kernel, ctx.attr.init, ctx.attr.server]
+        for program in [ctx.attr.kernel, ctx.attr.init, ctx.attr.server, ctx.attr.console]
         for file in program[OutputGroupInfo].mir.to_list()
     ]
     arguments = ctx.actions.args()
@@ -69,6 +70,7 @@ image_theorem = rule(
     doc = "The theorem about the image that klink makes of our kernel, with the programs from ulink in it, as antt-core prints it.",
     implementation = _image_theorem_impl,
     attrs = {
+        "console": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "game": attr.string(mandatory = True, doc = "The module of `//user/games` that has the game's rules."),
         "init": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "kernel": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),

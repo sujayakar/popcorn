@@ -11,8 +11,12 @@ import sys
 
 PAGE = 4096
 # The compiled programs, in the order in which the kernel has them.
-PROGRAMS = ["init", "server"]
-NUMBERS = {"init": "PopcornModel.Programs.init_one", "server": "PopcornGames.OneServer.server_one"}
+PROGRAMS = ["init", "server", "console"]
+NUMBERS = {
+    "init": "PopcornModel.Programs.init_one",
+    "server": "PopcornGames.OneServer.server_one",
+    "console": "PopcornGames.OneServer.console_one",
+}
 CONTENTS = "Rattle-mir_file-specs.Lemmas.Contents"
 TARGET = '("RattleSpecs.ThisTarget.targeting" "RattleLanguage.Target.x86_64")'
 NAT = '"Prim.Native.Nat.ℕ"'
@@ -71,7 +75,7 @@ def _limits(depth):
 def _crates(statement):
     """The code of all crates that the theorem about a program is about, in its order."""
     code = f'"RattleGenerated.Terms.nil" {{0}} {CODE}'
-    for it in reversed(re.findall(r'"(?:Kernel|InitOf|Server|Linker|Quoted)-[^"]*\.code"', statement)):
+    for it in reversed(re.findall(r'"(?:Kernel|InitOf|Server|Screen|Linker|Quoted)-[^"]*\.code"', statement)):
         code = f'"RattleGenerated.Terms.cons" {{0}} {CODE} {it} ({code})'
     return code
 
@@ -186,6 +190,7 @@ def text(theorems, mirs, called, game):
 
     refl = lambda kind, it: f'("std.Path.refl" {{0}} {kind} {it})'
     rules = f'"PopcornGames.{game}.game"'
+    is_good = f'"PopcornGames.{game}.is_good"'
     for it in PROGRAMS:
         its_limits, its_main, of_it = given[it]
         its_code = f'"Popcorn.{it}.code"'
@@ -201,11 +206,13 @@ def text(theorems, mirs, called, game):
         guarantee = f'"{called(it, f"Rattle-{it}-contracts")}.main-guarantee"'
         claim = f'({guarantee} {{0}} {TARGET} "RattleLinuxInputs.Inputs.no_inputs")'
         number = f'"{NUMBERS[it]}"'
+        # The console is the same in all games.
+        by = f'console_plays_as" {is_good}' if it == "console" else f'plays_as" {rules} {number}'
         theorem(
             f"{it}_plays",
             [*rattle_is_verified, *built("ulink"), *run_of("ulink", it, written[it])],
             f'"PopcornWhole.Shows.PlaysAs" {rules} {number} "Popcorn.{it}.words"',
-            f'"PopcornWhole.Shows.plays_as" {rules} {number} {its_limits} {its_code} {its_main} {claim}'
+            f'"PopcornWhole.Shows.{by} {its_limits} {its_code} {its_main} {claim}'
             f" ({_theorem(theorems[it])} {{0}}) {refl(BOOL, FALSE)} (λ events it. it) (λ status events it. it)"
             f' "Popcorn.{it}.words" {refl(BOOL, TRUE)}'
             f' ("Popcorn.{it}_is_right" Wrote rattle {written[it]} ulinks_sizes ulink wrote_ulink {it} wrote_{it}'
@@ -218,13 +225,13 @@ def text(theorems, mirs, called, game):
         for it in PROGRAMS
     ]
     theorem(
-        "never_shows_abort",
+        "shows_only_lines",
         [
             *rattle_is_verified, *built("ulink"), *[line for it in PROGRAMS for line in run_of("ulink", it, written[it])],
             file("image"), *built("klink"), *run_of("klink", "kernel", "image"),
         ],
-        f'"Cores.Screen.NeverShowsAbort" {compiled} image',
-        f'"PopcornWhole.Shows.of_one_server" "PopcornGames.{game}.is_good" "Popcorn.init.words" "Popcorn.server.words" image'
+        f'"Cores.Screen.ShowsOnly" {compiled} ("PopcornWhole.Shows.ShowsLines" {is_good}) image',
+        f'"PopcornWhole.Shows.of_one_server" {is_good} {" ".join(_named(f"{it}.words") for it in PROGRAMS)} image'
         f" {' '.join(plays)}"
         ' ("Popcorn.image_is_correct" Wrote rattle image klinks_sizes klink wrote_klink kernel wrote_kernel'
         " ran_klink_on_kernel)",

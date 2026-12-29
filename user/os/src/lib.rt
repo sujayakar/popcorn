@@ -33,6 +33,22 @@ pub struct Child {
     pub place: usize,
 }
 
+/// A place in the process's table of rights to ports.
+#[derive(Clone, Copy)]
+pub struct Right {
+    pub place: usize,
+}
+
+impl Right {
+    /// Its bit in an `Estate`
+    #[total]
+    pub fn bit(self) -> usize
+        ensures { result ≡ specs.right_bit self }
+    {
+        1u64.wrapping_shl((self.place % 64) as u32) as usize
+    }
+}
+
 /// Why a call has done nothing.
 #[derive(Clone, Copy)]
 pub enum Refusal {
@@ -58,6 +74,8 @@ pub struct Estate {
     pub page_budget: usize,
     /// and how many channels and processes it may make.
     pub slot_budget: usize,
+    /// The bits of its rights to ports, which it has at the same places. They come back when it has ended.
+    pub rights: usize,
 }
 
 /// A message's four words.
@@ -106,7 +124,7 @@ pub fn spawn(program: usize, estate: Estate) -> Result<Child, Refusal>
     always io { specs.Own (specs.Spawns program estate io.old) io.log }
     ensures io { (it : specs.Spawns program estate io.old io.new) × (result ≡ specs.spawned it.call) }
 {
-    let number = check(start(program, estate.handles, estate.page_budget, estate.slot_budget))?;
+    let number = check(start(program, estate.handles, estate.page_budget, estate.slot_budget, estate.rights))?;
     Ok(Child { place: number })
 }
 
@@ -117,6 +135,32 @@ pub fn wait(child: Child) -> Result<Ending, Refusal>
 {
     let number = check(await_end(child.place))?;
     Ok(if number < 256 { Ending::Exited(number) } else { Ending::Crashed })
+}
+
+/// Reads this port of those up to four times, and gives the bytes as a number, the first one lowest.
+pub fn read(right: Right, offset: usize, count: usize) -> Result<usize, Refusal>
+    always io { specs.Own (specs.Reads right offset count io.old) io.log }
+    ensures io { (it : specs.Reads right offset count io.old io.new) × (result ≡ specs.bytes_read it.call) }
+{
+    check(read_port(right.place, offset, count))
+}
+
+/// Writes the first so many bytes of these words to the port, up to 16.
+pub fn write(right: Right, offset: usize, count: usize, words: [u64; 2]) -> Result<(), Refusal>
+    always io { specs.Own (specs.Writes right offset count words io.old) io.log }
+    ensures io { (it : specs.Writes right offset count words io.old io.new) × (result ≡ specs.done it.call) }
+{
+    let [a, b] = words;
+    settled(write_port(right.place, offset, count, a as usize, b as usize))
+}
+
+/// Keeps the first so many ports at that place, and gives the place of the others.
+pub fn split(right: Right, size: usize) -> Result<Right, Refusal>
+    always io { specs.Own (specs.Splits right size io.old) io.log }
+    ensures io { (it : specs.Splits right size io.old io.new) × (result ≡ specs.others it.call) }
+{
+    let number = check(split_range(right.place, size))?;
+    Ok(Right { place: number })
 }
 
 /// What to pass on, as the call's second argument.
@@ -221,16 +265,16 @@ fn open_channel() -> isize
 }
 
 /// It gives no pages away, as they are the compiler's.
-fn start(program: usize, handles: usize, pages: usize, slots: usize) -> isize
+fn start(program: usize, handles: usize, pages: usize, slots: usize, rights: usize) -> isize
     panics_only_if { ⊥ }
-    spec { λ run. limited_to (λ _ _ _ _ _. specs.calls_only specs.spawn_name) this-clauses run }
-    always io { specs.Own (specs.Adds (specs.asking specs.spawn_name [ program, handles, 0, pages, slots ]) io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.calls_only specs.spawn_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.spawn_name [ program, handles, 0, pages, slots, rights ]) io.old) io.log }
     ensures io {
-        (it : specs.Adds (specs.asking specs.spawn_name [ program, handles, 0, pages, slots ]) io.old io.new)
+        (it : specs.Adds (specs.asking specs.spawn_name [ program, handles, 0, pages, slots, rights ]) io.old io.new)
         × (result ≡ it.call.result)
     }
 {
-    unsafe { raw_spawn(program, handles, 0, pages, slots) }
+    unsafe { raw_spawn(program, handles, 0, pages, slots, rights) }
 }
 
 fn await_end(child: usize) -> isize
@@ -243,6 +287,42 @@ fn await_end(child: usize) -> isize
     }
 {
     unsafe { raw_wait(child) }
+}
+
+fn read_port(right: usize, offset: usize, count: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.calls_only specs.read_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.read_name [ right, offset, count ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.read_name [ right, offset, count ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_read_port(right, offset, count) }
+}
+
+fn write_port(right: usize, offset: usize, count: usize, a: usize, b: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.calls_only specs.write_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.write_name [ right, offset, count, a, b ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.write_name [ right, offset, count, a, b ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_write_port(right, offset, count, a, b) }
+}
+
+fn split_range(right: usize, size: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _. specs.calls_only specs.split_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.split_name [ right, size ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.split_name [ right, size ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_split(right, size) }
 }
 
 #[system_call = "receive"]
@@ -258,7 +338,16 @@ unsafe fn raw_close(handle: usize) -> isize;
 unsafe fn raw_connect() -> isize;
 
 #[system_call = "spawn"]
-unsafe fn raw_spawn(program: usize, handles: usize, given: usize, pages: usize, slots: usize) -> isize;
+unsafe fn raw_spawn(program: usize, handles: usize, given: usize, pages: usize, slots: usize, rights: usize) -> isize;
 
 #[system_call = "wait"]
 unsafe fn raw_wait(child: usize) -> isize;
+
+#[system_call = "read_port"]
+unsafe fn raw_read_port(right: usize, offset: usize, count: usize) -> isize;
+
+#[system_call = "write_port"]
+unsafe fn raw_write_port(right: usize, offset: usize, count: usize, a: usize, b: usize) -> isize;
+
+#[system_call = "split"]
+unsafe fn raw_split(right: usize, size: usize) -> isize;

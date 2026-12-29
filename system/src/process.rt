@@ -3,9 +3,11 @@
 use crate::channel::{CAPACITY, Channel, End, Side};
 use crate::passing;
 use crate::passing::{PLACES, Received, Sent};
+use crate::rights::{Range, Rights};
 use crate::table::Table;
 use core::marker::Model;
 
+ghost { from PopcornModel.System use port_in };
 ghost { from PopcornModel.Tables use first_in, look };
 ghost { from native.Bool use leb };
 
@@ -21,6 +23,8 @@ pub struct Budget {
 pub struct Estate {
     pub pages: u16,
     pub handles: u16,
+    /// These come back once the new process has ended.
+    pub rights: u16,
     pub budget: Budget,
 }
 
@@ -34,6 +38,7 @@ pub enum Ending {
 #[derive(Drop)]
 pub struct Process {
     handles: Table<End, PLACES>,
+    rights: Rights,
     /// Those whose budgets it doesn't have back.
     children: Table<u32, PLACES>,
     budget: Budget,
@@ -49,18 +54,19 @@ pub struct Process {
 impl Model for Process {
     ghost Value = { specs.process.Process };
     ghost Process = {
-        λ handles children budget is_running ending left last.
-          specs.process.standing handles children budget is_running ending left last
+        λ handles rights children budget is_running ending left last.
+          specs.process.standing handles rights children budget is_running ending left last
     };
 }
 
 impl Process {
-    /// The first one.
-    pub fn first(budget: Budget) -> Process
-        ensures { result ≡ specs.process.first budget }
+    /// The first one, which gets these ports.
+    pub fn first(budget: Budget, ports: Range) -> Process
+        ensures { result ≡ specs.process.first budget (specs.rights.to_range ports) }
     {
         Process {
             handles: Table::new(),
+            rights: Rights::of(ports),
             children: Table::new(),
             budget,
             is_running: true,
@@ -159,6 +165,22 @@ impl Process {
         passing::connect(&mut self.handles, &mut self.budget.slots, channel)
     }
 
+    /// The port that is so far behind the first one of that right, if it may use that.
+    pub fn port(&self, right: usize, offset: usize) -> Option<usize>
+        requires { specs.rights.AreSmall (specs.process.Process.rights self.now) }
+        ensures { result ≡ port_in (look right (specs.process.Process.rights self.now)) offset }
+    {
+        self.rights.port(right, offset)
+    }
+
+    /// Makes two rights of one, and says where the second is.
+    pub fn split(&mut self, right: usize, size: usize) -> Option<usize>
+        requires { specs.rights.AreSmall (specs.process.Process.rights self.old) }
+        ensures { specs.process.with_split self.old right size ≡ (result, self.new) }
+    {
+        self.rights.split(right, size)
+    }
+
     /// Makes a process, which the kernel will keep at `child`, and says which child of this one it is. If it
     /// has no room for one more or can't afford it, nothing has changed.
     pub fn spawn(&mut self, estate: Estate, child: u32) -> Option<(usize, Process)>
@@ -173,6 +195,7 @@ impl Process {
         self.budget.slots -= estate.budget.slots + 1;
         let made = Process {
             handles: self.handles.give(estate.handles),
+            rights: self.rights.lend(estate.rights, place),
             children: Table::new(),
             budget: estate.budget,
             is_running: true,
@@ -223,6 +246,7 @@ impl Process {
         ensures { self.new ≡ specs.process.with_back self.old place budget }
     {
         self.children.take(place);
+        self.rights.take_back(place);
         self.budget.pages += budget.pages;
         self.budget.slots += budget.slots + 1;
     }

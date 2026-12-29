@@ -2,14 +2,16 @@
 -- may exit, and what is true of each process whenever it has its turn. Then each program is proved to keep to that,
 -- supposing that what it receives does.
 
+from PopcornModel.Holdings use all_of, covered
 from PopcornModel.Isolation use Each
 from PopcornModel.Names use Name
 from PopcornModel.System use
-    Answer, Call, End, Ending, Estate, Message, Move, Process, Processor, Side, System, rewrite, sender_of
+    Answer, Call, End, Ending, Estate, Message, Move, Process, Processor, Right, Side, System, back_from, given,
+    halves, lend, port_in, rewrite, sender_of
 from PopcornModel.Tables use Table, add, contents, look, pick, set
 from Prim.Native.Nat use ℕ, ◌+◌
 from std.Bool use Bool, false, not, true
-from std.List use List, ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 from std.Path use ◌≡◌
@@ -20,6 +22,7 @@ pub record Known (cpu : Processor) : Type 0 where
   pub registers : cpu.Registers
   pub memory : Table cpu.Page
   pub handles : Table End
+  pub rights : Table Right
   pub children : Table ℕ
   pub made : ℕ
 
@@ -28,6 +31,7 @@ known it = record {
   registers = it.registers;
   memory = it.memory;
   handles = it.handles;
+  rights = it.rights;
   children = it.children;
   made = it.made;
 }
@@ -37,118 +41,152 @@ abbrev pub EndsWell : (Exits : Name → (status : ℕ) → Type 0) → Name → 
 EndsWell Exits name (Ending.exited status) = Exits name status
 EndsWell _ _ Ending.crashed = Unit
 
-mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Exits : Name → (status : ℕ) → Type 0)
-    (Is : Name → Known cpu → Type 0) where
-  abbrev pub answered : Known cpu → Answer cpu.Words → Known cpu
-  answered me it = record me { registers = cpu.resume me.registers it }
+-- What it knows once a call has been answered. Only its registers change.
+abbrev pub answered : {cpu : Processor} → Known cpu → Answer cpu.Words → Known cpu
+answered {cpu} me it = record me { registers = cpu.resume me.registers it }
 
+-- What is promised of a system.
+pub record Promises (cpu : Processor) : Type 1 where
+  -- What may be sent on each channel
+  pub May : Name → Message cpu.Words → Type 0
+  -- What may be written to each port at once
+  pub Tells : (port : ℕ) → (bytes : List ℕ) → Type 0
+  -- With what status each process may exit
+  pub Exits : Name → (status : ℕ) → Type 0
+  -- What is true of each process whenever it has its turn
+  pub Is : Name → Known cpu → Type 0
+
+mod _ {cpu : Processor} (promises : Promises cpu) where
   mod _ (self : Name) (me : Known cpu) where
     abbrev pub AfterPassing : Name → cpu.Words → (place : ℕ) → Option End → Type 0
     AfterPassing name words place (some (record { side = Side.sending; channel = passed })) =
-        May name (record { words = words; passed = some passed })
-        × Is self (record (answered me Answer.done) { handles = set place none me.handles })
-    AfterPassing _ _ _ _ = Is self (answered me Answer.refused)
+        promises.May name (record { words = words; passed = some passed })
+        × promises.Is self (record (answered me Answer.done) { handles = set place none me.handles })
+    AfterPassing _ _ _ _ = promises.Is self (answered me Answer.refused)
 
     abbrev pub AfterSending : cpu.Words → Option ℕ → Option End → Type 0
-    AfterSending _ _ none = Is self (answered me Answer.refused)
+    AfterSending _ _ none = promises.Is self (answered me Answer.refused)
     AfterSending _ _ (some (record { side = Side.receiving; channel = _ })) =
-        Is self (answered me Answer.refused)
+        promises.Is self (answered me Answer.refused)
     AfterSending words none (some (record { side = Side.sending; channel = name })) =
-        Is self (answered me Answer.closed)
-        × May name (record { words = words; passed = none })
-        × Is self (answered me Answer.done)
+        promises.Is self (answered me Answer.closed)
+        × promises.May name (record { words = words; passed = none })
+        × promises.Is self (answered me Answer.done)
     AfterSending words (some place) (some (record { side = Side.sending; channel = name })) =
-        Is self (answered me Answer.closed) × AfterPassing name words place (look place me.handles)
+        promises.Is self (answered me Answer.closed) × AfterPassing name words place (look place me.handles)
 
     abbrev pub AfterTaking : cpu.Words → Option (ℕ × Table End) → Type 0
-    AfterTaking _ none = Is self (answered me Answer.refused)
+    AfterTaking _ none = promises.Is self (answered me Answer.refused)
     AfterTaking words (some (place, handles)) =
-        Is self (record (answered me (Answer.received words (some place))) { handles = handles })
+        promises.Is self (record (answered me (Answer.received words (some place))) { handles = handles })
 
     abbrev pub AfterMessage : Message cpu.Words → Type 0
     AfterMessage (record { words = words; passed = none }) =
-        Is self (answered me (Answer.received words none))
+        promises.Is self (answered me (Answer.received words none))
     AfterMessage (record { words = words; passed = some passed }) =
         AfterTaking words (add (sender_of passed) me.handles)
 
     abbrev pub AfterReceiving : Option End → Type 0
-    AfterReceiving none = Is self (answered me Answer.refused)
+    AfterReceiving none = promises.Is self (answered me Answer.refused)
     AfterReceiving (some (record { side = Side.sending; channel = _ })) =
-        Is self (answered me Answer.refused)
+        promises.Is self (answered me Answer.refused)
     AfterReceiving (some (record { side = Side.receiving; channel = name })) =
-        Is self (answered me Answer.closed)
-        × ((message : Message cpu.Words) → May name message → AfterMessage message)
+        promises.Is self (answered me Answer.closed)
+        × ((message : Message cpu.Words) → promises.May name message → AfterMessage message)
 
     abbrev pub AfterClosing : (place : ℕ) → Option End → Type 0
-    AfterClosing _ none = Is self (answered me Answer.refused)
+    AfterClosing _ none = promises.Is self (answered me Answer.refused)
     AfterClosing place (some _) =
-        Is self (record (answered me Answer.done) { handles = set place none me.handles })
+        promises.Is self (record (answered me Answer.done) { handles = set place none me.handles })
 
     abbrev pub AfterOpening : (sender : ℕ) → Option (ℕ × Table End) → Type 0
-    AfterOpening _ none = Is self (answered me Answer.refused)
+    AfterOpening _ none = promises.Is self (answered me Answer.refused)
     AfterOpening sender (some (receiver, handles)) =
-        Is self (record (answered me (Answer.opened sender receiver)) {
+        promises.Is self (record (answered me (Answer.opened sender receiver)) {
           handles = handles;
           made = me.made + 1;
         })
 
     abbrev pub AfterConnecting : Option (ℕ × Table End) → Type 0
-    AfterConnecting none = Is self (answered me Answer.refused)
+    AfterConnecting none = promises.Is self (answered me Answer.refused)
     AfterConnecting (some (sender, handles)) =
         AfterOpening sender
           (add (record { side = Side.receiving; channel = me.made ∷ self }) handles)
 
     -- The new process has to be what one said, too.
     abbrev pub AfterSpawning : Estate cpu.Registers → Option (ℕ × Table ℕ) → Type 0
-    AfterSpawning _ none = Is self (answered me Answer.refused)
+    AfterSpawning _ none = promises.Is self (answered me Answer.refused)
     AfterSpawning estate (some (place, children)) =
-        Is self (record (answered me (Answer.spawned place)) {
+        promises.Is self (record (answered me (Answer.spawned place)) {
           memory = pick (λ place. not (estate.pages place)) me.memory;
           handles = pick (λ place. not (estate.handles place)) me.handles;
+          rights = lend place estate.rights me.rights;
           children = children;
           made = me.made + 1;
         })
-        × Is (me.made ∷ self) (record {
+        × promises.Is (me.made ∷ self) (record {
           registers = estate.registers;
           memory = pick estate.pages me.memory;
           handles = pick estate.handles me.handles;
+          rights = given estate.rights me.rights;
           children = pick (λ _. false) me.children;
           made = 0;
         })
 
     abbrev pub AfterWaiting : (place : ℕ) → Option ℕ → Type 0
-    AfterWaiting _ none = Is self (answered me Answer.refused)
+    AfterWaiting _ none = promises.Is self (answered me Answer.refused)
     AfterWaiting place (some child) =
         (ending : Ending)
-        → EndsWell Exits (child ∷ self) ending
-        → Is self (record (answered me (Answer.ended ending)) { children = set place none me.children })
+        → EndsWell promises.Exits (child ∷ self) ending
+        → promises.Is self (record (answered me (Answer.ended ending)) {
+          children = set place none me.children;
+          rights = back_from place me.rights;
+        })
 
     abbrev pub AfterFreeing : (place : ℕ) → Option cpu.Page → Type 0
-    AfterFreeing _ none = Is self (answered me Answer.refused)
+    AfterFreeing _ none = promises.Is self (answered me Answer.refused)
     AfterFreeing place (some _) =
-        Is self (record (answered me Answer.done) { memory = set place none me.memory })
+        promises.Is self (record (answered me Answer.done) { memory = set place none me.memory })
+
+    -- Nothing is promised of what a device says.
+    abbrev pub AfterReading : Option ℕ → Type 0
+    AfterReading none = promises.Is self (answered me Answer.refused)
+    AfterReading (some _) = (bytes : List ℕ) → promises.Is self (answered me (Answer.heard bytes))
+
+    abbrev pub AfterWriting : List ℕ → Option ℕ → Type 0
+    AfterWriting _ none = promises.Is self (answered me Answer.refused)
+    AfterWriting bytes (some port) = promises.Tells port bytes × promises.Is self (answered me Answer.done)
+
+    abbrev pub AfterSplitting : Option (ℕ × Table Right) → Type 0
+    AfterSplitting none = promises.Is self (answered me Answer.refused)
+    AfterSplitting (some (place, rights)) =
+        promises.Is self (record (answered me (Answer.placed place)) { rights = rights })
 
     abbrev pub AfterCall : Call cpu.Registers cpu.Words → Type 0
     AfterCall (Call.send handle words passed) = AfterSending words passed (look handle me.handles)
     AfterCall (Call.receive handle) = AfterReceiving (look handle me.handles)
     AfterCall (Call.close handle) = AfterClosing handle (look handle me.handles)
     AfterCall Call.connect =
-        Is self (answered me Answer.refused)
+        promises.Is self (answered me Answer.refused)
         × AfterConnecting
             (add (record { side = Side.sending; channel = me.made ∷ self }) me.handles)
     AfterCall (Call.spawn estate) =
-        Is self (answered me Answer.refused) × AfterSpawning estate (add me.made me.children)
+        promises.Is self (answered me Answer.refused) × AfterSpawning estate (add me.made me.children)
     AfterCall (Call.wait place) = AfterWaiting place (look place me.children)
     AfterCall (Call.allocate place) =
-        Is self (answered me Answer.refused)
-        × Is self
+        promises.Is self (answered me Answer.refused)
+        × promises.Is self
             (record (answered me Answer.done) { memory = set place (some cpu.blank) me.memory })
     AfterCall (Call.free place) = AfterFreeing place (look place me.memory)
-    AfterCall (Call.exit status) = Exits self status
+    AfterCall (Call.exit status) = promises.Exits self status
+    AfterCall (Call.read_port right offset _) = AfterReading (port_in (look right me.rights) offset)
+    AfterCall (Call.write_port right offset bytes) =
+        AfterWriting bytes (port_in (look right me.rights) offset)
+    AfterCall (Call.split right size) = AfterSplitting (halves right size (look right me.rights) me.rights)
 
     abbrev pub After : Move cpu.Registers cpu.Page cpu.Words → Type 0
     After (Move.compute registers writes) =
-        Is self (record me { registers = registers; memory = rewrite cpu writes me.memory })
+        promises.Is self (record me { registers = registers; memory = rewrite cpu writes me.memory })
     After (Move.call it) = AfterCall it
     After Move.fault = Unit
 
@@ -158,15 +196,15 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Exits : N
   KeepsTo Real self =
       (choice : cpu.Choice)
       → Real choice
-      → (me : Known cpu) → Is self me
+      → (me : Known cpu) → promises.Is self me
       → After self me (cpu.next choice me.registers me.memory)
 
   pub record IsKept (system : System cpu) : Type 0 where
     pub processes : (name : Name)
         → (system.processes name).is_running ≡ true
-        → Is name (known (system.processes name))
-    pub channels : (name : Name) → Each (May name) (system.channels name).queue
-    pub endings : (name : Name) → EndsWell Exits name (system.processes name).ending
+        → promises.Is name (known (system.processes name))
+    pub channels : (name : Name) → Each (promises.May name) (system.channels name).queue
+    pub endings : (name : Name) → EndsWell promises.Exits name (system.processes name).ending
 
 -- The hardware may make all the choices in these turns.
 abbrev pub AreReal :
@@ -179,22 +217,33 @@ abbrev pub When : Bool → (A B : Type 0) → Type 0
 When true A _ = A
 When false _ B = B
 
--- Some processes may run any code at all. Some channels are open to them, and all that they hold are ends
--- of those.
+-- Some processes may run any code at all. Some channels and ports are open to them, and all that they hold are ends of
+-- those channels, and rights to those ports.
 abbrev pub PassesOpen : (is_open : Name → Bool) → Option Name → Type 0
 PassesOpen _ none = Unit
 PassesOpen is_open (some name) = is_open name ≡ true
 
-mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Message cpu.Words → Type 0)
-    (Exits : Name → (status : ℕ) → Type 0) (Is : Name → Known cpu → Type 0) where
-  abbrev pub MayAnyone : Name → Message cpu.Words → Type 0
-  MayAnyone name message =
-      When (is_open name) (PassesOpen is_open message.passed) (May name message)
+-- These rights are to no port that isn't free.
+abbrev pub OnlyFree : (is_free : ℕ → Bool) → Table Right → Type 0
+OnlyFree is_free rights = (port : ℕ) → is_free port ≡ false → all_of (covered port) rights ≡ 0
 
-  abbrev pub ExitsAnyone : Name → (status : ℕ) → Type 0
-  ExitsAnyone name status = When (is_proved name) (Exits name status) Unit
+abbrev pub HoldsOpen : (is_open : Name → Bool) (is_free : ℕ → Bool) → Table End → Table Right → Type 0
+HoldsOpen is_open is_free handles rights =
+    Each (λ (it : End). is_open it.channel ≡ true) (contents handles) × OnlyFree is_free rights
 
-  abbrev pub IsAnyone : Name → Known cpu → Type 0
-  IsAnyone name it =
-      When (is_proved name) (Is name it)
-        (Each (λ (it : End). is_open it.channel ≡ true) (contents it.handles))
+mod _ (is_proved is_open : Name → Bool) (is_free : ℕ → Bool) where
+  -- The same promises, where some processes make none.
+  abbrev pub beside_anyone : {cpu : Processor} → Promises cpu → Promises cpu
+  beside_anyone promises = record {
+    May = λ name message. When (is_open name) (PassesOpen is_open message.passed) (promises.May name message);
+    Tells = λ port bytes. When (is_free port) Unit (promises.Tells port bytes);
+    Exits = λ name status. When (is_proved name) (promises.Exits name status) Unit;
+    Is = λ name it. When (is_proved name) (promises.Is name it) (HoldsOpen is_open is_free it.handles it.rights);
+  }
+
+-- ## Texts
+
+-- This text consists of pieces like that.
+pub data MadeOf (IsPiece : List ℕ → Type 0) : List ℕ → Type 0 where
+  no_more : MadeOf IsPiece []
+  and_more : {piece rest : List ℕ} → IsPiece piece → MadeOf IsPiece rest → MadeOf IsPiece (piece ++ rest)

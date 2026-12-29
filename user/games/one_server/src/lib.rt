@@ -5,32 +5,99 @@
 
 ghost { from Rattle.os.specs use Own };
 
-use os::{Estate, Handle, Refusal, close, connect, receive, send, spawn};
+use os::{Child, Estate, Handle, Refusal, Right, close, connect, receive, send, spawn, wait};
 
 /// The programs, by their places in the kernel's image. Whatever was typed is there too.
 const TYPED: usize = 0;
 const SERVER: usize = 2;
+const CONSOLE: usize = 3;
 
 // ---- Init
 
-/// Starts a server, and whatever was typed, which may only send the server requests. What the server says then comes by
-/// this handle.
+/// The serial line. Init has it from the start.
+const LINE: Right = Right { place: 0 };
+
+/// What init needs once it has started the others.
+#[derive(Clone, Copy)]
+pub struct Game {
+    /// What the server says comes by this,
+    pub results: Handle,
+    /// and what goes here is shown on the screen, by the console.
+    pub lines: Handle,
+    pub console: Child,
+}
+
+/// Starts the console, a server, and whatever was typed, which may only send the server requests.
 ///
 /// This is fair in each of these games, so it needn't know which it is.
-pub fn start() -> Result<Handle, Refusal>
+pub fn start() -> Result<Game, Refusal>
     requires io { [] ≡ io.old }
     always io { Own specs.IsFairForInit io.log }
-    ensures io { elim result [ Ok results ↦ specs.IsListening results io.new | Err _ ↦ ⊤ ] }
+    ensures io { elim result [ Ok game ↦ specs.IsListening game.results game.lines io.new | Err _ ↦ ⊤ ] }
 {
     let (ask, requests) = connect()?;
     let (tell, results) = connect()?;
+    let (lines, to_show) = connect()?;
+
+    let handles = to_show.bit();
+    let rights = LINE.bit();
+    let console = spawn(CONSOLE, Estate { handles, page_budget: 16, slot_budget: 0, rights })?;
 
     let handles = requests.bit() | tell.bit();
-    spawn(SERVER, Estate { handles, page_budget: 16, slot_budget: 0 })?;
+    spawn(SERVER, Estate { handles, page_budget: 16, slot_budget: 0, rights: 0 })?;
 
     let handles = ask.bit();
-    spawn(TYPED, Estate { handles, page_budget: 64, slot_budget: 32 })?;
-    Ok(results)
+    spawn(TYPED, Estate { handles, page_budget: 64, slot_budget: 32, rights: 0 })?;
+    Ok(Game { results, lines, console })
+}
+
+/// Has the console show this number, which has to be one that init may count on.
+pub fn show(game: Game, number: u64) -> Result<(), Refusal>
+    requires io { specs.IsListening game.results game.lines io.old }
+    always io { Own (specs.IsFairToShow number) io.log }
+    ensures io { specs.IsListening game.results game.lines io.new }
+{
+    let [count, a, b] = line_of(number);
+    send(game.lines, [count, a, b, 0], None)
+}
+
+/// Lets the console show what it still has, and waits until it has done so.
+pub fn finish(game: Game)
+    always io { Own specs.IsFairForInit io.log }
+{
+    let _ = close(game.lines);
+    let _ = wait(game.console);
+}
+
+const NEWLINE: u128 = 10;
+
+/// The first number that doesn't fit into a line
+const TOO_BIG: u64 = 1_000_000_000_000_000;
+
+/// A line with this number, as the console takes it: how long it is, and then its bytes in two words.
+#[total]
+fn line_of(number: u64) -> [u64; 3]
+    ensures { specs.IsLineWith number result }
+{
+    if number >= TOO_BIG {
+        // "\na big number"
+        return [13, 0x6e20_6769_6220_610a, 0x72_6562_6d75];
+    }
+
+    // It writes them from the end.
+    let mut text: u128 = 0;
+    let mut count = 0;
+    let mut left = number;
+    loop {
+        text = text * 256 + (48 + left % 10) as u128;
+        count += 1;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    text = text * 256 + NEWLINE;
+    [count + 1, (text % (1 << 64)) as u64, (text >> 64) as u64]
 }
 
 // ---- The server

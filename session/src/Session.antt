@@ -1,24 +1,23 @@
--- What the machine does, from the boot on. It asks at the serial port for the machine code of a process,
--- which may be any code. Then it runs init in ring 3, which may run that, and says at the end how init has ended.
+-- What the machine does, from the boot on. It asks at the serial port for the machine code of a process, which may be
+-- any code. Then it runs init in ring 3, which may run that, and init has the serial port. From there on, all that the
+-- port sees is what the processes do to it. The machine ends with a code that says how init has ended.
 
-from KernelSession.Ports use PortEvent, Setup, read, wrote_byte
-from KernelSession.Protocol use Protocol, after_all, awaits, ends, hears, sends
+from KernelSession.Ports use PortEvent, Setup, wrote_byte
+from KernelSession.Protocol use Protocol, after_all, awaits, ends, gets, hears, sends
 from PopcornModel.Machine use budget_with
 from PopcornModel.Names use Name
-from PopcornModel.Programs use outcome, programs_with
+from PopcornModel.Programs use outcome, programs_with, seen
 from PopcornModel.Promises use AreReal
-from PopcornModel.System use Ending, Resource
-from PopcornModel.X86 use IsRun, Run, listed, words_in
+from PopcornModel.System use Ending, Range, Resource, Use, read as did_read, wrote
+from PopcornModel.X86 use Choice, IsRun, listed, words_in
 use Prim.Native.Char as Char
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
 from native.List use get_or
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-
-
 from std.Path use ◌≡◌
 
 -- ## The serial port
@@ -52,16 +51,10 @@ ends_line key = eqb key 10 || eqb key 13
 abbrev pub bytes_of : (digits : List ℕ) → List ℕ
 bytes_of digits = listed 256 λ i. 16 * get_or digits (2 * i) 0 + get_or digits (2 * i + 1) 0
 
--- ## What it says at the end
-
 abbrev pub greeting : String
 greeting = "Type the machine code of a process, in hex, for init to run:\n"
 
-abbrev pub report_of : Option Ending → String
-report_of none = "\nTime is up, and init still runs.\n"
-report_of (some (Ending.exited zero)) = "\nInit is done, and all is well.\n"
-report_of (some (Ending.exited (suc _))) = "\nInit has aborted.\n"
-report_of (some Ending.crashed) = "\nInit has crashed.\n"
+-- ## How it ends
 
 -- The machine ends with this.
 abbrev pub code_of : Option Ending → ℕ
@@ -74,18 +67,32 @@ code_of (some Ending.crashed) = 2
 
 -- What the protocol leaves open.
 pub record Course : Type 0 where
-  -- Which processes have turns, one after another, and what the processor makes of each.
-  pub order : List (Name × Option Run)
+  -- Which processes have turns, one after another, and what the processor and the devices make of each.
+  pub order : List (Name × Choice)
 
 -- Init may give away 256 pages, and slots for 63 processes and channels.
 abbrev pub budget : Resource → ℕ
 budget = budget_with 256 63
+
+-- It waits for a key, or until it can send, but not for ever. It gives up after so many reads, which take many years.
+abbrev pub patience : ℕ
+patience = 2 ^ 62
+
+-- What the processes do at the ports
+abbrev pub all_uses : List Use → Protocol → Protocol
+all_uses [] then = then
+all_uses (wrote port byte ∷ uses) then = sends port byte (all_uses uses then)
+all_uses (did_read port byte ∷ uses) then = gets port byte (all_uses uses then)
 
 -- All of this is about the ports of one core.
 mod _ (here : Setup) where
   -- What every process can run, once this is typed
   abbrev pub programs_from : (digits : List ℕ) → List (List ℕ)
   programs_from digits = programs_with here.compiled (words_in (bytes_of digits))
+
+  -- Init has all ports of the serial line.
+  abbrev pub line_ports : Range
+  line_ports = record { first = here.line; size = 8 }
 
   -- ## Its parts
 
@@ -105,7 +112,7 @@ mod _ (here : Setup) where
               (sends (here.line + 2) 0x07 (sends (here.line + 4) 0x03 then))))))
 
   abbrev pub print_byte : ℕ → Protocol → Protocol
-  print_byte byte then = awaits line_status can_send (sends data_port byte then)
+  print_byte byte then = awaits line_status can_send patience (sends data_port byte then)
 
   abbrev pub print : List ℕ → Protocol → Protocol
   print [] then = then
@@ -115,7 +122,7 @@ mod _ (here : Setup) where
   -- What comes next depends on the digits.
   unfoldable pub listen : (keys : ℕ) (typed : List ℕ) (then : List ℕ → Protocol) → Protocol
   listen zero typed then = then typed
-  listen (suc keys) typed then = awaits line_status has_key (
+  listen (suc keys) typed then = awaits line_status has_key patience (
       hears data_port λ key. cond (ends_line key) (then typed) (elim (digit_of key) [
         | some digit ↦ print_byte key (listen keys (typed ++ [ digit ]) then)
         | none ↦ print_byte 32 (listen keys typed then)
@@ -128,8 +135,8 @@ mod _ (here : Setup) where
   -- After the last key.
   abbrev pub runs : Course → (digits : List ℕ) → Protocol
   runs course digits =
-      let how = outcome (programs_from digits) budget course.order in
-      print (letters (report_of how)) (last_write (code_of how))
+      all_uses (seen (programs_from digits) budget line_ports course.order)
+        (last_write (code_of (outcome (programs_from digits) budget line_ports course.order)))
 
   abbrev pub session : Course → Protocol
   session course = sets_line (print (letters greeting) (listen 1000 [] (runs course)))
@@ -160,20 +167,3 @@ mod _ (here : Setup) where
       gave_up : (early : List PortEvent) (code : ℕ)
           → early ++ [ wrote_byte here.overflow code ] ≡ events
           → Finishes events
-
-  -- ## What it needs of the serial port
-
-  abbrev pub is_waiting : PortEvent → Bool
-  is_waiting (read port _ _) = eqb port line_status
-  is_waiting _ = false
-
-  -- It never lets the machine wait for more than `limit` events in a row, for a key or until it can send.
-  abbrev pub answers_within : (limit left : ℕ) → List PortEvent → Bool
-  answers_within limit left [] = true
-  answers_within limit left (event ∷ events) =
-      cond (is_waiting event)
-        (elim left [ zero ↦ false | suc less ↦ answers_within limit less events ])
-        (answers_within limit limit events)
-
-  abbrev pub Answers : (limit : ℕ) → List PortEvent → Type 0
-  Answers limit events = answers_within limit limit events ≡ true

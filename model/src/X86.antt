@@ -5,15 +5,15 @@
 -- What a run can do to an image isn't said here. `IsRun` leaves that open, and `../../spec` has what it is.
 
 from PopcornModel.Machine use Ask, Machine
+from PopcornModel.Isolation use Each
 from PopcornModel.System use Answer, Ending
 from PopcornModel.Tables use Table, look
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+unfoldable pub from PopcornModel.Tables use listed
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from native.Bool use eqb, ltb
-from native.List use get_elem?, get_or
+from native.List use get_elem?, get_or, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-
-
 from std.Option use Option, none, some
 
 -- ## Words
@@ -35,10 +35,6 @@ page_or_blank (some page) = page
 abbrev pub contents_now : Table Page → ℕ → Page
 contents_now pages place = page_or_blank (look place pages)
 
-unfoldable pub listed : (count : ℕ) → (ℕ → ℕ) → List ℕ
-listed zero _ = []
-listed (suc count) words = words 0 ∷ listed count λ i. words (suc i)
-
 unfoldable pub are_same : (one other : List ℕ) → Bool
 are_same [] [] = true
 are_same (one ∷ ones) (other ∷ others) = eqb one other && are_same ones others
@@ -52,6 +48,9 @@ or_zero (some word) = word
 abbrev pub number_in : (bytes : List ℕ) → ℕ
 number_in [] = 0
 number_in (byte ∷ rest) = byte + 256 * number_in rest
+
+abbrev pub bytes_of : (word : ℕ) → List ℕ
+bytes_of word = listed 8 λ i. word / 2 ^ (8 * i) % 256
 
 unfoldable pub words_in : (bytes : List ℕ) → List ℕ
 words_in (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) =
@@ -169,7 +168,10 @@ pick_call default [] _ = default
 pick_call default ((first, it) ∷ rest) number =
     cond (eqb number first) it (pick_call default rest number)
 
--- A process that it makes can run any of the same programs.
+abbrev pub at_most : (limit count : ℕ) → ℕ
+at_most limit count = cond (ltb count limit) count limit
+
+-- A process that it makes can run any of the same programs. One call reads up to 4 bytes from a port, and writes up to 16.
 abbrev pub call_of : Frame → (number : ℕ) → Ask Frame Page
 call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.crash [
   (0x10,
@@ -182,6 +184,7 @@ call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.
       Ask.spawn (starting programs (registers rdi)) (record {
         handles = registers rsi % 2 ^ 16;
         pages = registers rdx % 2 ^ 16;
+        rights = registers r9 % 2 ^ 16;
         page_budget = registers r10;
         slot_budget = registers r8;
       })),
@@ -189,6 +192,11 @@ call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.
   (0x16, Ask.allocate (registers rdi)),
   (0x17, Ask.free (registers rdi)),
   (0x18, Ask.exit (registers rdi % 256)),
+  (0x19, Ask.read_port (registers rdi) (registers rsi) (at_most 4 (registers rdx))),
+  (0x1a,
+      Ask.write_port (registers rdi) (registers rsi)
+        (take (at_most 16 (registers rdx)) (bytes_of (registers r10) ++ bytes_of (registers r8)))),
+  (0x1b, Ask.split (registers rdi) (registers rsi)),
 ]
 
 -- Any other trap is the end of a process.
@@ -217,6 +225,8 @@ answer_number (Answer.opened sender receiver) = (sender + 16 * receiver) % 2 ^ 6
 answer_number (Answer.spawned child) = child
 answer_number (Answer.received _ passed) = or_nothing passed % 2 ^ 64
 answer_number (Answer.ended ending) = ending_number ending
+answer_number (Answer.heard bytes) = number_in bytes % 2 ^ 32
+answer_number (Answer.placed right) = right
 
 abbrev pub with_message : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
 with_message (Answer.received words _) old =
@@ -244,29 +254,43 @@ pub record Run : Type 0 where
 abbrev pub went : Frame → (after : List ℕ) → Ask Frame Page
 went it after = Ask.compute (record it { words = registers_in after }) (page_in after)
 
+-- What the hardware makes of a turn
+pub data Choice : Type 0 where
+  nothing : Choice
+  ran : Run → Choice
+  -- A device was asked for bytes, and has said these.
+  said : (bytes : List ℕ) → Choice
+
 -- If it isn't a run of this process as it is now, nothing happens.
-abbrev pub after_run : Option Run → Frame → Table Page → Ask Frame Page
-after_run none it pages = Ask.compute it (contents_now pages)
-after_run (some run) it pages =
+abbrev pub after_run : Choice → Frame → Table Page → Ask Frame Page
+after_run nothing it pages = Ask.compute it (contents_now pages)
+after_run (said _) it pages = Ask.compute it (contents_now pages)
+after_run (ran run) it pages =
     cond (are_same (image_of (code_of it) it.words pages) run.before)
       (went it run.after) (Ask.compute it (contents_now pages))
 
-abbrev pub next_for : Option Run → Frame → Table Page → Ask Frame Page
-next_for run it pages = cond (is_running it.words) (after_run run it pages) (asks it)
+abbrev pub bytes_said : Choice → ℕ → ℕ
+bytes_said nothing _ = 0
+bytes_said (ran _) _ = 0
+bytes_said (said bytes) i = get_or bytes i 0
 
--- Each turn has the choice of any run.
+abbrev pub next_for : Choice → Frame → Table Page → Ask Frame Page
+next_for choice it pages = cond (is_running it.words) (after_run choice it pages) (asks it)
+
 abbrev pub x86 : Machine
 x86 = record {
   Registers = Frame;
   Page = Page;
   blank = no_words;
   no_registers = record { programs = []; program = 0; words = no_words };
-  Choice = Option Run;
+  Choice = Choice;
   next = next_for;
+  hears = bytes_said;
   resume = resumed;
 }
 
--- The choices that a processor makes, if it can take the one image to the other in all these runs.
-abbrev pub IsRun : (Real : (before after : List ℕ) → Type 0) → Option Run → Type 0
-IsRun _ none = Unit
-IsRun Real (some run) = Real run.before run.after
+-- The choices that a machine makes, if its processor can take the one image to the other in all these runs.
+abbrev pub IsRun : (Real : (before after : List ℕ) → Type 0) → Choice → Type 0
+IsRun _ nothing = Unit
+IsRun Real (ran run) = Real run.before run.after
+IsRun _ (said bytes) = Each (λ byte. byte < 256) bytes

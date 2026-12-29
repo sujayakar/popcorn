@@ -4,7 +4,7 @@
 //! have what else it says. The answer is a number in `rax`. A message that it receives is in the last four of those.
 
 use crate::image::{R8, R9, R10, RAX, RDI, RDX, REGISTERS, RIP, RSI, RSP, START, TOP, VECTOR};
-use system::asking::{Answer, Ask};
+use system::asking::{Answer, Ask, BYTES};
 use system::process::{Budget, Ending, Estate};
 
 /// How many words of code can be typed.
@@ -12,6 +12,8 @@ pub const TYPED: usize = 32;
 
 /// The program of the first process. What is typed is number 0, and then come those of `../../compiled`.
 pub const INIT: u64 = 1;
+
+ghost { from native.List use take };
 
 /// The trap of an undefined instruction.
 const CALL: u64 = 6;
@@ -73,6 +75,7 @@ impl Registers {
     /// What it has stopped for.
     pub fn ask(&self) -> Ask<Registers>
         ensures { specs.to_ask specs.seen result ≡ specs.asks (specs.seen self.now) }
+        ensures { specs.IsShort result }
     {
         if self.word(VECTOR) != CALL {
             return Ask::Crash;
@@ -94,12 +97,23 @@ impl Registers {
                 let handles = (self.word(RSI) % 0x1_0000) as u16;
                 let pages = (self.word(RDX) % 0x1_0000) as u16;
                 let budget = Budget { pages: self.word(R10) as usize, slots: self.word(R8) as usize };
-                Ask::Spawn { registers, estate: Estate { pages, handles, budget } }
+                let rights = (self.word(R9) % 0x1_0000) as u16;
+                Ask::Spawn { registers, estate: Estate { pages, handles, rights, budget } }
             }
             0x15 => Ask::Wait { child: self.word(RDI) as usize },
             0x16 => Ask::Allocate { place: self.word(RDI) as usize },
             0x17 => Ask::Free { place: self.word(RDI) as usize },
             0x18 => Ask::Exit { status: (self.word(RDI) % 0x100) as u8 },
+            0x19 => {
+                let count = at_most(4, self.word(RDX));
+                Ask::In { right: self.word(RDI) as usize, offset: self.word(RSI) as usize, count }
+            }
+            0x1a => {
+                let count = at_most(16, self.word(RDX));
+                let bytes = bytes_of(self.word(R10), self.word(R8));
+                Ask::Out { right: self.word(RDI) as usize, offset: self.word(RSI) as usize, count, bytes }
+            }
+            0x1b => Ask::Split { right: self.word(RDI) as usize, size: self.word(RSI) as usize },
             _ => Ask::Crash,
         }
     }
@@ -134,7 +148,64 @@ fn number_of(answer: Answer) -> u64
         Answer::Spawned { child } => child as u64,
         Answer::Ended { ending: Ending::Exited { status } } => status as u64,
         Answer::Ended { ending: Ending::Crashed } => 256,
+        Answer::Heard { count, bytes } => first_four(&bytes, count),
+        Answer::Placed { right } => right as u64,
     }
+}
+
+/// The first `count` bytes, but no more than four, in one number.
+fn first_four(bytes: &[u8; BYTES], count: usize) -> u64
+    ensures { result ≡ specs.number_in (take count bytes.now) % 2 ^ 32 }
+{
+    (byte_or_zero(bytes, count, 0) as u64)
+        + ((byte_or_zero(bytes, count, 1) as u64) << 8)
+        + ((byte_or_zero(bytes, count, 2) as u64) << 16)
+        + ((byte_or_zero(bytes, count, 3) as u64) << 24)
+}
+
+/// Byte `i` of the first `count`.
+fn byte_or_zero(bytes: &[u8; BYTES], count: usize, i: usize) -> u8
+    requires { i < 4 }
+    ensures { result ≡ specs.words_of (take count bytes.now) i }
+{
+    if i < count { bytes[i] } else { 0 }
+}
+
+fn at_most(limit: u64, count: u64) -> usize
+    ensures { result ≡ specs.at_most limit count }
+{
+    if count < limit { count as usize } else { limit as usize }
+}
+
+/// The bytes of two words, the lowest first.
+fn bytes_of(low: u64, high: u64) -> [u8; BYTES]
+    ensures { result ≡ specs.word_bytes low ++ specs.word_bytes high }
+{
+    [
+        byte_of(low, 0),
+        byte_of(low, 8),
+        byte_of(low, 16),
+        byte_of(low, 24),
+        byte_of(low, 32),
+        byte_of(low, 40),
+        byte_of(low, 48),
+        byte_of(low, 56),
+        byte_of(high, 0),
+        byte_of(high, 8),
+        byte_of(high, 16),
+        byte_of(high, 24),
+        byte_of(high, 32),
+        byte_of(high, 40),
+        byte_of(high, 48),
+        byte_of(high, 56),
+    ]
+}
+
+fn byte_of(word: u64, from: u32) -> u8
+    requires { from < 64 }
+    ensures { result ≡ word / 2 ^ from % 256 }
+{
+    ((word >> from) % 0x100) as u8
 }
 
 fn word_or_zero(words: &[u64], i: usize) -> u64
