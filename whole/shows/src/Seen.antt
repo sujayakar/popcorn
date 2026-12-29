@@ -1,0 +1,122 @@
+-- What all of the theorems about the image say of the ports: what may be on the screen, and that the disk is only read.
+
+from Cores.Moment use each_first
+from Cores.Shown use HasShown, given_to, is_kernels
+from KernelSession.Ports use PortEvent, line_port, read, wrote
+from PopcornModel.Isolation use Each
+from PopcornModel.Promises use MadeOf, When
+from PopcornPlay.Ide use AreReset, MayGet, OnlyReads, Registers, Shape, commands, may_get, only_reads
+from PopcornGames.Machine use MayTellDisk
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from std.Bool use Bool, Bool-set, cond, false, true, ◌&&◌
+from std.HLevel use Unit-prop, ×_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+-- ## The disk
+
+-- Its eight ports are for its registers.
+abbrev pub disk_port : ℕ
+disk_port = 0x1f0
+
+unfoldable pub is_disks : (port : ℕ) → Bool
+is_disks port = leb disk_port port && ltb port (disk_port + 8)
+
+-- What has been written to them, in this order
+unfoldable pub writes_to_disk : List PortEvent → List (ℕ × ℕ)
+writes_to_disk [] = []
+writes_to_disk (wrote port _ byte ∷ events) =
+    cond (is_disks port) [ (port - disk_port, byte) ] [] ++ writes_to_disk events
+writes_to_disk (read _ _ _ ∷ events) = writes_to_disk events
+
+-- **All that the disk is told is to read**, and only its first part. That is so for a disk of any shape, if nobody else has
+-- used it since it was reset.
+abbrev pub IsOnlyRead : List PortEvent → Type 0
+IsOnlyRead events =
+    (shape : Shape) (at_first : Registers)
+    → AreReset at_first
+    → Each OnlyReads (commands shape at_first (writes_to_disk events))
+
+-- ## All of it
+
+-- `OnScreen` is what a game says of all that the processes write to the serial port together.
+pub record IsFine (OnScreen : List ℕ → Type 0) (events : List PortEvent) : Type 0 where
+  pub shown : HasShown (λ port text. When (eqb port line_port) (OnScreen text) Unit) events
+  pub disk : IsOnlyRead events
+
+each_event : (events : List PortEvent)
+    → ((port : ℕ) → is_disks port ≡ true → MayGet (port - disk_port) (given_to port events))
+    → Each (λ (register, byte). may_get register byte ≡ true) (writes_to_disk events)
+unfolding writes_to_disk
+each_event [] _ = tt
+each_event (read _ _ _ ∷ events) all = each_event events all
+each_event (wrote port width byte ∷ events) all =
+    one (is_disks port) (λ is. first (all port is)) (each_event events λ other is. later other (all other is))
+  where
+    first : MayGet (port - disk_port) (given_to port (wrote port width byte ∷ events)) → may_get (port - disk_port) byte ≡ true
+    first = rw ((eqb-eq-true_iff port port).1 refl) λ (this, _). this
+
+    later : (other : ℕ)
+        → MayGet (other - disk_port) (given_to other (wrote port width byte ∷ events))
+        → MayGet (other - disk_port) (given_to other events)
+    later other = go (eqb port other)
+      where
+        go : (test : Bool)
+            → MayGet (other - disk_port) (cond test (byte ∷ given_to other events) (given_to other events))
+            → MayGet (other - disk_port) (given_to other events)
+        go true (_, rest) = rest
+        go false rest = rest
+
+    one : {rest : List (ℕ × ℕ)} (test : Bool)
+        → (test ≡ true → may_get (port - disk_port) byte ≡ true)
+        → Each (λ (register, byte). may_get register byte ≡ true) rest
+        → Each (λ (register, byte). may_get register byte ≡ true) (cond test [ (port - disk_port, byte) ] [] ++ rest)
+    one true so rest = (so refl, rest)
+    one false _ rest = rest
+
+each_both : {A : Type 0} {P : A → Type 0} (one two : List A) → Each P one → Each P two → Each P (one ++ two)
+each_both [] _ _ more = more
+each_both (_ ∷ one) two (first, rest) more = (first, each_both one two rest more)
+
+all_made : {port : ℕ} {text : List ℕ} → MadeOf (MayTellDisk port) text → MayGet (port - disk_port) text
+all_made MadeOf.no_more = tt
+all_made {port} (MadeOf.and_more {piece} {rest} (register, is, may) others) =
+    each_both piece rest (subst (λ register. MayGet register piece) (omega is) may) (all_made others)
+
+may_get_prop : (register : ℕ) (bytes : List ℕ) → IsProp (MayGet register bytes)
+may_get_prop _ [] = Unit-prop
+may_get_prop register (byte ∷ bytes) = ×_prop (Bool-set (may_get register byte) true) (may_get_prop register bytes)
+
+isnt_kernels : (port : ℕ) → is_disks port ≡ true → is_kernels port ≡ false
+unfolding is_disks is_kernels
+isnt_kernels port is = grind only is
+
+-- It follows from what the processes write to each port by itself.
+pub is_fine : {Says : (port : ℕ) → List ℕ → Type 0} {OnScreen : List ℕ → Type 0} {events : List PortEvent}
+    → ((text : List ℕ) → Says line_port text → OnScreen text)
+    → ((port : ℕ) (text : List ℕ) → is_disks port ≡ true → Says port text → ∥ MadeOf (MayTellDisk port) text ∥₁)
+    → HasShown Says events
+    → IsFine OnScreen events
+is_fine {Says} {OnScreen} {events} on_screen to_disk it = record {
+  shown = record {
+    text = it.text;
+    is_said = λ port. by_port port (eqb port line_port) (eqb-eq-true_iff port line_port).0;
+    to_come = it.to_come;
+    is_shown = it.is_shown;
+    at_the_end = it.at_the_end;
+  };
+  disk = λ shape at_first is. only_reads shape at_first (writes_to_disk events) is (each_event events read_only);
+}
+  where
+    by_port : (port : ℕ) (test : Bool) → (test ≡ true → port ≡ line_port) → When test (OnScreen (it.text port)) Unit
+    by_port port true is =
+        on_screen (it.text port) (subst (λ its. Says its (it.text port)) (is refl) (it.is_said port))
+    by_port _ false _ = tt
+
+    read_only : (port : ℕ) → is_disks port ≡ true → MayGet (port - disk_port) (given_to port events)
+    read_only port is =
+        each_first (given_to port events) (it.to_come port) (
+          subst⁻¹ (MayGet (port - disk_port)) (it.is_shown port (isnt_kernels port is)) (
+            ∥∥₁_elim (to_disk port (it.text port) is (it.is_said port)) (may_get_prop (port - disk_port) (it.text port)) all_made))

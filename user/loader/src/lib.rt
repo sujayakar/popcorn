@@ -1,16 +1,14 @@
-//! Loads programs from an IDE disk, page by page, and polls it.
+//! Loads programs from the disk, page by page.
 //!
 //! Nobody has to trust the disk. For a program that is known, this checks the digest of each page before the kernel gets it.
-//!
-//! The ports move the disk's 16-bit words a byte at a time, and drop the high half of each. So only every other byte of the
-//! disk counts, and a page takes 16 sectors.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
 ghost { from Rattle.os.specs use Own };
 
-use os::{Page, Refusal, Right, fill, load, read, write};
+use ide::{AT_ONCE, ask_for, next_page};
+use os::{Page, Refusal, Right, load};
 use sha256::sha256;
 
 /// The digests of a program's 32 pages, eight words for each
@@ -18,12 +16,13 @@ pub type Digests = [u32; 256];
 
 /// Loads all the pages of a program for the next child. This is its first page on the disk.
 pub fn load_program(disk: Right, first: usize, digests: Option<&Digests>) -> Result<(), Refusal>
+    requires { first ≤ 64 }
     always io { Own (specs.IsLoading disk.place io.old) io.log }
     ensures io { elim result [ Ok _ ↦ specs.HasLoaded disk.place digests io.old io.new | Err _ ↦ ⊤ ] }
 {
     let mut page = Page { bytes: [0; 4096] };
     for place in 0..32 {
-        read_page(disk, first, place, &mut page)?;
+        read_page(disk, first + place, &mut page)?;
         if !is_expected(&page, digests, place) {
             return Err(Refusal::Refused);
         }
@@ -58,85 +57,14 @@ fn is_same(digest: [u32; 8], digests: &Digests, place: usize) -> bool
     true
 }
 
-// ---- The disk
-
-/// Its registers, by their ports
-const COUNT: usize = 2;
-const SECTOR: usize = 3;
-const DRIVE: usize = 6;
-const COMMAND: usize = 7;
-const STATUS: usize = 7;
-
-/// The commands: how many sectors to give at once, and to read that many at once.
-const SET_MULTIPLE: u64 = 0xc6;
-const READ_MULTIPLE: u64 = 0xc4;
-
-const BUSY: usize = 0x80;
-const IS_READY: usize = 0x40;
-const HAS_DATA: usize = 0x08;
-
-/// In a page
-const SECTORS: u64 = 16;
-
-/// A command reads at most this many pages, which is 256 sectors.
-const AT_ONCE: usize = 16;
-
-/// A disk that is busy for longer than so many polls has failed.
-const PATIENCE: usize = 10_000;
-
-/// Reads the page at this place of a program. The pages have to be read in turn.
-fn read_page(disk: Right, first: usize, place: usize, page: &mut Page) -> Result<(), Refusal>
+/// Reads this page. The pages have to be read in turn, and one in 16 is asked for with those after it.
+fn read_page(disk: Right, place: usize, page: &mut Page) -> Result<(), Refusal>
+    requires { place < 112 }
     always io { Own (specs.IsTalking disk.place io.old) io.log }
     ensures io { specs.HasRead disk.place page.old.bytes page.new.bytes io.old io.new result }
 {
-    ask_for_more(disk, first, place)?;
-    wait_for(disk, IS_READY | HAS_DATA)?;
-    fill(disk, 0, page)
-}
-
-/// If all that was asked for has come, this has the first disk read 256 sectors more, and give 16 at once.
-fn ask_for_more(disk: Right, first: usize, place: usize) -> Result<(), Refusal>
-    always io { Own (specs.IsTalking disk.place io.old) io.log }
-    ensures io { specs.Talked disk.place io.old io.new }
-{
-    if place % AT_ONCE != 0 {
-        return Ok(());
+    if place % AT_ONCE == 0 {
+        ask_for(disk, place, AT_ONCE)?;
     }
-    // The registers take the lowest byte. A count of 0 stands for 256.
-    command(disk, SET_MULTIPLE, SECTORS, 0)?;
-    wait_for(disk, IS_READY)?;
-    command(disk, READ_MULTIPLE, 0, (first as u64).wrapping_add(place as u64).wrapping_mul(SECTORS))
-}
-
-fn command(disk: Right, code: u64, count: u64, sector: u64) -> Result<(), Refusal>
-    always io { Own (specs.IsTalking disk.place io.old) io.log }
-    ensures io { specs.Talked disk.place io.old io.new }
-{
-    let settings = [
-        (DRIVE, 0xe0),
-        (COUNT, count),
-        (SECTOR, sector),
-        (SECTOR + 1, sector >> 8),
-        (SECTOR + 2, sector >> 16),
-        (COMMAND, code),
-    ];
-    for i in 0..6 {
-        let (register, value) = settings[i];
-        write(disk, register, 1, [value, 0])?;
-    }
-    Ok(())
-}
-
-/// Waits until the disk isn't busy. Then its status has to have these bits, or there is no disk, or it has failed.
-fn wait_for(disk: Right, wanted: usize) -> Result<(), Refusal>
-    always io { Own (specs.IsTalking disk.place io.old) io.log }
-    ensures io { specs.Talked disk.place io.old io.new }
-{
-    for poll in 0..PATIENCE {
-        let status = read(disk, STATUS, 1)?;
-        if status & BUSY == 0 {
-            return if status & wanted == wanted { Ok(()) } else { Err(Refusal::Refused) };
-        }
-    }
-    Err(Refusal::Refused)
+    next_page(disk, page)
 }

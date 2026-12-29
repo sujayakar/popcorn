@@ -6,8 +6,8 @@ from Alone.Host use IsHost
 from Cores.Boots use Boots, IsGood, IsWell
 from Cores.Moment use are_said, each_first, is_shown, shorter
 from Cores.Session use IsCorrect, on_any
-from Cores.Shown use HasShown, PagesAre, ShowsWell, exits_with, has_aborted, page_from, sent
-from Cores.Words use Allows, code, data_port, exit_port, last_write, session
+from Cores.Shown use HasShown, PagesAre, ShowsWell, exits_with, given_to, has_aborted, is_kernels, page_from
+from Cores.Words use Allows, code, exit_port, last_write, session
 from KernelSession.Ports use PortEvent, first_core, overflow_port, read, read_byte, wrote, wrote_byte
 from KernelSession.Protocol use Protocol, after_all, ends, gets, sends
 from KernelSession.Session use Course, Finishes, all_uses, budget, code_of, controller_of, devices, sets_controllers
@@ -31,14 +31,15 @@ from std.Logic use ∥∥₁_map
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- **What is asked of init.** Whatever else runs next to it, init never exits with a status but 0, and the serial port only
--- gets what it promises.
-pub record KeepsWord (Says : List ℕ → Type 0) (order : List (Turn running)) : Type 0 where
+-- **What is asked of init.** Whatever else runs next to it, init never exits with a status but 0, and the ports only
+-- get what it promises.
+pub record KeepsWord (Says : (port : ℕ) → List ℕ → Type 0) (order : List (Turn running)) : Type 0 where
   pub never_aborts : (status : ℕ) → outcome code budget devices order ≡ some (Ending.exited status) → status ≡ 0
-  pub says : Says (written_at data_port (seen code budget devices order))
+  pub says : (port : ℕ) → Says port (written_at port (seen code budget devices order))
 
 -- That is so whatever the devices say, but for the pages that they fill: those are as is supposed.
-abbrev pub AlwaysKeepsWord : (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0) → Type 0
+abbrev pub AlwaysKeepsWord :
+    (Supposed : List ℕ → Type 0) (Says : (port : ℕ) → List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0) → Type 0
 AlwaysKeepsWord Supposed Says Real =
     (order : List (Turn running))
     → AreReal (IsRun Real) order
@@ -142,25 +143,35 @@ follows (this ∷ uses) last (event ∷ events) done =
 
 -- It has set up the controllers, or is still at it.
 data Reaches (set_up : List PortEvent) (then : Protocol) (events : List PortEvent) : Type 0 where
-  stops : sent events ≡ [] → exits_with events ≡ none → Reaches set_up then events
+  stops : ((port : ℕ) → is_kernels port ≡ false → given_to port events ≡ []) → exits_with events ≡ none → Reaches set_up then events
   arrives : (later : List PortEvent) (left : Protocol)
       → events ≡ set_up ++ later
       → after_all then later ≡ some left
       → Reaches set_up then events
 
+are_apart : (one other : ℕ) → is_kernels one ≡ true → is_kernels other ≡ false → eqb one other ≡ false
+are_apart one other is isnt = by_test (eqb one other) λ same. ap is_kernels ((eqb-eq-true_iff one other).0 same)
+  where
+    by_test : (test : Bool) → (test ≡ true → is_kernels one ≡ is_kernels other) → test ≡ false
+    by_test true same = absurd (cc only (same refl, is, isnt))
+    by_test false _ = refl
+
 one_more : (port value : ℕ) {set_up : List PortEvent} {next then : Protocol}
-    → eqb port data_port ≡ false
+    → is_kernels port ≡ true
     → eqb port exit_port ≡ false
     → ((events : List PortEvent) (left : Protocol) → after_all next events ≡ some left → Reaches set_up then events)
     → (events : List PortEvent) (left : Protocol)
     → after_all (sends port value next) events ≡ some left
     → Reaches (wrote_byte port value ∷ set_up) then events
-one_more _ _ _ _ _ [] _ _ = Reaches.stops refl refl
-one_more port value {next = next} no_text no_exit further (event ∷ events) left done =
+one_more _ _ _ _ _ [] _ _ = Reaches.stops (λ _ _. refl) refl
+one_more port value {next = next} is_its_own no_exit further (event ∷ events) left done =
     let (is, rest) = one_sent port value next event events done in
     elim (further events left rest) [
       | Reaches.stops silent goes_on ↦
-          Reaches.stops (ap (λ event. sent (event ∷ events)) is ∙ rw no_text silent)
+          Reaches.stops
+            (λ other isnt_its_own.
+              ap (λ event. given_to other (event ∷ events)) is
+              ∙ rw (are_apart port other is_its_own isnt_its_own) (silent other isnt_its_own))
             (ap (λ event. exits_with (event ∷ events)) is ∙ rw no_exit goes_on)
       | Reaches.arrives later left same more ↦ Reaches.arrives later left (λ i. is i ∷ same i) more
     ]
@@ -171,29 +182,35 @@ set_up = [ wrote_byte 0x4d0 0xf8, wrote_byte 0x4d1 0xde, wrote_byte 0x20 0x0a, w
 is_set_up : (then : Protocol) (events : List PortEvent) (left : Protocol)
     → after_all (sets_controllers then) events ≡ some left
     → Reaches set_up then events
+unfolding is_kernels
 is_set_up then =
     one_more 0x4d0 0xf8 refl refl (one_more 0x4d1 0xde refl refl (one_more 0x20 0x0a refl refl (
       one_more 0xa0 0x0a refl refl λ events left done. Reaches.arrives events left refl done)))
 
 -- ## What is seen of them
 
-sent_both : (one two : List PortEvent) → sent (one ++ two) ≡ sent one ++ sent two
-sent_both [] _ = refl
-sent_both (wrote port _ value ∷ one) two = by_test (eqb port data_port) (sent_both one two)
-  where
-    by_test : (test : Bool)
-        → sent (one ++ two) ≡ sent one ++ sent two
-        → cond test (value ∷ sent (one ++ two)) (sent (one ++ two))
-          ≡ cond test (value ∷ sent one) (sent one) ++ sent two
-    by_test true same = ap (value ∷◌) same
-    by_test false same = same
-sent_both (read _ _ _ ∷ one) two = sent_both one two
+mod _ (port : ℕ) where
+  given_both : (one two : List PortEvent) → given_to port (one ++ two) ≡ given_to port one ++ given_to port two
+  given_both [] _ = refl
+  given_both (wrote its _ value ∷ one) two = by_test (eqb its port) (given_both one two)
+    where
+      by_test : (test : Bool)
+          → given_to port (one ++ two) ≡ given_to port one ++ given_to port two
+          → cond test (value ∷ given_to port (one ++ two)) (given_to port (one ++ two))
+            ≡ cond test (value ∷ given_to port one) (given_to port one) ++ given_to port two
+      by_test true same = ap (value ∷◌) same
+      by_test false same = same
+  given_both (read _ _ _ ∷ one) two = given_both one two
 
-sent_by : (uses : List Use) → sent (events_of uses) ≡ written_at data_port uses
-sent_by [] = refl
-sent_by (Model.wrote port byte ∷ uses) = rw (sent_by uses) refl
-sent_by (Model.read _ _ ∷ uses) = sent_by uses
-sent_by (Model.asked _ _ ∷ uses) = sent_by uses
+  given_by : (uses : List Use) → given_to port (events_of uses) ≡ written_at port uses
+  given_by [] = refl
+  given_by (Model.wrote _ _ ∷ uses) = rw (given_by uses) refl
+  given_by (Model.read _ _ ∷ uses) = given_by uses
+  given_by (Model.asked _ _ ∷ uses) = given_by uses
+
+  not_by_kernel : is_kernels port ≡ false → given_to port set_up ≡ []
+  unfolding is_kernels
+  not_by_kernel isnt = grind only isnt
 
 -- The processes never end the machine.
 nobody_ends_it : times_usable (a_port exit_port) (rights_to devices) ≡ 0
@@ -265,28 +282,34 @@ only_aborting (some Ending.crashed) _ never = cc only never
 only_aborting (some Ending.stopped) _ never = cc only never
 
 -- Running out of stack is another end, which shows nothing.
-stays_shown : (early : List PortEvent) (code : ℕ)
-    → (exits_with (early ++ [ wrote_byte overflow_port code ]) ≡ exits_with early)
-      × (sent (early ++ [ wrote_byte overflow_port code ]) ≡ sent early)
-stays_shown [] _ = (refl, refl)
-stays_shown (wrote port _ value ∷ early) code =
-    let (exits, shows) = stays_shown early code in (rw exits refl, rw shows refl)
-stays_shown (read _ _ _ ∷ early) code = stays_shown early code
+same_exit : (early : List PortEvent) (code : ℕ)
+    → exits_with (early ++ [ wrote_byte overflow_port code ]) ≡ exits_with early
+same_exit [] _ = refl
+same_exit (wrote _ _ _ ∷ early) code = rw (same_exit early code) refl
+same_exit (read _ _ _ ∷ early) code = same_exit early code
 
-shown_as_well : {Says : List ℕ → Type 0} {early events : List PortEvent}
-    → sent events ≡ sent early
+stays_shown : (early : List PortEvent) (code port : ℕ)
+    → is_kernels port ≡ false
+    → given_to port (early ++ [ wrote_byte overflow_port code ]) ≡ given_to port early
+unfolding is_kernels
+stays_shown early code port isnt =
+    given_both port early [ wrote_byte overflow_port code ]
+    ∙ rw (are_apart overflow_port port refl isnt) (append-nil (given_to port early))
+
+shown_as_well : {Says : (port : ℕ) → List ℕ → Type 0} {early events : List PortEvent}
+    → ((port : ℕ) → is_kernels port ≡ false → given_to port events ≡ given_to port early)
     → exits_with events ≡ exits_with early
     → HasShown Says early
     → HasShown Says events
-shown_as_well same same_exit it = record {
+shown_as_well same exits_too it = record {
   text = it.text;
   is_said = it.is_said;
   to_come = it.to_come;
-  is_shown = ap (◌++ it.to_come) same ∙ it.is_shown;
-  at_the_end = λ code ends. it.at_the_end code (sym same_exit ∙ ends);
+  is_shown = λ port isnt. ap (◌++ it.to_come port) (same port isnt) ∙ it.is_shown port isnt;
+  at_the_end = λ code ends. it.at_the_end code (sym exits_too ∙ ends);
 }
 
-mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0)
+mod _ (Supposed : List ℕ → Type 0) (Says : (port : ℕ) → List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0)
     (keeps_word : AlwaysKeepsWord Supposed Says Real) (course : Course) (are_real : AreReal (IsRun Real) course.order) where
   uses : List Use
   uses = seen code budget devices course.order
@@ -295,22 +318,30 @@ mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) �
   unfolding uses
   never_ends_it = only_its_devices code budget devices course.order (a_port exit_port) nobody_ends_it
 
+  after_set_up : (port : ℕ)
+      → is_kernels port ≡ false
+      → (done : List Use) (events : List PortEvent)
+      → events ≡ set_up ++ events_of done
+      → given_to port events ≡ written_at port done
+  after_set_up port isnt done events is =
+      ap (given_to port) is
+      ∙ (given_both port set_up (events_of done) ∙ (ap (◌++ given_to port (events_of done)) (not_by_kernel port isnt) ∙ given_by port done))
+
   -- What the processes have done until now is that of a shorter session, or almost.
   in_part : (events : List PortEvent) (done to_do : List Use)
       → done ++ to_do ≡ uses
-      → sent events ≡ written_at data_port done
+      → ((port : ℕ) → is_kernels port ≡ false → given_to port events ≡ written_at port done)
       → exits_with events ≡ none
       → SaysOnly Supposed 4096 done
       → HasShown Says events
   unfolding uses
   in_part events done to_do same shows goes_on supposed =
       let it = shorter course.order are_real (start_of_all code budget devices) done to_do same in
-      let (to_come, is_shown) = is_shown it data_port in
       record {
-        text = written_at data_port (seen code budget devices it.turns);
+        text = λ port. written_at port (seen code budget devices it.turns);
         is_said = (keeps_word it.turns it.are_real (are_said it supposed)).says;
-        to_come = to_come;
-        is_shown = ap (◌++ to_come) shows ∙ is_shown;
+        to_come = λ port. (is_shown it port).0;
+        is_shown = λ port isnt. ap (◌++ (is_shown it port).0) (shows port isnt) ∙ (is_shown it port).1;
         at_the_end = λ code exits. absurd (none-ne-some code (sym goes_on ∙ exits));
       }
 
@@ -318,14 +349,14 @@ mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) �
       → after_all (session course) events ≡ some left
       → PagesAre Supposed events
       → HasShown Says events
-  unfolding uses
+  unfolding uses is_kernels
   in_a_session events left done supposed = elim (is_set_up _ events left done) [
     | Reaches.stops silent goes_on ↦ in_part events [] uses refl silent goes_on no_page
     | Reaches.arrives later left is rest ↦ elim (follows uses last later rest) [
         | Follows.so_far before to_do same shown ↦
             let all = is ∙ ap (set_up ++◌) (shown ∙ sym (append-nil (events_of before))) in
             in_part events before to_do same
-              (ap sent (is ∙ ap (set_up ++◌) shown) ∙ sent_by before)
+              (λ port isnt. after_set_up port isnt before events (is ∙ ap (set_up ++◌) shown))
               (ap exits_with all ∙ goes_on before [] (each_first before to_do (subst (Each _) (sym same) never_ends_it)))
               (pages_are set_up [] before (subst (PagesAre Supposed) all supposed))
         | Follows.to_the_end shown ↦
@@ -334,17 +365,19 @@ mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) �
               keeps_word course.order are_real
                 (pages_are set_up [ wrote_byte exit_port last ] uses (subst (PagesAre Supposed) all supposed)) in
             record {
-              text = written_at data_port uses;
+              text = λ port. written_at port uses;
               is_said = kept.says;
-              to_come = [];
-              is_shown =
-                append-nil (sent events)
-                ∙ (ap sent all
-                  ∙ (sent_both (events_of uses) [ wrote_byte exit_port last ] ∙ (append-nil _ ∙ sent_by uses)));
+              to_come = λ _. [];
+              is_shown = λ port isnt.
+                  append-nil (given_to port events)
+                  ∙ (ap (given_to port) (all ∙ sym (append_twice set_up (events_of uses) [ wrote_byte exit_port last ]))
+                    ∙ (given_both port (set_up ++ events_of uses) [ wrote_byte exit_port last ]
+                      ∙ (rw (are_apart exit_port port refl isnt) (append-nil _)
+                        ∙ after_set_up port isnt uses (set_up ++ events_of uses) refl)));
               at_the_end = λ code exits.
                   let is_code : some last ≡ some code =
                     sym (ap exits_with all ∙ goes_on uses [ wrote_byte exit_port last ] never_ends_it) ∙ exits in
-                  (refl, λ same. only_aborting _ kept.never_aborts (grind_qf only (is_code, same)));
+                  (λ _. refl, λ same. only_aborting _ kept.never_aborts (grind_qf only (is_code, same)));
             }
       ]
   ]
@@ -352,16 +385,16 @@ mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) �
       last : ℕ
       last = code_of (outcome code budget devices course.order)
 
-mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0)
+mod _ (Supposed : List ℕ → Type 0) (Says : (port : ℕ) → List ℕ → Type 0) (Real : (before after : List ℕ) → Type 0)
     (keeps_word : AlwaysKeepsWord Supposed Says Real) where
-  pub shows_only_that : (events : List PortEvent) → Allows Real events → ShowsWell Supposed Says events
+  pub shows_only_that : (events : List PortEvent) → Allows Real events → ShowsWell Supposed (HasShown Says) events
   shows_only_that events (May.goes_on course) supposed =
       ∥∥₁_map course λ (course, left, are_real, same).
         in_a_session Supposed Says Real keeps_word course are_real events left same supposed
   shows_only_that events (May.ran_out early last course is_it) supposed =
-      let (same_exit, same_text) = stays_shown early last in
       ∥∥₁_map course λ (course, left, are_real, same).
-        shown_as_well (ap sent (sym is_it) ∙ same_text) (ap exits_with (sym is_it) ∙ same_exit)
+        shown_as_well (λ port isnt. ap (given_to port) (sym is_it) ∙ stays_shown early last port isnt)
+          (ap exits_with (sym is_it) ∙ same_exit early last)
           (in_a_session Supposed Says Real keeps_word course are_real early left same
             λ before later port bytes is.
               supposed before (later ++ [ wrote_byte overflow_port last ]) port bytes
@@ -370,24 +403,28 @@ mod _ (Supposed Says : List ℕ → Type 0) (Real : (before after : List ℕ) �
                     ∙ append_twice (before ++ page_from port bytes) later [ wrote_byte overflow_port last ])))
 
 -- This is what is asked of init, on any processors that do as x86 ones may.
-abbrev pub IsRight : (Supposed Says : List ℕ → Type 0) → Type 0
+abbrev pub IsRight : (Supposed : List ℕ → Type 0) (Says : (port : ℕ) → List ℕ → Type 0) → Type 0
 IsRight Supposed Says = (cfg : Config 4) → IsHost cfg → AlwaysKeepsWord Supposed Says (on_any cfg)
 
 -- The same as `IsCorrect`, but that it says of the ports only what whoever sits there has seen.
-abbrev pub ShowsOnly : (Supposed Says : List ℕ → Type 0) (image : List ℕ) → Type 0
-ShowsOnly Supposed Says = Boots (first 3) (λ _. ShowsWell Supposed Says) (λ cfg. Finishes first_core (on_any cfg))
+abbrev pub ShowsOnly : (Supposed : List ℕ → Type 0) (Fine : List PortEvent → Type 0) (image : List ℕ) → Type 0
+ShowsOnly Supposed Fine = Boots (first 3) (λ _. ShowsWell Supposed Fine) (λ cfg. Finishes first_core (on_any cfg))
 
 -- **So a correct boot image only shows what its init promises, and that never aborts**, whatever the devices do, if the
 -- pages that they fill are as is supposed. That is so on however many processors it runs, and whatever order their steps
 -- come in.
-pub shows_only : (Supposed Says : List ℕ → Type 0) (image : List ℕ)
+pub shows_only : (Supposed : List ℕ → Type 0) (Says : (port : ℕ) → List ℕ → Type 0) (Fine : List PortEvent → Type 0)
+    → ((events : List PortEvent) → HasShown Says events → Fine events)
+    → (image : List ℕ)
     → IsCorrect image
     → IsRight Supposed Says
-    → ShowsOnly Supposed Says image
-shows_only Supposed Says _ boots is_right = record {
+    → ShowsOnly Supposed Fine image
+shows_only Supposed Says Fine are_fine _ boots is_right = record {
   has_header = boots.has_header;
   is_safe = λ cfg s host loaded labels t steps.
-      let shows = shows_only_that Supposed Says (on_any cfg) (is_right cfg host) in
+      let shows : (events : List PortEvent) → Allows (on_any cfg) events → ShowsWell Supposed Fine events =
+        λ events allowed supposed.
+          ∥∥₁_map (shows_only_that Supposed Says (on_any cfg) (is_right cfg host) events allowed supposed) (are_fine events) in
       elim (boots.is_safe cfg s host loaded labels t steps) [
         | IsWell.goes_on good ↦
             IsWell.goes_on (record {

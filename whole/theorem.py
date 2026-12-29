@@ -10,11 +10,20 @@ import re
 import sys
 
 PAGE = 4096
-# The programs whose proofs a game's theorem rests on. All others may do whatever they like.
-PROGRAMS = ["init", "server", "console"]
-PROVED = {"Even": PROGRAMS, "Gate": PROGRAMS, "Driver": ["init"]}
+# The programs whose proofs a game's theorem rests on, in the order of their numbers. All others may do whatever they like.
+PROVED = {
+    "Even": ["init", "server", "console"],
+    "Gate": ["init", "server", "console"],
+    "Driver": ["init"],
+    "Files": ["init", "server"],
+}
 # What the last theorem is called
-LAST = {"Even": "shows_only_lines", "Gate": "shows_only_lines", "Driver": "init_never_aborts"}
+LAST = {
+    "Even": "shows_only_lines",
+    "Gate": "shows_only_lines",
+    "Driver": "init_never_aborts",
+    "Files": "only_reads_the_disk",
+}
 CONTENTS = "Rattle-mir_file-specs.Lemmas.Contents"
 TARGET = '("RattleSpecs.ThisTarget.targeting" "RattleLanguage.Target.x86_64")'
 NAT = '"Prim.Native.Nat.ℕ"'
@@ -45,6 +54,12 @@ def _equal(kind, left, right):
 def _numbers(values):
     items = "".join(f'"std.List.Defs.◌∷◌" {_nat(it)} (\n ' for it in values)
     return items + '"std.List.Defs.[]"' + ")" * len(values)
+
+
+def _items(lists):
+    """A list of these lists"""
+    lists = list(lists)
+    return "(" + "".join(f'"std.List.Defs.◌∷◌" {it} (' for it in lists) + '"std.List.Defs.[]"' + ")" * len(lists) + ")"
 
 
 def _append(first, rest):
@@ -202,14 +217,19 @@ def text(theorems, mirs, code, called, game):
 
     refl = lambda kind, it: f'("std.Path.refl" {{0}} {kind} {it})'
     rules = f'"PopcornGames.{game}.game"'
-    if game == "Driver":
-        programs = f'("PopcornWhole.Shows.unknown" {init_code})'
-    else:
-        programs = " ".join(['("PopcornWhole.Disk.these"', init_code, *[written[it] for it in PROGRAMS[1:]]]) + ")"
-        known = " ".join(['("PopcornGames.Fair.HasDigests"', *[digests_known[it] for it in PROGRAMS[1:]]]) + ")"
-        knows = " ".join(
-            ['("PopcornWhole.Disk.init_knows"', init_code, *[written[it] for it in PROGRAMS[1:]]]
-            + [digests_known[it] for it in PROGRAMS[1:]] + [_named(f"{it}_has_digests") for it in PROGRAMS[1:]]) + ")"
+    others = PROVED[game][1:]
+    lists = _list(f"({_list(NAT)})")
+    codes = _items(written[it] for it in others)
+    digests = _items(digests_known[it] for it in others)
+    programs = f'("PopcornWhole.Disk.these" {init_code} {codes})'
+    known = f'("PopcornGames.Fair.HasDigests" {digests})'
+    have_digests = refl(f"({lists})", '"std.List.Defs.[]"')
+    for number, it in reversed(list(enumerate(others))):
+        rest = others[number + 1 :]
+        have_digests = (
+            f'("PopcornWhole.Disk.and_one" {written[it]} {digests_known[it]} {_items(written[one] for one in rest)}'
+            f' {_items(digests_known[one] for one in rest)} {_named(f"{it}_has_digests")} {have_digests})')
+    knows = f'("PopcornWhole.Disk.init_knows" {init_code} {codes} {digests} {have_digests})'
     is_good = f'"PopcornGames.{game}.is_good"'
     for it in PROVED[game]:
         its_limits, its_main, of_it = given[it]
@@ -227,7 +247,8 @@ def text(theorems, mirs, code, called, game):
         claim = f'({guarantee} {{0}} {TARGET} "RattleLinuxInputs.Inputs.no_inputs")'
         computed = "(λ events it. it) (λ status events it. it)"
         is_init = it == "init"
-        number = '"PopcornUser.Game.init_one"' if is_init else f'"PopcornGames.OneServer.{it}_one"'
+        numbered_in = "Files" if game == "Files" else "OneServer"
+        number = '"PopcornUser.Game.init_one"' if is_init else f'"PopcornGames.{numbered_in}.{it}_one"'
         its_pages = f'("PopcornModel.Programs.paged" {init_code})' if is_init else f'("PopcornWhole.Disk.in_pages" {written[it]})'
         its_words = init_code if is_init else written[it]
         # The console is the same in all games, and the driver's init knows of no other program.
@@ -254,21 +275,21 @@ def text(theorems, mirs, code, called, game):
         f'("Popcorn.{it}_plays" Wrote rattle ulinks_sizes ulink wrote_ulink {it} wrote_{it} ran_ulink_on_{it})'
         for it in PROVED[game]
     ]
-    if game == "Driver":
-        anything = '"PopcornWhole.Shows.Anything"'
-        supposed, says, by = anything, anything, f'of_driver" {init_code}'
-    else:
-        others = " ".join(written[it] for it in PROGRAMS[1:])
-        supposed, says = f'("PopcornWhole.Disk.IsUnforged" {others})', f'("PopcornWhole.Shows.ShowsLines" {is_good})'
-        by = f'of_one_server" {is_good} {init_code} {others}'
+    lines = f'("PopcornWhole.Shows.ShowsLines" {is_good})'
+    anything = '"PopcornWhole.Shows.Anything"'
+    says, by = {
+        "Driver": (anything, 'of_driver"'),
+        "Files": (anything, 'of_files"'),
+    }.get(game, (lines, f'of_one_server" {is_good}'))
+    supposed = f'("PopcornWhole.Disk.IsUnforged" {codes})'
     theorem(
         LAST[game],
         [
             *rattle_is_verified, *built("ulink"), *[line for it in PROVED[game] for line in run_of("ulink", it, written[it])],
             file("image"), *built("klink"), *run_of("klink", "kernel", "image"),
         ],
-        f'"Cores.Screen.ShowsOnly" {the_init} {supposed} {says} image',
-        f'"PopcornWhole.Shows.{by} image'
+        f'"Cores.Screen.ShowsOnly" {the_init} {supposed} ("PopcornWhole.Seen.IsFine" {says}) image',
+        f'"PopcornWhole.Shows.{by} {init_code} {" ".join(written[it] for it in others)} image'
         f" {' '.join(plays)}"
         ' ("Popcorn.image_is_correct" Wrote rattle image klinks_sizes klink wrote_klink kernel wrote_kernel'
         " ran_klink_on_kernel)",

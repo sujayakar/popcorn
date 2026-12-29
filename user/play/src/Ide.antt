@@ -1,0 +1,166 @@
+-- **An IDE disk, as far as its driver needs it.** Its registers say which sectors, and a byte for the last of them is a
+-- command. A driver writes one register at a time, so what a command does depends on all that was written before.
+--
+-- Here is a rule for each register by itself. If each only gets what `may_get` allows, then every command only reads, and
+-- only from the first part of the disk. It doesn't matter in which order they are written, or by how many processes. That
+-- is `only_reads`.
+
+from PopcornModel.Isolation use Each
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Nat use mul-le-mul
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+-- ## The disk
+
+-- What its registers hold. `drive` also says which of two disks it is, and how the others give the place.
+pub record Registers : Type 0 where
+  pub count : ℕ
+  pub low : ℕ
+  pub middle : ℕ
+  pub high : ℕ
+  pub drive : ℕ
+
+pub record Command : Type 0 where
+  pub code : ℕ
+  pub first : ℕ
+  pub count : ℕ
+
+-- The older way to give a place is by cylinder, head and sector. It depends on these.
+pub record Shape : Type 0 where
+  pub heads : ℕ
+  pub per_track : ℕ
+  pub few_heads : heads ≤ 16
+  pub short_tracks : per_track ≤ 63
+
+-- A bit of `drive` says that the place is just the sector's number.
+unfoldable pub first_sector : Shape → Registers → ℕ
+first_sector shape at =
+    cond (eqb (at.drive / 64 % 2) 1)
+      (at.low + 256 * at.middle + 65536 * at.high + 16777216 * (at.drive % 16))
+      (((256 * at.high + at.middle) * shape.heads + at.drive % 16) * shape.per_track + at.low - 1)
+
+-- 0 stands for 256.
+unfoldable pub sectors : (count : ℕ) → ℕ
+sectors count = cond (eqb count 0) 256 count
+
+-- The registers by their ports. The first two are for data, and for what a few commands need besides.
+unfoldable pub after_write : (register byte : ℕ) → Registers → Registers
+after_write (suc (suc zero)) byte now = record now { count = byte }
+after_write (suc (suc (suc zero))) byte now = record now { low = byte }
+after_write (suc (suc (suc (suc zero)))) byte now = record now { middle = byte }
+after_write (suc (suc (suc (suc (suc zero))))) byte now = record now { high = byte }
+after_write (suc (suc (suc (suc (suc (suc zero)))))) byte now = record now { drive = byte }
+after_write _ _ now = now
+
+-- All commands that the disk gets by these writes, each a register and a byte for it.
+unfoldable pub commands : Shape → Registers → List (ℕ × ℕ) → List Command
+commands _ _ [] = []
+commands shape now ((register, byte) ∷ later) =
+    cond (eqb register 7) [ record { code = byte; first = first_sector shape now; count = sectors now.count } ] []
+    ++ commands shape (after_write register byte now) later
+
+-- ## What may be written
+
+abbrev pub set_multiple : ℕ
+set_multiple = 0xc6
+
+abbrev pub read_multiple : ℕ
+read_multiple = 0xc4
+
+-- To the first two nothing, and the count and the lowest byte of the place may be any.
+unfoldable pub may_get : (register byte : ℕ) → Bool
+may_get (suc (suc zero)) byte = ltb byte 256
+may_get (suc (suc (suc zero))) byte = ltb byte 256
+may_get (suc (suc (suc (suc zero)))) byte = leb byte 6
+may_get (suc (suc (suc (suc (suc zero))))) byte = eqb byte 0
+may_get (suc (suc (suc (suc (suc (suc zero)))))) byte = eqb byte 0xe0
+may_get (suc (suc (suc (suc (suc (suc (suc zero))))))) byte = cond (eqb byte set_multiple) true (eqb byte read_multiple)
+may_get _ _ = false
+
+-- All that goes to one of them at once
+abbrev pub MayGet : (register : ℕ) (bytes : List ℕ) → Type 0
+MayGet register = Each λ byte. may_get register byte ≡ true
+
+-- The disk can have this many sectors that a command can reach, and those behind them nobody ever reads.
+abbrev pub reach : ℕ
+reach = 8192
+
+-- One of these sets how many sectors come in one go, and the other reads.
+abbrev pub OnlyReads : Command → Type 0
+OnlyReads command =
+    (cond (eqb command.code set_multiple) true (eqb command.code read_multiple) ≡ true)
+    × (command.first + command.count ≤ reach)
+
+-- What the registers hold when the machine starts, or as far as it matters. After a reset they are all 0, but that `drive`
+-- may be for either disk.
+pub record AreReset (at : Registers) : Type 0 where
+  pub count : at.count < 256
+  pub low : at.low < 256
+  pub middle : at.middle ≤ 6
+  pub high : at.high ≡ 0
+  pub drive : at.drive % 16 ≡ 0
+
+mod _ (shape : Shape) where
+  -- One head and one track after the other, they can't come to more.
+  old_way : (at : Registers) → AreReset at
+      → ((256 * at.high + at.middle) * shape.heads + at.drive % 16) * shape.per_track ≤ 6048
+  old_way at is =
+      mul-le-mul {n₂ = 96} (omega (mul-le-mul {n₂ = 6} few_cylinders shape.few_heads, is.drive)) shape.short_tracks
+    where
+      few_cylinders : 256 * at.high + at.middle ≤ 6
+      few_cylinders = omega (is.high, is.middle)
+
+  is_near : (at : Registers) → AreReset at → first_sector shape at + sectors at.count ≤ reach
+  unfolding first_sector sectors
+  is_near at is = by_way (eqb (at.drive / 64 % 2) 1)
+    where
+      few : (test : Bool) → cond test 256 at.count ≤ 256
+      few true = omega
+      few false = omega is.count
+
+      by_way : (test : Bool)
+          → cond test
+              (at.low + 256 * at.middle + 65536 * at.high + 16777216 * (at.drive % 16))
+              (((256 * at.high + at.middle) * shape.heads + at.drive % 16) * shape.per_track + at.low - 1)
+            + cond (eqb at.count 0) 256 at.count
+            ≤ reach
+      by_way true = omega (few (eqb at.count 0), is.low, is.middle, is.high, is.drive)
+      by_way false = omega (few (eqb at.count 0), is.low, old_way at is)
+
+  still : (register byte : ℕ) (now : Registers)
+      → may_get register byte ≡ true
+      → AreReset now
+      → AreReset (after_write register byte now)
+  unfolding may_get after_write
+  still zero _ _ never _ = absurd (cc only never)
+  still (suc zero) _ _ never _ = absurd (cc only never)
+  still (suc (suc zero)) byte _ may is = record { count = (ltb-eq-true_iff byte 256).0 may; low = is.low; middle = is.middle; high = is.high; drive = is.drive; }
+  still (suc (suc (suc zero))) byte _ may is = record { count = is.count; low = (ltb-eq-true_iff byte 256).0 may; middle = is.middle; high = is.high; drive = is.drive; }
+  still (suc (suc (suc (suc zero)))) byte _ may is = record { count = is.count; low = is.low; middle = (leb-eq-true_iff byte 6).0 may; high = is.high; drive = is.drive; }
+  still (suc (suc (suc (suc (suc zero))))) byte _ may is = record { count = is.count; low = is.low; middle = is.middle; high = (eqb-eq-true_iff byte 0).0 may; drive = is.drive; }
+  still (suc (suc (suc (suc (suc (suc zero)))))) byte _ may is = record { count = is.count; low = is.low; middle = is.middle; high = is.high; drive = omega ((eqb-eq-true_iff byte 0xe0).0 may); }
+  still (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ is = is
+  still (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ _ never _ = absurd (cc only never)
+
+  -- **Whatever its registers get, one after the other, the disk is only read, and only so far.**
+  pub only_reads : (now : Registers) (writes : List (ℕ × ℕ))
+      → AreReset now
+      → Each (λ (register, byte). may_get register byte ≡ true) writes
+      → Each OnlyReads (commands shape now writes)
+  unfolding commands may_get
+  only_reads _ [] _ _ = tt
+  only_reads now ((register, byte) ∷ later) is (may, others) =
+      one_command (eqb register 7)
+        (λ is_command. subst (λ register. may_get register byte ≡ true) ((eqb-eq-true_iff register 7).0 is_command) may)
+        (only_reads (after_write register byte now) later (still register byte now may is) others)
+    where
+      one_command : {after : List Command} (test : Bool)
+          → (test ≡ true → may_get 7 byte ≡ true)
+          → Each OnlyReads after
+          → Each OnlyReads (
+              cond test [ record { code = byte; first = first_sector shape now; count = sectors now.count } ] [] ++ after)
+      one_command true so rest = ((so refl, is_near now is), rest)
+      one_command false _ rest = rest

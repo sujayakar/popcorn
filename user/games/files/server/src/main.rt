@@ -1,0 +1,94 @@
+//! The server that keeps the disk. It hands out one file, in pieces of 32 bytes. Whoever asks sends a piece's number, and the
+//! four words of the answer are that piece. Behind the end of the file there are only zeros.
+//!
+//! It is proved that it only has the disk read, and only its first part.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.os.specs use Own };
+ghost { from PopcornGames.Files use game, server_one };
+ghost { from PopcornGames.Fair use IsFair, IsFairAtLast };
+ghost { from RattleDescriptions.Io.Sessions use all_calls };
+
+use ide::{ask_for, next_page};
+use os::{Handle, Page, Refusal, Right, close, receive, send};
+
+/// Init has started it with these.
+const DISK: Right = Right { place: 2 };
+const QUESTIONS: Handle = Handle { place: 1 };
+const ANSWERS: Handle = Handle { place: 2 };
+
+/// The file's first page on the disk, and how many it has
+const FIRST: usize = 96;
+const PAGES: usize = 16;
+
+/// How many pieces there are in a page
+const PIECES: usize = 128;
+
+fn main() -> u8
+    always io { Own (IsFair game server_one) io.log }
+    ensures io { IsFairAtLast game server_one result (all_calls io.log) }
+{
+    let mut page = Page { bytes: [0; 4096] };
+    // Which page of the file that is. So far it is none of them.
+    let mut place = PAGES;
+    while let Some(piece) = next_question() {
+        let Ok(answer) = look_up(piece, &mut page, &mut place) else { return 0 };
+        let Ok(()) = send(ANSWERS, answer, None) else { return 0 };
+    }
+    0
+}
+
+/// Waits for the number of a piece. There is none if nobody can ask any more. An end of a channel that comes with it isn't
+/// wanted.
+fn next_question() -> Option<usize>
+    requires io { specs.IsServing io.old }
+    always io { Own specs.IsFair io.log }
+    ensures io { specs.IsServing io.new }
+{
+    let Ok((words, passed)) = receive(QUESTIONS) else { return None };
+    if let Some(handle) = passed {
+        let _ = close(handle);
+    }
+    Some(words[0] as usize)
+}
+
+/// This piece of the file. If it isn't in the page that is there, that gets another one from the disk.
+fn look_up(piece: usize, page: &mut Page, place: &mut usize) -> Result<[u64; 4], Refusal>
+    requires io { specs.IsServing io.old }
+    always io { Own specs.IsFair io.log }
+    ensures io { specs.IsServing io.new }
+{
+    let wanted = piece / PIECES;
+    if wanted >= PAGES {
+        return Ok([0; 4]);
+    }
+    if *place != wanted {
+        // If the disk fails halfway, there is no telling what is in the page.
+        *place = PAGES;
+        ask_for(DISK, FIRST + wanted, 1)?;
+        next_page(DISK, page)?;
+        *place = wanted;
+    }
+    let at = 4 * (piece % PIECES);
+    Ok([word(page, at), word(page, at + 1), word(page, at + 2), word(page, at + 3)])
+}
+
+#[total]
+fn word(page: &Page, i: usize) -> u64
+    requires { i < 512 }
+{
+    let bytes = &page.bytes;
+    let at = 8 * i;
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}

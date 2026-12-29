@@ -13,7 +13,7 @@ ffc2 b810000000 0f0b ebf5
 
 Init starts a driver for the screen, a server, and your code, which can send the server requests. Init checks each number that the server answers with, and has the driver show it. If a check fails, init exits with status 1. It is proved that you can't get there. **Whatever code is on the disk for you, init never aborts, and the screen shows nothing but lines with even numbers.** Nor need the rest of the disk be right: init checks the server and the driver by their SHA-256 before it runs them.
 
-It isn't a whole microkernel yet. Init reads the disk itself, and the only driver is the one for the serial port. Init, the driver and the server are compiled from Rattle, and run in ring 3 the same way as your code.
+It isn't a whole microkernel yet. There are drivers for the serial port and for the disk, but none for a network card. Init, the drivers and the server are compiled from Rattle, and run in ring 3 the same way as your code.
 
 ## Running it
 
@@ -22,7 +22,7 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, Python 3, QEMU 9 or la
 ```sh
 ./setup.sh         # get our fork of Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
-./run.sh --game gate   # the same with another game, or with `driver`
+./run.sh --game gate   # the same with another game, or with `driver` or `files`
 ./run.sh --guest FILE  # with the machine code in this file, rather than asking for it
 ./run.sh --unverified  # the same without the kernel's proofs, but the proofs of its programs and their linker are checked
 bazel build //...  # check our proofs
@@ -35,7 +35,7 @@ The first build also builds the proof checker and our linkers, and checks the lo
 
 ## Breaking it
 
-Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are three games. In two of them you are next to a server:
+Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are four games. In two of them you are next to a server that computes:
 
 | | The server | Init aborts if it hears of, and the screen never shows |
 |---|---|---|
@@ -49,6 +49,12 @@ In the third, [`driver`](user/games/driver), **you are the driver**. Your proces
 ```
 31ff be01000000 ba01000000 41ba02000000 b81a000000 0f0b
 31ff be02000000 b811000000 0f0b 49ba796f752061726520 49b8206472697665722e 31ff 31f6 ba10000000 b81a000000 0f0b ebcc
+```
+
+In the fourth, [`files`](user/games/files), you are next to **a server that keeps the disk**. You have the serial port, and may ask the server for a file, 32 bytes at a time. There is also a secret on the disk, from its sector 8192 on, and you win if the disk ever reads that, or is told to do anything but read. It is proved that this never happens in any of the games, whatever you ask for. The same goes for init, which reads the programs. The file is [the rules of this game](user/games/src/Files.antt), and this prints it:
+
+```
+31ff be01000000 ba01000000 41ba02000000 b81a000000 0f0b 31ff 31f6 4889da b810000000 0f0b bf08000000 31f6 b811000000 0f0b 4885d2 7458 4989d4 4d89d5 4d89c6 4d89cf 31ff be02000000 b811000000 0f0b 31ff 31f6 ba10000000 4d89e2 4d89e8 b81a000000 0f0b 31ff be02000000 b811000000 0f0b 31ff 31f6 ba10000000 4d89f2 4d89f8 b81a000000 0f0b ffc3 eb87 31ff b818000000 0f0b
 ```
 
 The kernel itself writes nothing to the screen. How init has ended is the machine's exit status, and `run.sh` puts that into words: 0 if init exited with status 0, 1 if it aborted, 2 if it crashed, and 3 if it still ran when time was up. In QEMU that is after half a minute to two minutes, by what the processes do.
@@ -122,7 +128,7 @@ Those with one server need even less: [`OneServer.antt`](user/games/src/OneServe
 | `klink/joining/` | Adds the stubs of the other cores. Its contract is the theorem about the image |
 | `toolchain/` | The one assumption about Rattle, and what it says of a linker that has run on Linux |
 | `mir_file/` | What there is to read in a file of verified code that is given by its bytes |
-| `whole/` | The theorem about the image that we build: it puts the proofs of the kernel, of klink, of the game's three programs and of their linker `ulink` together, for the very bytes of the code that was checked |
+| `whole/` | The theorem about the image that we build: it puts the proofs of the kernel, of klink, of the game's programs and of their linker `ulink` together, for the very bytes of the code that was checked |
 | `user/` | Programs in Rattle for ring 3, and their linker `ulink`, which is proved. Init, the server and the driver are such programs. See [its README](user/README.md) |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
@@ -136,7 +142,7 @@ Those with one server need even less: [`OneServer.antt`](user/games/src/OneServe
 
 And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for three things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; and a processor that is told to reset gets up at some time after that. That the kernel tells each one so, before it counts on it, is proved. The proof is by contradiction, so it doesn't say when the end comes.
 
-The other points hold until the kernel writes to that port. In the `driver` game the last theorem is `init_never_aborts` in place of `shows_only_lines`: it says the first half of what comes next, and only needs the proof of init. By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, whatever code is yours. That one also needs the proofs of the driver and the server, and supposes one thing [about the disk](#what-the-disk-may-hold).
+The other points hold until the kernel writes to that port. In the `driver` and `files` games you have the serial port, so there is nothing to say about the screen. For those the last theorem is `init_never_aborts` or `only_reads_the_disk` in place of `shows_only_lines`: it says all but that of what comes next, and only needs the proof of init, or of init and the server. By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, and [the disk is only read](#what-the-disk-is-told), whatever code is yours. That one also needs the proofs of the driver and the server, and supposes one thing [about the disk](#what-the-disk-may-hold).
 
 How the proof goes, from the top of the kernel down:
 
@@ -153,7 +159,7 @@ How the proof goes, from the top of the kernel down:
 - **The linker as a program.** `bazel build //klink` checks all the code that klink's `main` reaches, on Linux, the way Rattle checks any program. Its [contract](klink/src/main.rt) is about system calls: with exit status 0, klink has read all of its input, no call failed, and the bytes it wrote are a correct image if those it read are a verified kernel's. [`Guarantee.antt`](klink/proofs/Guarantee.antt) puts that in one theorem, `writes_a_correct_image`.
 - **The linker's run.** That contract is about klink's source. By `keeps_its_claim` in [`Claims.antt`](toolchain/lemmas/Claims.antt), an executable that Rattle has written keeps it too, wherever it runs, on Rattle's model of x86-64 and Linux. So the last theorems only need to know that klink ran, what it read and that it exited with 0. That it kept its contract follows from its proof.
 - **The kernel.** All this alone would leave it open whether the object is a verified kernel's. `//whole` closes this. Next to the object, Rattle writes the code that it checked. By `is_correct_for` in [`File.antt`](klink/proofs/File.antt), it is enough that this file has the right checksum and the kernel's code in it, and both hold for the bytes of ours by computing. That the kernel's and klink's code is verified is proved, and `//whole` checks those proofs again. So this is `image_is_correct`: **if Rattle is verified, and the klink that it built has read the object that it wrote for our kernel, and exited with 0, what klink wrote is a correct image**.
-- **The programs.** `IsCorrect` only says that each process does what its machine code does. The code of init, the server and the driver is compiled from Rattle, and the contract of each one's `main` says that it plays by the game's rules. Rattle checks and compiles such programs like the kernel, and their linker `ulink` is proved as klink is: what it writes only makes the calls that the contract allows, and exits as it allows. [`Shows.antt`](whole/shows/src/Shows.antt) puts these together, for any game, and `//whole` does it for our files. So `shows_only_lines` is the last theorem: **if Rattle is verified, the image that this build makes never reports that init has aborted, and at every moment what the screen shows is the start of lines with numbers that the game allows**, whatever is on the disk, unless somebody has forged a page of it.
+- **The programs.** `IsCorrect` only says that each process does what its machine code does. The code of init, the server and the driver is compiled from Rattle, and the contract of each one's `main` says that it plays by the game's rules. Rattle checks and compiles such programs like the kernel, and their linker `ulink` is proved as klink is: what it writes only makes the calls that the contract allows, and exits as it allows. [`Shows.antt`](whole/shows/src/Shows.antt) puts these together, for any game, and `//whole` does it for our files. So `shows_only_lines` is the last theorem: **if Rattle is verified, the image that this build makes never reports that init has aborted, and at every moment what the screen shows is the start of lines with numbers that the game allows**, whatever is on the disk, unless somebody has forged a page of it. Nor is the disk ever told anything but to read, and only its first 8192 sectors.
 
 ### What the disk may hold
 
@@ -162,6 +168,14 @@ The kernel gives ports to processes and knows nothing of a disk, so what a disk 
 So `shows_only_lines` has one premise about the devices, [`IsUnforged`](whole/shows/src/Disk.antt): whenever a process fills a page from a port, and the 4096 bytes have the same digest as a page of the server or the driver, they are that page. That could only fail if somebody has found two pages with one digest, which nobody has ever done for SHA-256. It can't be left out, since there are such pages. That the digests in init are those of the programs that `ulink` wrote isn't supposed. `//whole` computes all 64 again in `antt-core`.
 
 Nothing at all is supposed of your part of the disk. Nor is anything in the `driver` game, where init runs whatever it finds.
+
+### What the disk is told
+
+What a disk does when a byte is written to one of its eight ports depends on those that came before. [`Ide.antt`](user/play/src/Ide.antt) has that for the disks of a PC. It says which command each byte starts, if any, with the sectors that it is about, for a disk of any shape and whether it counts in sectors or in cylinders. A program that has the disk may only write some bytes to each port, whatever the order: of the commands just the one that reads and one that says how many sectors come in one go, and only such high bytes of the address as keep it below 8192. So nobody has to know the order in which init and the server write.
+
+[`IsOnlyRead`](whole/shows/src/Seen.antt) says of all that the machine writes to these ports that all commands it starts are like that, and only read there. This is so if the disk's registers are as they are after a reset. That is what they are in QEMU. A boot loader that has used the disk may leave something else in them, and then nothing is said until each has been written to once.
+
+That this is how a disk takes its bytes is an assumption, like the x86 model for the processor, and only matters for this one statement.
 
 ### The assumption about Rattle
 
@@ -180,6 +194,7 @@ It is only about compiling. That the kernel, its programs and the linkers keep t
 - **That a number is ever shown.** The theorem says what may be on the screen, and not that it gets there.
 - **How numbers follow from each other.** The rules are about one message at a time. So it isn't proved that the server's answer is twice what *you* sent, only that it is even. Nor is it proved that a line shows a number that init has just heard of, only that it is one which init may hear of.
 - **That a line rings when it should.** No device interrupts a core. While a process waits for a line, the kernel asks the PC's old interrupt controller whether that is up. What the controller answers is open in the theorems, so a driver may wait forever, or be told of a line that isn't up.
+- **That the server hands out the right file.** In the `files` game it is proved what the server may do to the disk and that it only sends messages which the guest may have, but not that they are what is on the disk.
 - **That the screen shows what it is sent.** The theorem is about the bytes that the serial port is given. That there is room for them is the driver's business: it waits for the port's line before it writes, but its contract doesn't say so.
 - **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
 - **That Rattle's executable does what its source is proved to do.** This is [the assumption about Rattle](#the-assumption-about-rattle).
@@ -249,4 +264,4 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 
 ## What is next
 
-A server for the disk, which other processes can ask for files, and a driver for a network card. Both in ring 3, and loaded from the disk like the rest.
+A driver for a network card, in ring 3 and loaded from the disk like the rest.

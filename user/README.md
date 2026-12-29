@@ -2,7 +2,7 @@
 
 This compiles Rattle programs to run in ring 3 on popcorn. What Rattle proves of a program's source is also proved of the process, next to any others, down to the boot image.
 
-The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. There are three such programs in each game: init, which is the first process and is in the kernel's image, and a server and the driver for the screen, which init loads from a disk. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts and that the screen only shows what the game allows.
+The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. There are up to three such programs in each game: init, which is the first process and is in the kernel's image, and a server and the driver for the screen, which init loads from a disk. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts, that the screen only shows what the game allows, and that the disk is only read.
 
 ```sh
 bazel build //user/...                             # check the proofs, and build the rest
@@ -14,8 +14,9 @@ bazel build //user/games:init_code --define=game=gate # the same for another gam
 |---|---|
 | `os/` | the system calls, as a program sees them |
 | `theory/` | what a game is, and the proof in the model that nobody can make its init abort, or write to its ports what it doesn't allow |
-| `games/` | three games. Each has its rules in `games/src`, and an init that is proved to play by them. Two have a server too, which also is. All have the same driver, `games/console`, which is proved for any such game. In the third, the guest is the driver at first, and a clock says for how long |
-| `loader/` | what an init reads a program from the disk with, a page at a time, and compares each page's digest |
+| `games/` | four games. Each has its rules in `games/src`, and an init that is proved to play by them. Three have a server too, which also is. Where the screen is the game's, it has the same driver, `games/console`, which is proved for any such game. In `driver`, the guest has the screen at first, and a clock says for how long. In `files` it has it for good, and the server has the disk |
+| `ide/` | the driver for the disk, as a crate for whichever program has it. It only ever has the disk read, and only its first part |
+| `loader/` | what an init loads a program from the disk with, a page at a time, and compares each page's digest |
 | `sha256/` | that digest, proved to be SHA-256 |
 | `play/` | the proof that a compiled program plays by a game's rules if its contract says so |
 | `calls/` | the calls' contracts, and `IsRight`, the linker's theorem |

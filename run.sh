@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the image and a disk with the programs, boots that in QEMU on four processors with the serial port on the terminal,
 # and exits with what the kernel's `main` returned. It asks for the guest's code in hex, or takes it from a file with
-# `--guest FILE`. With `--game gate` or `--game driver`, init plays that game, which is one of `user/games`. With
-# `--unverified`, it doesn't wait for the kernel's proofs. Any other options are for QEMU.
+# `--guest FILE`. With `--game gate`, `--game driver` or `--game files`, init plays that game, which is one of `user/games`.
+# With `--unverified`, it doesn't wait for the kernel's proofs. Any other options are for QEMU.
 set -euo pipefail
 here=$PWD
 cd "$(dirname "$0")"
@@ -16,8 +16,8 @@ while true; do
         *) break ;;
     esac
 done
-if [[ $game != even && $game != gate && $game != driver ]]; then
-    echo "There is no game $game, only even, gate and driver" >&2
+if [[ $game != even && $game != gate && $game != driver && $game != files ]]; then
+    echo "There is no game $game, only even, gate, driver and files" >&2
     exit 1
 fi
 
@@ -31,7 +31,7 @@ fi
 bazel build "--define=game=$game" "//:$image" //:programs
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
-python3 user/disk.py "$scratch/disk.img" bazel-bin/{server,console}.bin "${guest[@]}"
+python3 user/disk.py "$scratch/disk.img" bazel-bin/{server,console}.bin user/games/src/Files.antt "${guest[@]}"
 status=0
 qemu-system-x86_64 -cpu max,+x2apic -smp 4 -m 128M -display none -serial stdio -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \

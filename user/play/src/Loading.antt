@@ -1,5 +1,5 @@
 -- For a program that reads others from a disk, and has the kernel load them. The disk is a range of ports that it holds,
--- and it may do anything to that. What it loads is all that changes, of what the program holds.
+-- and only has the disk read. What it loads is all that changes, of what the program holds.
 
 from PopcornModel.Names use Name
 from PopcornModel.Promises use When
@@ -8,6 +8,7 @@ from PopcornModel.System use Device, held, port_in
 from PopcornModel.Tables use Table, look, set
 from PopcornModel.X86 use Page
 from PopcornPlay.Claims use Comes, Holds, PlaysFair, first_bytes
+from PopcornPlay.Ide use MayGet
 from PopcornPlay.Telling use Knows, learns, one_fair
 from PopcornUser.Game use Game
 from PopcornUser.Sha256 use sha256
@@ -18,7 +19,6 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌
 from RattleDenotation.Platform use Exchange
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from native.List use drop, drop_of_length-le, get_or, get_or-append, length, length-append, take
-from std.Bool use true
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
@@ -34,7 +34,10 @@ digest_at digests place = take 8 (drop (8 * place) digests)
 mod _ (at : ℕ) where
   -- One more call, that doesn't load anything. It is about the disk, or the kernel has refused to load a page.
   pub data Talks (before after : List Exchange) : Type 0 where
-    writes : {offset count a b : ℕ} → Adds (asking write_name [ at, offset, count, a, b ]) before after → Talks before after
+    writes : {register count a b : ℕ}
+        → Adds (asking write_name [ at, register, count, a, b ]) before after
+        → MayGet register (first_bytes count [ a, b ])
+        → Talks before after
     reads : {offset count : ℕ} → Adds (asking read_name [ at, offset, count ]) before after → Talks before after
     fills : Adds (asking fill_name [ at, 0 ]) before after → Talks before after
     isnt_loaded : {place : ℕ} {bytes : List ℕ} {news : ℕ}
@@ -170,7 +173,6 @@ mod _ (game : Game) where
         there ∙ sym (are_its place bytes (omega only (long, inside)) says digest)
 
 mod _ (game : Game) (program at : ℕ) {device : Device}
-    (is_free : (offset port : ℕ) → port_in (some (held device)) offset ≡ some port → game.is_free port ≡ true)
     {Fact : Name → Holds → Type 0} (ignores : Ignores Fact)
     (has_disk : (self : Name) (now : Holds)
       → Fact self now
@@ -198,12 +200,12 @@ mod _ (game : Game) (program at : ℕ) {device : Device}
     keeps_talking : Talks at before after
         → Knows game program (HasLoaded digests) before
         → Knows game program (HasLoaded digests) after
-    keeps_talking (Talks.writes {offset} {count} {a} {b} it) known =
+    keeps_talking (Talks.writes {register} {count} {a} {b} it _) known =
         learns game program it known λ self now next has comes.
           unchanged {self = self} {now = now} {next = next} (kept {self = self} {received = it.call.received} it.call.result comes) has
       where
         kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
-            → Comes game self (asking write_name [ at, offset, count, a, b ]) received result now next
+            → Comes game self (asking write_name [ at, register, count, a, b ]) received result now next
             → next ≡ now
         kept (pos _) same = same
         kept (negsuc _) (same, _) = same
@@ -294,17 +296,21 @@ mod _ (game : Game) (program at : ℕ) {device : Device}
   loads_all (Loads.talks earlier it) known = keeps_talking it (loads_all earlier known)
   loads_all (Loads.page earlier it) known = loads_one it (loads_all earlier known)
 
-  -- And each of the calls was fair.
+  -- And each of the calls was fair, if the disk may get what it does.
   pub all_fair : {before after : List Exchange}
+      → ((register port : ℕ) (bytes : List ℕ)
+          → port_in (some (held device)) register ≡ some port
+          → MayGet register bytes
+          → When (game.is_free port) Unit (game.Tells port bytes))
       → IsLoading at before after
       → Knows game program Fact before
       → PlaysFair game program after
-  all_fair (IsLoading.talking earlier (Talks.writes {offset} {count} {a} {b} it)) known =
+  all_fair may_tell (IsLoading.talking earlier (Talks.writes {register} {count} {a} {b} it may)) known =
       one_fair game program it (loads_all earlier known) λ self now (has, _) port is.
-        subst⁻¹ (λ free. When free Unit (game.Tells port (first_bytes count [ a, b ])))
-          (is_free offset port (sym (ap (λ right. port_in right offset) (has_disk self now has).0) ∙ is)) tt
-  all_fair (IsLoading.talking earlier (Talks.reads it)) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
-  all_fair (IsLoading.talking earlier (Talks.fills it)) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
-  all_fair (IsLoading.talking earlier (Talks.isnt_loaded it _)) known =
+        may_tell register port (first_bytes count [ a, b ])
+          (sym (ap (λ right. port_in right register) (has_disk self now has).0) ∙ is) may
+  all_fair _ (IsLoading.talking earlier (Talks.reads it)) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
+  all_fair _ (IsLoading.talking earlier (Talks.fills it)) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
+  all_fair _ (IsLoading.talking earlier (Talks.isnt_loaded it _)) known =
       one_fair game program it (loads_all earlier known) λ _ _ _. tt
-  all_fair (IsLoading.loading earlier it) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt
+  all_fair _ (IsLoading.loading earlier it) known = one_fair game program it (loads_all earlier known) λ _ _ _. tt

@@ -2,22 +2,24 @@
 -- whatever it likes, and be any code. Then init takes the port back, sets it up again, and starts a driver of its own.
 --
 -- Init aborts if the port isn't there again. So `init_never_aborts` says that nobody can keep a device from whoever has
--- lent it. Nothing else is asked here: any process may send or write anything, and only init is proved.
+-- lent it. Any process may send anything, and write anything to any port but the disk's, which init keeps to itself. Only
+-- init is proved.
 
 from PopcornGames.Machine use
-    IsUnforged, Programs, devices, disk, init_rights, network, network_line, serial, serial_line
+    IsUnforged, MayTellDisk, Programs, devices, disk, init_rights, is_for_disk, lent_serial
+from PopcornModel.Holdings use a_port, all_of, covered, covers
 from PopcornModel.Isolation use Each
 from PopcornModel.Machine use is_chosen
 from PopcornModel.Names use Name
 from PopcornModel.Programs use rights_to
-from PopcornModel.Promises use HoldsOpen
-from PopcornModel.System use End, Right, back_from, held, lend, lent, port_in
+from PopcornModel.Promises use When
+from PopcornModel.System use End, back_from, held, lend, port_in
 use PopcornModel.System as Model
 use PopcornModel.Tables as Tables
 from PopcornModel.Tables use Table, add, behind, contents, look
 from PopcornModel.X86 use Page
-from PopcornPlay.Claims use Comes, Holds, at_first
-from PopcornPlay.Loading use Ignores, Loads, loads_all
+from PopcornPlay.Claims use Comes, Holds, PlaysBy, PlaysFair, at_first, first_bytes, given, granted
+from PopcornPlay.Loading use Ignores, IsLoading, Loads, all_fair, loads_all
 from PopcornPlay.Playing use AllObey, Obeys
 from PopcornPlay.Telling use Knows, at_the_start, learns
 from PopcornUser.Game use Game, Start, init_one, is_there
@@ -29,7 +31,7 @@ from RattleDenotation.Platform use Exchange
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from native.Bool use eqb-eq-true_iff, ltb-eq-true_iff
 from native.List use length, replicate
-from std.Bool use false, true
+from std.Bool use false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -54,21 +56,18 @@ game programs = record {
   plan = plan;
   is_open = λ _. true;
   May = λ _ _. Unit;
-  is_free = λ _. true;
-  Tells = λ _ _. Unit;
+  is_free = λ port. not (covers (a_port port) disk);
+  Tells = MayTellDisk;
   Says = IsUnforged programs;
   devices = devices;
   starts = starts;
   others = λ _ _ _. (refl, refl);
 }
 
--- So whatever init gives to others is fine.
-pub all_open : (handles : Table End) (rights : Table Right) → HoldsOpen (λ _. true) (λ _. true) handles rights
-all_open handles _ = (each (contents handles), λ _ never. absurd (cc only never))
-  where
-    each : (ends : List End) → Each (λ _. true ≡ true) ends
-    each [] = tt
-    each (_ ∷ rest) = (refl, each rest)
+-- So whatever ends init gives to others are fine.
+all_open : (ends : List End) → Each (λ _. true ≡ true) ends
+all_open [] = tt
+all_open (_ ∷ rest) = (refl, all_open rest)
 
 -- ## What init knows
 
@@ -79,15 +78,10 @@ Always _ _ = Unit
 abbrev pub HasAll : Name → Holds → Type 0
 HasAll _ now = (now.rights ≡ init_rights) × (length now.loaded ≡ 32)
 
-abbrev pub all_but_serial : (place : ℕ) → Table Right
-all_but_serial place =
-    some (lent place serial) ∷ some (lent place serial_line) ∷ some (held disk) ∷ some (held network)
-    ∷ some (held network_line) ∷ replicate 11 none
-
 -- Or the child at that place has the serial port.
 abbrev pub HasLent : (place : ℕ) → Name → Holds → Type 0
 HasLent place _ now =
-    (now.rights ≡ all_but_serial place) × (is_there (look place now.children) ≡ true) × (length now.loaded ≡ 32)
+    (now.rights ≡ lent_serial place) × (is_there (look place now.children) ≡ true) × (length now.loaded ≡ 32)
 
 abbrev pub Never : Name → Holds → Type 0
 Never _ _ = ⊥
@@ -107,7 +101,7 @@ is_put {A} {new} (some first ∷ rest) {place} {after} same = go (add new rest) 
     go none _ never = absurd (none-ne-some _ never)
     go (some (at, more)) earlier same = grind_qf only (same, earlier at more refl)
 
-all_back : {place : ℕ} → back_from place (all_but_serial place) ≡ init_rights
+all_back : {place : ℕ} → back_from place (lent_serial place) ≡ init_rights
 unfolding back_from replicate Model.if_back
 all_back {place} = rw ((eqb-eq-true_iff place place).1 refl) refl
 
@@ -144,8 +138,42 @@ mod _ (programs : Programs) where
       → Now HasAll before
       → Now HasAll after
   loads them known self start planned is now reaches =
-      (loads_all (game programs) init_one 2 {device = disk} (λ _ _ _. refl) {Fact = HasAll} ignores_loaded has_disk them known
+      (loads_all (game programs) init_one 2 {device = disk} {Fact = HasAll} ignores_loaded has_disk them known
         self start planned is now reaches).0
+
+  -- ## What it may do
+
+  pub may_load : {before after : List Exchange}
+      → IsLoading 2 before after
+      → Now HasAll before
+      → PlaysFair (game programs) init_one after
+  may_load =
+      all_fair (game programs) init_one 2 {device = disk} {Fact = HasAll} ignores_loaded has_disk λ register port bytes is may.
+        let (at, _, is_disk) = is_for_disk register port is in rw is_disk (register, at, may)
+
+  mod _ {self : Name} {now : Holds} (has : HasAll self now) where
+    -- Whoever gets the serial port doesn't get the disk.
+    pub may_lend : {handles pages slots : ℕ} → PlaysBy (game programs) self (asking spawn_name [ handles, 0, 3, pages, slots ]) now
+    unfolding Model.given Model.if_held replicate all_of covered covers
+    may_lend {handles} =
+        (all_open (contents (given handles now.handles)), λ port barred.
+          ap (λ rights. all_of (covered (a_port port)) (granted 3 rights)) has.0 ∙ apart port barred)
+      where
+        apart : (port : ℕ) → not (covers (a_port port) disk) ≡ false → all_of (covered (a_port port)) (granted 3 init_rights) ≡ 0
+        apart port barred = grind only barred
+
+    pub may_start : {handles pages slots : ℕ} → PlaysBy (game programs) self (asking spawn_name [ handles, 0, 0, pages, slots ]) now
+    unfolding Model.given replicate all_of covered
+    may_start {handles} =
+        (all_open (contents (given handles now.handles)), λ port _.
+          ap (λ rights. all_of (covered (a_port port)) (granted 0 rights)) has.0)
+
+    pub may_write : {offset count a b : ℕ} → PlaysBy (game programs) self (asking write_name [ 0, offset, count, a, b ]) now
+    unfolding port_in look covers
+    may_write {offset} {count} {a} {b} port is =
+        let isnt_disk : covers (a_port port) disk ≡ false =
+          grind only (sym (ap (λ rights. port_in (look 0 rights) offset) has.0) ∙ is) in
+        subst⁻¹ (λ barred. When (not barred) Unit (MayTellDisk port (first_bytes count [ a, b ]))) isnt_disk tt
 
   -- ## What each call does to that
 
