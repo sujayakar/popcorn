@@ -7,14 +7,14 @@ The linker of such programs, `ulink`, is proved: a process that runs what it wri
 ```sh
 bazel build //user/...                             # check the proofs, and build the rest
 bazel build //compiled:init.bin                    # what ulink makes of init, as the kernel has it
-bazel build //compiled:init.bin --define=game=gate # the same for the other game
+bazel build //compiled:init.bin --define=game=gate # the same for another game
 ```
 
 | | |
 |---|---|
 | `os/` | the system calls, as a program sees them |
 | `theory/` | what a game is, and the proof in the model that nobody can make its init abort, or write to its ports what it doesn't allow |
-| `games/` | two games. Each has its rules, as a few lines in `games/src`, and an init and a server that are proved to play by them. Both have the same driver, `games/console`, which is proved for any such game |
+| `games/` | three games. Each has its rules in `games/src`, and an init that is proved to play by them. Two have a server too, which also is. All have the same driver, `games/console`, which is proved for any such game. In the third, what is typed is the driver at first, and a clock says for how long |
 | `play/` | the proof that a compiled program plays by a game's rules if its contract says so |
 | `calls/` | the calls' contracts, and `IsRight`, the linker's theorem |
 | `host/` | the kernel as a platform of Rattle's, for its check of a whole program |
@@ -31,7 +31,7 @@ bazel build //compiled:init.bin --define=game=gate # the same for the other game
 
 **Source.** A crate with a `main`, which may use `os`. No other crate of ours may declare system calls.
 
-**System calls.** `receive`, `send`, `close`, `connect`, `spawn` and `wait`, and for ports `read`, `write` and `split`. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
+**System calls.** `receive`, `send`, `close`, `connect`, `spawn`, `wait` and `stop`, and for ports `read`, `write` and `split`. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. A program can receive from several handles at once, and wait for interrupt lines with them. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
 
 Exiting is no call of `os`: a program ends when its `main` returns, and that is its exit status. Allocate and free are left out. A page that comes or goes while a program runs would need an owner in its contracts, and there is none for that yet. So a program has the memory that it starts with. Nor can it give pages to a child, only a budget to allocate them from.
 

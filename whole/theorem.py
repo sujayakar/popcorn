@@ -17,6 +17,10 @@ NUMBERS = {
     "server": "PopcornGames.OneServer.server_one",
     "console": "PopcornGames.OneServer.console_one",
 }
+# Whose proofs a game's theorem rests on. With the others, it is so whatever they are.
+PROVED = {"Even": PROGRAMS, "Gate": PROGRAMS, "Driver": ["init"]}
+# What the last theorem is called
+LAST = {"Even": "shows_only_lines", "Gate": "shows_only_lines", "Driver": "init_never_aborts"}
 CONTENTS = "Rattle-mir_file-specs.Lemmas.Contents"
 TARGET = '("RattleSpecs.ThisTarget.targeting" "RattleLanguage.Target.x86_64")'
 NAT = '"Prim.Native.Nat.ℕ"'
@@ -203,6 +207,8 @@ def text(theorems, mirs, called, game):
             f" ({_theorem(theorems['ulink'])} {{0}}) wrote_ulink wrote_{it} ran_ulink_on_{it}",
             level=1,
         )
+        if it not in PROVED[game]:
+            continue
         guarantee = f'"{called(it, f"Rattle-{it}-contracts")}.main-guarantee"'
         claim = f'({guarantee} {{0}} {TARGET} "RattleLinuxInputs.Inputs.no_inputs")'
         number = f'"{NUMBERS[it]}"'
@@ -222,16 +228,21 @@ def text(theorems, mirs, called, game):
     # klink made the image of the very kernel whose proof this is, with the very programs that ulink made.
     plays = [
         f'("Popcorn.{it}_plays" Wrote rattle ulinks_sizes ulink wrote_ulink {it} wrote_{it} ran_ulink_on_{it})'
-        for it in PROGRAMS
+        for it in PROVED[game]
     ]
+    says, by = {
+        "Even": (f"ShowsLines\" {is_good}", f'of_one_server" {is_good}'),
+        "Gate": (f"ShowsLines\" {is_good}", f'of_one_server" {is_good}'),
+        "Driver": ("AnyText\"", 'of_driver"'),
+    }[game]
     theorem(
-        "shows_only_lines",
+        LAST[game],
         [
-            *rattle_is_verified, *built("ulink"), *[line for it in PROGRAMS for line in run_of("ulink", it, written[it])],
+            *rattle_is_verified, *built("ulink"), *[line for it in PROVED[game] for line in run_of("ulink", it, written[it])],
             file("image"), *built("klink"), *run_of("klink", "kernel", "image"),
         ],
-        f'"Cores.Screen.ShowsOnly" {compiled} ("PopcornWhole.Shows.ShowsLines" {is_good}) image',
-        f'"PopcornWhole.Shows.of_one_server" {is_good} {" ".join(_named(f"{it}.words") for it in PROGRAMS)} image'
+        f'"Cores.Screen.ShowsOnly" {compiled} ("PopcornWhole.Shows.{says}) image',
+        f'"PopcornWhole.Shows.{by} {" ".join(_named(f"{it}.words") for it in PROGRAMS)} image'
         f" {' '.join(plays)}"
         ' ("Popcorn.image_is_correct" Wrote rattle image klinks_sizes klink wrote_klink kernel wrote_kernel'
         " ran_klink_on_kernel)",

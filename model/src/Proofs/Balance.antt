@@ -2,12 +2,12 @@
 
 from PopcornModel.Holdings use pages_of, slots_in, slots_of
 from PopcornModel.Names use Name
-from PopcornModel.Proofs.Children use found_first
 from PopcornModel.Proofs.Counting use as_many_pages, both_parts, filled_there, none_picked, one_less
+from PopcornModel.Proofs.Handled use Stops, on_end, received, stopped
 use PopcornModel.System as Model
 from PopcornModel.System use
     Answer, Call, Channel, Effect, End, Estate, Message, Move, Process, Processor, Resource, Side,
-    alone, on_channel, on_child, sender_of
+    Glance, alone, on_channel, on_child, sender_of, stopping
 from PopcornModel.Tables use Table, add, contents, first_in, look, set
 from Prim use grind_qf
 from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
@@ -62,6 +62,7 @@ mod _ (cpu : Processor) where
     IsBalanced (alone it) = IsQuiet it × (IsKept it ⊎ HasTakenBack it)
     IsBalanced (on_channel it name channel) = IsUsed it name channel
     IsBalanced (on_child it number child) = IsShared it number child
+    IsBalanced (stopping it number child) = IsQuiet it × IsKept it × Stops cpu me kids number child
 
     either : (test : Bool) (one other : Effect cpu)
         → (test ≡ true → IsBalanced one)
@@ -134,16 +135,10 @@ mod _ (cpu : Processor) where
         slots = omega;
       }
 
-      ended_for_good : (found : Option (ℕ × ℕ))
-          → first_in me.children ≡ found
-          → IsBalanced (Model.on_end cpu me kids found)
-      unfolding Model.on_end
-      ended_for_good none _ = (quiet, inl same)
-      ended_for_good (some (place, child)) found =
-          either (Model.has_ended cpu (kids child)) _ _
-            (λ ended. (unfold Model.take_back in quiet,
-              inr (took_back place child (found_first me.children place child found) ended)))
-            (quiet, inl same)
+      ended_for_good : IsBalanced (Model.on_end cpu me kids (first_in me.children))
+      ended_for_good =
+          on_end cpu me kids IsBalanced (quiet, inl same) (λ _ it. (quiet, same, it))
+            (λ place child there ended. (unfold Model.take_back in quiet, inr (took_back place child there ended))) _ refl
 
     mod _ (runs : me.is_running ≡ true) where
       never : me.is_running ≡ false → ⊥
@@ -200,39 +195,40 @@ mod _ (cpu : Processor) where
             (answered _)
 
       took_end :
-          (name : Name) (left : Channel cpu.Words) (words : cpu.Words)
+          (handle : ℕ) (name : Name) (left : Channel cpu.Words) (words : cpu.Words)
           (found : Option (ℕ × Table End))
           → slots_in cpu left ≡ slots_in cpu (channels name)
-          → IsBalanced (Model.take_end cpu me name left words found)
+          → IsBalanced (Model.take_end cpu me handle name left words found)
       unfolding Model.take_end Model.answer pages_of slots_of
-      took_end _ _ _ none _ = refused
-      took_end _ _ _ (some _) as_many = record {
+      took_end _ _ _ _ none _ = refused
+      took_end _ _ _ _ (some _) as_many = record {
         is_quiet = λ stopped. absurd (never stopped);
         children = refl;
         pages = refl;
         slots = omega as_many;
       }
 
-      took_first : (name : Name) (queue : List (Message cpu.Words))
-          → IsBalanced (Model.take_first cpu me name (channels name) queue)
+      took_first : (handle : ℕ) (name : Name) (queue : List (Message cpu.Words))
+          → IsBalanced (Model.take_first cpu me handle name (channels name) queue)
       unfolding Model.take_first Model.answer Model.is_open pages_of slots_of slots_in
-      took_first name [] = either (channels name).has_sender _ _ (λ _. unblocked) (answered _)
-      took_first _ (record { words = _; passed = none } ∷ _) = record {
+      took_first _ name [] = either (channels name).has_sender _ _ (λ _. unblocked) (answered _)
+      took_first _ _ (record { words = _; passed = none } ∷ _) = record {
         is_quiet = λ stopped. absurd (never stopped);
         children = refl;
         pages = refl;
         slots = refl;
       }
-      took_first name (record { words = words; passed = some passed } ∷ rest) =
-          took_end name (record (channels name) { queue = rest }) words
+      took_first handle name (record { words = words; passed = some passed } ∷ rest) =
+          took_end handle name (record (channels name) { queue = rest }) words
             (add (sender_of passed) me.handles) refl
 
-      received_from : (found : Option End) → IsBalanced (Model.receive_from cpu me channels found)
-      unfolding Model.receive_from
-      received_from none = refused
-      received_from (some (record { side = Side.sending; channel = _ })) = refused
-      received_from (some (record { side = Side.receiving; channel = name })) =
-          took_first name (channels name).queue
+      stops : (place : ℕ) (found : Option ℕ)
+          → look place me.children ≡ found
+          → IsBalanced (Model.stop_for cpu me kids found)
+      unfolding Model.answer pages_of slots_of
+      stops =
+          stopped cpu me kids IsBalanced refused unblocked (answered Answer.done)
+            λ _ it. (λ stopped. absurd (never stopped), record { children = refl; pages = refl; slots = refl }, it)
 
       -- ## Channels
 
@@ -327,7 +323,7 @@ mod _ (cpu : Processor) where
             unblocked
 
       ended : (ending : Model.Ending) → IsBalanced (Model.end_it cpu me ending)
-      unfolding Model.end_it Model.gains pages_of slots_of
+      unfolding Model.end_it Model.ended_as Model.gains pages_of slots_of
       ended _ = (λ _. (none_picked me.memory, none_picked me.handles),
           inl (record {
             children = refl;
@@ -391,35 +387,38 @@ mod _ (cpu : Processor) where
 
       called :
           slots_in cpu (channels (me.made ∷ self)) ≡ 0
-          → (bytes : ℕ → ℕ) (it : Call cpu.Registers cpu.Words)
-          → IsBalanced (Model.on_call cpu bytes self me channels kids it)
+          → (bytes : ℕ → ℕ) (glance : Glance) (it : Call cpu.Registers cpu.Words)
+          → IsBalanced (Model.on_call cpu bytes glance self me channels kids it)
       unfolding Model.on_call
-      called _ _ (Call.send _ words passed) = sent_to words passed _
-      called _ _ (Call.receive _) = received_from _
-      called _ _ (Call.close handle) = closed_at handle _
-      called new _ Call.connect = opened_new _ new
-      called _ _ (Call.spawn estate) = spawned_new estate
-      called _ _ (Call.wait place) = waited_for place _ refl
-      called _ _ (Call.allocate place) = allocated place
-      called _ _ (Call.free place) = freed place _ refl
-      called _ _ (Call.exit _) = ended _
-      called _ _ (Call.read_port _ _ _) = ports _ _
-      called _ _ (Call.write_port _ _ _) = ports _ _
-      called _ _ (Call.split _ _) = split _
+      called _ _ _ (Call.send _ words passed) = sent_to words passed _
+      called _ bytes glance (Call.receive handles rights) =
+          received cpu me kids IsBalanced channels refused unblocked answered
+            (λ handle name _. took_first handle name (channels name).queue) (bytes 0) handles rights glance
+      called _ _ _ (Call.close handle) = closed_at handle _
+      called new _ _ Call.connect = opened_new _ new
+      called _ _ _ (Call.spawn estate) = spawned_new estate
+      called _ _ _ (Call.wait place) = waited_for place _ refl
+      called _ _ _ (Call.stop place) = stops place _ refl
+      called _ _ _ (Call.allocate place) = allocated place
+      called _ _ _ (Call.free place) = freed place _ refl
+      called _ _ _ (Call.exit _) = ended _
+      called _ _ _ (Call.read_port _ _ _) = ports _ _
+      called _ _ _ (Call.write_port _ _ _) = ports _ _
+      called _ _ _ (Call.split _ _) = split _
 
       moved :
           slots_in cpu (channels (me.made ∷ self)) ≡ 0
-          → (bytes : ℕ → ℕ) (it : Move cpu.Registers cpu.Page cpu.Words)
-          → IsBalanced (Model.on_move cpu bytes self me channels kids it)
+          → (bytes : ℕ → ℕ) (glance : Glance) (it : Move cpu.Registers cpu.Page cpu.Words)
+          → IsBalanced (Model.on_move cpu bytes glance self me channels kids it)
       unfolding Model.on_move pages_of slots_of
-      moved _ _ (Move.compute _ writes) = (λ stopped. absurd (never stopped),
+      moved _ _ _ (Move.compute _ writes) = (λ stopped. absurd (never stopped),
           inl (record {
             children = refl;
             pages = omega (as_many_pages cpu writes me.memory);
             slots = refl;
           }))
-      moved new bytes (Move.call it) = called new bytes it
-      moved _ _ Move.fault = ended _
+      moved new bytes glance (Move.call it) = called new bytes glance it
+      moved _ _ _ Move.fault = ended _
 
     pub balanced : (choice : cpu.Choice) (closing : List End)
         → IsQuiet me
@@ -428,5 +427,16 @@ mod _ (cpu : Processor) where
     unfolding Model.on_turn
     balanced _ (it ∷ rest) quiet _ = closed_one quiet it rest
     balanced _ [] quiet new =
-        either me.is_running _ _ (λ runs. moved runs new _ _)
-          (ended_for_good quiet (first_in me.children) refl)
+        either me.is_running _ _ (λ runs. moved runs new _ _ _) (ended_for_good quiet)
+
+  -- A process that ends has as much as before.
+  pub ends_even : (self : Name) (me : Process cpu) (channels : Name → Channel cpu.Words) (kids : ℕ → Process cpu)
+      (ending : Model.Ending)
+      → IsQuiet (Model.ended_as cpu ending me) × IsKept self me channels kids (Model.ended_as cpu ending me)
+  unfolding Model.ended_as Model.gains pages_of slots_of
+  ends_even _ me _ _ _ = (λ _. (none_picked me.memory, none_picked me.handles),
+      record {
+        children = refl;
+        pages = omega (ap length (none_picked me.memory));
+        slots = refl;
+      })

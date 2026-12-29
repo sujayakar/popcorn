@@ -33,7 +33,7 @@ pub struct Child {
     pub place: usize,
 }
 
-/// A place in the process's table of rights to ports.
+/// A place in the process's table of rights to devices: a range of ports, or an interrupt line.
 #[derive(Clone, Copy)]
 pub struct Right {
     pub place: usize,
@@ -63,6 +63,19 @@ pub enum Refusal {
 pub enum Ending {
     Exited(usize),
     Crashed,
+    /// By its maker
+    Stopped,
+}
+
+/// What a process gets that waits.
+#[derive(Clone, Copy)]
+pub enum Arrival {
+    /// A message has come to this handle, maybe with an end of a channel.
+    Message { at: Handle, words: [u64; 4], passed: Option<Handle> },
+    /// Nobody can send to this handle any more.
+    HungUp { at: Handle },
+    /// This right's interrupt line is up.
+    Ringing { at: Right },
 }
 
 /// What a program may give a process that it makes.
@@ -74,24 +87,58 @@ pub struct Estate {
     pub page_budget: usize,
     /// and how many channels and processes it may make.
     pub slot_budget: usize,
-    /// The bits of its rights to ports, which it has at the same places. They come back when it has ended.
+    /// The bits of its rights, which it has at the same places. They come back when it has ended.
     pub rights: usize,
 }
 
 /// A message's four words.
 type Letter = [u8; 32];
 
+/// Waits until something comes to any of these handles or rights, which are given by their bits. If there is more than one
+/// then the lower handles come first, and the rights last.
+pub fn next(handles: usize, rights: usize) -> Result<Arrival, Refusal>
+    always io { specs.Own (specs.WaitsFor handles rights io.old) io.log }
+    ensures io { (it : specs.WaitsFor handles rights io.old io.new) × (result ≡ specs.arrived it.call) }
+{
+    let mut letter: Letter = [0; 32];
+    let answer = ask_for_letter(handles, rights, &mut letter);
+    if answer >= 0 {
+        let number = answer as usize;
+        let words = [word(&letter, 0), word(&letter, 1), word(&letter, 2), word(&letter, 3)];
+        let passed = if number % 32 == 0 { None } else { Some(Handle { place: number % 32 - 1 }) };
+        return Ok(Arrival::Message { at: Handle { place: number / 32 }, words, passed });
+    }
+    let news = -(answer + 1) as usize;
+    if news < 511 {
+        Err(Refusal::Refused)
+    } else if news < 1023 {
+        Ok(Arrival::HungUp { at: Handle { place: news - 511 } })
+    } else {
+        Ok(Arrival::Ringing { at: Right { place: news - 1023 } })
+    }
+}
+
 /// Waits until there is a message, and gives its words, with the end that came with them.
 pub fn receive(from: Handle) -> Result<([u64; 4], Option<Handle>), Refusal>
     always io { specs.Own (specs.Receives from io.old) io.log }
     ensures io { (it : specs.Receives from io.old io.new) × (result ≡ specs.heard it.call) }
 {
-    let mut letter: Letter = [0; 32];
-    let answer = ask_for_letter(from.place, &mut letter);
-    let number = check(answer)?;
-    let words = [word(&letter, 0), word(&letter, 1), word(&letter, 2), word(&letter, 3)];
-    let passed = if number == 0 { None } else { Some(Handle { place: number - 1 }) };
-    Ok((words, passed))
+    match next(from.bit(), 0) {
+        Ok(Arrival::Message { words, passed, .. }) => Ok((words, passed)),
+        Ok(Arrival::HungUp { .. }) => Err(Refusal::Closed),
+        _ => Err(Refusal::Refused),
+    }
+}
+
+/// Waits until this interrupt line is up.
+pub fn listen(to: Right) -> Result<(), Refusal>
+    always io { specs.Own (specs.Listens to io.old) io.log }
+    ensures io { (it : specs.Listens to io.old io.new) × (result ≡ specs.rang it.call) }
+{
+    match next(0, to.bit()) {
+        Ok(Arrival::Ringing { .. }) => Ok(()),
+        _ => Err(Refusal::Refused),
+    }
 }
 
 /// Waits until there is room for it. Whoever passes a handle no longer has it.
@@ -134,7 +181,21 @@ pub fn wait(child: Child) -> Result<Ending, Refusal>
     ensures io { (it : specs.Waits child io.old io.new) × (result ≡ specs.ended it.call) }
 {
     let number = check(await_end(child.place))?;
-    Ok(if number < 256 { Ending::Exited(number) } else { Ending::Crashed })
+    Ok(if number < 256 {
+        Ending::Exited(number)
+    } else if number == 256 {
+        Ending::Crashed
+    } else {
+        Ending::Stopped
+    })
+}
+
+/// Ends the child if it still runs. What it had is given back as after any other end, so `wait` is still to be called.
+pub fn stop(child: Child) -> Result<(), Refusal>
+    always io { specs.Own (specs.Stops child io.old) io.log }
+    ensures io { (it : specs.Stops child io.old io.new) × (result ≡ specs.done it.call) }
+{
+    settled(end_child(child.place))
 }
 
 /// Reads this port of those up to four times, and gives the bytes as a number, the first one lowest.
@@ -216,16 +277,16 @@ fn word(letter: &Letter, i: usize) -> u64
 
 // ---- The calls themselves
 
-fn ask_for_letter(handle: usize, letter: &mut Letter) -> isize
+fn ask_for_letter(handles: usize, rights: usize, letter: &mut Letter) -> isize
     panics_only_if { ⊥ }
-    spec { λ run. limited_to (λ _ _ _. specs.calls_only specs.receive_name) this-clauses run }
-    always io { specs.Own (specs.Adds (specs.asking specs.receive_name [ handle ]) io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.calls_only specs.receive_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.receive_name [ handles, rights ]) io.old) io.log }
     ensures io {
-        (it : specs.Adds (specs.asking specs.receive_name [ handle ]) io.old io.new)
+        (it : specs.Adds (specs.asking specs.receive_name [ handles, rights ]) io.old io.new)
         × (result ≡ it.call.result) × (letter.new ≡ specs.filled letter.old (specs.received_first it.call))
     }
 {
-    unsafe { raw_receive(handle, &raw mut *letter as *mut u8) }
+    unsafe { raw_receive(handles, rights, &raw mut *letter as *mut u8) }
 }
 
 fn offer(handle: usize, passed: usize, a: usize, b: usize, c: usize, d: usize) -> isize
@@ -289,6 +350,18 @@ fn await_end(child: usize) -> isize
     unsafe { raw_wait(child) }
 }
 
+fn end_child(child: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _. specs.calls_only specs.stop_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.stop_name [ child ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.stop_name [ child ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_stop(child) }
+}
+
 fn read_port(right: usize, offset: usize, count: usize) -> isize
     panics_only_if { ⊥ }
     spec { λ run. limited_to (λ _ _ _ _. specs.calls_only specs.read_name) this-clauses run }
@@ -326,7 +399,7 @@ fn split_range(right: usize, size: usize) -> isize
 }
 
 #[system_call = "receive"]
-unsafe fn raw_receive(handle: usize, letter: *mut u8) -> isize;
+unsafe fn raw_receive(handles: usize, rights: usize, letter: *mut u8) -> isize;
 
 #[system_call = "send"]
 unsafe fn raw_send(handle: usize, passed: usize, a: usize, b: usize, c: usize, d: usize) -> isize;
@@ -342,6 +415,9 @@ unsafe fn raw_spawn(program: usize, handles: usize, given: usize, pages: usize, 
 
 #[system_call = "wait"]
 unsafe fn raw_wait(child: usize) -> isize;
+
+#[system_call = "stop"]
+unsafe fn raw_stop(child: usize) -> isize;
 
 #[system_call = "read_port"]
 unsafe fn raw_read_port(right: usize, offset: usize, count: usize) -> isize;

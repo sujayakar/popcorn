@@ -4,7 +4,7 @@
 from PopcornModel.Names use Name
 from PopcornModel.Promises use EndsWell, Known, answered
 from PopcornModel.System use
-    Answer, Call, End, Ending, Estate, Message, Move, Processor, Right, Side, back_from, halves, lend, port_in, rewrite,
+    Answer, Call, End, Ending, Estate, Message, Move, Processor, Right, Side, back_from, halves, lend, line_in, port_in, rewrite,
     sender_of
 from PopcornModel.Tables use Table, add, look, pick, set
 from Prim.Native.Nat use ℕ, ◌+◌
@@ -18,16 +18,30 @@ pub record Spoken (cpu : Processor) : Type 0 where
   pub call : Call cpu.Registers cpu.Words
   pub answer : Answer cpu.Words
 
+abbrev pub is_there : {A : Type 0} → Option A → Bool
+is_there none = false
+is_there (some _) = true
+
 abbrev pub is_exit : {Registers Words : Type 0} → Call Registers Words → Bool
 is_exit (Call.exit _) = true
 is_exit _ = false
+
+-- **The kernel never refuses these**: to exit, to stop or wait for a child that is there, and to use a port that the
+-- process holds. So whoever has lent a device gets it back.
+abbrev pub is_sure : {Registers Words : Type 0} (children : Table ℕ) (rights : Table Right) → Call Registers Words → Bool
+is_sure _ _ (Call.exit _) = true
+is_sure children _ (Call.wait place) = is_there (look place children)
+is_sure children _ (Call.stop place) = is_there (look place children)
+is_sure _ rights (Call.read_port right offset _) = is_there (port_in (look right rights) offset)
+is_sure _ rights (Call.write_port right offset _) = is_there (port_in (look right rights) offset)
+is_sure _ _ _ = false
 
 mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0)
     (Exits : Name → (status : ℕ) → Type 0) where
   -- What one move can come to. A call that waits comes to nothing, so it isn't here. Whatever arrives is as
   -- promised, and so is how a child ends.
   --
-  -- The kernel may refuse any call but an exit, as far as this says, for the budget isn't something that a program knows.
+  -- The kernel may refuse any other call, as far as this says, for the budget isn't something that a program knows.
   pub data Comes (self : Name) (me : Known cpu) :
       Move cpu.Registers cpu.Page cpu.Words → List (Spoken cpu) → Known cpu → Type 0 where
     computes : {registers : cpu.Registers} {writes : ℕ → cpu.Page}
@@ -36,7 +50,7 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0)
             []
             (record me { registers = registers; memory = rewrite cpu writes me.memory })
     refuses : (call : Call cpu.Registers cpu.Words)
-        → is_exit call ≡ false
+        → is_sure me.children me.rights call ≡ false
         → Comes self me
             (Move.call call)
             [ record { call = call; answer = Answer.refused } ]
@@ -46,11 +60,20 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0)
             (Move.call (Call.send handle words passed))
             [ record { call = Call.send handle words passed; answer = Answer.closed } ]
             (answered me Answer.closed)
-    nobody_sends : (handle : ℕ)
+    nobody_sends : {handles rights : ℕ → Bool} {handle : ℕ}
+        → handles handle ≡ true
         → Comes self me
-            (Move.call (Call.receive handle))
-            [ record { call = Call.receive handle; answer = Answer.closed } ]
-            (answered me Answer.closed)
+            (Move.call (Call.receive handles rights))
+            [ record { call = Call.receive handles rights; answer = Answer.hung_up handle } ]
+            (answered me (Answer.hung_up handle))
+    -- A line may be up at any time.
+    rings : {handles rights : ℕ → Bool} {right number : ℕ}
+        → rights right ≡ true
+        → line_in (look right me.rights) ≡ some number
+        → Comes self me
+            (Move.call (Call.receive handles rights))
+            [ record { call = Call.receive handles rights; answer = Answer.rang right } ]
+            (answered me (Answer.rang right))
     sends : {handle : ℕ} {words : cpu.Words} {channel : Name}
         → look handle me.handles ≡ some (record { side = Side.sending; channel = channel })
         → Comes self me
@@ -64,22 +87,24 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0)
             (Move.call (Call.send handle words (some place)))
             [ record { call = Call.send handle words (some place); answer = Answer.done } ]
             (record (answered me Answer.done) { handles = set place none me.handles })
-    hears : {handle : ℕ} {words : cpu.Words} {channel : Name}
+    hears : {handles rights : ℕ → Bool} {handle : ℕ} {words : cpu.Words} {channel : Name}
+        → handles handle ≡ true
         → look handle me.handles ≡ some (record { side = Side.receiving; channel = channel })
         → May channel (record { words = words; passed = none })
         → Comes self me
-            (Move.call (Call.receive handle))
-            [ record { call = Call.receive handle; answer = Answer.received words none } ]
-            (answered me (Answer.received words none))
+            (Move.call (Call.receive handles rights))
+            [ record { call = Call.receive handles rights; answer = Answer.received handle words none } ]
+            (answered me (Answer.received handle words none))
     takes :
-        {handle place : ℕ} {words : cpu.Words} {channel passed : Name} {handles : Table End}
+        {chosen rights : ℕ → Bool} {handle place : ℕ} {words : cpu.Words} {channel passed : Name} {handles : Table End}
+        → chosen handle ≡ true
         → look handle me.handles ≡ some (record { side = Side.receiving; channel = channel })
         → May channel (record { words = words; passed = some passed })
         → add (sender_of passed) me.handles ≡ some (place, handles)
         → Comes self me
-            (Move.call (Call.receive handle))
-            [ record { call = Call.receive handle; answer = Answer.received words (some place) } ]
-            (record (answered me (Answer.received words (some place))) { handles = handles })
+            (Move.call (Call.receive chosen rights))
+            [ record { call = Call.receive chosen rights; answer = Answer.received handle words (some place) } ]
+            (record (answered me (Answer.received handle words (some place))) { handles = handles })
     closes : {handle : ℕ} {it : End}
         → look handle me.handles ≡ some it
         → Comes self me
@@ -120,6 +145,12 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0)
               children = set place none me.children;
               rights = back_from place me.rights;
             })
+    stops : {place child : ℕ}
+        → look place me.children ≡ some child
+        → Comes self me
+            (Move.call (Call.stop place))
+            [ record { call = Call.stop place; answer = Answer.done } ]
+            (answered me Answer.done)
     allocates : {place : ℕ}
         → Comes self me
             (Move.call (Call.allocate place))

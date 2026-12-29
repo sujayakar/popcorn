@@ -21,7 +21,7 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, QEMU 9 or later, and [
 ```sh
 ./setup.sh         # get our fork of Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
-./run.sh --game gate   # the same with another game
+./run.sh --game gate   # the same with another game, or with `driver`
 ./run.sh --unverified  # the same without the kernel's proofs, but the proofs of its programs and their linker are checked
 bazel build //...  # check our proofs
 bazel test //... @copies//...  # check that they are about the boot stubs that are built
@@ -33,7 +33,7 @@ The first build also builds the proof checker and our linkers, and checks the lo
 
 ## Breaking it
 
-Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are two games:
+Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are three games. In two of them you are next to a server:
 
 | | The server | Init aborts if it hears of, and the screen never shows |
 |---|---|---|
@@ -42,7 +42,13 @@ Your process is the attacker. You win if you make init abort, or if you get anyt
 
 Numbers of more than 15 digits show as "a big number".
 
-The kernel writes nothing to the screen after your code has begun. How init has ended is the machine's exit status, and `run.sh` puts that into words: 0 if init exited with status 0, 1 if it aborted, 2 if it crashed, and 3 if it still ran when time was up, after about half a minute.
+In the third, [`driver`](user/games/driver), **you are the driver**. Your process has the serial port for itself, with its interrupt line, and may do to it whatever it likes: change its speed, turn it off, or write to it forever. But init has only lent you the port. After a few seconds, or once you have ended, init stops you, takes the port back, sets it up again and starts the proved driver, which says so on the screen. Init aborts if it can't get the port back, or can't write to it then. It is proved that this never happens. That is all that is proved in this game, since what you write to the port is on the screen too. This driver waits for the line and then writes "you are  driver.", over and over:
+
+```
+31ff be02000000 b811000000 0f0b 49ba796f752061726520 49b8206472697665722e 31ff 31f6 ba10000000 b81a000000 0f0b ebcc
+```
+
+The kernel writes nothing to the screen after your code has begun. How init has ended is the machine's exit status, and `run.sh` puts that into words: 0 if init exited with status 0, 1 if it aborted, 2 if it crashed, and 3 if it still ran when time was up. In QEMU that is after half a minute to two minutes, by what the processes do.
 
 Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x8000000`, with `rsp` at `0x8030000` and 0 in the other registers. The page with number n is at `0x8020000 + 4096 * n`, for n below 16. You have none at first, and may ask for up to 64 in all, for yourself and the processes that you make. What you write to one that you don't have is lost. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
 
@@ -51,7 +57,7 @@ Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a
 | `rax` | | | Answer |
 |---|---|---|---|
 | `0x10` | send | on the channel with handle `rdi`, the words in `rdx`, `r10`, `r8` and `r9`. If `rsi` isn't 0, handle `rsi - 1` goes with them | 0 |
-| `0x11` | receive | on the handle `rdi`, words into the same four registers | 0, or one more than the handle that came along |
+| `0x11` | receive | on whichever of the handles whose bits are set in `rdi` has a message, words into the same four registers. It also waits for the interrupt lines whose bits are set in `rsi` | see below |
 | `0x12` | close | the handle `rdi` | 0 |
 | `0x13` | connect | makes a channel | its sender's handle, plus 16 times its receiver's |
 | `0x14` | spawn | a process that runs program `rdi`, with the handles, pages and port rights whose bits are set in `rsi`, `rdx` and `r9`, and a budget of `r10` pages and `r8` slots | the child's place |
@@ -62,8 +68,9 @@ Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a
 | `0x19` | read a port | the one at `rsi` in the range that right `rdi` is for, `rdx` times, and at most 4 | the bytes as a number, the first one lowest |
 | `0x1a` | write a port | the same one, with the first `rdx` bytes of `r10` and `r8`, and at most 16 | 0 |
 | `0x1b` | split | the range of right `rdi`, of which this keeps the first `rsi` ports | the right to the others |
+| `0x1c` | stop | the child `rdi`, and all processes that come of it. It still has to be waited for, and its exit status is then 257 | 0 |
 
-The answer is -1 if the call is refused, and -2 if the channel's other end is gone. Anything else that traps is a crash, and ends the process. Your code is program 0, init 1, the server 2 and the driver 3. Handle 0 is yours at the start, and sends to the server. You have no right to any port. So the code above counts up in `edx`, sends that, and starts again.
+The answer is -1 if the call is refused, and -2 if the channel's other end is gone. For a message, `receive` answers with 32 times its place among the handles, plus 0, or one more than the handle that came along. If no process can send on the handle at place n any more, it answers -512 - n, and if the line that right n is for has rung, -1024 - n. If there is more than one of these, the lowest handle comes first, and lines come last. Anything else that traps is a crash, and ends the process. Your code is program 0, init 1, the server 2 and the driver 3. Handle 0 is yours at the start, and sends to the server. Outside the `driver` game you have no right to any port. In that, right 0 is for the port, right 1 for its line, and you have no handle. So the code above counts up in `edx`, sends that, and starts again.
 
 This one tries to write where the kernel is, which only ends your own process:
 
@@ -124,7 +131,7 @@ Those with one server need even less: [`OneServer.antt`](user/games/src/OneServe
 
 And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for three things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; and a processor that is told to reset gets up at some time after that. Nothing is asked of the serial port: the kernel doesn't wait for a key forever, though it would take many years to give up. That the kernel tells each one so, before it counts on it, is proved. The proof is by contradiction, so it doesn't say when the end comes.
 
-The other points hold until the kernel writes to that port. By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, whatever you type. That one also needs the proofs of init, the driver and the server.
+The other points hold until the kernel writes to that port. In the `driver` game the last theorem is `init_never_aborts` in place of `shows_only_lines`: it says the first half of what comes next, and only needs the proof of init. By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, whatever you type. That one also needs the proofs of init, the driver and the server.
 
 How the proof goes, from the top of the kernel down:
 
@@ -159,6 +166,7 @@ It is only about compiling. That the kernel, its programs and the linkers keep t
 - **That init gets to its end.** It may still run when time is up, and that may be your doing. Nor is it proved that it doesn't crash, which is another way to end than to abort. It crashes if it doesn't get the memory that it starts with, and it does get that when we run it.
 - **That a number is ever shown.** The theorem says what may be on the screen, and not that it gets there.
 - **How numbers follow from each other.** The rules are about one message at a time. So it isn't proved that the server's answer is twice what *you* sent, only that it is even. Nor is it proved that a line shows a number that init has just heard of, only that it is one which init may hear of.
+- **That a line rings when it should.** No device interrupts a core. While a process waits for a line, the kernel asks the PC's old interrupt controller whether that is up. What the controller answers is open in the theorems, so a driver may wait forever, or be told of a line that isn't up.
 - **That the screen shows what it is sent.** The theorem is about the bytes that the serial port is given. That there is room for them is the driver's business: it asks the port before it writes, but its contract doesn't say so.
 - **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
 - **That Rattle's executable does what its source is proved to do.** This is [the assumption about Rattle](#the-assumption-about-rattle).
@@ -181,7 +189,7 @@ The linkers rest on two promises that the fork adds to the contract of the compi
 
 ## The microkernel
 
-[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. A process may also have rights to ranges of ports, and init starts with one to the serial line. No right is ever copied, and none can be sent. It can only be lent to a new process, and is back in its place once the maker has waited for that to end. Until then the maker can't use it. The kernel does what the model says, on all cores at once, and programs are proved against the model.
+[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. A process may also have rights to ranges of ports, and init starts with one to the serial port. And it may have the right to wait for an interrupt line. No right is ever copied, and none can be sent. It can only be lent to a new process, and is back in its place once the maker has waited for that to end. Until then the maker can't use it. It can stop the child at any time, and all processes that come of that with it, so nobody can keep a right for good. The kernel does what the model says, on all cores at once, and programs are proved against the model.
 
 These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the model, for every program and every order in which several cores may run them:
 
@@ -209,7 +217,7 @@ By `shows_only` in [`Screen.antt`](cores/src/Screen.antt), an image that `IsCorr
 
 ## Several cores
 
-All cores run [`turns::round`](kernel/src/turns.rt): one goes through all processes and gives each a turn that no other core has just now. First it takes the lock of the process. If that can run, it runs in ring 3, and the core has only this one lock meanwhile. If it has asked for something, the core takes the lock of what that is about, a channel or a place for a new process. Only the first core uses the ports, so there is one order in which all of that happens. If another core has that just now, nothing happens, and the process asks again on its next turn. No core ever waits while it holds a lock, so nothing can get stuck. A process's own pages need no lock.
+All cores run [`turns::round`](kernel/src/turns.rt): one goes through all processes and gives each a turn that no other core has just now. First it takes the lock of the process. If that can run, it runs in ring 3, and the core has only this one lock meanwhile. If it has asked for something, the core takes the lock of what that is about, a channel or a place for a new process. Only the first core uses the ports and looks whether a line is up, so there is one order in which all of that happens. If another core has that just now, nothing happens, and the process asks again on its next turn. No core ever waits while it holds a lock, so nothing can get stuck. A process's own pages need no lock.
 
 What a process may read and write in ring 3 is a window of its core's own, 8 MiB from the next one's, so each core has page tables and a boot stub of its own. These differ only in addresses. [`move.pl`](copies/move.pl) changes those numbers in a copy of the proofs when Bazel loads them, and AnTT checks the copy as it checks the original. So that script isn't trusted.
 
@@ -228,4 +236,4 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 
 ## What is next
 
-Drivers that wait for interrupts, and that init replaces if they fail. After that a disk and a network card, and programs that come from the disk.
+A disk and a network card with drivers in ring 3, and then programs that come from the disk.

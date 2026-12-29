@@ -7,12 +7,14 @@
 
 from PopcornModel.Isolation use Each
 from PopcornModel.Names use Name
+from PopcornModel.Proofs.Children use one_of
 from PopcornModel.Proofs.Counting use none_picked
+from PopcornModel.Proofs.Handled use Stops, on_end, received, stopped
 from PopcornModel.Proofs.Lists use added, each_both, emptied, looked_up, picked
 use PopcornModel.System as Model
 from PopcornModel.System use
-    Answer, Call, Channel, Effect, End, Estate, Message, Move, Process, Processor, Side, alone,
-    on_channel, on_child, sender_of
+    Answer, Call, Channel, Effect, End, Ending, Estate, Glance, Message, Move, Process, Processor, Side, alone,
+    on_channel, on_child, sender_of, stopping
 from PopcornModel.Tables use Table, add, contents, first_in, is_empty_at, look, set
 from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
 from native.Bool use leb
@@ -33,7 +35,7 @@ each_grows _ [] _ = tt
 each_grows then (it ∷ rest) (first, others) = (then it first, each_grows then rest others)
 
 mod _ (cpu : Processor) (Good : (made : ℕ) → Name → Type 0) (GoodChild : (made : ℕ) → ℕ → Type 0)
-    (self : Name) (made : ℕ) where
+    (self : Name) (made : ℕ) (kids : ℕ → Process cpu) where
   pub record Stays (it : Process cpu) : Type 0 where
     pub handles : AllGood (Good it.made) (contents it.handles)
     pub closing : AllGood (Good it.made) it.closing
@@ -48,11 +50,17 @@ mod _ (cpu : Processor) (Good : (made : ℕ) → Name → Type 0) (GoodChild : (
     pub made_none : it.made ≡ 0
     pub has_none : contents it.children ≡ []
 
+  pub record IsStopped (me : Process cpu) (child : ℕ) (it : Process cpu) : Type 0 where
+    pub is_ours : GoodChild me.made child
+    pub closes_none : (kids child).closing ≡ []
+    pub as_ended : it ≡ Model.ended_as cpu Ending.stopped (kids child)
+
   abbrev pub IsFine : Effect cpu → Type 0
   IsFine (alone me) = Stays me
   IsFine (on_channel me name it) =
       Stays me × Good me.made name × AllGood (Good me.made) (Model.ends_in cpu it.queue)
   IsFine (on_child me child it) = Stays me × IsNew me child it
+  IsFine (stopping me child it) = Stays me × IsStopped me child it
 
   either : (test : Bool) (one other : Effect cpu)
       → IsFine one
@@ -133,39 +141,29 @@ mod _ (cpu : Processor) (Good : (made : ℕ) → Name → Type 0) (GoodChild : (
               (sent_some name (channels name) words is_good (lead name is_good) passed))
             (answered _)
 
-      took_end : (name : Name) (left : Channel cpu.Words) (words : cpu.Words) (it : End)
+      took_end : (handle : ℕ) (name : Name) (left : Channel cpu.Words) (words : cpu.Words) (it : End)
           → Good me.made name
           → Good me.made it.channel
           → AllGood (Good me.made) (Model.ends_in cpu left.queue)
           → (found : Option (ℕ × Table End)) → add it me.handles ≡ found
-          → IsFine (Model.take_end cpu me name left words found)
+          → IsFine (Model.take_end cpu me handle name left words found)
       unfolding Model.take_end Model.answer
-      took_end _ _ _ _ _ _ _ none _ = refused
-      took_end name left _ it is_good all others (some (place, handles)) same =
+      took_end _ _ _ _ _ _ _ _ none _ = refused
+      took_end _ name left _ it is_good all others (some (place, handles)) same =
           (stays _ refl refl (added it me.handles all fine.handles place handles same) fine.closing,
             is_good, others)
 
-      took_first : (name : Name) (old : Channel cpu.Words) (queue : List (Message cpu.Words))
+      took_first : (handle : ℕ) (name : Name) (old : Channel cpu.Words) (queue : List (Message cpu.Words))
           → Good me.made name
           → AllGood (Good me.made) (Model.ends_in cpu queue)
-          → IsFine (Model.take_first cpu me name old queue)
+          → IsFine (Model.take_first cpu me handle name old queue)
       unfolding Model.take_first Model.ends_in Model.answer
-      took_first _ old [] _ _ = either old.has_sender _ _ fine (answered _)
-      took_first _ _ (record { words = _; passed = none } ∷ _) is_good all =
+      took_first _ _ old [] _ _ = either old.has_sender _ _ fine (answered _)
+      took_first _ _ _ (record { words = _; passed = none } ∷ _) is_good all =
           (answered _, is_good, all)
-      took_first name old (record { words = words; passed = some passed } ∷ rest) is_good all =
-          took_end name (record old { queue = rest }) words (sender_of passed) is_good all.0 all.1 _
+      took_first handle name old (record { words = words; passed = some passed } ∷ rest) is_good all =
+          took_end handle name (record old { queue = rest }) words (sender_of passed) is_good all.0 all.1 _
             refl
-
-      received_from : (handle : ℕ) (found : Option End)
-          → look handle me.handles ≡ found
-          → IsFine (Model.receive_from cpu me channels found)
-      unfolding Model.receive_from
-      received_from _ none _ = refused
-      received_from _ (some (record { side = Side.sending; channel = _ })) _ = refused
-      received_from handle (some (record { side = Side.receiving; channel = name })) same =
-          let is_good : Good me.made name = looked_up handle me.handles _ same fine.handles in
-          took_first name (channels name) (channels name).queue is_good (lead name is_good)
 
       -- ## Channels
 
@@ -284,8 +282,8 @@ mod _ (cpu : Processor) (Good : (made : ℕ) → Name → Type 0) (GoodChild : (
       grows = fine.grows;
     }
 
-    ended : (ending : Model.Ending) → IsFine (Model.end_it cpu me ending)
-    unfolding Model.end_it
+    pub ended : (ending : Ending) → IsFine (Model.end_it cpu me ending)
+    unfolding Model.end_it Model.ended_as
     ended _ = stays _ refl refl (picked (λ _. false) me.handles fine.handles) fine.handles
 
     -- ## Pages
@@ -317,68 +315,90 @@ mod _ (cpu : Processor) (Good : (made : ℕ) → Name → Type 0) (GoodChild : (
     split none = refused
     split (some _) = stays _ refl refl fine.handles fine.closing
 
-  waited : (me : Process cpu) (place : ℕ) (children : ℕ → Process cpu) (found : Option ℕ)
-      → Stays me
-      → IsFine (Model.wait_for cpu me place children found)
-  unfolding Model.wait_for
-  waited me _ _ none fine = refused me fine
-  waited me place children (some child) fine =
-      either (Model.has_ended cpu (children child)) _ _
-        (answered (Model.take_back cpu me place (children child))
-          (took_back me fine place (children child)) (Answer.ended (children child).ending))
-        fine
+    waited : (place : ℕ) (found : Option ℕ) → IsFine (Model.wait_for cpu me place kids found)
+    unfolding Model.wait_for Model.take_back Model.answer
+    waited _ none = refused
+    waited place (some child) =
+        let back = took_back place (kids child) in
+        either (Model.has_ended cpu (kids child)) _ _
+          (unfold Model.take_back in
+            record { handles = back.handles; closing = back.closing; children = back.children; grows = back.grows })
+          fine
 
-  ended_for_good : (me : Process cpu) (children : ℕ → Process cpu) (found : Option (ℕ × ℕ))
-      → Stays me
-      → IsFine (Model.on_end cpu me children found)
-  unfolding Model.on_end
-  ended_for_good _ _ none fine = fine
-  ended_for_good me children (some (place, child)) fine =
-      either (Model.has_ended cpu (children child)) _ _ (took_back me fine place (children child))
-        fine
+    has_stopped : (child : ℕ)
+        → Stops cpu me kids child (Model.ended_as cpu Ending.stopped (kids child))
+        → IsStopped me child (Model.ended_as cpu Ending.stopped (kids child))
+    has_stopped child it = record {
+      is_ours = one_of (GoodChild me.made) child (contents me.children) it.is_there fine.children;
+      closes_none = it.closes_none;
+      as_ended = refl;
+    }
+
+    stops : (place : ℕ) (found : Option ℕ)
+        → look place me.children ≡ found
+        → IsFine (Model.stop_for cpu me kids found)
+    unfolding Model.answer
+    stops =
+        stopped cpu me kids IsFine refused fine (answered Answer.done)
+          λ child it. (answered Answer.done, is_answered child (has_stopped child it))
+      where
+        is_answered : (child : ℕ) {it : Process cpu}
+            → IsStopped me child it
+            → IsStopped (Model.answer cpu me Answer.done) child it
+        is_answered _ it = record { is_ours = it.is_ours; closes_none = it.closes_none; as_ended = it.as_ended }
+
+    ended_for_good : IsFine (Model.on_end cpu me kids (first_in me.children))
+    ended_for_good =
+        on_end cpu me kids IsFine fine (λ child it. (fine, has_stopped child it))
+          (λ place child _ _. took_back place (kids child)) _ refl
 
   mod _ (me : Process cpu) (fine : Stays me) (channels : Name → Channel cpu.Words)
       (lead : (name : Name)
         → Good me.made name
         → AllGood (Good me.made) (Model.ends_in cpu (channels name).queue))
-      (children : ℕ → Process cpu) (is_start : me.made ≡ made)
+      (is_start : me.made ≡ made)
       (still_good : (name : Name) → Good me.made name → Good (me.made + 1) name)
       (still_child : (child : ℕ) → GoodChild me.made child → GoodChild (me.made + 1) child)
       (good_next : Good (me.made + 1) (me.made ∷ self))
       (child_next : GoodChild (me.made + 1) me.made) where
-    called : (bytes : ℕ → ℕ) (it : Call cpu.Registers cpu.Words)
-        → IsFine (Model.on_call cpu bytes self me channels children it)
+    called : (bytes : ℕ → ℕ) (glance : Glance) (it : Call cpu.Registers cpu.Words)
+        → IsFine (Model.on_call cpu bytes glance self me channels kids it)
     unfolding Model.on_call
-    called _ (Call.send handle words passed) =
+    called _ _ (Call.send handle words passed) =
         sent_to me fine channels lead words passed handle (look handle me.handles) refl
-    called _ (Call.receive handle) =
-        received_from me fine channels lead handle (look handle me.handles) refl
-    called _ (Call.close handle) = closed_at me fine handle (look handle me.handles) refl
-    called _ Call.connect = opened_new me fine is_start still_good still_child good_next child_next
-    called _ (Call.spawn estate) =
+    called bytes glance (Call.receive handles rights) =
+        received cpu me kids IsFine channels (refused me fine) fine (answered me fine)
+          (λ handle name found.
+            let is_good : Good me.made name = looked_up handle me.handles _ found fine.handles in
+            took_first me fine channels lead handle name (channels name) (channels name).queue is_good
+              (lead name is_good))
+          (bytes 0) handles rights glance
+    called _ _ (Call.close handle) = closed_at me fine handle (look handle me.handles) refl
+    called _ _ Call.connect = opened_new me fine is_start still_good still_child good_next child_next
+    called _ _ (Call.spawn estate) =
         spawned me fine is_start still_good still_child good_next child_next estate
-    called _ (Call.wait place) = waited me place children (look place me.children) fine
-    called _ (Call.allocate place) = allocated me fine place
-    called _ (Call.free place) = freed me fine place (look place me.memory)
-    called _ (Call.exit _) = ended me fine _
-    called _ (Call.read_port _ _ _) = ports me fine _ _
-    called _ (Call.write_port _ _ _) = ports me fine _ _
-    called _ (Call.split _ _) = split me fine _
+    called _ _ (Call.wait place) = waited me fine place _
+    called _ _ (Call.stop place) = stops me fine place _ refl
+    called _ _ (Call.allocate place) = allocated me fine place
+    called _ _ (Call.free place) = freed me fine place (look place me.memory)
+    called _ _ (Call.exit _) = ended me fine _
+    called _ _ (Call.read_port _ _ _) = ports me fine _ _
+    called _ _ (Call.write_port _ _ _) = ports me fine _ _
+    called _ _ (Call.split _ _) = split me fine _
 
-    moved : (bytes : ℕ → ℕ) (it : Move cpu.Registers cpu.Page cpu.Words)
-        → IsFine (Model.on_move cpu bytes self me channels children it)
+    moved : (bytes : ℕ → ℕ) (glance : Glance) (it : Move cpu.Registers cpu.Page cpu.Words)
+        → IsFine (Model.on_move cpu bytes glance self me channels kids it)
     unfolding Model.on_move
-    moved _ (Move.compute _ _) = stays me fine _ refl refl fine.handles fine.closing
-    moved bytes (Move.call it) = called bytes it
-    moved _ Move.fault = ended me fine _
+    moved _ _ (Move.compute _ _) = stays me fine _ refl refl fine.handles fine.closing
+    moved bytes glance (Move.call it) = called bytes glance it
+    moved _ _ Move.fault = ended me fine _
 
     -- What holds of the process before its turn holds after it, of all that the turn changes.
     pub turn_is_fine : (choice : cpu.Choice) (closing : List End)
         → me.closing ≡ closing
-        → IsFine (Model.on_turn cpu choice self me channels children closing)
+        → IsFine (Model.on_turn cpu choice self me channels kids closing)
     unfolding Model.on_turn
     turn_is_fine choice [] _ =
-        either me.is_running _ _ (moved _ (cpu.next choice me.registers me.memory))
-          (ended_for_good me children (first_in me.children) fine)
+        either me.is_running _ _ (moved _ _ (cpu.next choice me.registers me.memory)) (ended_for_good me fine)
     turn_is_fine _ (it ∷ rest) same =
         closed_one me fine channels lead it rest (subst (AllGood (Good me.made)) same fine.closing)

@@ -6,7 +6,7 @@ from Prim.Native.String use String
 from PopcornUserCalls.Rows use
     all_rows, answer_for, close_name, close_row, connect_footprint, connect_name, connect_row, find_named, gives_below,
     is_closed, letter_size, one_footprint, read_footprint, read_name, read_row, receive_name, receive_row, report_name, report_row, row_with, send_footprint,
-    send_name, send_row, spawn_footprint, spawn_name, spawn_row, split_name, split_row, two_footprint, user_calls,
+    send_name, send_row, spawn_footprint, spawn_name, spawn_row, split_name, split_row, stop_name, stop_row, two_footprint, user_calls,
     wait_name, wait_row, with_words, write_footprint, write_name, write_row
 from Rattle.assembler.specs.Assembler use HasFragment, Is, Placement, ◌▹◌
 from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
@@ -83,7 +83,7 @@ return_starts : StartsWith Ret 0xC3
 unfolding encode head rex_prefix opcode_bytes
 return_starts = (_, refl)
 
-compare_starts : StartsWith (Alu Cmp Rax (Imm (pos 16))) 0x48
+compare_starts : StartsWith (Alu Cmp Rax (Imm (pos 511))) 0x48
 unfolding encode head rex_prefix opcode_bytes Rattle.assembler.specs.Encoding.immediate Rattle.assembler.specs.Encoding.direct
 compare_starts = (_, refl)
 
@@ -145,7 +145,7 @@ asks_at has_code asks next has_number =
 -- The stub looks at the answer next.
 record IsNext (at : Placement) (from : ℕ) : Type 0 where
   to : ℕ
-  is : Is (Alu Cmp Rax (Imm (pos 16))) at from to
+  is : Is (Alu Cmp Rax (Imm (pos 511))) at from to
 
 -- Where the letter's stub asks, and what is there to do once the letter is in memory
 record Receives (taking : Taking) (at : Placement) (from to : ℕ) : Type 0 where
@@ -155,7 +155,7 @@ record Receives (taking : Taking) (at : Placement) (from to : ℕ) : Type 0 wher
   goes_back : Is Ret at taking.done_at to
 
 as_received : {linked : Linked} {base : ℕ} (stub : HasFragment linked base ReceiveCode)
-    → (Is (Mov R11 (Reg Rsi)) ▹ Is (Mov Rax (Imm (pos 0x11))) ▹ Receives (taking_of stub))
+    → (Is (Mov R11 (Reg Rdx)) ▹ Is (Mov Rax (Imm (pos 0x11))) ▹ Receives (taking_of stub))
         (record {
           image = linked;
           base = base;
@@ -179,7 +179,7 @@ as_received {linked} {base} stub =
           follows = record {
             to = code.rest.rest.middle;
             is =
-                subst (λ from. Is (Alu Cmp Rax (Imm (pos 16))) at from code.rest.rest.middle)
+                subst (λ from. Is (Alu Cmp Rax (Imm (pos 511))) at from code.rest.rest.middle)
                   (ends_after_two code.rest.first.rest) code.rest.rest.first;
           };
           goes_back = code.rest.rest.rest.rest.rest.rest;
@@ -235,14 +235,17 @@ mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame sc
       → Performs
           (task_of site scratch (
             IsReceiving site.image taking scratch
-              (λ s. (s.register Rdi ≡ start.register Rdi) × (s.register R11 ≡ start.register Rsi))
+              (λ s.
+                (s.register Rdi ≡ start.register Rdi)
+                × (s.register Rsi ≡ start.register Rsi)
+                × (s.register R11 ≡ start.register Rdx))
               Answers))
-          (Is (Mov R11 (Reg Rsi)) ▹ Is (Mov Rax (Imm (pos 0x11))) ▹ Receives taking) start
+          (Is (Mov R11 (Reg Rdx)) ▹ Is (Mov Rax (Imm (pos 0x11))) ▹ Receives taking) start
   runs_receive taking = plainly ◁ plainly ◁ record {
     from = λ code. stops (record {
       trap = is_trap_at site.has_code code.asks compare_starts refl code.follows.is refl;
       is_there = code.is_there;
-      passes = (refl, refl);
+      passes = (refl, refl, refl);
       after = λ result next answered.
           (goes_back (refl, refl) answered).from code.goes_back;
     });
@@ -414,7 +417,14 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
   does_wait : (child : ℕ) → DoesIt wait_name [ int u64 (pos child) ] wait_row
   does_wait child =
       does_words wait_name [ int u64 (pos child) ] [ child ] 0x15 one_footprint
-        (gives_below 257) wired.wait refl refl
+        (gives_below 258) wired.wait refl refl
+        λ (_, passed) registers words.
+          rw (words.rdi ∙ has_u64 Rdi passed.has_arguments.0) refl
+
+  does_stop : (child : ℕ) → DoesIt stop_name [ int u64 (pos child) ] stop_row
+  does_stop child =
+      does_words stop_name [ int u64 (pos child) ] [ child ] 0x1c one_footprint
+        (gives_below 1) wired.stop refl refl
         λ (_, passed) registers words.
           rw (words.rdi ∙ has_u64 Rdi passed.has_arguments.0) refl
 
@@ -523,17 +533,18 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
                   _ runs (continues report_name operands)
                   start.registers (shows_itself wired.follows start)))))
 
-  abbrev receive_operands : (handle : ℕ) → Pointer → List Value
-  receive_operands handle p = [ int u64 (pos handle), ptr p ]
+  abbrev receive_operands : (handles rights : ℕ) → Pointer → List Value
+  receive_operands handles rights p = [ int u64 (pos handles), int u64 (pos rights), ptr p ]
 
-  does_receive : (handle : ℕ) (p : Pointer)
-      → DoesIt receive_name (receive_operands handle p) receive_row
-  does_receive handle p called =
-      let operands = receive_operands handle p in
+  does_receive : (handles rights : ℕ) (p : Pointer)
+      → DoesIt receive_name (receive_operands handles rights p) receive_row
+  does_receive handles rights p called =
+      let operands = receive_operands handles rights p in
       let (is_at, passed) = called in
       let is_entry = sym (wired.entry (Routine.system_call receive_name) refl) ∙ is_at in
       let has_handle = has_u64 Rdi passed.has_arguments.0 in
-      let (has_place, is_public) = has_pointer Rsi passed.has_arguments.1.0 in
+      let has_rights = has_u64 Rsi passed.has_arguments.1.0 in
+      let (has_place, is_public) = has_pointer Rdx passed.has_arguments.1.1.0 in
       let is_shared =
         one_more_shared known.memory (record { start = p; size = letter_size }) []
           (is_shared_at p is_public) λ _ _ never. absurd (none-ne-some _ never) in
@@ -555,7 +566,8 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
                     traps_there wired registers shows request.trap
                     ∙ rw (is_it registers (shows.is_at ∙ request.is_there),
                         words.0 ∙ ap (λ register. register Rdi) same ∙ it.0 ∙ has_handle,
-                        words.6 ∙ ap (λ register. register R11) same ∙ it.1 ∙ has_place) refl)
+                        words.5 ∙ ap (λ register. register Rsi) same ∙ it.1 ∙ has_rights,
+                        words.6 ∙ ap (λ register. register R11) same ∙ it.2 ∙ has_place) refl)
                   _ runs (continues_with_letter receive_name operands)
                   start.registers (shows_itself wired.follows start)))))
     where
@@ -571,7 +583,9 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
           → Runs image area area
               (IsReceiving image taking area
                 (λ s.
-                  (s.register Rdi ≡ first.register Rdi) × (s.register R11 ≡ first.register Rsi))
+                  (s.register Rdi ≡ first.register Rdi)
+                  × (s.register Rsi ≡ first.register Rsi)
+                  × (s.register R11 ≡ first.register Rdx))
                 (λ number. Returning image area first (λ word. word ≡ number)))
               (chip.program_counter start.registers) first
       receives is_at frame =
@@ -619,6 +633,12 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
   does_any_wait [ int u64 (pos child) ] _ passed =
       if_all_passed wait_name [ int u64 (pos child) ] wait_row refl passed (does_wait child)
   does_any_wait _ _ _ = λ _.
+      (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
+
+  does_any_stop : DoesAny stop_name stop_row
+  does_any_stop [ int u64 (pos child) ] _ passed =
+      if_all_passed stop_name [ int u64 (pos child) ] stop_row refl passed (does_stop child)
+  does_any_stop _ _ _ = λ _.
       (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
 
   does_any_connect : DoesAny connect_name connect_row
@@ -683,9 +703,9 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
       (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
 
   does_any_receive : DoesAny receive_name receive_row
-  does_any_receive [ int u64 (pos handle), ptr p ] _ passed =
-      if_all_passed receive_name (receive_operands handle p) receive_row refl passed
-        (does_receive handle p)
+  does_any_receive [ int u64 (pos handles), int u64 (pos rights), ptr p ] _ passed =
+      if_all_passed receive_name (receive_operands handles rights p) receive_row refl passed
+        (does_receive handles rights p)
   does_any_receive _ _ _ = λ _.
       (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
 
@@ -701,7 +721,7 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
 
   does_all : DoesAll all_rows
   does_all = (does_any_receive, (does_any_send, (does_any_close, (does_any_connect, (does_any_spawn,
-      (does_any_wait, (does_any_read, (does_any_write, (does_any_split, (does_any_report, tt))))))))))
+      (does_any_wait, (does_any_stop, (does_any_read, (does_any_write, (does_any_split, (does_any_report, tt)))))))))))
 
   mod _ (same_calls : build.source.program.system_calls ≡ user_calls)
       (only_calls : (o : Builtin)

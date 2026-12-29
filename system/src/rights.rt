@@ -1,12 +1,13 @@
-//! The rights of a process to the machine's ports. Nobody ever has a copy of one: a process splits it, or lends it to a
+//! The rights of a process to the machine's devices. Nobody ever has a copy of one: a process splits it, or lends it to a
 //! child until that has ended.
 
 use crate::passing::PLACES;
-use crate::table::Table;
+use crate::table::{Table, is_chosen};
 use core::marker::Model;
 
 ghost { use PopcornModel.System as model };
 ghost { from PopcornModel.Tables use look };
+ghost { from native.List use length };
 
 /// These ports, one after another.
 #[derive(Clone, Copy)]
@@ -16,10 +17,17 @@ pub struct Range {
 }
 
 #[derive(Clone, Copy)]
+pub enum Device {
+    Ports(Range),
+    /// A line on which a device interrupts.
+    Line(usize),
+}
+
+#[derive(Clone, Copy)]
 enum Right {
-    Held(Range),
+    Held(Device),
     /// The child at this place has it.
-    Lent(usize, Range),
+    Lent(usize, Device),
 }
 
 #[derive(Drop)]
@@ -39,12 +47,15 @@ impl Rights {
         Rights { places: Table::new() }
     }
 
-    /// To all of these ports, at the first place.
-    pub fn of(range: Range) -> Rights
-        ensures { result ≡ specs.rights.just (specs.rights.to_range range) }
+    /// To all of these, one after another.
+    pub fn to(devices: &[Device]) -> Rights
+        requires { length devices.now ≤ 16 }
+        ensures { result ≡ specs.rights.all_of_them devices.now }
     {
         let mut places = Table::new();
-        places.replace(0, Right::Held(range));
+        for i in 0..devices.len() {
+            places.replace(i, Right::Held(devices[i]));
+        }
         Rights { places }
     }
 
@@ -54,7 +65,17 @@ impl Rights {
         ensures { result ≡ model.port_in (look right self.now) offset }
     {
         match self.places.look(right) {
-            Some(Right::Held(range)) if offset < range.size => Some(range.first + offset),
+            Some(Right::Held(Device::Ports(range))) if offset < range.size => Some(range.first + offset),
+            _ => None,
+        }
+    }
+
+    /// The line that this right is to, if the process may wait for it.
+    pub fn line(&self, right: usize) -> Option<usize>
+        ensures { result ≡ model.line_in (look right self.now) }
+    {
+        match self.places.look(right) {
+            Some(Right::Held(Device::Line(number))) => Some(number),
             _ => None,
         }
     }
@@ -67,20 +88,20 @@ impl Rights {
               ≡ (result, self.new)
         }
     {
-        let Some(Right::Held(range)) = self.places.look(right) else { return None };
+        let Some(Right::Held(Device::Ports(range))) = self.places.look(right) else { return None };
         if size == 0 || size >= range.size {
             return None;
         }
-        self.places.replace(right, Right::Held(Range { first: range.first, size }));
+        self.places.replace(right, Right::Held(Device::Ports(Range { first: range.first, size })));
         let others = Range { first: range.first + size, size: range.size - size };
-        let place = self.places.add(Right::Held(others));
+        let place = self.places.add(Right::Held(Device::Ports(others)));
         if let None = place {
-            self.places.replace(right, Right::Held(range));
+            self.places.replace(right, Right::Held(Device::Ports(range)));
         }
         place
     }
 
-    /// What the child at this place gets. Bit `n` of `chosen` is for place `n`.
+    /// What the child at this place gets.
     pub fn lend(&mut self, chosen: u16, child: usize) -> Rights
         ensures { result ≡ model.given (specs.table.is_chosen chosen) self.old }
         ensures { self.new ≡ model.lend child (specs.table.is_chosen chosen) self.old }
@@ -89,10 +110,10 @@ impl Rights {
         let count = self.places.places();
         let mut place = 0;
         while place < count {
-            if (chosen >> place) & 1 == 1 {
-                if let Some(Right::Held(range)) = self.places.look(place) {
-                    given.replace(place, Right::Held(range));
-                    self.places.replace(place, Right::Lent(child, range));
+            if is_chosen(chosen, place) {
+                if let Some(Right::Held(device)) = self.places.look(place) {
+                    given.replace(place, Right::Held(device));
+                    self.places.replace(place, Right::Lent(child, device));
                 }
             }
             place += 1;
@@ -107,9 +128,9 @@ impl Rights {
         let count = self.places.places();
         let mut place = 0;
         while place < count {
-            if let Some(Right::Lent(to, range)) = self.places.look(place) {
+            if let Some(Right::Lent(to, device)) = self.places.look(place) {
                 if to == child {
-                    self.places.replace(place, Right::Held(range));
+                    self.places.replace(place, Right::Held(device));
                 }
             }
             place += 1;

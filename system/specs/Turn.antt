@@ -4,7 +4,7 @@
 
 pub from PopcornModel.Machine use Machine, cpu, is_chosen, move_of
 use PopcornModel.System as Model
-from PopcornModel.System use Answer, Use, port_in, rewrite
+from PopcornModel.System use Answer, Glance, Use, at_handle, at_right, is_up, line_in, port_in, rewrite
 from PopcornModel.Tables use Table, contents, first_in, is_empty_at, listed, look, pick, set
 from Prim.Native.Nat use ℕ
 from Rattle.system.specs.Asking use Ask, estate_from, to_ending
@@ -37,11 +37,11 @@ to_sent Sent.Refused = some Answer.refused
 to_sent Sent.Closed = some Answer.closed
 to_sent Sent.Full = none
 
-abbrev pub to_received : Received → Reply
-to_received (Received.Done words passed) = some (Answer.received words passed)
-to_received Received.Refused = some Answer.refused
-to_received Received.Closed = some Answer.closed
-to_received Received.Empty = none
+abbrev pub to_received : (handle : ℕ) → Received → Reply
+to_received handle (Received.Done words passed) = some (Answer.received handle words passed)
+to_received _ Received.Refused = some Answer.refused
+to_received handle Received.Closed = some (Answer.hung_up handle)
+to_received _ Received.Empty = none
 
 mod _ (machine : Machine) where
   -- ## What a core holds
@@ -116,15 +116,15 @@ mod _ (machine : Machine) where
       on_line at (sent me words passed) beside
   send_to me beside _ _ _ = refused me beside
 
-  abbrev pub received : Kept → Waiting → Kept × Option Waiting
-  received me channel =
+  abbrev pub received : Kept → (handle : ℕ) → Waiting → Kept × Option Waiting
+  received me handle channel =
       let after = Process.received me.process channel in
-      (on_with (to_received after.0) after.1 me, some after.2)
+      (on_with (to_received handle after.0) after.1 me, some after.2)
 
-  abbrev pub receive_from : Kept → Beside → Option End → After
-  receive_from me beside (some (record { side = Side.Receiving; channel = at })) =
-      on_line at (received me) beside
-  receive_from me beside _ = refused me beside
+  abbrev pub receive_from : Kept → Beside → (handle : ℕ) → Option End → After
+  receive_from me beside handle (some (record { side = Side.Receiving; channel = at })) =
+      on_line at (received me handle) beside
+  receive_from me beside _ _ = refused me beside
 
   abbrev pub closed_at : Kept → Bool × Process → Kept
   closed_at me (found, after) = on_with (some (cond found Answer.done Answer.refused)) after me
@@ -175,6 +175,21 @@ mod _ (machine : Machine) where
     memory = pick (λ _. false) me.memory;
   }
 
+  -- Stops a child, which has to wait while the kernel still closes an end that the child has closed. If the child has
+  -- ended already, there is something else to do.
+  abbrev pub halted : (before after child : Kept) → Kept × Option Kept → Kept × Option Kept
+  halted before after child otherwise =
+      cond child.process.is_running
+        (cond (Process.is_empty child.process.closing) (after, some (exited Ending.Stopped child)) (before, some child))
+        otherwise
+
+  abbrev pub stopped : Kept → Kept → Kept × Option Kept
+  stopped me it = halted me (says Answer.done me) it (says Answer.done me, some it)
+
+  abbrev pub stop_at : Kept → Beside → Option ℕ → After
+  stop_at me beside none = refused me beside
+  stop_at me beside (some at) = on_slot at (stopped me) beside
+
   -- ## Pages
 
   abbrev pub allocated : Kept → (place : ℕ) → Kept
@@ -209,36 +224,52 @@ mod _ (machine : Machine) where
   split_with me (none, after) = on_with (some Answer.refused) after me
   split_with me (some place, after) = on_with (some (Answer.placed place)) after me
 
+  -- It has waited for this line, and the interrupt controller has said this byte of it.
+  abbrev pub listened : Kept → (right byte : ℕ) → (number : ℕ) → Kept
+  listened me right byte number = cond (is_up number byte) (says (Answer.rang right) me) me
+
+  abbrev pub listen_to : Kept → Beside → (right byte : ℕ) → Option ℕ → After
+  listen_to me beside _ _ none = refused me beside
+  listen_to me beside right byte (some number) = alone (listened me right byte number) beside
+
+  abbrev pub receive_any : Kept → Beside → (byte handles rights : ℕ) → Glance → After
+  receive_any me beside _ handles _ (at_handle place) =
+      cond (is_chosen handles place) (receive_from me beside place (look place me.process.handles)) (alone me beside)
+  receive_any me beside byte _ rights (at_right place) =
+      cond (is_chosen rights place) (listen_to me beside place byte (line_in (look place me.process.rights))) (alone me beside)
+
   -- ## Turns
 
-  -- What a device says comes from outside.
-  abbrev pub asked : (from_device : ℕ → ℕ) → Kept → Beside → Ask machine.Registers machine.Page → After
-  asked _ me beside (Ask.compute registers writes) = alone (record {
+  -- What a device says comes from outside, and so does what is looked at of all that the process waits for.
+  abbrev pub asked :
+      (from_device : ℕ → ℕ) → Glance → Kept → Beside → Ask machine.Registers machine.Page → After
+  asked _ _ me beside (Ask.compute registers writes) = alone (record {
       process = me.process;
       registers = registers;
       memory = rewrite (cpu machine) writes me.memory;
     }) beside
-  asked _ me beside (Ask.send handle words passed) =
+  asked _ _ me beside (Ask.send handle words passed) =
       send_to me beside words passed (look handle me.process.handles)
-  asked _ me beside (Ask.receive handle) = receive_from me beside (look handle me.process.handles)
-  asked _ me beside (Ask.close handle) =
+  asked bytes glance me beside (Ask.receive handles rights) = receive_any me beside (bytes 0) handles rights glance
+  asked _ _ me beside (Ask.close handle) =
       alone (closed_at me (Process.with_closing me.process handle)) beside
-  asked _ me beside Ask.connect = on_free_line (connected me) beside
-  asked _ me beside (Ask.spawn registers gift) =
+  asked _ _ me beside Ask.connect = on_free_line (connected me) beside
+  asked _ _ me beside (Ask.spawn registers gift) =
       on_free_slot
         (λ at. spawned_with me registers gift.pages (Process.spawned me.process (estate_from gift) at)) beside
-  asked _ me beside (Ask.wait child) = wait_for me beside child (look child me.process.children)
-  asked _ me beside (Ask.allocate place) =
+  asked _ _ me beside (Ask.wait child) = wait_for me beside child (look child me.process.children)
+  asked _ _ me beside (Ask.stop child) = stop_at me beside (look child me.process.children)
+  asked _ _ me beside (Ask.allocate place) =
       cond (may_allocate me place) (alone (allocated me place) beside) (refused me beside)
-  asked _ me beside (Ask.free place) = free_at me beside place (look place me.memory)
-  asked _ me beside (Ask.exit status) = alone (exited (Ending.Exited status) me) beside
-  asked bytes me beside (Ask.read_port right offset count) =
+  asked _ _ me beside (Ask.free place) = free_at me beside place (look place me.memory)
+  asked _ _ me beside (Ask.exit status) = alone (exited (Ending.Exited status) me) beside
+  asked bytes _ me beside (Ask.read_port right offset count) =
       at_port me beside (Answer.heard (listed count bytes)) (port_in (look right me.process.rights) offset)
-  asked _ me beside (Ask.write_port right offset _) =
+  asked _ _ me beside (Ask.write_port right offset _) =
       at_port me beside Answer.done (port_in (look right me.process.rights) offset)
-  asked _ me beside (Ask.split right size) =
+  asked _ _ me beside (Ask.split right size) =
       alone (split_with me (Process.with_split me.process right size)) beside
-  asked _ me beside Ask.crash = alone (exited Ending.Crashed me) beside
+  asked _ _ me beside Ask.crash = alone (exited Ending.Crashed me) beside
 
   -- The kernel first closes what is left to close, one end on each turn.
   abbrev pub closed_one : Kept → Waiting → Kept × Option Waiting
@@ -246,15 +277,15 @@ mod _ (machine : Machine) where
       let after = Process.closed me.process channel in
       (on_with none after.0 me, if_open after.1)
 
-  -- One that has ended looks at the first child that it still has.
+  -- One that has ended stops the first child that it still has, or takes back what that one had.
   abbrev pub looked_back : Kept → Beside → Option (ℕ × ℕ) → After
   looked_back me beside none = alone me beside
-  looked_back me beside (some (child, at)) = on_slot at (taken_back none me child) beside
+  looked_back me beside (some (child, at)) = on_slot at (λ it. halted me me it (taken_back none me child it)) beside
 
   abbrev pub turned_after : machine.Choice → Kept → Beside → (closing : List End) → After
   turned_after _ me beside (end ∷ _) = on_line end.channel (closed_one me) beside
   turned_after choice me beside [] =
-      cond me.process.is_running (asked (machine.hears choice) me beside (machine.next choice me.registers me.memory))
+      cond me.process.is_running (asked (machine.hears choice) (machine.looks choice) me beside (machine.next choice me.registers me.memory))
         (looked_back me beside (first_in me.process.children))
 
   abbrev pub turned : machine.Choice → Kept → Beside → After
@@ -268,6 +299,6 @@ mod _ (machine : Machine) where
       used_after (_ ∷ _) = []
       used_after [] =
           cond me.process.is_running
-            (Model.uses_of (cpu machine) (machine.hears choice) me.process.rights
+            (Model.uses_of (cpu machine) (machine.hears choice) (machine.looks choice) me.process.rights
               (move_of machine (machine.next choice me.registers me.memory)))
             []

@@ -1,13 +1,14 @@
 -- From one turn to every order of them.
 
-from PopcornModel.Isolation use AreApart, LeadTo, LookSame, StaysOn, inside_only
+use PopcornModel.Isolation as Isolation
+from PopcornModel.Isolation use AreApart, AreLeftAlone, LeadTo, LeavesAlone, LookSame, StaysOn, inside_only
 from PopcornModel.Names use Name, is_same, put
 from PopcornModel.Proofs.Lists use put_all, same_name
 from PopcornModel.Proofs.Same use same_turn
 from PopcornModel.Proofs.Sides use IsFine, turn_is_fine
 use PopcornModel.System as Model
 from PopcornModel.System use
-    Channel, Effect, Process, Processor, System, alone, on_channel, on_child, run, turn
+    Channel, Effect, Process, Processor, System, alone, on_channel, on_child, run, stopping, turn
 from Prim use grind_qf
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
@@ -43,8 +44,8 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
   abbrev Same : System cpu → System cpu → Type 0
   Same = LookSame cpu is_inside is_channel_inside
 
-  abbrev Fine : Name → Effect cpu → Type 0
-  Fine self = IsFine cpu is_inside is_channel_inside (is_inside self) self
+  abbrev Fine : Name → System cpu → Effect cpu → Type 0
+  Fine self old = IsFine cpu is_inside is_channel_inside (is_inside self) self λ child. old.processes (child ∷ self)
 
   abbrev Stays : Name → Process cpu → Type 0
   Stays name = StaysOn cpu is_inside is_channel_inside (is_inside name) name
@@ -53,29 +54,26 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
   Leads name it =
       LeadTo cpu is_inside is_channel_inside (is_channel_inside name) (Model.ends_in cpu it.queue)
 
-  effect_of : cpu.Choice → Name → System cpu → Effect cpu
-  effect_of choice self old =
-      let me = old.processes self in
-      Model.on_turn cpu choice self me old.channels (λ child. old.processes (child ∷ self))
-        me.closing
+  abbrev effect_of : cpu.Choice → Name → System cpu → Effect cpu
+  effect_of = Isolation.effect_of cpu is_inside is_channel_inside
 
   is_fine : (choice : cpu.Choice) (self : Name) (old : System cpu)
       → Apart old
-      → Fine self (effect_of choice self old)
-  unfolding effect_of
+      → Fine self old (effect_of choice self old)
+  unfolding Isolation.effect_of
   is_fine choice self old apart =
-      turn_is_fine cpu is_inside is_channel_inside (is_inside self) self (old.processes self)
-        (apart.processes self) choice old.channels
+      turn_is_fine cpu is_inside is_channel_inside (is_inside self) self (λ child. old.processes (child ∷ self))
+        (old.processes self) (apart.processes self) (λ child. apart.processes (child ∷ self)) choice old.channels
         (λ name same.
           subst
             (λ side.
               LeadTo cpu is_inside is_channel_inside side
                 (Model.ends_in cpu (old.channels name).queue))
             same (apart.channels name))
-        (λ child. old.processes (child ∷ self)) (old.processes self).closing refl
+        (old.processes self).closing refl
 
   mod _ (self : Name) (old : System cpu) (apart : Apart old) where
-    applied : (effect : Effect cpu) → Fine self effect → Apart (Model.apply cpu self effect old)
+    applied : (effect : Effect cpu) → Fine self old effect → Apart (Model.apply cpu self effect old)
     unfolding Model.apply
     applied (alone me) fine = record {
       processes = λ name. put_all Stays self me old.processes fine name (apart.processes name);
@@ -99,21 +97,34 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
       channels = apart.channels;
     }
 
-    -- Those inside see nothing of what one outside does.
+    applied (stopping me child it) fine = record {
+      processes = λ name. put_all Stays self me (put (child ∷ self) it old.processes) fine.0 name (
+          put_all Stays (child ∷ self) it old.processes fine.1 name (apart.processes name));
+      channels = apart.channels;
+    }
+
+    -- Those inside see nothing of what one outside does, if it doesn't stop one of them.
     unseen :
         is_inside self ≡ false
-        → (effect : Effect cpu) → Fine self effect
+        → (effect : Effect cpu) → Fine self old effect
+        → LeavesAlone cpu is_inside is_channel_inside self effect
         → Same (Model.apply cpu self effect old) old
     unfolding Model.apply
-    unseen outside (alone me) _ = record {
+    unseen outside (alone me) _ _ = record {
       processes = put_elsewhere is_inside self me old.processes outside;
       channels = λ _ _. refl;
     }
-    unseen outside (on_channel me channel it) fine = record {
+    unseen outside (on_channel me channel it) fine _ = record {
       processes = put_elsewhere is_inside self me old.processes outside;
       channels = put_elsewhere is_channel_inside channel it old.channels (fine.1 ∙ outside);
     }
-    unseen outside (on_child me child it) fine = record {
+    unseen outside (stopping me child it) _ leaves = record {
+      processes = λ name ours.
+          put_elsewhere is_inside self me (put (child ∷ self) it old.processes) outside name ours
+          ∙ put_elsewhere is_inside (child ∷ self) it old.processes (leaves outside) name ours;
+      channels = λ _ _. refl;
+    }
+    unseen outside (on_child me child it) fine _ = record {
       processes = λ name ours.
           put_elsewhere is_inside self me (put (child ∷ self) it old.processes) outside name ours
           ∙ put_elsewhere is_inside (child ∷ self) it old.processes (fine.1 ∙ outside) name ours;
@@ -141,13 +152,20 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
           (put_in_both is_inside (child ∷ self) it one.processes other.processes same.processes);
     channels = same.channels;
   }
+  in_both self one other same (stopping me child it) = record {
+    processes =
+        put_in_both is_inside self me (put (child ∷ self) it one.processes)
+          (put (child ∷ self) it other.processes)
+          (put_in_both is_inside (child ∷ self) it one.processes other.processes same.processes);
+    channels = same.channels;
+  }
 
   same_effect : (choice : cpu.Choice) (self : Name) (one other : System cpu)
       → is_inside self ≡ true
       → Apart one
       → Same one other
       → effect_of choice self one ≡ effect_of choice self other
-  unfolding effect_of
+  unfolding Isolation.effect_of
   same_effect choice self one other ours apart same =
       same_turn cpu is_inside is_channel_inside self (one.processes self)
         (subst (λ side. StaysOn cpu is_inside is_channel_inside side self (one.processes self)) ours
@@ -164,7 +182,7 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
   pub stays_apart : (choice : cpu.Choice) (self : Name) (old : System cpu)
       → Apart old
       → Apart (turn cpu choice self old)
-  unfolding turn effect_of
+  unfolding turn Isolation.effect_of
   stays_apart choice self old apart =
       applied self old apart (effect_of choice self old) (is_fine choice self old apart)
 
@@ -178,17 +196,18 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
   turn_unseen : (choice : cpu.Choice) (self : Name) (old : System cpu)
       → Apart old
       → is_inside self ≡ false
+      → LeavesAlone cpu is_inside is_channel_inside self (effect_of choice self old)
       → Same (turn cpu choice self old) old
-  unfolding turn effect_of
-  turn_unseen choice self old apart outside =
-      unseen self old apart outside (effect_of choice self old) (is_fine choice self old apart)
+  unfolding turn Isolation.effect_of
+  turn_unseen choice self old apart outside leaves =
+      unseen self old apart outside (effect_of choice self old) (is_fine choice self old apart) leaves
 
   turn_in_both : (choice : cpu.Choice) (self : Name) (one other : System cpu)
       → Apart one
       → Same one other
       → is_inside self ≡ true
       → Same (turn cpu choice self one) (turn cpu choice self other)
-  unfolding turn effect_of
+  unfolding turn Isolation.effect_of
   turn_in_both choice self one other apart same ours =
       subst
         (λ effect.
@@ -205,15 +224,16 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
 
   pub nothing_seen : (order : List (Model.Turn cpu)) (one other : System cpu)
       → Apart one
+      → AreLeftAlone cpu is_inside is_channel_inside order one
       → Same one other
       → Same (run cpu order one) (run cpu (inside_only cpu is_inside is_channel_inside order) other)
   unfolding run inside_only
-  nothing_seen [] _ _ _ same = same
-  nothing_seen ((self, choice) ∷ later) one other apart same =
+  nothing_seen [] _ _ _ _ same = same
+  nothing_seen ((self, choice) ∷ later) one other apart (leaves, others) same =
       by_test (is_inside self) refl
         (nothing_seen later (turn cpu choice self one) (turn cpu choice self other)
-          (stays_apart choice self one apart))
-        (nothing_seen later (turn cpu choice self one) other (stays_apart choice self one apart))
+          (stays_apart choice self one apart) others)
+        (nothing_seen later (turn cpu choice self one) other (stays_apart choice self one apart) others)
     where
       rest : List (Model.Turn cpu)
       rest = inside_only cpu is_inside is_channel_inside later
@@ -231,4 +251,4 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) where
               (run cpu (cond test ((self, choice) ∷ rest) rest) other)
       by_test true ours in_step _ = in_step (turn_in_both choice self one other apart same ours)
       by_test false outside _ without_it =
-          without_it (before (turn_unseen choice self one apart outside) same)
+          without_it (before (turn_unseen choice self one apart outside leaves) same)

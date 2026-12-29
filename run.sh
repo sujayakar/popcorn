@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the image, boots it in QEMU on four processors with the serial port on the terminal, and exits with what the
-# kernel's `main` returned. With `--game gate`, init plays that game, which is one of `user/games`. With `--unverified`, it
-# doesn't wait for the kernel's proofs. Any other options are for QEMU.
+# kernel's `main` returned. With `--game gate` or `--game driver`, init plays that game, which is one of `user/games`. With
+# `--unverified`, it doesn't wait for the kernel's proofs. Any other options are for QEMU.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -13,8 +13,8 @@ while true; do
         *) break ;;
     esac
 done
-if [[ $game != even && $game != gate ]]; then
-    echo "There is no game $game, only even and gate" >&2
+if [[ $game != even && $game != gate && $game != driver ]]; then
+    echo "There is no game $game, only even, gate and driver" >&2
     exit 1
 fi
 

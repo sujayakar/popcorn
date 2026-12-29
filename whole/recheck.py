@@ -329,7 +329,7 @@ def main():
 
         names = [theorems[it].split('"')[1] for it in ["klink", "ulink"]]
         names += ["Popcorn.image_is_correct", *[f"Popcorn.{it}_is_right" for it in theorem.PROGRAMS]]
-        names.append("Popcorn.shows_only_lines")
+        names.append(f"Popcorn.{theorem.LAST[game]}")
         listing = check(antt_core, work, [*NEW, "last.core.antt"], names)
     for name, mir in mirs.items():
         if theorem.bytes_shown(listing, name) != mir:

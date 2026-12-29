@@ -1,0 +1,127 @@
+//! Init, for the game where whoever types is the driver. It lends what was typed the serial port, and the line that this
+//! interrupts on. When a clock has run out, or what was typed has ended, it stops that and takes the port back. It sets
+//! the port up again, as anything may have been done to it, and starts another driver.
+//!
+//! **It aborts if it doesn't get the port back.** So whoever types has won if they can keep it.
+//!
+//! The rules are in `../../../src/Driver.antt`. If the kernel refuses init something else then nobody has broken a rule.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.os.specs use Own };
+ghost { from PopcornGames.Driver use game };
+ghost { from PopcornModel.Programs use init_one };
+ghost { from PopcornPlay.Claims use EndsFair, PlaysFair };
+ghost { from RattleDescriptions.Io.Sessions use all_calls };
+
+use os::{Child, Ending, Estate, Handle, Refusal, Right, close, connect, next, send, spawn, stop, wait, write};
+
+const DONE: u8 = 0;
+const ABORT: u8 = 1;
+
+/// The programs, by their places in the kernel's image. Whatever was typed is there too.
+const TYPED: usize = 0;
+const CLOCK: usize = 2;
+const CONSOLE: usize = 3;
+
+/// The serial port, and the line that it interrupts on. Init has both from the start.
+const SERIAL: Right = Right { place: 0 };
+const SERIAL_AND_LINE: usize = 3;
+
+/// What is left to use, once the driver runs.
+#[derive(Clone, Copy)]
+struct Screen {
+    /// The bits of the handles that say when the clock or the driver has ended
+    news: usize,
+    /// What goes here is for the console.
+    lines: Handle,
+    /// It listens at its place 5, so this has to be there.
+    to_show: Handle,
+}
+
+fn main() -> u8
+    always io { Own (PlaysFair game init_one) io.log }
+    ensures io { EndsFair game init_one result (all_calls io.log) }
+{
+    let Ok((driver, screen)) = start() else { return DONE };
+    // It doesn't matter which of the two it is.
+    let _ = next(screen.news, 0);
+
+    let Ok(()) = stop(driver) else { return ABORT };
+    let Ok(ending) = wait(driver) else { return ABORT };
+    let Ok(()) = set_up() else { return ABORT };
+
+    let _ = show(screen, ending);
+    DONE
+}
+
+/// Starts the clock and the driver.
+fn start() -> Result<(Child, Screen), Refusal>
+    requires io { [] ≡ io.old }
+    always io { Own specs.IsFair io.log }
+    ensures io { elim result [ Ok (driver, _) ↦ specs.HasLentTo driver io.new | Err _ ↦ ⊤ ] }
+{
+    let (tick, time) = connect()?;
+    let (alive, over) = connect()?;
+    let (lines, to_show) = connect()?;
+
+    let handles = tick.bit();
+    spawn(CLOCK, Estate { handles, page_budget: 16, slot_budget: 0, rights: 0 })?;
+
+    let handles = alive.bit();
+    let driver = spawn(TYPED, Estate { handles, page_budget: 64, slot_budget: 32, rights: SERIAL_AND_LINE })?;
+    Ok((driver, Screen { news: time.bit() | over.bit(), lines, to_show }))
+}
+
+/// The same as the kernel does as it boots: 115200 baud, eight bits, and the line is up when there is room for 16 bytes.
+fn set_up() -> Result<(), Refusal>
+    requires io { specs.HasTheDevices io.old }
+    always io { Own specs.IsFair io.log }
+    ensures io { specs.CantFail result io.new }
+{
+    set(1, 0)?;
+    set(3, 0x80)?;
+    set(0, 1)?;
+    set(1, 0)?;
+    set(3, 0x03)?;
+    set(2, 0x07)?;
+    set(4, 0x0b)?;
+    set(1, 2)
+}
+
+/// Writes a byte to one of the port's eight registers.
+fn set(register: usize, byte: u64) -> Result<(), Refusal>
+    requires { register < 8 }
+    requires io { specs.HasTheDevices io.old }
+    always io { Own specs.IsFair io.log }
+    ensures io { specs.CantFail result io.new }
+{
+    write(SERIAL, register, 1, [byte, 0])
+}
+
+/// Starts the console, and has it say how the driver before it has ended.
+fn show(screen: Screen, ending: Ending) -> Result<(), Refusal>
+    always io { Own specs.IsFair io.log }
+{
+    let handles = screen.to_show.bit();
+    let console = spawn(CONSOLE, Estate { handles, page_budget: 16, slot_budget: 0, rights: SERIAL_AND_LINE })?;
+
+    say(screen.lines, match ending {
+        Ending::Exited(_) => *b"\nIt has exited. ",
+        Ending::Crashed => *b"\nIt has crashed.",
+        Ending::Stopped => *b"\nIts time is up.",
+    })?;
+    say(screen.lines, *b" Now I drive it.")?;
+    close(screen.lines)?;
+    wait(console)?;
+    Ok(())
+}
+
+/// Has the console show this text.
+fn say(lines: Handle, text: [u8; 16]) -> Result<(), Refusal>
+    always io { Own specs.IsFair io.log }
+{
+    let text = u128::from_le_bytes(text);
+    send(lines, [16, (text % (1 << 64)) as u64, (text >> 64) as u64, 0], None)
+}

@@ -10,12 +10,12 @@
 
 use crate::kept::Kept;
 use crate::objects::{Line, Slot};
+use crate::ports::Event;
 use crate::shared::{SLOTS, Shared};
 use crate::steps::Need;
 use core::cell::Seen;
 use ledger::Part;
 use os::session::Session;
-use system::asking::Answer;
 use system::channel::Channel;
 
 ghost { from Rattle.ledger.specs.Held use What, line, nothing, slot };
@@ -52,52 +52,67 @@ pub fn turn(slot: &mut Slot, shared: &Shared, session: &mut Session) -> bool
         kept.run(part, session);
         return true;
     }
-    match kept.needs() {
-        Need::Nothing => kept.turn_alone(part, shared),
-        Need::Line(at) => {
-            if let Some(line) = shared.line(at) {
-                kept.turn_on_line(part, line);
-                shared.give_line(line);
-            }
-        }
-        Need::FreeLine => {
-            if let Some(line) = shared.free_line() {
-                kept.turn_on_line(part, line);
-                shared.give_line(line);
-            }
-        }
-        Need::Slot(at) => {
-            if let Some(other) = shared.slot(at) {
-                kept.turn_on_slot(part, other);
-                shared.give_slot(other);
-            }
-        }
-        Need::FreeSlot => {
-            if let Some(other) = shared.free_slot() {
-                kept.turn_on_slot(part, other);
-                shared.give_slot(other);
-            }
-        }
+    for handle in 0..kept.looks() {
+        kept.turn(handle, part, shared);
     }
     false
 }
 
 impl Kept {
-    fn turn_alone(&mut self, part: &mut Part, shared: &Shared)
+    /// The kernel does the next thing for it. If it waits for messages, that is to look at this handle.
+    fn turn(&mut self, handle: usize, part: &mut Part, shared: &Shared)
         ghost at: { ℕ }
+        requires { handle < 16 }
+        requires is_mine { part.old ≡ slot at (Some self.old) }
+        ensures { part.new ≡ slot at (Some self.new) }
+        ensures same_programs { self.new.programs ≡ self.old.programs }
+    {
+        match self.needs(handle) {
+            Need::Nothing => self.turn_alone(handle, part, shared),
+            Need::Line(at) => {
+                if let Some(line) = shared.line(at) {
+                    self.turn_on_line(handle, part, line);
+                    shared.give_line(line);
+                }
+            }
+            Need::FreeLine => {
+                if let Some(line) = shared.free_line() {
+                    self.turn_on_line(handle, part, line);
+                    shared.give_line(line);
+                }
+            }
+            Need::Slot(at) => {
+                if let Some(other) = shared.slot(at) {
+                    self.turn_on_slot(handle, part, other, shared);
+                    shared.give_slot(other);
+                }
+            }
+            Need::FreeSlot => {
+                if let Some(other) = shared.free_slot() {
+                    self.turn_on_slot(handle, part, other, shared);
+                    shared.give_slot(other);
+                }
+            }
+        }
+    }
+
+    fn turn_alone(&mut self, handle: usize, part: &mut Part, shared: &Shared)
+        ghost at: { ℕ }
+        requires { handle < 16 }
         requires is_mine { part.old ≡ slot at (Some self.old) }
         ensures { part.new ≡ slot at (Some self.new) }
         ensures same_programs { self.new.programs ≡ self.old.programs }
     {
         part.count(&mut Part::nothing());
         let old = Seen::of(self);
-        if self.alone(shared) {
-            commit_alone(part, &old, self);
+        if self.alone(handle, shared) {
+            commit_alone(handle, part, &old, self);
         }
     }
 
-    fn turn_on_line(&mut self, part: &mut Part, line: &mut Line)
+    fn turn_on_line(&mut self, handle: usize, part: &mut Part, line: &mut Line)
         ghost at: { ℕ }
+        requires { handle < 16 }
         requires is_mine { part.old ≡ slot at (Some self.old) }
         ensures { part.new ≡ slot at (Some self.new) }
         ensures same_programs { self.new.programs ≡ self.old.programs }
@@ -107,12 +122,12 @@ impl Kept {
         let Line { at, channel, part: beside } = line;
         let old = Seen::of(self);
         let before = Seen::of(channel);
-        if self.on_line(*at, channel) {
-            commit_on_line(part, &old, self, beside, &before, channel);
+        if self.on_line(handle, *at, channel) {
+            commit_on_line(handle, part, &old, self, beside, &before, channel);
         }
     }
 
-    fn turn_on_slot(&mut self, part: &mut Part, other: &mut Slot)
+    fn turn_on_slot(&mut self, handle: usize, part: &mut Part, other: &mut Slot, shared: &Shared)
         ghost at: { ℕ }
         requires is_mine { part.old ≡ slot at (Some self.old) }
         ensures { part.new ≡ slot at (Some self.new) }
@@ -123,45 +138,45 @@ impl Kept {
         part.count(beside);
         let old = Seen::of(self);
         let before = Seen::of(body);
-        if self.on_slot(*at, body) {
-            commit_on_slot(part, &old, self, beside, &before, body);
+        if self.on_slot(handle, *at, body, shared) {
+            commit_on_slot(handle, part, &old, self, beside, &before, body);
         }
     }
 }
 
-/// The process has asked something of a port, and this is the answer. The ports have seen that by now.
-pub fn commit_at_ports(part: &mut Part, old: &Seen<Kept>, now: &Kept, ports: &mut Part, answer: &Answer)
+/// This has happened at the ports for the process, and they have seen that by now.
+pub fn commit_at_ports(part: &mut Part, old: &Seen<Kept>, now: &Kept, ports: &mut Part, event: &Event)
     ghost at: { ℕ }
     ghost before: { What }
     requires is_mine { part.old ≡ slot at (Some old.now.1) }
     requires is_theirs { ports.old ≡ before }
     requires is_log { specs.IsLog before }
-    requires is_real { specs.IsReal answer.now }
-    requires takes { specs.IsPortTurn answer.now old.now.1 now.now }
+    requires is_real { specs.IsReal event.now }
+    requires takes { specs.IsPortTurn event.now old.now.1 now.now }
     ensures { part.new ≡ slot at (Some now.now) }
-    ensures { ports.new ≡ specs.with_more (specs.used_for answer.now old.now.1) before }
+    ensures { ports.new ≡ specs.with_more (specs.used_for event.now old.now.1) before }
 {
     part.commit(ports);
 }
 
-fn commit_alone(part: &mut Part, old: &Seen<Kept>, now: &Kept)
+fn commit_alone(handle: usize, part: &mut Part, old: &Seen<Kept>, now: &Kept)
     ghost at: { ℕ }
     requires is_mine { part.old ≡ slot at (Some old.now.1) }
-    requires takes { specs.IsTurn true old.now.1 nothing now.now nothing }
+    requires takes { specs.IsTurn handle true old.now.1 nothing now.now nothing }
     ensures { part.new ≡ slot at (Some now.now) }
 {
     part.commit(&mut Part::nothing());
 }
 
 fn commit_on_line(
-    part: &mut Part, old: &Seen<Kept>, now: &Kept, beside: &mut Part, before: &Seen<Option<Channel>>,
-    after: &Option<Channel>,
+    handle: usize, part: &mut Part, old: &Seen<Kept>, now: &Kept, beside: &mut Part,
+    before: &Seen<Option<Channel>>, after: &Option<Channel>,
 )
     ghost at: { ℕ }
     ghost there: { ℕ }
     requires is_mine { part.old ≡ slot at (Some old.now.1) }
     requires is_beside { beside.old ≡ line there before.now.1 }
-    requires takes { specs.IsTurn true old.now.1 (line there before.now.1) now.now (line there after.now) }
+    requires takes { specs.IsTurn handle true old.now.1 (line there before.now.1) now.now (line there after.now) }
     ensures { part.new ≡ slot at (Some now.now) }
     ensures { beside.new ≡ line there after.now }
 {
@@ -169,14 +184,14 @@ fn commit_on_line(
 }
 
 fn commit_on_slot(
-    part: &mut Part, old: &Seen<Kept>, now: &Kept, beside: &mut Part, before: &Seen<Option<Kept>>,
+    handle: usize, part: &mut Part, old: &Seen<Kept>, now: &Kept, beside: &mut Part, before: &Seen<Option<Kept>>,
     after: &Option<Kept>,
 )
     ghost at: { ℕ }
     ghost there: { ℕ }
     requires is_mine { part.old ≡ slot at (Some old.now.1) }
     requires is_beside { beside.old ≡ slot there before.now.1 }
-    requires takes { specs.IsTurn true old.now.1 (slot there before.now.1) now.now (slot there after.now) }
+    requires takes { specs.IsTurn handle true old.now.1 (slot there before.now.1) now.now (slot there after.now) }
     ensures { part.new ≡ slot at (Some now.now) }
     ensures { beside.new ≡ slot there after.now }
 {

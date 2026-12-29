@@ -1,5 +1,8 @@
 //! What the processes do at the ports. Only the first core does this, so there is one order in which all of it happens.
+//!
+//! That is also where a process waits for a line. The kernel asks the interrupt controller for it.
 
+use crate::controller;
 use crate::kept::Kept;
 use crate::objects::{Console, Slot};
 use crate::shared::{SLOTS, Shared};
@@ -8,9 +11,21 @@ use core::cell::Seen;
 use ledger::Part;
 use os::session::Session;
 use system::asking::{Answer, Ask, BYTES};
+use system::passing::PLACES;
+use system::table::is_chosen;
 
 ghost { from Rattle.ledger.specs.Held use slot };
 ghost { from native.List use take };
+
+/// What has happened at the ports for a process.
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// It has used one, and this is the answer.
+    Used { answer: Answer },
+    /// The kernel has looked at the line of this right, and the controller has said this byte. There is no answer as
+    /// long as the line isn't up.
+    Looked { right: usize, byte: u8, answer: Option<Answer> },
+}
 
 /// Does what the processes ask of the ports, except for the first one, whose slot the first core has.
 pub fn round(shared: &Shared, console: &mut Console)
@@ -25,7 +40,8 @@ pub fn round(shared: &Shared, console: &mut Console)
     }
 }
 
-/// Does what the process there asks of a port, if that is what it asks for.
+/// Does what the process there asks of a port, if that is what it asks for. If it waits for lines, the kernel looks at
+/// one after another.
 pub fn turn(slot: &mut Slot, console: &mut Console)
     requires { console.old.session.run ≡ this-call.ends }
     ensures { specs.IsSameConsole console.old console.new }
@@ -34,13 +50,22 @@ pub fn turn(slot: &mut Slot, console: &mut Console)
 {
     let Slot { at: _, body, part } = slot;
     if let Some(kept) = body {
-        kept.turn_at_ports(part, console);
+        match kept.asks() {
+            Some(Ask::In { .. } | Ask::Out { .. }) => kept.turn_at_ports(0, part, console),
+            Some(Ask::Receive { .. }) => {
+                for right in 0..PLACES {
+                    kept.turn_at_ports(right, part, console);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
 impl Kept {
-    fn turn_at_ports(&mut self, part: &mut Part, console: &mut Console)
+    fn turn_at_ports(&mut self, right: usize, part: &mut Part, console: &mut Console)
         ghost at: { ℕ }
+        requires { right < 16 }
         requires is_mine { part.old ≡ slot at (Some self.old) }
         requires same_run { console.old.session.run ≡ this-call.ends }
         ensures same_console { specs.IsSameConsole console.old console.new }
@@ -49,38 +74,62 @@ impl Kept {
     {
         part.count(&mut Part::nothing());
         let Console { session, part: ports } = console;
-        if let Some(answer) = self.at_port(part, ports, session) {
+        if let Some(event) = self.at_ports(right, part, ports, session) {
             let old = Seen::of(self);
-            self.reply(Some(answer));
-            commit_at_ports(part, &old, self, ports, &answer);
+            self.reply(event.answer());
+            commit_at_ports(part, &old, self, ports, &event);
         }
     }
 
-    /// Uses the port that the process asks for, if it may use that one. The process doesn't have the answer yet, and
-    /// the ledger doesn't know of this.
-    fn at_port(&self, part: &mut Part, ports: &mut Part, session: &mut Session) -> Option<Answer>
+    /// Uses the port that the process asks for, if it may use that one, or looks at the line of this right. The process
+    /// doesn't have the answer yet, and the ledger doesn't know of this.
+    fn at_ports(&self, right: usize, part: &mut Part, ports: &mut Part, session: &mut Session) -> Option<Event>
         ghost at: { ℕ }
+        requires { right < 16 }
         requires is_mine { part.old ≡ slot at (Some self.now) }
-        requires has_ports { specs.HasPorts self.now }
+        requires has_devices { specs.HasDevices self.now }
         requires same_run { session.old.run ≡ this-call.ends }
         requires has_shown { specs.HasShown session.old ports.old }
         ensures same_parts { (part.new ≡ part.old) × (ports.new ≡ ports.old) × (session.new.run ≡ session.old.run) }
-        ensures is_answer { specs.IsAnswer result self.now }
+        ensures is_event { specs.IsEvent result self.now }
         ensures shows { specs.HasShown session.new (specs.shown_after result self.now ports.old) }
     {
         match self.asks()? {
             Ask::In { right, offset, count } => {
                 let port = self.process.port(right, offset)?;
                 part.foresee(ports);
-                Some(Answer::Heard { count, bytes: hear(session, port as u16, count) })
+                Some(Event::Used { answer: Answer::Heard { count, bytes: hear(session, port as u16, count) } })
             }
             Ask::Out { right, offset, count, bytes } => {
                 let port = self.process.port(right, offset)?;
                 part.foresee(ports);
                 say(session, port as u16, count, &bytes);
-                Some(Answer::Done)
+                Some(Event::Used { answer: Answer::Done })
+            }
+            Ask::Receive { rights, .. } => {
+                if !is_chosen(rights, right) {
+                    return None;
+                }
+                let Some(number) = self.process.line(right) else {
+                    return Some(Event::Looked { right, byte: 0, answer: Some(Answer::Refused) });
+                };
+                part.foresee(ports);
+                let byte = hear(session, controller::port_of(number), 1)[0];
+                let answer = if controller::is_up(number, byte) { Some(Answer::Rang { right }) } else { None };
+                Some(Event::Looked { right, byte, answer })
             }
             _ => None,
+        }
+    }
+}
+
+impl Event {
+    fn answer(self) -> Option<Answer>
+        ensures { result ≡ specs.answer_of self }
+    {
+        match self {
+            Event::Used { answer } => Some(answer),
+            Event::Looked { answer, .. } => answer,
         }
     }
 }

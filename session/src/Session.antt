@@ -1,6 +1,6 @@
 -- What the machine does, from the boot on. It asks at the serial port for the machine code of a process, which may be
--- any code. Then it runs init in ring 3, which may run that, and init has the serial port. From there on, all that the
--- port sees is what the processes do to it. The machine ends with a code that says how init has ended.
+-- any code. Then it runs init in ring 3, which may run that, and init has the devices. From there on, all that these
+-- see is what the processes do to them. The machine ends with a code that says how init has ended.
 
 from KernelSession.Ports use PortEvent, Setup, wrote_byte
 from KernelSession.Protocol use Protocol, after_all, awaits, ends, gets, hears, sends
@@ -8,7 +8,7 @@ from PopcornModel.Machine use budget_with
 from PopcornModel.Names use Name
 from PopcornModel.Programs use outcome, programs_with, seen
 from PopcornModel.Promises use AreReal
-from PopcornModel.System use Ending, Range, Resource, Use, read as did_read, wrote
+from PopcornModel.System use Device, Ending, Resource, Use, asked, line, ports, read as did_read, wrote
 from PopcornModel.X86 use Choice, IsRun, listed, words_in
 use Prim.Native.Char as Char
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
@@ -62,6 +62,8 @@ code_of none = 3
 code_of (some (Ending.exited zero)) = 0
 code_of (some (Ending.exited (suc _))) = 1
 code_of (some Ending.crashed) = 2
+-- Nobody can stop init.
+code_of (some Ending.stopped) = 2
 
 -- ## All of it
 
@@ -78,11 +80,24 @@ budget = budget_with 256 63
 abbrev pub patience : ℕ
 patience = 2 ^ 62
 
+-- ## The interrupt controller
+
+-- The kernel asks this which lines are up, so no line ever interrupts a processor. A PC has two of them, one for lines
+-- 0 to 7 and one for 8 to 15.
+abbrev pub controller_of : (number : ℕ) → ℕ
+controller_of number = cond (ltb number 8) 0x20 0xa0
+
+-- From here on, a line of a device is up just as long as the device wants something, and to read a controller's port says
+-- which are.
+abbrev pub sets_controllers : Protocol → Protocol
+sets_controllers then = sends 0x4d0 0xf8 (sends 0x4d1 0xde (sends 0x20 0x0a (sends 0xa0 0x0a then)))
+
 -- What the processes do at the ports
 abbrev pub all_uses : List Use → Protocol → Protocol
 all_uses [] then = then
 all_uses (wrote port byte ∷ uses) then = sends port byte (all_uses uses then)
 all_uses (did_read port byte ∷ uses) then = gets port byte (all_uses uses then)
+all_uses (asked number byte ∷ uses) then = gets (controller_of number) byte (all_uses uses then)
 
 -- All of this is about the ports of one core.
 mod _ (here : Setup) where
@@ -90,9 +105,9 @@ mod _ (here : Setup) where
   abbrev pub programs_from : (digits : List ℕ) → List (List ℕ)
   programs_from digits = programs_with here.compiled (words_in (bytes_of digits))
 
-  -- Init has all ports of the serial line.
-  abbrev pub line_ports : Range
-  line_ports = record { first = here.line; size = 8 }
+  -- Init has all ports of the serial line, and the line that this interrupts on.
+  abbrev pub devices : List Device
+  devices = [ ports (record { first = here.line; size = 8 }), line 4 ]
 
   -- ## Its parts
 
@@ -109,7 +124,7 @@ mod _ (here : Setup) where
         sends data_port 1 (
           sends (here.line + 1) 0 (
             sends (here.line + 3) 0x03
-              (sends (here.line + 2) 0x07 (sends (here.line + 4) 0x03 then))))))
+              (sends (here.line + 2) 0x07 (sends (here.line + 4) 0x0b (sends (here.line + 1) 2 then)))))))
 
   abbrev pub print_byte : ℕ → Protocol → Protocol
   print_byte byte then = awaits line_status can_send patience (sends data_port byte then)
@@ -135,11 +150,11 @@ mod _ (here : Setup) where
   -- After the last key.
   abbrev pub runs : Course → (digits : List ℕ) → Protocol
   runs course digits =
-      all_uses (seen (programs_from digits) budget line_ports course.order)
-        (last_write (code_of (outcome (programs_from digits) budget line_ports course.order)))
+      all_uses (seen (programs_from digits) budget devices course.order)
+        (last_write (code_of (outcome (programs_from digits) budget devices course.order)))
 
   abbrev pub session : Course → Protocol
-  session course = sets_line (print (letters greeting) (listen 1000 [] (runs course)))
+  session course = sets_controllers (sets_line (print (letters greeting) (listen 1000 [] (runs course))))
 
   mod _ (Real : (before after : List ℕ) → Type 0) where
     -- So far the ports have been used as `session` says, for some course that the processor can take.

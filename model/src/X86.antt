@@ -6,7 +6,7 @@
 
 from PopcornModel.Machine use Ask, Machine
 from PopcornModel.Isolation use Each
-from PopcornModel.System use Answer, Ending
+from PopcornModel.System use Glance, at_handle, at_right, Answer, Ending
 from PopcornModel.Tables use Table, look
 unfoldable pub from PopcornModel.Tables use listed
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
@@ -177,7 +177,7 @@ call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.
   (0x10,
       Ask.send (registers rdi) [ registers rdx, registers r10, registers r8, registers r9 ]
         (number_or_none (registers rsi))),
-  (0x11, Ask.receive (registers rdi)),
+  (0x11, Ask.receive (registers rdi % 2 ^ 16) (registers rsi % 2 ^ 16)),
   (0x12, Ask.close (registers rdi)),
   (0x13, Ask.connect),
   (0x14,
@@ -197,16 +197,18 @@ call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.
       Ask.write_port (registers rdi) (registers rsi)
         (take (at_most 16 (registers rdx)) (bytes_of (registers r10) ++ bytes_of (registers r8)))),
   (0x1b, Ask.split (registers rdi) (registers rsi)),
+  (0x1c, Ask.stop (registers rdi)),
 ]
 
 -- Any other trap is the end of a process.
 abbrev pub asks : Frame → Ask Frame Page
 asks it = cond (is_calling it.words) (call_of it (it.words rax)) Ask.crash
 
--- A status is one byte, so a crash can't be mistaken for one.
+-- A status is one byte, so nothing else can be mistaken for one.
 abbrev pub ending_number : Ending → ℕ
 ending_number (Ending.exited status) = status % 256
 ending_number Ending.crashed = 256
+ending_number Ending.stopped = 257
 
 -- Where a call has worked, this is what it gives. That is small, so these two can't be mistaken for it: they are what
 -- -1 and -2 are in a register.
@@ -223,13 +225,16 @@ answer_number Answer.closed = closed_number
 -- Both are below 16.
 answer_number (Answer.opened sender receiver) = (sender + 16 * receiver) % 2 ^ 64
 answer_number (Answer.spawned child) = child
-answer_number (Answer.received _ passed) = or_nothing passed % 2 ^ 64
+-- A message's number is below 512. As a signed number, news of anything else is below -511, and of a line below -1023.
+answer_number (Answer.received handle _ passed) = (32 * handle + or_nothing passed) % 2 ^ 64
+answer_number (Answer.hung_up handle) = 2 ^ 64 - 512 - handle % 512
+answer_number (Answer.rang right) = 2 ^ 64 - 1024 - right % 512
 answer_number (Answer.ended ending) = ending_number ending
 answer_number (Answer.heard bytes) = number_in bytes % 2 ^ 32
 answer_number (Answer.placed right) = right
 
 abbrev pub with_message : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
-with_message (Answer.received words _) old =
+with_message (Answer.received _ words _) old =
     with_word r9 (or_zero (get_elem? words 3)) (
       with_word r8 (or_zero (get_elem? words 2))
         (with_word r10 (or_zero (get_elem? words 1)) (with_word rdx (or_zero (get_elem? words 0)) old)))
@@ -260,11 +265,16 @@ pub data Choice : Type 0 where
   ran : Run → Choice
   -- A device was asked for bytes, and has said these.
   said : (bytes : List ℕ) → Choice
+  -- It waits, and this is what has been looked at. The interrupt controller has said this byte of the lines.
+  at_channel : (handle : ℕ) → Choice
+  at_line : (right byte : ℕ) → Choice
 
 -- If it isn't a run of this process as it is now, nothing happens.
 abbrev pub after_run : Choice → Frame → Table Page → Ask Frame Page
 after_run nothing it pages = Ask.compute it (contents_now pages)
 after_run (said _) it pages = Ask.compute it (contents_now pages)
+after_run (at_channel _) it pages = Ask.compute it (contents_now pages)
+after_run (at_line _ _) it pages = Ask.compute it (contents_now pages)
 after_run (ran run) it pages =
     cond (are_same (image_of (code_of it) it.words pages) run.before)
       (went it run.after) (Ask.compute it (contents_now pages))
@@ -273,6 +283,15 @@ abbrev pub bytes_said : Choice → ℕ → ℕ
 bytes_said nothing _ = 0
 bytes_said (ran _) _ = 0
 bytes_said (said bytes) i = get_or bytes i 0
+bytes_said (at_channel _) _ = 0
+bytes_said (at_line _ byte) _ = byte
+
+abbrev pub looked_at : Choice → Glance
+looked_at nothing = at_handle 0
+looked_at (ran _) = at_handle 0
+looked_at (said _) = at_handle 0
+looked_at (at_channel handle) = at_handle handle
+looked_at (at_line right _) = at_right right
 
 abbrev pub next_for : Choice → Frame → Table Page → Ask Frame Page
 next_for choice it pages = cond (is_running it.words) (after_run choice it pages) (asks it)
@@ -286,6 +305,7 @@ x86 = record {
   Choice = Choice;
   next = next_for;
   hears = bytes_said;
+  looks = looked_at;
   resume = resumed;
 }
 
@@ -294,3 +314,5 @@ abbrev pub IsRun : (Real : (before after : List ℕ) → Type 0) → Choice → 
 IsRun _ nothing = Unit
 IsRun Real (ran run) = Real run.before run.after
 IsRun _ (said bytes) = Each (λ byte. byte < 256) bytes
+IsRun _ (at_channel _) = Unit
+IsRun _ (at_line _ byte) = byte < 256

@@ -2,12 +2,12 @@
 -- may exit, and what is true of each process whenever it has its turn. Then each program is proved to keep to that,
 -- supposing that what it receives does.
 
-from PopcornModel.Holdings use all_of, covered
+from PopcornModel.Holdings use a_port, all_of, covered
 from PopcornModel.Isolation use Each
 from PopcornModel.Names use Name
 from PopcornModel.System use
     Answer, Call, End, Ending, Estate, Message, Move, Process, Processor, Right, Side, System, back_from, given,
-    halves, lend, port_in, rewrite, sender_of
+    halves, lend, line_in, port_in, rewrite, sender_of
 from PopcornModel.Tables use Table, add, contents, look, pick, set
 from Prim.Native.Nat use ℕ, ◌+◌
 from std.Bool use Bool, false, not, true
@@ -40,6 +40,7 @@ known it = record {
 abbrev pub EndsWell : (Exits : Name → (status : ℕ) → Type 0) → Name → Ending → Type 0
 EndsWell Exits name (Ending.exited status) = Exits name status
 EndsWell _ _ Ending.crashed = Unit
+EndsWell _ _ Ending.stopped = Unit
 
 -- What it knows once a call has been answered. Only its registers change.
 abbrev pub answered : {cpu : Processor} → Known cpu → Answer cpu.Words → Known cpu
@@ -75,24 +76,29 @@ mod _ {cpu : Processor} (promises : Promises cpu) where
     AfterSending words (some place) (some (record { side = Side.sending; channel = name })) =
         promises.Is self (answered me Answer.closed) × AfterPassing name words place (look place me.handles)
 
-    abbrev pub AfterTaking : cpu.Words → Option (ℕ × Table End) → Type 0
-    AfterTaking _ none = promises.Is self (answered me Answer.refused)
-    AfterTaking words (some (place, handles)) =
-        promises.Is self (record (answered me (Answer.received words (some place))) { handles = handles })
+    abbrev pub AfterTaking : (handle : ℕ) → cpu.Words → Option (ℕ × Table End) → Type 0
+    AfterTaking _ _ none = promises.Is self (answered me Answer.refused)
+    AfterTaking handle words (some (place, handles)) =
+        promises.Is self (record (answered me (Answer.received handle words (some place))) { handles = handles })
 
-    abbrev pub AfterMessage : Message cpu.Words → Type 0
-    AfterMessage (record { words = words; passed = none }) =
-        promises.Is self (answered me (Answer.received words none))
-    AfterMessage (record { words = words; passed = some passed }) =
-        AfterTaking words (add (sender_of passed) me.handles)
+    abbrev pub AfterMessage : (handle : ℕ) → Message cpu.Words → Type 0
+    AfterMessage handle (record { words = words; passed = none }) =
+        promises.Is self (answered me (Answer.received handle words none))
+    AfterMessage handle (record { words = words; passed = some passed }) =
+        AfterTaking handle words (add (sender_of passed) me.handles)
 
-    abbrev pub AfterReceiving : Option End → Type 0
-    AfterReceiving none = promises.Is self (answered me Answer.refused)
-    AfterReceiving (some (record { side = Side.sending; channel = _ })) =
+    abbrev pub AfterReceiving : (handle : ℕ) → Option End → Type 0
+    AfterReceiving _ none = promises.Is self (answered me Answer.refused)
+    AfterReceiving _ (some (record { side = Side.sending; channel = _ })) =
         promises.Is self (answered me Answer.refused)
-    AfterReceiving (some (record { side = Side.receiving; channel = name })) =
-        promises.Is self (answered me Answer.closed)
-        × ((message : Message cpu.Words) → promises.May name message → AfterMessage message)
+    AfterReceiving handle (some (record { side = Side.receiving; channel = name })) =
+        promises.Is self (answered me (Answer.hung_up handle))
+        × ((message : Message cpu.Words) → promises.May name message → AfterMessage handle message)
+
+    -- Nor does it know which device wants something.
+    abbrev pub AfterListening : (right : ℕ) → Option ℕ → Type 0
+    AfterListening _ none = promises.Is self (answered me Answer.refused)
+    AfterListening right (some _) = promises.Is self (answered me (Answer.rang right))
 
     abbrev pub AfterClosing : (place : ℕ) → Option End → Type 0
     AfterClosing _ none = promises.Is self (answered me Answer.refused)
@@ -143,6 +149,10 @@ mod _ {cpu : Processor} (promises : Promises cpu) where
           rights = back_from place me.rights;
         })
 
+    abbrev pub AfterStopping : Option ℕ → Type 0
+    AfterStopping none = promises.Is self (answered me Answer.refused)
+    AfterStopping (some _) = promises.Is self (answered me Answer.done)
+
     abbrev pub AfterFreeing : (place : ℕ) → Option cpu.Page → Type 0
     AfterFreeing _ none = promises.Is self (answered me Answer.refused)
     AfterFreeing place (some _) =
@@ -164,7 +174,9 @@ mod _ {cpu : Processor} (promises : Promises cpu) where
 
     abbrev pub AfterCall : Call cpu.Registers cpu.Words → Type 0
     AfterCall (Call.send handle words passed) = AfterSending words passed (look handle me.handles)
-    AfterCall (Call.receive handle) = AfterReceiving (look handle me.handles)
+    AfterCall (Call.receive handles rights) =
+        ((handle : ℕ) → handles handle ≡ true → AfterReceiving handle (look handle me.handles))
+        × ((right : ℕ) → rights right ≡ true → AfterListening right (line_in (look right me.rights)))
     AfterCall (Call.close handle) = AfterClosing handle (look handle me.handles)
     AfterCall Call.connect =
         promises.Is self (answered me Answer.refused)
@@ -173,6 +185,7 @@ mod _ {cpu : Processor} (promises : Promises cpu) where
     AfterCall (Call.spawn estate) =
         promises.Is self (answered me Answer.refused) × AfterSpawning estate (add me.made me.children)
     AfterCall (Call.wait place) = AfterWaiting place (look place me.children)
+    AfterCall (Call.stop place) = AfterStopping (look place me.children)
     AfterCall (Call.allocate place) =
         promises.Is self (answered me Answer.refused)
         × promises.Is self
@@ -225,7 +238,7 @@ PassesOpen is_open (some name) = is_open name ≡ true
 
 -- These rights are to no port that isn't free.
 abbrev pub OnlyFree : (is_free : ℕ → Bool) → Table Right → Type 0
-OnlyFree is_free rights = (port : ℕ) → is_free port ≡ false → all_of (covered port) rights ≡ 0
+OnlyFree is_free rights = (port : ℕ) → is_free port ≡ false → all_of (covered (a_port port)) rights ≡ 0
 
 abbrev pub HoldsOpen : (is_open : Name → Bool) (is_free : ℕ → Bool) → Table End → Table Right → Type 0
 HoldsOpen is_open is_free handles rights =

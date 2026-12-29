@@ -4,13 +4,18 @@
 //! What a turn needs beside the process is a line, another slot or neither. There is a function here for each. It
 //! looks again at what the process needs, so it doesn't matter how the caller has picked the thing. If that is the
 //! wrong one, nothing happens, and the result is `false`.
+//!
+//! A process may wait for messages at several handles. In one turn the kernel looks at one of them, and that is
+//! `handle`. It means nothing for what else a process may ask.
 
 use crate::kept::Kept;
 use crate::registers::Registers;
 use crate::shared::Shared;
 use system::asking::{Answer, Ask};
 use system::channel::{Channel, End, Side};
+use system::passing::PLACES;
 use system::process::Ending;
+use system::table::is_chosen;
 
 ghost { from Rattle.ledger.specs.Held use Held, kept_of, line, nothing, slot };
 
@@ -24,6 +29,16 @@ pub enum Need {
 }
 
 impl Kept {
+    /// How many turns it gets in a row, for the kernel to look at each handle once.
+    pub fn looks(&self) -> usize
+        ensures { result ≤ 16 }
+    {
+        match self.registers.ask() {
+            Ask::Receive { .. } => PLACES,
+            _ => 1,
+        }
+    }
+
     /// Whether it goes on in ring 3 on its next turn.
     pub fn can_run(&self) -> bool
         ensures { result ≡ true → specs.CanRun self.now }
@@ -31,7 +46,7 @@ impl Kept {
         self.process.next_to_close().is_none() && self.process.is_running() && !self.registers.has_stopped()
     }
 
-    pub fn needs(&self) -> Need {
+    pub fn needs(&self, handle: usize) -> Need {
         if let Some(end) = self.process.next_to_close() {
             return Need::Line(end.channel as usize);
         }
@@ -42,17 +57,24 @@ impl Kept {
             };
         }
         match self.registers.ask() {
-            Ask::Send { handle, .. } | Ask::Receive { handle } => match self.process.look(handle) {
-                Some(end) => Need::Line(end.channel as usize),
-                None => Need::Nothing,
-            },
+            Ask::Send { handle, .. } => self.line_of(handle),
+            Ask::Receive { .. } => self.line_of(handle),
             Ask::Connect => Need::FreeLine,
             Ask::Spawn { .. } => Need::FreeSlot,
-            Ask::Wait { child } => match self.process.child(child) {
+            Ask::Wait { child } | Ask::Stop { child } => match self.process.child(child) {
                 Some(at) => Need::Slot(at as usize),
                 None => Need::Nothing,
             },
             _ => Need::Nothing,
+        }
+    }
+
+    fn line_of(&self, handle: usize) -> Need
+        requires { self.now.process.is_running ≡ true }
+    {
+        match self.process.look(handle) {
+            Some(end) => Need::Line(end.channel as usize),
+            None => Need::Nothing,
         }
     }
 
@@ -69,10 +91,11 @@ impl Kept {
 
     /// A turn that needs nothing else. A page isn't the model's business until a process has it, so the free ones
     /// come and go here. What a process asks of a port is done in `ports`.
-    pub fn alone(&mut self, shared: &Shared) -> bool
+    pub fn alone(&mut self, handle: usize, shared: &Shared) -> bool
+        requires { handle < 16 }
         requires { specs.Fits self.old nothing }
-        requires { specs.HasPorts self.old }
-        ensures { specs.IsTurn result self.old nothing self.new nothing }
+        requires { specs.HasDevices self.old }
+        ensures { specs.IsTurn handle result self.old nothing self.new nothing }
     {
         let Some(ask) = self.asks() else { return false };
         match ask {
@@ -82,13 +105,16 @@ impl Kept {
                 }
                 self.reply(Some(Answer::Refused));
             }
-            Ask::Receive { handle } => {
+            Ask::Receive { handles, .. } => {
+                if !is_chosen(handles, handle) {
+                    return false;
+                }
                 if let Some(End { side: Side::Receiving, .. }) = self.process.look(handle) {
                     return false;
                 }
                 self.reply(Some(Answer::Refused));
             }
-            Ask::Wait { child } => {
+            Ask::Wait { child } | Ask::Stop { child } => {
                 if self.process.child(child).is_some() {
                     return false;
                 }
@@ -134,10 +160,11 @@ impl Kept {
     }
 
     /// A turn with the line at this place.
-    pub fn on_line(&mut self, at: usize, body: &mut Option<Channel>) -> bool
+    pub fn on_line(&mut self, handle: usize, at: usize, body: &mut Option<Channel>) -> bool
+        requires { handle < 16 }
         requires { at < 64 }
         requires { specs.Fits self.old nothing }
-        ensures { specs.IsTurn result self.old (line at body.old) self.new (line at body.new) }
+        ensures { specs.IsTurn handle result self.old (line at body.old) self.new (line at body.new) }
     {
         if let Some(end) = self.process.next_to_close() {
             let Some(channel) = body else { return false };
@@ -161,14 +188,17 @@ impl Kept {
                 self.send(channel, words, passed);
                 true
             }
-            (Ask::Receive { handle }, Some(channel)) => {
+            (Ask::Receive { handles, .. }, Some(channel)) => {
+                if !is_chosen(handles, handle) {
+                    return false;
+                }
                 let Some(End { side: Side::Receiving, channel: there }) = self.process.look(handle) else {
                     return false;
                 };
                 if there as usize != at {
                     return false;
                 }
-                self.receive(channel);
+                self.receive(handle, channel);
                 true
             }
             (Ask::Connect, body @ None) => {
@@ -179,11 +209,30 @@ impl Kept {
         }
     }
 
+    /// Ends a child, unless this has ended already. If the kernel still has to close an end for the child, that comes
+    /// first, and nothing happens yet.
+    fn halt(&mut self, other: &mut Kept, answer: Option<Answer>, shared: &Shared) -> bool
+        requires { specs.HasRoomForOwn other.old }
+        ensures { result ≡ other.old.process.is_running }
+        ensures {
+            (kept_of self.new, Some (kept_of other.new)) ≡ specs.halted answer (kept_of self.old) (kept_of other.old)
+        }
+    {
+        if !other.process.is_running() {
+            return false;
+        }
+        if other.process.next_to_close().is_none() {
+            other.end_with(Ending::Stopped, shared);
+            self.reply(answer);
+        }
+        true
+    }
+
     /// A turn with the slot at this place, which isn't its own.
-    pub fn on_slot(&mut self, at: usize, body: &mut Option<Kept>) -> bool
+    pub fn on_slot(&mut self, handle: usize, at: usize, body: &mut Option<Kept>, shared: &Shared) -> bool
         requires { at < 64 }
         requires { specs.Fits self.old (slot at body.old) }
-        ensures { specs.IsTurn result self.old (slot at body.old) self.new (slot at body.new) }
+        ensures { specs.IsTurn handle result self.old (slot at body.old) self.new (slot at body.new) }
     {
         if self.process.next_to_close().is_none() && !self.process.is_running() {
             let Some((child, there)) = self.process.first_child() else { return false };
@@ -191,7 +240,7 @@ impl Kept {
             if there as usize != at {
                 return false;
             }
-            if self.take_back(child, other, None) {
+            if !self.halt(other, None, shared) && self.take_back(child, other, None) {
                 *body = None;
             }
             return true;
@@ -211,6 +260,16 @@ impl Kept {
                 let ending = other.process.ending();
                 if self.take_back(child, other, Some(Answer::Ended { ending })) {
                     *body = None;
+                }
+                true
+            }
+            (Ask::Stop { child }, Some(other)) => {
+                let Some(there) = self.process.child(child) else { return false };
+                if there as usize != at {
+                    return false;
+                }
+                if !self.halt(other, Some(Answer::Done), shared) {
+                    self.reply(Some(Answer::Done));
                 }
                 true
             }

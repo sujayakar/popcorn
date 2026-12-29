@@ -1,0 +1,257 @@
+-- **You are the driver.** What was typed has the serial port for itself, for as long as a clock runs. It may do to it
+-- whatever it likes, and be any code. Then init takes the port back, sets it up again, and starts a driver of its own.
+--
+-- Init aborts if the port isn't there again. So `init_never_aborts` says that nobody can keep a device from whoever has
+-- lent it. Nothing else is asked here: any process may send or write anything, and only init is proved.
+
+from PopcornGames.OneServer use init_rights, serial, serial_line
+from PopcornModel.Isolation use Each
+from PopcornModel.Machine use is_chosen
+from PopcornModel.Names use Name
+from PopcornModel.Programs use init_one, rights_to
+from PopcornModel.Promises use HoldsOpen
+from PopcornModel.System use End, Right, back_from, lend, lent, port_in
+use PopcornModel.System as Model
+use PopcornModel.Tables as Tables
+from PopcornModel.Tables use Table, add, behind, contents, look
+from PopcornPlay.Claims use Comes, Holds, at_first
+from PopcornPlay.Playing use AllObey, Obeys
+from PopcornPlay.Telling use Knows, at_the_start, learns
+from PopcornUser.Game use Game, Start, is_there
+from PopcornUserCalls.Rows use connect_name, receive_name, spawn_name, stop_name, wait_name, write_name
+from PopcornUserHost.Seen use Adds, asking
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb-eq-true_iff, ltb-eq-true_iff
+from native.List use get_or, replicate
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The rules
+
+abbrev pub init_starts : Start
+init_starts = record { program = init_one; handles = replicate 16 none; rights = init_rights }
+
+abbrev pub plan : Name → Option Start
+plan [] = some init_starts
+plan (_ ∷ _) = none
+
+pub starts : plan [] ≡ some (record { program = init_one; handles = replicate 16 none; rights = rights_to [ serial, serial_line ] })
+unfolding Tables.listed replicate
+starts = refl
+
+abbrev pub game : Game
+game = record {
+  plan = plan;
+  is_open = λ _. true;
+  May = λ _ _. Unit;
+  is_free = λ _. true;
+  Tells = λ _ _. Unit;
+  devices = [ serial, serial_line ];
+  starts = starts;
+  others = λ _ _ _. (refl, refl);
+}
+
+-- So whatever init gives to others is fine.
+pub all_open : (handles : Table End) (rights : Table Right) → HoldsOpen game.is_open game.is_free handles rights
+all_open handles _ = (each (contents handles), λ _ never. absurd (cc only never))
+  where
+    each : (ends : List End) → Each (λ _. true ≡ true) ends
+    each [] = tt
+    each (_ ∷ rest) = (refl, each rest)
+
+-- ## What init knows
+
+abbrev pub Always : Name → Holds → Type 0
+Always _ _ = Unit
+
+-- It has the devices.
+abbrev pub HasAll : Name → Holds → Type 0
+HasAll _ now = now.rights ≡ init_rights
+
+-- Or the child at that place has them.
+abbrev pub HasLent : (place : ℕ) → Name → Holds → Type 0
+HasLent place _ now =
+    (now.rights ≡ some (lent place serial) ∷ some (lent place serial_line) ∷ replicate 14 none)
+    × (is_there (look place now.children) ≡ true)
+
+abbrev pub Never : Name → Holds → Type 0
+Never _ _ = ⊥
+
+pub begins : {calls : List Exchange} → [] ≡ calls → Knows game init_one HasAll calls
+begins same = subst (Knows game init_one HasAll) same (at_the_start game init_one at_once)
+  where
+    at_once : (self : Name) (start : Start) → plan self ≡ some start → start.program ≡ init_one → HasAll self (at_first start)
+    at_once [] _ planned _ = grind_qf only planned
+    at_once (_ ∷ _) _ never _ = absurd (none-ne-some _ never)
+
+is_put : {A : Type 0} {new : A} (table : Table A) {place : ℕ} {after : Table A}
+    → add new table ≡ some (place, after)
+    → is_there (look place after) ≡ true
+unfolding add behind look
+is_put [] never = absurd (none-ne-some _ never)
+is_put (none ∷ _) same = grind_qf only same
+is_put {A} {new} (some first ∷ rest) {place} {after} same = go (add new rest) (λ at more added. is_put rest added) same
+  where
+    go : (added : Option (ℕ × Table A))
+        → ((at : ℕ) (more : Table A) → added ≡ some (at, more) → is_there (look at more) ≡ true)
+        → behind (some first) added ≡ some (place, after)
+        → is_there (look place after) ≡ true
+    go none _ never = absurd (none-ne-some _ never)
+    go (some (at, more)) earlier same = grind_qf only (same, earlier at more refl)
+
+-- ## What each call does to that
+
+all_back : {place : ℕ}
+    → back_from place (some (lent place serial) ∷ some (lent place serial_line) ∷ replicate 14 none) ≡ init_rights
+unfolding back_from replicate Model.if_back
+all_back {place} = rw ((eqb-eq-true_iff place place).1 refl) refl
+
+is_a_port : (offset : ℕ) → offset < 8 → is_there (port_in (look 0 init_rights) offset) ≡ true
+unfolding port_in look
+is_a_port offset small = rw ((ltb-eq-true_iff offset 8).1 small) refl
+
+mod _ {before after : List Exchange} where
+  pub connects : Adds (asking connect_name []) before after
+      → Knows game init_one HasAll before
+      → Knows game init_one HasAll after
+  connects it known =
+      learns game init_one it known λ self now next has comes.
+        kept {self = self} {received = it.call.received} it.call.result comes ∙ has
+    where
+      kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+          → Comes game self (asking connect_name []) received result now next
+          → next.rights ≡ now.rights
+      kept (pos _) (_, _, _, _, same) = ap (λ (it : Holds). it.rights) same
+      kept (negsuc _) (same, _) = ap (λ (it : Holds). it.rights) same
+
+  mod _ {program handles pages slots number : ℕ} where
+    -- A child without rights leaves them all there.
+    pub spawns_other : (it : Adds (asking spawn_name [ program, handles, 0, pages, slots, 0 ]) before after)
+        → it.call.result ≡ pos number
+        → Knows game init_one HasAll before
+        → Knows game init_one HasAll after
+    unfolding lend replicate Model.as_lent
+    spawns_other it is known =
+        learns game init_one it known λ self now next has comes.
+          let (_, _, same) = subst
+            (λ result. Comes game self (asking spawn_name [ program, handles, 0, pages, slots, 0 ]) it.call.received result now next)
+            is comes in
+          ap (λ (it : Holds). it.rights) same ∙ ap (lend number (is_chosen 0)) has
+
+    pub lends_all : (it : Adds (asking spawn_name [ program, handles, 0, pages, slots, 3 ]) before after)
+        → it.call.result ≡ pos number
+        → Knows game init_one HasAll before
+        → Knows game init_one (HasLent number) after
+    unfolding lend replicate Model.as_lent
+    lends_all it is known =
+        learns game init_one it known λ self now next has comes.
+          let (_, added, same) = subst
+            (λ result. Comes game self (asking spawn_name [ program, handles, 0, pages, slots, 3 ]) it.call.received result now next)
+            is comes in
+          (ap (λ (it : Holds). it.rights) same ∙ ap (lend number (is_chosen 3)) has,
+            ap (λ (it : Holds). is_there (look number it.children)) same ∙ is_put now.children added)
+
+  mod _ {place : ℕ} where
+    still_lent : {self : Name} {now next : Holds}
+        → next.rights ≡ now.rights
+        → next.children ≡ now.children
+        → HasLent place self now
+        → HasLent place self next
+    still_lent same same_too (rights, is) = (same ∙ rights, ap (λ children. is_there (look place children)) same_too ∙ is)
+
+    pub waits_for_news : {handles rights : ℕ}
+        → Adds (asking receive_name [ handles, rights ]) before after
+        → Knows game init_one (HasLent place) before
+        → Knows game init_one (HasLent place) after
+    waits_for_news {handles} {rights} it known =
+        learns game init_one it known λ self now next has comes.
+          let (same, same_too) = kept {self = self} {received = it.call.received} it.call.result comes in
+          still_lent {self = self} {now = now} {next = next} same same_too has
+      where
+        kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+            → Comes game self (asking receive_name [ handles, rights ]) received result now next
+            → (next.rights ≡ now.rights) × (next.children ≡ now.children)
+        kept (pos _) hears = (ap (λ (it : Holds). it.rights) hears.is_next, ap (λ (it : Holds). it.children) hears.is_next)
+        kept (negsuc _) (same, _) = (ap (λ (it : Holds). it.rights) same, ap (λ (it : Holds). it.children) same)
+
+    -- Nobody can refuse init to stop its child,
+    pub stops_it : (it : Adds (asking stop_name [ place ]) before after)
+        → Knows game init_one (HasLent place) before
+        → Knows game init_one (HasLent place) after
+    stops_it it known =
+        learns game init_one it known λ self now next has comes.
+          let same = kept {self = self} {received = it.call.received} it.call.result comes in
+          still_lent {self = self} {now = now} {next = next} (ap (λ (it : Holds). it.rights) same)
+            (ap (λ (it : Holds). it.children) same) has
+      where
+        kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+            → Comes game self (asking stop_name [ place ]) received result now next
+            → next ≡ now
+        kept (pos _) same = same
+        kept (negsuc _) (same, _) = same
+
+    pub cant_refuse_to_stop : {news : ℕ} (it : Adds (asking stop_name [ place ]) before after)
+        → it.call.result ≡ negsuc news
+        → Knows game init_one (HasLent place) before
+        → Knows game init_one Never after
+    cant_refuse_to_stop it is known =
+        learns game init_one it known λ self now next (_, is_child) comes.
+          let (_, isnt) = subst (λ result. Comes game self (asking stop_name [ place ]) it.call.received result now next) is comes in
+          cc only (is_child, isnt)
+
+    -- nor to wait for it, and then it has its devices back.
+    pub gets_all_back : {number : ℕ} (it : Adds (asking wait_name [ place ]) before after)
+        → it.call.result ≡ pos number
+        → Knows game init_one (HasLent place) before
+        → Knows game init_one HasAll after
+    gets_all_back it is known =
+        learns game init_one it known λ self now next (rights, _) comes.
+          let (_, _, _, same) =
+            subst (λ result. Comes game self (asking wait_name [ place ]) it.call.received result now next) is comes in
+          ap (λ (it : Holds). it.rights) same ∙ ap (back_from place) rights ∙ all_back
+
+    pub cant_refuse_to_wait : {news : ℕ} (it : Adds (asking wait_name [ place ]) before after)
+        → it.call.result ≡ negsuc news
+        → Knows game init_one (HasLent place) before
+        → Knows game init_one Never after
+    cant_refuse_to_wait it is known =
+        learns game init_one it known λ self now next (_, is_child) comes.
+          let (_, isnt) = subst (λ result. Comes game self (asking wait_name [ place ]) it.call.received result now next) is comes in
+          cc only (is_child, isnt)
+
+  mod _ {offset count a b : ℕ} where
+    pub writes_it : (it : Adds (asking write_name [ 0, offset, count, a, b ]) before after)
+        → Knows game init_one HasAll before
+        → Knows game init_one HasAll after
+    writes_it it known =
+        learns game init_one it known λ self now next has comes.
+          ap (λ (it : Holds). it.rights) (kept {self = self} {received = it.call.received} it.call.result comes) ∙ has
+      where
+        kept : {self : Name} {now next : Holds} {received : List (List ℕ)} (result : ℤ)
+            → Comes game self (asking write_name [ 0, offset, count, a, b ]) received result now next
+            → next ≡ now
+        kept (pos _) same = same
+        kept (negsuc _) (same, _) = same
+
+    pub cant_refuse_to_write : {news : ℕ} (it : Adds (asking write_name [ 0, offset, count, a, b ]) before after)
+        → it.call.result ≡ negsuc news
+        → offset < 8
+        → Knows game init_one HasAll before
+        → Knows game init_one Never after
+    cant_refuse_to_write it is small known =
+        learns game init_one it known λ self now next has comes.
+          let (_, isnt) =
+            subst (λ result. Comes game self (asking write_name [ 0, offset, count, a, b ]) it.call.received result now next) is
+              comes in
+          cc only (sym (ap (λ rights. is_there (port_in (look 0 rights) offset)) has) ∙ isnt, is_a_port offset small)
+
+mod _ (compiled : List (List ℕ)) (Real : (before after : List ℕ) → Type 0) where
+  -- **What there is to show**: only init counts. The others may be any code.
+  pub only_init : Obeys game Real (get_or compiled 0 []) init_one → AllObey game compiled Real
+  only_init init_does [] start planned =
+      (0, grind_qf only planned, subst (Obeys game Real _) (grind_qf only planned) init_does)
+  only_init _ (_ ∷ _) _ never = absurd (none-ne-some _ never)
