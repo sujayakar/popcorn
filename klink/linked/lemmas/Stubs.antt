@@ -3,8 +3,7 @@
 from KernelSession.Ports use Worker
 mod Stubs ⦃the_worker : Worker⦄ where
 from KernelCalls.Events use may_send
-from KernelCalls.Rows use in_name, in_row, is_port, out_name, out_row, port_calls, run_name, run_row
-from KernelCalls.Runs use entries
+from KernelCalls.Rows use image_size, in_name, in_row, is_port, out_name, out_row, port_calls, run_name, run_row
 from Prim use grind_qf, omega
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from Prim.Native.String use String
@@ -40,7 +39,7 @@ from Rattle.x64_refinement.specs.Convention use signature_by, word_passing
 from Rattle.x64_refinement.specs.Interface use Interface, abi_for
 from Rattle.x86_processor.specs.Instruction use Host, Registers, has_byte
 from RattleDenotation.Operations use Builtin, system_call
-from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
 from RattleFunction.Agreement use block_is, is_real
 from RattleFunction.Operations use IsRoutine, IsShared
 from RattleFunction.Processor use Cpu, Image, Routine
@@ -60,7 +59,7 @@ use RattleThreads.Stubs
 from RattleThreads.Stubs use Does, DoesCall, IsCalled, IsPublicIn, Knowledge, ReturnsValue
 from native.Bool use eqb
 from native.List use take
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use none, none-ne-some, some, some-injective
@@ -146,30 +145,24 @@ mod _ {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame sc
     });
   }
 
--- A process runs behind this one's door. The image's length is a whole word there, and only its lower half here.
-runs_run : {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame scratch start) {place size nothing : ℕ}
+-- A process runs behind this one's door.
+runs_run : {site : Site} {scratch : ℕ → Bool} {start : Core} (frame : HasFrame scratch start) {place : ℕ}
     → start.register Rdi ≡ place
-    → start.register Rsi % 2 ^ 32 ≡ size
-    → start.register Rdx % 2 ^ 32 ≡ nothing
-    → eqb size entries ≡ true
+    → not (eqb place 0) ≡ true
     → Performs
         (task_of site scratch (
-          IsPassing site.image scratch run (run_there place size nothing)
+          IsPassing site.image scratch run (run_there place)
             λ answer. Returning site.image scratch start (IsAnswer answer)))
         RunCode start
-runs_run {site} {scratch} {start} frame {size} has_place has_size has_nothing is_whole =
-    plainly
-    ◁ passes_door run (λ _ _ rest. begins_code {image = site.image} site.has_code rest.first)
-        (λ _ i. run_there (has_place i) (again i) (has_nothing i))
-        (λ _. ap (λ size. eqb size entries) has_size ∙ is_whole)
+runs_run {site} {scratch} {start} frame has_place is_there =
+    passes_door run (λ _ _ rest. begins_code {image = site.image} site.has_code rest.first)
+        (λ _ i. run_there (has_place i))
+        (λ _. ap (λ place. not (eqb place 0)) has_place ∙ is_there)
         λ next _ same same_stack saved _ _ rest.
           (plainly
               ◁ returns_last {site = site} frame
                   (same_stack, saved, still_there {site = site} frame next.bytes same) refl).from
             rest
-  where
-    again : start.register Rsi % 2 ^ 32 % 2 ^ 32 ≡ size
-    again = omega only has_size
 
 runs_overflow : {site : Site} (s : Core)
     → Performs (task_of site (λ _. false) (EndsHere site.image 0xF5 0x7F)) OverflowCode s
@@ -330,9 +323,8 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
                         (sym is_it) done))
                   start.registers (shows_itself wired.follows start)))))
 
-  abbrev run_operands : (image_at : Pointer) (nothing : ℕ) → List Value
-  run_operands image_at nothing =
-      [ ptr image_at, int u32 (pos entries), int u32 (pos nothing) ]
+  abbrev run_operands : (image_at : Pointer) → List Value
+  run_operands image_at = [ ptr image_at ]
 
   is_shared_at : (p : Pointer) → IsPublicIn build known p.provenance → IsShared known.memory p
   is_shared_at p is_public id is = by_provenance p.provenance is_public is
@@ -348,32 +340,42 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
       by_provenance (to_table _ _) _ never = absurd (none-ne-some _ never)
       by_provenance (to_function _ _) _ never = absurd (none-ne-some _ never)
 
+  not_null : (is_null : Bool) → not is_null ≡ true → is_null ≡ false
+  not_null false _ = refl
+  not_null true never = absurd (cc only never)
+
   -- The source lends the image to whatever runs the process, which may change it.
-  does_run : (image_at : Pointer) (nothing : ℕ)
-      → IsCallOf run_name (run_operands image_at nothing)
+  does_run : (image_at : Pointer)
+      → not (eqb image_at.address 0) ≡ true
+      → IsCallOf run_name (run_operands image_at)
       → DoesCall build region known
           (Routine.system_call run_name)
-          (run_operands image_at nothing) start run_name
-          (run_operands image_at nothing)
+          (run_operands image_at) start run_name
+          (run_operands image_at)
           run_row
-  does_run image_at nothing called =
-      let operands = run_operands image_at nothing in
+  does_run image_at is_there called =
+      let operands = run_operands image_at in
       let (is_at, passed) = called in
       let (has_place, is_public) = has_pointer Rdi passed.has_arguments.0 in
       let is_entry = sym (wired.entry (Routine.system_call run_name) refl) ∙ is_at in
       let runs =
         starts wired.run_process is_entry
-          (runs_run (has_whole_frame run_name operands called) has_place
-            (has_u32 Rsi passed.has_arguments.1.0) (has_u32 Rdx passed.has_arguments.1.1.0) refl) in
+          (runs_run (has_whole_frame run_name operands called) has_place is_there) in
+      let image : Buffer = record { start = image_at; size = image_size } in
       let is_shared =
-        one_more_shared known.memory (record { start = image_at; size = entries * 8 }) []
+        one_more_shared known.memory image []
           (is_shared_at image_at is_public) λ _ _ never. absurd (none-ne-some _ never) in
       (λ _ never. cc only never,
         λ header _ _. (λ _ never. cc only never,
           λ listed footprint _ found.
             subst (Stubs.DoesRow build region known (Routine.system_call run_name) operands start
                 run_name run_row _ header listed)
-              (some-injective _ _ found)
+              (ap
+                  (λ (is_null : Bool).
+                    cond {A = Footprint} is_null (record { arguments = [ 0 ]; sent = []; filled = [] })
+                      (record { arguments = [ 1 ]; sent = [ image ]; filled = [ image ] }))
+                  (sym (not_null (eqb image_at.address 0) is_there))
+                ∙ some-injective _ _ found)
               (inr (refl, is_shared, is_shared, none,
                 λ _ never. cc only never, [], λ _. 0, λ _ never. absurd (cc only never), _,
                 λ _ _ _ _ _. refl,
@@ -431,20 +433,9 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
     does_good name [ int u32 (pos port) ] good called row has_row =
         by_its_row in_name name (in_operands port) (grind_qf only good) refl
           (does_in port (grind_qf only good)) has_row called
-    does_good name [ ptr image_at, int u32 (pos size), int u32 (pos nothing) ] good called row has_row =
-        subst
-          (λ size.
-            IsCallOf name [ ptr image_at, int u32 (pos size), int u32 (pos nothing) ]
-            → DoesCall build region known (Routine.system_call name)
-                [ ptr image_at, int u32 (pos size), int u32 (pos nothing) ] start name
-                [ ptr image_at, int u32 (pos size), int u32 (pos nothing) ] row)
-          (sym is_size)
-          (by_its_row run_name name (run_operands image_at nothing) (grind_qf only good) refl
-            (does_run image_at nothing) has_row)
-          called
-      where
-        is_size : size ≡ entries
-        is_size = grind_qf only good
+    does_good name [ ptr image_at ] good called row has_row =
+        by_its_row run_name name (run_operands image_at) (grind_qf only good) refl
+          (does_run image_at (grind_qf only good)) has_row called
     does_good _ _ never _ _ _ = absurd (cc only never)
 
     does_named : (name : String) (operands arguments : List Value)
@@ -470,7 +461,7 @@ mod _ {host : Host} {interface : Interface} {linked : Linked}
         → operands ≡ take 6 operands
     are_few _ [ int u32 (pos _), int u32 (pos _) ] _ = refl
     are_few _ [ int u32 (pos _) ] _ = refl
-    are_few _ [ ptr _, int u32 (pos _), int u32 (pos _) ] _ = refl
+    are_few _ [ ptr _ ] _ = refl
     are_few _ _ never = absurd (cc only never)
 
     does : {o : Builtin} {routine : Routine} {arguments : List Value}

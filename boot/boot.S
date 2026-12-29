@@ -454,19 +454,15 @@ pt:
 # this stub, which it knows by where its tables are. The kernel's code is compiled, and it is proved to keep to memory
 # of its own. The windows and these copies aren't.
 
-# Runs a process until it traps. The kernel has its image at rdi, with half a word in each word there, and their number
-# in rsi. This puts the image into the window, which is where ring 3 has it, and back.
+# Runs a process until it traps. The kernel has its image at rdi. This puts the image into the window, which is where
+# ring 3 has it, and back.
 .org RUN
 run:
-    cmpq $IMAGE / 4, %rsi
-    jne 2f
     movq %rcx, OWN + BASE
     movq %rbx, OWN + BASE + 8
     movq %rdi, %rbx
     movl $0, %edi
-1:  movl %edi, %edx                     # Byte n of the image is at n + (n & ~3).
-    andl $0x3fffc, %edx
-    addl %edi, %edx
+1:  movl %edi, %edx
     addq %rbx, %rdx
     movzbl (%rdx), %esi
     movl %edi, %edx
@@ -478,8 +474,6 @@ run:
     movl $BASE + BACK, %ecx
     xchgq %rdi, OWN + BASE + 72         # This waits for the stores.
     jmp enter
-2:  xchgq %rdi, OWN + BASE              # This waits for the kernel's own stores. The way back always does.
-    jmp away
 
 .org BACK
 back:
@@ -488,8 +482,6 @@ back:
     addl $WINDOW, %edx
     movzbl (%rdx), %esi
     movl %edi, %edx
-    andl $0x3fffc, %edx
-    addl %edi, %edx
     addq %rbx, %rdx
     movb %sil, (%rdx)
     addl $1, %edi
