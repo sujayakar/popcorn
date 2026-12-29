@@ -1,13 +1,13 @@
 """Has antt-core check everything again that the theorem about our boot image rests on, and prints that theorem.
 
-    recheck.py ANTT ANTT_CORE KERNEL_MIR WORKER_MIR OUTPUT --klink CACHE... --shows CACHE... --kernel CACHE...
-        --worker CACHE... --ulink CACHE...
+    recheck.py ANTT ANTT_CORE GAME KERNEL_MIR INIT_MIR SERVER_MIR OUTPUT --klink CACHE... --shows CACHE...
+        --kernel CACHE... --init CACHE... --server CACHE... --ulink CACHE...
 
 Each CACHE is a folder of proofs that the checker has left. antt-core doesn't trust them: it reads each definition and
 checks it from nothing. So it doesn't matter who wrote them, or what is done to them here.
 
-For antt-core each name has to be one thing. But these were checked as four programs. Each has its own code, with its own
-part of Rattle's `core`, and its own theorem in `Program`. The kernel and the worker also each have a crate named `os`,
+For antt-core each name has to be one thing. But these were checked as five programs. Each has its own code, with its own
+part of Rattle's `core`, and its own theorem in `Program`. The kernel and the others also each have a crate named `os`,
 since only that name may declare system calls. So wherever a program differs from those before it, its own gets another
 name here. That is as long as the old one, to leave the rest of the file as it is. All else is there once, such as what we
 assume of Rattle, which both linkers' theorems have to share.
@@ -29,14 +29,16 @@ NEW = {
     "klink": [],
     "shows": [],
     "kernel": [b"TheKern", b"Kernel-", b"Kernel-", b"KernelPassed-", b"KernelGathered-"],
-    "worker": [b"TheWork", b"Worker-", b"Worker-", b"WorkerPassed-", b"WorkerGathered-"],
+    "init": [b"TheInit", b"InitOf-", b"InitOf-", b"InitOfPassed-", b"InitOfGathered-"],
+    "server": [b"TheServ", b"Server-", b"Server-", b"ServerPassed-", b"ServerGathered-"],
     "ulink": [b"TheLink", b"Linker-", b"Linker-", b"LinkerPassed-", b"LinkerGathered-"],
 }
 ROOTS = {
     "klink": ["Program", "Rattle-klink-crate-proofs.File"],
     "shows": ["PopcornWhole.Shows"],
     "kernel": ["Program", "KernelCalls.Platform"],
-    "worker": ["Program", "PopcornUserHost.Platform"],
+    "init": ["Program", "PopcornUserHost.Platform"],
+    "server": ["Program", "PopcornUserHost.Platform"],
     "ulink": ["Program", "Rattle-ulink-crate-proofs.File"],
 }
 MASK = (1 << 64) - 1
@@ -276,7 +278,7 @@ def check(antt_core, work, inputs, names):
 
 
 def main():
-    antt, antt_core, kernel_mir, worker_mir, output, *rest = sys.argv[1:]
+    antt, antt_core, game, kernel_mir, init_mir, server_mir, output, *rest = sys.argv[1:]
     starts = [rest.index(f"--{it}") for it in NEW] + [len(rest)]
     caches = {it: rest[starts[at] + 1 : starts[at + 1]] for at, it in enumerate(NEW)}
 
@@ -316,14 +318,14 @@ def main():
             return renames[program](name.encode() + b".")[:-1].decode()
 
         mirs = {}
-        for name, path in [("kernel", kernel_mir), ("worker", worker_mir)]:
+        for name, path in [("kernel", kernel_mir), ("init", init_mir), ("server", server_mir)]:
             with open(path, "rb") as file:
                 mirs[name] = file.read()
         with open(f"{work}/last.core.antt", "w", encoding="utf-8") as file:
-            file.write(theorem.text(theorems, mirs["kernel"], mirs["worker"], called))
+            file.write(theorem.text(theorems, mirs, called, game))
 
         names = [theorems[it].split('"')[1] for it in ["klink", "ulink"]]
-        names += ["Popcorn.image_is_correct", "Popcorn.worker_is_right", "Popcorn.never_shows_odd"]
+        names += [f"Popcorn.{it}" for it in ["image_is_correct", "init_is_right", "server_is_right", "never_shows_abort"]]
         listing = check(antt_core, work, [*NEW, "last.core.antt"], names)
     for name, mir in mirs.items():
         if theorem.bytes_shown(listing, name) != mir:

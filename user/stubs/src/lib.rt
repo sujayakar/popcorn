@@ -2,8 +2,10 @@
 //!
 //! `specs/Code.antt` has each piece as instructions, and the contracts here say that the bytes are those.
 //!
-//! A process asks the kernel with `ud2`, and `rax` says for what. The kernel changes `rax`, `rdi`, `rsi`, `rdx`, `r10`,
-//! `r8`, `r9` and `rbx` at most, and compiled code expects to find `rbx`, `rbp` and `r12` to `r15` as they were.
+//! A process asks the kernel with `ud2`, and `rax` says for what. The kernel answers there, and in `rdx`, `r10`, `r8` and
+//! `r9` if that is a message. Compiled code expects nothing in these after a call.
+//!
+//! It takes a call's arguments from where compiled code has them, but for the fourth: that is in `r10` and not in `rcx`.
 
 #![targets("x86_64-linux")]
 #![never_panics]
@@ -18,7 +20,7 @@ ghost { use Rattle.user_stubs.specs.Code as spec };
 ghost { from Rattle.user_stubs.specs.Object use HasStubs };
 
 use assembler::AluOp::{Add, Cmp};
-use assembler::Instruction::{Alu, Imul, Lea, Mov, MovAbs, Ret, Store, Ud2, ZeroExtend};
+use assembler::Instruction::{Alu, Lea, Mov, MovAbs, Ret, Store, Ud2};
 use assembler::Register::{
     R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
 };
@@ -32,11 +34,18 @@ use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, S
 const SETTINGS_BYTES: u64 = 128;
 
 // The kernel's calls. `../../../kernel/src/registers.rt` has them all.
-const EXIT: i32 = 0;
 const SEND: i32 = 0x10;
 const RECEIVE: i32 = 0x11;
 const CLOSE: i32 = 0x12;
+const CONNECT: i32 = 0x13;
+const SPAWN: i32 = 0x14;
+const WAIT: i32 = 0x15;
 const ALLOCATE: i32 = 0x16;
+const EXIT: i32 = 0x18;
+
+/// These are no calls, so the kernel ends the process as one that has crashed.
+const CRASH: i32 = 0;
+const REPORT: i32 = 1;
 
 /// What compiled code expects of its runtime. `core` calls `report` with a panic's message, and the `os` crate has the
 /// other calls. Threads and an allocator aren't here, so a program that may use either doesn't link.
@@ -51,9 +60,12 @@ pub fn object(main: Declaration, pages: i32, top: i32, tables: u64, reserve: i32
         routine(Runtime::Overflow, "_overflow", overflow()),
         routine(Runtime::Panic, "_panic", panic()),
         routine(Runtime::SystemCall(ItemId::root("receive")), "_receive", receive()),
-        routine(Runtime::SystemCall(ItemId::root("send")), "_send", send()),
-        routine(Runtime::SystemCall(ItemId::root("close")), "_close", close()),
-        routine(Runtime::SystemCall(ItemId::root("report")), "_report", report()),
+        routine(Runtime::SystemCall(ItemId::root("send")), "_send", plain(SEND)),
+        routine(Runtime::SystemCall(ItemId::root("close")), "_close", plain(CLOSE)),
+        routine(Runtime::SystemCall(ItemId::root("connect")), "_connect", plain(CONNECT)),
+        routine(Runtime::SystemCall(ItemId::root("spawn")), "_spawn", plain(SPAWN)),
+        routine(Runtime::SystemCall(ItemId::root("wait")), "_wait", plain(WAIT)),
+        routine(Runtime::SystemCall(ItemId::root("report")), "_report", plain(REPORT)),
         settings(tables),
         input_bounds(),
     ];
@@ -88,8 +100,8 @@ fn input_bounds() -> Definition
     Definition::new(declaration, Contents::Zeroed(48, 8))
 }
 
-/// A process starts with no memory but its code. So this asks for the pages, and ends the process if it can't have
-/// them. The pages come blank.
+/// A process starts with no memory but its code. So this asks for the pages, and crashes if it can't have them. The pages
+/// come blank. What `main` returns is the process's exit status.
 ///
 /// Compiled code keeps its stack's limit in `r15`, below which there are `reserve` bytes for code that doesn't check
 /// it. In `r14` it has the distance to its thread's copy of the thread locals, which is 0 since the one thread uses the
@@ -106,8 +118,10 @@ fn start(main: Symbol, pages: i32, top: i32, tables: u64, reserve: i32) -> Code
     record_settings(&mut asm, tables);
     fill_in_pointers(&mut asm);
     run_main(&mut asm, main, reserve);
-    asm.bind(failed);
     ask(&mut asm, EXIT);
+    asm.emit(Ret);
+    asm.bind(failed);
+    ask(&mut asm, CRASH);
     asm.emit(Ret);
     asm.finish_short()
 }
@@ -183,7 +197,6 @@ fn fill_in_pointer(asm: &mut Assembler)
     asm.emit(Store(Width::Bits64, at(Rax, 0), Rcx));
 }
 
-/// The kernel gets the result.
 fn run_main(asm: &mut Assembler, main: Symbol, reserve: i32)
     ensures appends { Appends asm.old asm.new (spec.RunsMain main reserve) }
     ensures settles { SettlesWithin asm.old asm.new 256 }
@@ -201,7 +214,7 @@ fn overflow() -> Code
     ensures { Meets result spec.OverflowCode }
 {
     let mut asm = Assembler::new();
-    ask(&mut asm, 1);
+    ask(&mut asm, CRASH);
     asm.emit(Ret);
     asm.finish_short()
 }
@@ -217,92 +230,39 @@ fn panic() -> Code
     asm.finish_short()
 }
 
-/// `fn(handle: u32, letter: *mut u8) -> isize`. The letter has 32 bytes. If there is none, `rax` isn't 0, and this
-/// leaves the caller's memory alone.
+/// `fn(handle: usize, letter: *mut u8) -> isize`. The letter has 32 bytes. If there is none, this leaves them alone. Then
+/// `rax` is -1 or -2, and these are above 16 as an unsigned number is.
 fn receive() -> Code
     ensures { Meets result spec.ReceiveCode }
 {
     let mut asm = Assembler::new();
     let done = asm.new_label();
     let to_done = done.label();
-    take_letter(&mut asm);
-    ask(&mut asm, RECEIVE);
-    asm.emit(Alu(Cmp, Rax, Imm(0)));
-    asm.jump(JumpIf(Condition::NotEqual), to_done);
-    asm.emit(Store(Width::Bits64, at(R11, 0), R10));
-    asm.emit(Store(Width::Bits64, at(R11, 8), R8));
-    asm.emit(Store(Width::Bits64, at(R11, 16), Rdx));
-    asm.emit(Store(Width::Bits64, at(R11, 24), Rsi));
-    asm.bind(done);
-    give_answer(&mut asm);
-    asm.emit(Mov(Rbx, Reg(Rcx)));
-    asm.emit(Ret);
-    asm.finish_short()
-}
-
-/// `fn(handle: u32, passed: u32, first: usize, second: usize) -> isize`. Here `passed` is 0, or 1 more than the place of
-/// a handle. The kernel gets that place by itself. The message's other two words are zeros.
-fn send() -> Code
-    ensures { Meets result spec.SendCode }
-{
-    let mut asm = Assembler::new();
-    asm.emit(ZeroExtend(Rdi, Width::Bits32));
-    asm.emit(ZeroExtend(Rsi, Width::Bits32));
-    asm.emit(Mov(R10, Reg(Rdx)));
-    asm.emit(Mov(R8, Reg(Rcx)));
-    asm.emit(Mov(R9, Imm(0)));
-    asm.emit(Mov(Rcx, Reg(Rbx)));
-    asm.emit(Mov(Rbx, Imm(0)));
-    asm.emit(Mov(Rdx, Reg(Rsi)));
-    asm.emit(Lea(Rsi, at(Rsi, -1)));
-    ask(&mut asm, SEND);
-    give_answer(&mut asm);
-    asm.emit(Mov(Rbx, Reg(Rcx)));
-    asm.emit(Ret);
-    asm.finish_short()
-}
-
-fn close() -> Code
-    ensures { Meets result spec.CloseCode }
-{
-    let mut asm = Assembler::new();
-    asm.emit(ZeroExtend(Rdi, Width::Bits32));
-    ask(&mut asm, CLOSE);
-    give_answer(&mut asm);
-    asm.emit(Ret);
-    asm.finish_short()
-}
-
-/// `fn(message: *const u8, size: usize) -> isize`, for a panic's message. A process has nowhere to show that. But Rattle's
-/// theorem has every such call ask the kernel for something, so this closes a handle that can't exist.
-fn report() -> Code
-    ensures { Meets result spec.ReportCode }
-{
-    let mut asm = Assembler::new();
-    asm.emit(Mov(R11, Reg(Rdi)));
-    asm.emit(Mov(Rdi, Imm(-1)));
-    ask(&mut asm, CLOSE);
-    give_answer(&mut asm);
-    asm.emit(Ret);
-    asm.finish_short()
-}
-
-/// The caller leaves anything in the upper half of a `u32`. A call leaves `r11` and `rcx` alone.
-fn take_letter(asm: &mut Assembler)
-    ensures appends { Appends asm.old asm.new spec.TakesLetter }
-    ensures settles { SettlesWithin asm.old asm.new 64 }
-{
-    asm.emit(ZeroExtend(Rdi, Width::Bits32));
     asm.emit(Mov(R11, Reg(Rsi)));
-    asm.emit(Mov(Rcx, Reg(Rbx)));
+    ask(&mut asm, RECEIVE);
+    asm.emit(Alu(Cmp, Rax, Imm(16)));
+    asm.jump(JumpIf(Condition::Above), to_done);
+    asm.emit(Store(Width::Bits64, at(R11, 0), Rdx));
+    asm.emit(Store(Width::Bits64, at(R11, 8), R10));
+    asm.emit(Store(Width::Bits64, at(R11, 16), R8));
+    asm.emit(Store(Width::Bits64, at(R11, 24), R9));
+    asm.bind(done);
+    asm.emit(Ret);
+    asm.finish_short()
 }
 
-/// The kernel's numbers for a refusal are 1 and 2. To compiled code a refusal is a negative number.
-fn give_answer(asm: &mut Assembler)
-    ensures appends { Appends asm.old asm.new spec.GivesAnswer }
-    ensures settles { SettlesWithin asm.old asm.new 16 }
+/// For a call that takes up to six words and answers with one: the kernel's own arguments and answer are just those.
+///
+/// A panic's `report` is one too. Rattle's theorem has it ask the kernel for something, and there is nowhere to show a
+/// message. So this is where a panic ends the process.
+fn plain(number: i32) -> Code
+    ensures { Meets result (spec.PlainCode number) }
 {
-    asm.emit(Imul(Rax, Imm(-1)));
+    let mut asm = Assembler::new();
+    asm.emit(Mov(R10, Reg(Rcx)));
+    ask(&mut asm, number);
+    asm.emit(Ret);
+    asm.finish_short()
 }
 
 fn ask(asm: &mut Assembler, number: i32)

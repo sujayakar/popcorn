@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # Builds the image, boots it in QEMU on four processors with the serial port on the terminal, and exits with what the
-# kernel's `main` returned. With `--unverified`, it doesn't wait for the proofs. Any other options are for QEMU.
+# kernel's `main` returned. With `--game gate`, init plays that game, which is one of `user/games`. With `--unverified`, it
+# doesn't wait for the kernel's proofs. Any other options are for QEMU.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-image=image file=kernel.img
-if [[ "${1:-}" == --unverified ]]; then
-    image=unverified_image file=unverified.img
-    shift
+image=image file=kernel.img game=even
+while true; do
+    case "${1:-}" in
+        --game) game=${2:?"which game?"}; shift 2 ;;
+        --unverified) image=unverified_image file=unverified.img; shift ;;
+        *) break ;;
+    esac
+done
+if [[ $game != even && $game != gate ]]; then
+    echo "There is no game $game, only even and gate" >&2
+    exit 1
 fi
 
 # The kernel uses the processor's own interrupt controller in x2APIC mode, which QEMU emulates from version 9 on.
@@ -17,7 +25,7 @@ if (( ${version:-0} < 9 )); then
     exit 1
 fi
 
-bazel build "//:$image"
+bazel build "--define=game=$game" "//:$image"
 status=0
 qemu-system-x86_64 -cpu max,+x2apic -smp 4 -m 128M -display none -serial stdio -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \

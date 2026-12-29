@@ -1,17 +1,16 @@
 # Popcorn
 
-A microkernel in [Rattle](https://github.com/sujayakar/rattle) for four cores, proved correct down to the bytes of its boot image. The cores share one kernel in one memory, with a lock for each process, each channel and each free page. It asks you for x86 machine code, runs that in ring 3 next to two processes that are proved, and shows that you couldn't harm them.
+A microkernel in [Rattle](https://github.com/sujayakar/rattle) for four cores, proved correct down to the bytes of its boot image. The cores share one kernel in one memory, with a lock for each process, each channel and each free page. It asks you for x86 machine code, runs that in ring 3 next to processes that are proved, and shows that you couldn't harm them.
 
 ```
-Two proved processes are ready. Type the machine code of a third, in hex:
-bf00000000 ffc3 4989da ba00000000 b810000000 0f0b ebe8
-The first process wrote:
-2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62 64
+Type the machine code of a process, in hex, for init to run:
+ffc2 b810000000 0f0b ebf5
+Time is up, and init still runs.
 ```
 
-While your code runs on one core, the others give turns to the proved processes. They pass messages to each other through channels that you have a share in, too.
+The first process is init. It starts a server and your code, which can send the server requests, and it checks what the server says. If a check fails, init exits with status 1, and that is what you are after. It is proved that you can't get there: **whatever you type, the machine never reports that init has aborted**.
 
-It isn't a whole microkernel yet: programs are built into the kernel or typed, and there are no drivers. All three processes are x86 machine code and run the same way. One of them, the worker, is compiled from [Rattle](user/worker/src/main.rt).
+It isn't a whole microkernel yet: programs are built into the kernel or typed, and there are no drivers. Init and the server are compiled from Rattle, and run in ring 3 the same way as what you type.
 
 ## Running it
 
@@ -20,7 +19,8 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, QEMU 9 or later, and [
 ```sh
 ./setup.sh         # get our fork of Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
-./run.sh --unverified  # the same without the kernel's proofs, but the worker's and its linker's are checked
+./run.sh --game gate   # the same with another game
+./run.sh --unverified  # the same without the kernel's proofs, but the proofs of its programs and their linker are checked
 bazel build //...  # check our proofs
 bazel test //... @copies//...  # check that they are about the boot stubs that are built
 bazel test //klink/image:linker_proofs  # check the proofs of the compiler's linker
@@ -31,33 +31,44 @@ The first build also builds the proof checker and our linkers, and checks the lo
 
 ## Breaking it
 
-Your process is the attacker. The first process starts it, and a worker. Whatever number you send, the worker doubles and sends on to the first process, which writes it to its page. After about half a minute, the kernel prints that page. You win if there is an odd number in it, or if you get the kernel to do anything but print it. It is proved that you can't.
+Your process is the attacker. You win if you make init abort, or if you get the kernel to do anything but report how init ended. There are two games:
 
-Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x8000000`, with `rsp` at `0x8030000` and 0 in the other registers. The page with number n is at `0x8020000 + 4096 * n`, for n below 16. You have none at first, so what you write there is lost until you ask for one. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
-
-`ud2` calls the kernel, with the call's number in `rax`:
-
-| `rax` | | |
+| | The server | Init aborts if it hears of |
 |---|---|---|
-| `0x10` | send | on the channel with handle `rdi`, the words in `r10`, `r8`, `r9` and `rbx`. If `rdx` isn't 0, the handle `rsi` goes with them |
-| `0x11` | receive | on the handle `rdi` |
-| `0x12` | close | the handle `rdi` |
-| `0x13` | connect | makes a channel |
-| `0x14` | spawn | a process that runs program `rdi`, with the pages and handles whose bits are set in `rsi` and `rdx`, and a budget of `r10` pages and `r8` slots |
-| `0x15` | wait | for the child `rdi` to end, and take back what it had |
-| `0x16` | allocate | a page, at place `rdi` |
-| `0x17` | free | the page at place `rdi` |
+| [`even`](user/games/even) | doubles each number that you send it, and tells init | an odd number |
+| [`gate`](user/games/gate) | passes a number on to init if it is at most 100 | a number over 100 |
 
-Anything else that traps ends the process, and the kernel says where. `rax` is 0 after a call that worked. Your code is program 0, the first process runs 1 and the worker 2. The handle of your channel to the worker is 0. So the code above counts up in `ebx`, sends that, and starts again.
+After about half a minute, time is up. If init ends before that, the kernel says how: it exited with status 0, it aborted, or it crashed. The machine's own exit status is 3, 0, 1 or 2 then.
 
-This one tries to write where the kernel is:
+Type up to 256 bytes of 64-bit machine code in hex, and then Enter. What isn't a hex digit shows as a space and is left out. Your code starts at `0x8000000`, with `rsp` at `0x8030000` and 0 in the other registers. The page with number n is at `0x8020000 + 4096 * n`, for n below 16. You have none at first, and may ask for up to 64 in all, for yourself and the processes that you make. What you write to one that you don't have is lost. That goes for the stack too, which is page 15. A timer interrupts you, so `ebfe` hangs nothing.
+
+`ud2` calls the kernel, with the call's number in `rax` and what it needs in `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`, in that order. One number comes back in `rax`.
+
+| `rax` | | | Answer |
+|---|---|---|---|
+| `0x10` | send | on the channel with handle `rdi`, the words in `rdx`, `r10`, `r8` and `r9`. If `rsi` isn't 0, handle `rsi - 1` goes with them | 0 |
+| `0x11` | receive | on the handle `rdi`, words into the same four registers | 0, or one more than the handle that came along |
+| `0x12` | close | the handle `rdi` | 0 |
+| `0x13` | connect | makes a channel | its sender's handle, plus 16 times its receiver's |
+| `0x14` | spawn | a process that runs program `rdi`, with the handles and pages whose bits are set in `rsi` and `rdx`, and a budget of `r10` pages and `r8` slots | the child's place |
+| `0x15` | wait | for the child `rdi` to end, and take back what it had | its exit status, or 256 if it crashed |
+| `0x16` | allocate | a page, at place `rdi` | 0 |
+| `0x17` | free | the page at place `rdi` | 0 |
+| `0x18` | exit | with status `rdi`, of which the lowest 8 bits count | |
+
+The answer is -1 if the call is refused, and -2 if the channel's other end is gone. Anything else that traps is a crash, and ends the process. Your code is program 0, init 1 and the server 2. Handle 0 is yours at the start, and sends to the server. So the code above counts up in `edx`, sends that, and starts again.
+
+This one tries to write where the kernel is, which only ends your own process:
 
 ```
 48b80000100000000000 c600cc ebfe
-The first process wrote:
-0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-A process in ring 3 has ended, at 000000000800000a on trap 14.
 ```
+
+### Another game
+
+A game is a [`Game`](user/theory/src/Game.antt): which processes are proved, and what may be on their channels. The kernel, both linkers, the model and all of their proofs are the same for any. By `init_never_aborts`, it is enough that each of its programs plays by the rules, supposing that the others do. That is what the contract of its `main` says, so Rattle checks it with the rest of the program.
+
+Those with one server need even less: [`OneServer.antt`](user/games/src/OneServer.antt) takes a function that says which numbers init may hear of. For the gatekeeper, that is all of [`Gate.antt`](user/games/src/Gate.antt). Init's source has the same check, and the server's sees to it that it holds. Init's checks are part of what is claimed, since one that checks nothing never aborts.
 
 ## Parts
 
@@ -70,7 +81,7 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `os/` | What takes the place of an operating system: ports, the gate to ring 3, threads on other cores, and the locks |
 | `calls/` | What those do, as Rattle's logic describes system calls |
 | `verdict/` | A check of the whole program: the kernel with every Rattle function it reaches, down to the ports. It ends with an object, for `klink` |
-| `compiled/` | The worker's machine code, as `ulink` makes it, for the kernel to have in its image |
+| `compiled/` | The machine code of init and the server, as `ulink` makes it, for the kernel to have in its image |
 | `session/` | What the kernel does at its ports |
 | `boot/` | The boot stub: from a Multiboot loader's 32-bit entry to 64-bit code, the gates into ring 3 and back, and the code that wakes another core |
 | `ring3/` | A proof of what x86 code in ring 3 can do to the machine |
@@ -92,21 +103,21 @@ A process in ring 3 has ended, at 000000000800000a on trap 14.
 | `klink/joining/` | Adds the stubs of the other cores. Its contract is the theorem about the image |
 | `toolchain/` | The one assumption about Rattle, and what it says of a linker that has run on Linux |
 | `mir_file/` | What there is to read in a file of verified code that is given by its bytes |
-| `whole/` | The theorem about the image that we build: it puts the proofs of the kernel, of klink, of the worker and of its linker `ulink` together, for the very bytes of the code that was checked |
-| `user/` | Programs in Rattle for ring 3, and their linker `ulink`, which is proved. The worker in our image is one. See [its README](user/README.md) |
+| `whole/` | The theorem about the image that we build: it puts the proofs of the kernel, of klink, of the game's two programs and of their linker `ulink` together, for the very bytes of the code that was checked |
+| `user/` | Programs in Rattle for ring 3, and their linker `ulink`, which is proved. Init and the server are such programs. See [its README](user/README.md) |
 | `third_party/rattle` | The toolchain, and its model of x86 |
 
 ## What is proved
 
 [`Joining.antt`](klink/joining/specs/Joining.antt) has the whole theorem, as the contract of klink's `joining::build`: if the object is a verified kernel's, then the file that this returns `IsCorrect`. And [`Linking.antt`](klink/specs/Linking.antt) has it for klink itself, as the contract of its `main`: if klink exits with 0, and what it read is the object of a verified kernel, then what it wrote `IsCorrect`. [`Session.antt`](cores/src/Session.antt) says what that means, and [`Boots.antt`](cores/src/Boots.antt) spells it out. From the loader's handoff on, in every run of a machine with four processors, in whatever order their steps come and however long each keeps its stores to itself:
 
-- the machine uses its ports only as [`Session.antt`](session/src/Session.antt) allows. So all that you see is the greeting, what you type, and what the first process has on its page after some order of turns, each of which did what the bytes of its process do. The compiler doesn't say how much stack its code needs, so the kernel may instead say that it is out of stack and stop;
+- the machine uses its ports only as [`Session.antt`](session/src/Session.antt) allows. So all that you see is the greeting, what you type, and how init ended after some order of turns, each of which did what the bytes of its process do, or that it still runs. The compiler doesn't say how much stack its code needs, so the kernel may instead say that it is out of stack and stop;
 - only processes in ring 3 trap, and never the kernel;
 - nothing leaves what the x86 model describes, but for a process that tries something the model leaves out.
 
 And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for four things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; the serial port doesn't keep the kernel waiting forever; and a processor that is told to reset gets up at some time after that. That the kernel tells each one so, before it counts on it, is proved. The proof is by contradiction, so it doesn't say when the end comes.
 
-The other points hold until the kernel writes to that port, and by then it has printed all of it. By `never_shows_odd`, the numbers are always even, whatever you type. That one also needs the worker's proof.
+The other points hold until the kernel writes to that port, and by then it has printed all of it. By `never_shows_abort`, it never says that init has aborted, whatever you type. That one also needs the proofs of init and the server.
 
 How the proof goes, from the top of the kernel down:
 
@@ -123,21 +134,23 @@ How the proof goes, from the top of the kernel down:
 - **The linker as a program.** `bazel build //klink` checks all the code that klink's `main` reaches, on Linux, the way Rattle checks any program. Its [contract](klink/src/main.rt) is about system calls: with exit status 0, klink has read all of its input, no call failed, and the bytes it wrote are a correct image if those it read are a verified kernel's. [`Guarantee.antt`](klink/proofs/Guarantee.antt) puts that in one theorem, `writes_a_correct_image`.
 - **The linker's run.** That contract is about klink's source. By `keeps_its_claim` in [`Claims.antt`](toolchain/lemmas/Claims.antt), an executable that Rattle has written keeps it too, wherever it runs, on Rattle's model of x86-64 and Linux. So the last theorems only need to know that klink ran, what it read and that it exited with 0. That it kept its contract follows from its proof.
 - **The kernel.** All this alone would leave it open whether the object is a verified kernel's. `//whole` closes this. Next to the object, Rattle writes the code that it checked. By `is_correct_for` in [`File.antt`](klink/proofs/File.antt), it is enough that this file has the right checksum and the kernel's code in it, and both hold for the bytes of ours by computing. That the kernel's and klink's code is verified is proved, and `//whole` checks those proofs again. So this is `image_is_correct`: **if Rattle is verified, and the klink that it built has read the object that it wrote for our kernel, and exited with 0, what klink wrote is a correct image**.
-- **The worker.** `IsCorrect` only says that each process does what its machine code does. The worker's code is compiled from [Rattle](user/worker/src/main.rt), and [its contract](user/worker/claim) says that each number it sends is twice the last one that it got. Rattle checks and compiles such programs like the kernel, and the worker's linker `ulink` is proved as klink is: what it writes only makes the calls that the contract allows. [`Shows.antt`](whole/shows/src/Shows.antt) puts these together, and `//whole` does it for our files. So `never_shows_odd` is the last theorem: **if Rattle is verified, the image that this build makes never shows an odd number**, whatever code you type.
+- **The programs.** `IsCorrect` only says that each process does what its machine code does. The code of init and the server is compiled from Rattle, and the contract of each one's `main` says that it plays by the game's rules. Rattle checks and compiles such programs like the kernel, and their linker `ulink` is proved as klink is: what it writes only makes the calls that the contract allows, and exits as it allows. [`Shows.antt`](whole/shows/src/Shows.antt) puts these together, for any game, and `//whole` does it for our files. So `never_shows_abort` is the last theorem: **if Rattle is verified, the image that this build makes never reports that init has aborted**, whatever code you type.
 
 ### The assumption about Rattle
 
-There is one, `RattleIsVerified` in [`Builds.antt`](toolchain/specs/Builds.antt): **each file that Rattle writes is what Rattle's source is proved to write**. For an executable that is `IsBuiltFrom`, and for an object `Compiles`, both from Rattle's own contracts. We use it four times: for the two linkers' executables, and for the kernel's and the worker's objects.
+There is one, `RattleIsVerified` in [`Builds.antt`](toolchain/specs/Builds.antt): **each file that Rattle writes is what Rattle's source is proved to write**. For an executable that is `IsBuiltFrom`, and for an object `Compiles`, both from Rattle's own contracts. We use it five times: for the two linkers' executables, and for the objects of the kernel, init and the server.
 
 It stands for what is still missing in Rattle. Its compiler's source is proved, but nothing proved leads from there to the executable that runs here. Once something does, this premise can go, and nothing else has to change.
 
-It is only about compiling. That the kernel, the worker and the linkers keep their contracts doesn't rest on it, since `antt-core` checks all four proofs for itself. The theorem's other premises only say what was done:
+It is only about compiling. That the kernel, its programs and the linkers keep their contracts doesn't rest on it, since `antt-core` checks all five proofs for itself. The theorem's other premises only say what was done:
 
-- Rattle wrote these four files, for the code that the theorem names. For the kernel and the worker that code is given byte for byte, and `//whole` compares it with the files that Rattle wrote.
-- `Ran` in [`Runs.antt`](toolchain/specs/Runs.antt), once for each linker: its executable ran on Linux, read the object, exited with 0, and wrote the file. The worker that the kernel has in its image is what `ulink` wrote, and the boot image is what klink wrote. It is the shell commands of the build that see to this, and nothing proves them.
+- Rattle wrote these five files, for the code that the theorem names. For the kernel, init and the server that code is given byte for byte, and `//whole` compares it with the files that Rattle wrote.
+- `Ran` in [`Runs.antt`](toolchain/specs/Runs.antt), once for each run of a linker: its executable ran on Linux, read the object, exited with 0, and wrote the file. The programs that the kernel has in its image are what `ulink` wrote, and the boot image is what klink wrote. It is the shell commands of the build that see to this, and nothing proves them.
 
 **Not proved:**
 
+- **That init gets to its end.** It may still run when time is up, and that may be your doing. Nor is it proved that it doesn't crash, which is another way to end than to abort. It crashes if it doesn't get the memory that it starts with, and it does get that when we run it.
+- **How numbers follow from each other.** The rules are about one message at a time. So it isn't proved that the server's answer is twice what *you* sent, only that it is even.
 - **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
 - **That Rattle's executable does what its source is proved to do.** This is [the assumption about Rattle](#the-assumption-about-rattle).
 
@@ -145,9 +158,9 @@ It is only about compiling. That the kernel, the worker and the linkers keep the
 
 ### Checking it all again
 
-The proofs of the four programs can't be in one run of the checker. The kernel and the worker each have a crate named `os`, since Rattle lets no other crate of ours declare system calls, and each program has its own `Program` and its own part of Rattle's `core`. So [`recheck.py`](whole/recheck.py) takes the proofs that the checker has left, gives these few other names, adds the last step, and hands all of it to `antt-core`. All other definitions are there once for all four programs, the assumption about Rattle among them. That is a part of AnTT that only checks finished proofs. It trusts none of those files, nor the script, nor the checker that wrote them, and checks each definition from nothing. klink's theorem alone rests on 779,317. This takes about five minutes and 10 GB, and no axiom is used.
+The proofs of the five programs can't be in one run of the checker. The kernel and the programs for ring 3 have different crates named `os`, since Rattle lets no other crate of ours declare system calls, and each program has its own `Program` and its own part of Rattle's `core`. So [`recheck.py`](whole/recheck.py) takes the proofs that the checker has left, gives these few other names, adds the last step, and hands all of it to `antt-core`. All other definitions are there once for all five programs, the assumption about Rattle among them. That is a part of AnTT that only checks finished proofs. It trusts none of those files, nor the script, nor the checker that wrote them, and checks each definition from nothing. klink's theorem alone rests on 779,034. This takes five to ten minutes and 10 GB, and no axiom is used.
 
-`bazel-bin/whole/whole.txt` is what it prints: the theorems and all definitions that they mention, the bytes of both programs' code among them. Only the linkers' own code is left out there, since that is long.
+`bazel-bin/whole/whole.txt` is what it prints: the theorems and all definitions that they mention, the bytes of the code of the kernel, init and the server among them. Only the linkers' own code is left out there, since that is long.
 
 ### How Rattle takes part
 
@@ -172,11 +185,9 @@ These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the
 - **`promises_hold`**: programs that are each proved on their own add up. One says what may be sent on each channel and proves of each program that it only sends that, supposing that it only receives that. Then it is so of the whole system, always.
 - **`beside_any_code`**: that still holds next to programs that nothing is known about, as long as they never get an end of a channel about which something was promised.
 
-[`Programs.antt`](model/src/Programs.antt) uses the last one for the two programs that are in the image. The first starts your code and a worker. The worker doubles whatever your code sends it, and sends that on to the first program, which writes it down. Nothing is supposed of your code: on each of its turns it may write anything to its own pages, or make any call. By `only_even`, there are never any but even numbers in the first program's pages all the same.
+[`Game.antt`](user/theory/src/Game.antt) uses the last one. A game says what may be on some channels, and that no process that is proved exits with a status other than 0. Its programs keep to that, supposing that they only receive what may be there. Nothing is supposed of your code: on each of its turns it may write anything to its own pages, or make any call. All that comes of it is that a channel of the game never gets to it, since init doesn't give it one. So by `init_never_aborts`, init's status is 0 if it exits.
 
-The first program is machine code, in [`Facts.antt`](model/src/Facts.antt). Its proof has a line for each instruction, whose meaning [`Code.antt`](model/src/Code.antt) gives in a few lines. That those few lines are what a processor does with these bytes is proved too, by `code_obeys` in [`Theorem.antt`](spec/src/Stub/Theorem.antt), from the x86 model's own instructions. [`Walked.antt`](spec/src/Stub/Walked.antt) runs each instruction on every choice that the model leaves open, and [`Obeys.antt`](spec/src/Stub/Obeys.antt) puts these together to all that a process does in a turn, wherever the timer stops it. The worker is compiled, and what is asked of it here is only that it follows its protocol, which its contract and its linker's theorem see to.
-
-By `never_shows_odd` in [`Screen.antt`](cores/src/Screen.antt), an image that `IsCorrect` with such a worker has this property: once the machine has written to its exit port, all that it has shown is the greeting, the digits and spaces of what was typed, then nothing but 32 even numbers, and a line about the first process in ring 3 that ended on a trap, if any did. If the first process had ended, it would show a line that says so in place of the numbers.
+By `never_shows_abort` in [`Screen.antt`](cores/src/Screen.antt), an image that `IsCorrect` with such programs has this property: once the machine has written to its exit port, all that it has shown is the greeting, the digits and spaces of what was typed, and one report. That is that init still runs, that it has crashed, or that it is done and all is well.
 
 `cut_off` and `as_if_alone` say nothing about time, so a program may still learn something from how long it waits. The same goes for `ByItself.antt`, which leaves some more open:
 
@@ -206,4 +217,4 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 
 ## What is next
 
-Programs in Rattle, which [`user/`](user/README.md) has started on. Then programs in a file system image, and drivers in ring 3.
+Drivers in ring 3. Init would start with the rights to all devices, give each driver its share when it starts it, and have that back once the driver has ended. All others would only have channels to the drivers. Then programs in a file system image.

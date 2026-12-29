@@ -1,18 +1,16 @@
 -- What the machine does, from the boot on. It asks at the serial port for the machine code of a process,
--- which may be any code. It runs that in ring 3, next to the two programs in `../../model/src/Facts.antt`,
--- and prints what the first one has written.
+-- which may be any code. Then it runs init in ring 3, which may run that, and says at the end how init has ended.
 
 from KernelSession.Ports use PortEvent, Setup, read, wrote_byte
 from KernelSession.Protocol use Protocol, after_all, awaits, ends, hears, sends
 from PopcornModel.Machine use budget_with
-from PopcornModel.Facts use IsEven, RunsIt, programs_with
 from PopcornModel.Names use Name
-from PopcornModel.Programs use IsReliable, outcome, shows_only_even
+from PopcornModel.Programs use outcome, programs_with
 from PopcornModel.Promises use AreReal
-from PopcornModel.System use Resource
-from PopcornModel.X86 use IsRun, Page, Run, listed, words_in
+from PopcornModel.System use Ending, Resource
+from PopcornModel.X86 use IsRun, Run, listed, words_in
 use Prim.Native.Char as Char
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
 from native.List use get_or
@@ -56,43 +54,21 @@ bytes_of digits = listed 256 λ i. 16 * get_or digits (2 * i) 0 + get_or digits 
 
 -- ## What it says at the end
 
--- In decimal, with this many digits at most.
-unfoldable pub decimal : (places number : ℕ) → List ℕ
-decimal zero _ = []
-decimal (suc places) number =
-    cond (ltb number 10) [ 48 + number ] (decimal places (number / 10) ++ [ 48 + number % 10 ])
-
-unfoldable pub numbers : (count from : ℕ) → Page → List ℕ
-numbers zero _ _ = []
-numbers (suc count) from page = decimal 20 (page from) ++ 32 ∷ numbers count (from + 1) page
-
-abbrev pub hex_digit : (digit : ℕ) → ℕ
-hex_digit digit = cond (ltb digit 10) (48 + digit) (87 + digit)
-
--- With exactly this many digits.
-unfoldable pub hexadecimal : (places number : ℕ) → List ℕ
-hexadecimal zero _ = []
-hexadecimal (suc places) number = hexadecimal places (number / 16) ++ [ hex_digit (number % 16) ]
-
 abbrev pub greeting : String
-greeting = "Two proved processes are ready. Type the machine code of a third, in hex:\n"
+greeting = "Type the machine code of a process, in hex, for init to run:\n"
 
-abbrev pub wrote_this : String
-wrote_this = "\nThe first process wrote:\n"
+abbrev pub report_of : Option Ending → String
+report_of none = "\nTime is up, and init still runs.\n"
+report_of (some (Ending.exited zero)) = "\nInit is done, and all is well.\n"
+report_of (some (Ending.exited (suc _))) = "\nInit has aborted.\n"
+report_of (some Ending.crashed) = "\nInit has crashed.\n"
 
-abbrev pub has_ended : String
-has_ended = "\nThe first process has ended.\n"
-
--- What a process in ring 3 has ended on, and where.
-pub record Fault : Type 0 where
-  pub trap : ℕ
-  pub address : ℕ
-
-abbrev pub it_ended : String
-it_ended = "A process in ring 3 has ended, at "
-
-abbrev pub on_trap : String
-on_trap = " on trap "
+-- The machine ends with this.
+abbrev pub code_of : Option Ending → ℕ
+code_of none = 3
+code_of (some (Ending.exited zero)) = 0
+code_of (some (Ending.exited (suc _))) = 1
+code_of (some Ending.crashed) = 2
 
 -- ## All of it
 
@@ -100,9 +76,8 @@ on_trap = " on trap "
 pub record Course : Type 0 where
   -- Which processes have turns, one after another, and what the processor makes of each.
   pub order : List (Name × Option Run)
-  pub fault : Option Fault
 
--- The first process may give away 256 pages, and slots for 63 processes and channels.
+-- Init may give away 256 pages, and slots for 63 processes and channels.
 abbrev pub budget : Resource → ℕ
 budget = budget_with 256 63
 
@@ -110,20 +85,7 @@ budget = budget_with 256 63
 mod _ (here : Setup) where
   -- What every process can run, once this is typed
   abbrev pub programs_from : (digits : List ℕ) → List (List ℕ)
-  programs_from digits = programs_with here.worker (words_in (bytes_of digits))
-
-  -- `Real` stands for what the processor can do to a process's image, which is in `../../alone/src/ByItself.antt`.
-  --
-  -- Whatever is typed, whichever processes have turns, and whatever the typed code does, the numbers are even, if there
-  -- is a proof about the worker.
-  pub all_are_even : (Real : (before after : List ℕ) → Type 0) (digits : List ℕ)
-      → RunsIt (programs_from digits) Real
-      → IsReliable (programs_from digits) Real
-      → (order : List (Name × Option Run)) → AreReal (IsRun Real) order
-      → (page : Page) (word : ℕ) → outcome (programs_from digits) budget order ≡ some page
-      → IsEven (page word)
-  all_are_even Real digits runs_it reliable order =
-      shows_only_even (programs_from digits) Real runs_it reliable budget order
+  programs_from digits = programs_with here.compiled (words_in (bytes_of digits))
 
   -- ## Its parts
 
@@ -159,27 +121,15 @@ mod _ (here : Setup) where
         | none ↦ print_byte 32 (listen keys typed then)
       ]))
 
-  abbrev pub reports_page : Option Page → Protocol → Protocol
-  reports_page none then = print (letters has_ended) then
-  reports_page (some page) then =
-      print (letters wrote_this) (print (numbers 32 0 page) (print (letters "\n") then))
-
-  -- Nothing is claimed of these two numbers.
-  abbrev pub reports_fault : Option Fault → Protocol → Protocol
-  reports_fault none then = then
-  reports_fault (some fault) then = print (letters it_ended) (
-      print (hexadecimal 16 fault.address)
-        (print (letters on_trap) (print (decimal 20 fault.trap) (print (letters ".\n") then))))
-
   -- This says that it is done.
-  abbrev pub last_write : Protocol
-  last_write = sends here.exit 0 ends
+  abbrev pub last_write : (code : ℕ) → Protocol
+  last_write code = sends here.exit code ends
 
   -- After the last key.
   abbrev pub runs : Course → (digits : List ℕ) → Protocol
   runs course digits =
-      reports_page (outcome (programs_from digits) budget course.order)
-        (reports_fault course.fault last_write)
+      let how = outcome (programs_from digits) budget course.order in
+      print (letters (report_of how)) (last_write (code_of how))
 
   abbrev pub session : Course → Protocol
   session course = sets_line (print (letters greeting) (listen 1000 [] (runs course)))

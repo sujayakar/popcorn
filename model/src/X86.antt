@@ -5,9 +5,9 @@
 -- What a run can do to an image isn't said here. `IsRun` leaves that open, and `../../spec` has what it is.
 
 from PopcornModel.Machine use Ask, Machine
-from PopcornModel.System use Answer
+from PopcornModel.System use Answer, Ending
 from PopcornModel.Tables use Table, look
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, get_or
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -75,9 +75,11 @@ code_in programs program = listed 16384 λ i. get_or (get_or programs program []
 abbrev pub code_of : Frame → List ℕ
 code_of it = code_in it.programs it.program
 
--- Any number for a call or its answer is in one of these eight.
+-- A call has its number here, and here it is answered.
 abbrev pub rax : ℕ
 rax = 14
+
+-- It has what else it says in these six, in this order. A message comes in the last four.
 
 abbrev pub rdi : ℕ
 rdi = 9
@@ -96,17 +98,6 @@ r8 = 7
 
 abbrev pub r9 : ℕ
 r9 = 6
-
-abbrev pub rbx : ℕ
-rbx = 13
-
--- No call changes this one.
-abbrev pub rbp : ℕ
-rbp = 8
-
--- `jrcxz` looks at this one.
-abbrev pub rcx : ℕ
-rcx = 12
 
 -- Why it stopped, by the number of the trap.
 abbrev pub trap : ℕ
@@ -165,9 +156,13 @@ page_in image place word =
 
 -- ## Calls
 
-abbrev pub to_pass : (registers : ℕ → ℕ) (nothing : Bool) → Option ℕ
-to_pass _ true = none
-to_pass registers false = some (registers rsi)
+-- Something that may be missing is 0, or 1 more than its number.
+abbrev pub number_or_none : (it : ℕ) → Option ℕ
+number_or_none it = cond (eqb it 0) none (some (it - 1))
+
+abbrev pub or_nothing : Option ℕ → ℕ
+or_nothing none = 0
+or_nothing (some it) = it + 1
 
 abbrev pub pick_call : {A : Type 0} (default : A) → List (ℕ × A) → (number : ℕ) → A
 pick_call default [] _ = default
@@ -176,46 +171,62 @@ pick_call default ((first, it) ∷ rest) number =
 
 -- A process that it makes can run any of the same programs.
 abbrev pub call_of : Frame → (number : ℕ) → Ask Frame Page
-call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.exit [
+call_of (record { programs = programs; words = registers; .. }) = pick_call Ask.crash [
   (0x10,
-      Ask.send (registers rdi) [ registers r10, registers r8, registers r9, registers rbx ]
-        (to_pass registers (eqb (registers rdx) 0))),
+      Ask.send (registers rdi) [ registers rdx, registers r10, registers r8, registers r9 ]
+        (number_or_none (registers rsi))),
   (0x11, Ask.receive (registers rdi)),
   (0x12, Ask.close (registers rdi)),
   (0x13, Ask.connect),
   (0x14,
       Ask.spawn (starting programs (registers rdi)) (record {
-        pages = registers rsi % 2 ^ 16;
-        handles = registers rdx % 2 ^ 16;
+        handles = registers rsi % 2 ^ 16;
+        pages = registers rdx % 2 ^ 16;
         page_budget = registers r10;
         slot_budget = registers r8;
       })),
   (0x15, Ask.wait (registers rdi)),
   (0x16, Ask.allocate (registers rdi)),
   (0x17, Ask.free (registers rdi)),
+  (0x18, Ask.exit (registers rdi % 256)),
 ]
 
 -- Any other trap is the end of a process.
 abbrev pub asks : Frame → Ask Frame Page
-asks it = cond (is_calling it.words) (call_of it (it.words rax)) Ask.exit
+asks it = cond (is_calling it.words) (call_of it (it.words rax)) Ask.crash
+
+-- A status is one byte, so a crash can't be mistaken for one.
+abbrev pub ending_number : Ending → ℕ
+ending_number (Ending.exited status) = status % 256
+ending_number Ending.crashed = 256
+
+-- Where a call has worked, this is what it gives. That is small, so these two can't be mistaken for it: they are what
+-- -1 and -2 are in a register.
+abbrev pub refused_number : ℕ
+refused_number = 2 ^ 64 - 1
+
+abbrev pub closed_number : ℕ
+closed_number = 2 ^ 64 - 2
+
+abbrev pub answer_number : Answer (List ℕ) → ℕ
+answer_number Answer.done = 0
+answer_number Answer.refused = refused_number
+answer_number Answer.closed = closed_number
+-- Both are below 16.
+answer_number (Answer.opened sender receiver) = (sender + 16 * receiver) % 2 ^ 64
+answer_number (Answer.spawned child) = child
+answer_number (Answer.received _ passed) = or_nothing passed % 2 ^ 64
+answer_number (Answer.ended ending) = ending_number ending
+
+abbrev pub with_message : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
+with_message (Answer.received words _) old =
+    with_word r9 (or_zero (get_elem? words 3)) (
+      with_word r8 (or_zero (get_elem? words 2))
+        (with_word r10 (or_zero (get_elem? words 1)) (with_word rdx (or_zero (get_elem? words 0)) old)))
+with_message _ old = old
 
 abbrev pub answered : Answer (List ℕ) → (ℕ → ℕ) → ℕ → ℕ
-answered Answer.done old = with_word rax 0 old
-answered Answer.refused old = with_word rax 1 old
-answered Answer.closed old = with_word rax 2 old
-answered (Answer.opened sender receiver) old =
-    with_word rax 0 (with_word rsi receiver (with_word rdi sender old))
-answered (Answer.spawned child) old = with_word rax 0 (with_word rdi child old)
-answered (Answer.received words passed) old = with_word rax 0 (
-    by_passed passed (
-      with_word rbx (or_zero (get_elem? words 3)) (
-        with_word r9 (or_zero (get_elem? words 2)) (
-          with_word r8 (or_zero (get_elem? words 1))
-            (with_word r10 (or_zero (get_elem? words 0)) old)))))
-  where
-    by_passed : Option ℕ → (ℕ → ℕ) → ℕ → ℕ
-    by_passed none old = with_word rdx 0 old
-    by_passed (some handle) old = with_word rdx 1 (with_word rsi handle old)
+answered it old = with_word rax (answer_number it) (with_message it old)
 
 -- It goes on after its `ud2`.
 abbrev pub resumed : (old : Frame) → Answer (List ℕ) → Frame

@@ -39,12 +39,17 @@ def _image_theorem_impl(ctx):
         "--klink": ctx.attr.klink[CachesInfo].caches,
         "--shows": depset([ctx.attr.shows[LogicInfo].checked]),
         "--kernel": ctx.attr.kernel[CachesInfo].caches,
-        "--worker": ctx.attr.worker[CachesInfo].caches,
+        "--init": ctx.attr.init[CachesInfo].caches,
+        "--server": ctx.attr.server[CachesInfo].caches,
         "--ulink": ctx.attr.ulink[CachesInfo].caches,
     }
-    files = ctx.attr.kernel[OutputGroupInfo].mir.to_list() + ctx.attr.worker[OutputGroupInfo].mir.to_list()
+    files = [
+        file
+        for program in [ctx.attr.kernel, ctx.attr.init, ctx.attr.server]
+        for file in program[OutputGroupInfo].mir.to_list()
+    ]
     arguments = ctx.actions.args()
-    arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core] + files + [output])
+    arguments.add_all([ctx.file._script, ctx.executable._antt, ctx.executable._antt_core, ctx.attr.game] + files + [output])
     for name, its in caches.items():
         arguments.add_all(name, its, expand_directories = False)
     ctx.actions.run(
@@ -61,14 +66,16 @@ def _image_theorem_impl(ctx):
     return [DefaultInfo(files = depset([output]))]
 
 image_theorem = rule(
-    doc = "The theorem about the image that klink makes of our kernel, with the worker from ulink in it, as antt-core prints it.",
+    doc = "The theorem about the image that klink makes of our kernel, with the programs from ulink in it, as antt-core prints it.",
     implementation = _image_theorem_impl,
     attrs = {
+        "game": attr.string(mandatory = True, doc = "The module of `//user/games` that has the game's rules."),
+        "init": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "kernel": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "klink": attr.label(mandatory = True, aspects = [_caches]),
         "shows": attr.label(mandatory = True, providers = [LogicInfo]),
         "ulink": attr.label(mandatory = True, aspects = [_caches]),
-        "worker": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
+        "server": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "_antt": attr.label(default = "@rattle//bazel:antt", executable = True, cfg = "target"),
         "_antt_core": attr.label(default = "@rattle//bazel:antt_core", executable = True, cfg = "target"),
         "_script": attr.label(default = ":recheck.py", allow_single_file = True),

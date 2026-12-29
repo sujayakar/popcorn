@@ -1,12 +1,12 @@
 //! The kernel's calls, as a program sees them.
 //!
-//! Rattle's compiler knows the names of Linux's calls and no others. So these borrow three whose signatures fit, as the
-//! kernel's own `os` crate does. `../../stubs` has the code behind each name.
-//!
-//! The kernel's messages have four words. No such signature has room for that many, so here they have two.
+//! `../../stubs` has the code behind each. All arguments and answers are single words, as the kernel has them.
 //!
 //! Each contract says which call was made, and what comes of the kernel's answer to it. No call is sure to return, as some
 //! wait for another process.
+//!
+//! `allocate` and `free` aren't here. The compiler has a program's memory all there from the start, so a page that comes or
+//! goes later has no owner in a contract yet.
 
 #![targets("x86_64-linux")]
 #![never_panics]
@@ -14,65 +14,140 @@
 /// A place in the process's table of ends.
 #[derive(Clone, Copy)]
 pub struct Handle {
-    pub place: u32,
+    pub place: usize,
+}
+
+impl Handle {
+    /// Its bit in an `Estate`
+    #[total]
+    pub fn bit(self) -> usize
+        ensures { result ≡ specs.bit_of self }
+    {
+        1u64.wrapping_shl((self.place % 64) as u32) as usize
+    }
+}
+
+/// A place in the process's table of children.
+#[derive(Clone, Copy)]
+pub struct Child {
+    pub place: usize,
 }
 
 /// Why a call has done nothing.
 #[derive(Clone, Copy)]
 pub enum Refusal {
-    /// There is no such handle, page or child, or no room or budget.
+    /// There is no such handle or child, or no room or budget.
     Refused,
     /// The channel's other end is gone.
     Closed,
 }
 
-/// Four words: the message's, and then 0, or 1 and the place of a handle.
+/// How a process has ended.
+#[derive(Clone, Copy)]
+pub enum Ending {
+    Exited(usize),
+    Crashed,
+}
+
+/// What a program may give a process that it makes.
+#[derive(Clone, Copy)]
+pub struct Estate {
+    /// The bits of its handles, which it has at the same places. Whoever gives a handle no longer has it.
+    pub handles: usize,
+    /// How many pages the child may have,
+    pub page_budget: usize,
+    /// and how many channels and processes it may make.
+    pub slot_budget: usize,
+}
+
+/// A message's four words.
 type Letter = [u8; 32];
 
 /// Waits until there is a message, and gives its words, with the end that came with them.
-pub fn receive(from: Handle) -> Result<([u64; 2], Option<Handle>), Refusal>
+pub fn receive(from: Handle) -> Result<([u64; 4], Option<Handle>), Refusal>
     always io { specs.Own (specs.Receives from io.old) io.log }
     ensures io { (it : specs.Receives from io.old io.new) × (result ≡ specs.heard it.call) }
 {
     let mut letter: Letter = [0; 32];
-    let status = ask_for_letter(from.place, &mut letter);
-    check(status)?;
-    let passed = if word(&letter, 2) == 0 {
-        None
-    } else {
-        Some(Handle { place: low_half(word(&letter, 3)) })
-    };
-    Ok(([word(&letter, 0), word(&letter, 1)], passed))
+    let answer = ask_for_letter(from.place, &mut letter);
+    let number = check(answer)?;
+    let words = [word(&letter, 0), word(&letter, 1), word(&letter, 2), word(&letter, 3)];
+    let passed = if number == 0 { None } else { Some(Handle { place: number - 1 }) };
+    Ok((words, passed))
 }
 
 /// Waits until there is room for it. Whoever passes a handle no longer has it.
-pub fn send(to: Handle, words: [u64; 2], passed: Option<Handle>) -> Result<(), Refusal>
+pub fn send(to: Handle, words: [u64; 4], passed: Option<Handle>) -> Result<(), Refusal>
     always io { specs.Own (specs.Sends to words passed io.old) io.log }
-    ensures io { (it : specs.Sends to words passed io.old io.new) × (result ≡ specs.outcome it.call.result tt) }
+    ensures io { (it : specs.Sends to words passed io.old io.new) × (result ≡ specs.done it.call) }
 {
-    let [first, second] = words;
-    let passed = match passed {
-        Some(it) => it.place.wrapping_add(1),
-        None => 0,
-    };
-    check(offer(to.place, passed, first as usize, second as usize))
+    let [a, b, c, d] = words;
+    settled(offer(to.place, place_of(passed), a as usize, b as usize, c as usize, d as usize))
 }
 
 pub fn close(handle: Handle) -> Result<(), Refusal>
     always io { specs.Own (specs.Closes handle io.old) io.log }
-    ensures io { (it : specs.Closes handle io.old io.new) × (result ≡ specs.outcome it.call.result tt) }
+    ensures io { (it : specs.Closes handle io.old io.new) × (result ≡ specs.done it.call) }
 {
-    check(give_up(handle.place))
+    settled(give_up(handle.place))
+}
+
+/// Makes a channel, and gives the end that sends and the one that receives.
+pub fn connect() -> Result<(Handle, Handle), Refusal>
+    always io { specs.Own (specs.Connects io.old) io.log }
+    ensures io { (it : specs.Connects io.old io.new) × (result ≡ specs.opened it.call) }
+{
+    let number = check(open_channel())?;
+    Ok((Handle { place: number % 16 }, Handle { place: number / 16 }))
+}
+
+/// Makes a process that runs this program. The kernel's image has the programs in order: 0 is what was typed.
+pub fn spawn(program: usize, estate: Estate) -> Result<Child, Refusal>
+    always io { specs.Own (specs.Spawns program estate io.old) io.log }
+    ensures io { (it : specs.Spawns program estate io.old io.new) × (result ≡ specs.spawned it.call) }
+{
+    let number = check(start(program, estate.handles, estate.page_budget, estate.slot_budget))?;
+    Ok(Child { place: number })
+}
+
+/// Waits until the child has ended.
+pub fn wait(child: Child) -> Result<Ending, Refusal>
+    always io { specs.Own (specs.Waits child io.old) io.log }
+    ensures io { (it : specs.Waits child io.old io.new) × (result ≡ specs.ended it.call) }
+{
+    let number = check(await_end(child.place))?;
+    Ok(if number < 256 { Ending::Exited(number) } else { Ending::Crashed })
+}
+
+/// What to pass on, as the call's second argument.
+#[total]
+fn place_of(passed: Option<Handle>) -> usize
+    ensures { result ≡ specs.passing passed }
+{
+    match passed {
+        Some(it) => it.place.wrapping_add(1),
+        None => 0,
+    }
 }
 
 #[total]
-fn check(status: isize) -> Result<(), Refusal>
-    ensures { result ≡ specs.outcome status tt }
+fn settled(answer: isize) -> Result<(), Refusal>
+    ensures { result ≡ specs.settled answer }
 {
-    match status {
-        0 => Ok(()),
-        -2 => Err(Refusal::Closed),
-        _ => Err(Refusal::Refused),
+    check(answer)?;
+    Ok(())
+}
+
+#[total]
+fn check(answer: isize) -> Result<usize, Refusal>
+    ensures { result ≡ specs.number_in answer }
+{
+    if answer >= 0 {
+        Ok(answer as usize)
+    } else if answer == -2 {
+        Err(Refusal::Closed)
+    } else {
+        Err(Refusal::Refused)
     }
 }
 
@@ -95,16 +170,9 @@ fn word(letter: &Letter, i: usize) -> u64
     ])
 }
 
-#[total]
-fn low_half(word: u64) -> u32
-    ensures { result ≡ word % 2 ^ 32 }
-{
-    (word % 0x1_0000_0000) as u32
-}
-
 // ---- The calls themselves
 
-fn ask_for_letter(handle: u32, letter: &mut Letter) -> isize
+fn ask_for_letter(handle: usize, letter: &mut Letter) -> isize
     panics_only_if { ⊥ }
     spec { λ run. limited_to (λ _ _ _. specs.calls_only specs.receive_name) this-clauses run }
     always io { specs.Own (specs.Adds (specs.asking specs.receive_name [ handle ]) io.old) io.log }
@@ -116,34 +184,81 @@ fn ask_for_letter(handle: u32, letter: &mut Letter) -> isize
     unsafe { raw_receive(handle, &raw mut *letter as *mut u8) }
 }
 
-fn offer(handle: u32, passed: u32, first: usize, second: usize) -> isize
+fn offer(handle: usize, passed: usize, a: usize, b: usize, c: usize, d: usize) -> isize
     panics_only_if { ⊥ }
-    spec { λ run. limited_to (λ _ _ _ _ _. specs.calls_only specs.send_name) this-clauses run }
-    always io { specs.Own (specs.Adds (specs.asking specs.send_name [ handle, passed, first, second ]) io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.calls_only specs.send_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.send_name [ handle, passed, a, b, c, d ]) io.old) io.log }
     ensures io {
-        (it : specs.Adds (specs.asking specs.send_name [ handle, passed, first, second ]) io.old io.new)
+        (it : specs.Adds (specs.asking specs.send_name [ handle, passed, a, b, c, d ]) io.old io.new)
         × (result ≡ it.call.result)
     }
 {
-    unsafe { raw_send(handle, passed, first, second) }
+    unsafe { raw_send(handle, passed, a, b, c, d) }
 }
 
-fn give_up(handle: u32) -> isize
+fn give_up(handle: usize) -> isize
     panics_only_if { ⊥ }
     spec { λ run. limited_to (λ _ _. specs.calls_only specs.close_name) this-clauses run }
     always io { specs.Own (specs.Adds (specs.asking specs.close_name [ handle ]) io.old) io.log }
     ensures io {
-        (it : specs.Adds (specs.asking specs.close_name [ handle ]) io.old io.new) × (result ≡ it.call.result)
+        (it : specs.Adds (specs.asking specs.close_name [ handle ]) io.old io.new)
+        × (result ≡ it.call.result)
     }
 {
     unsafe { raw_close(handle) }
 }
 
+fn open_channel() -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _. specs.calls_only specs.connect_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.connect_name []) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.connect_name []) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_connect() }
+}
+
+/// It gives no pages away, as they are the compiler's.
+fn start(program: usize, handles: usize, pages: usize, slots: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.calls_only specs.spawn_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.spawn_name [ program, handles, 0, pages, slots ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.spawn_name [ program, handles, 0, pages, slots ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_spawn(program, handles, 0, pages, slots) }
+}
+
+fn await_end(child: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _. specs.calls_only specs.wait_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.wait_name [ child ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.wait_name [ child ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_wait(child) }
+}
+
 #[system_call = "receive"]
-unsafe fn raw_receive(handle: u32, letter: *mut u8) -> isize;
+unsafe fn raw_receive(handle: usize, letter: *mut u8) -> isize;
 
 #[system_call = "send"]
-unsafe fn raw_send(handle: u32, passed: u32, first: usize, second: usize) -> isize;
+unsafe fn raw_send(handle: usize, passed: usize, a: usize, b: usize, c: usize, d: usize) -> isize;
 
 #[system_call = "close"]
-unsafe fn raw_close(handle: u32) -> isize;
+unsafe fn raw_close(handle: usize) -> isize;
+
+#[system_call = "connect"]
+unsafe fn raw_connect() -> isize;
+
+#[system_call = "spawn"]
+unsafe fn raw_spawn(program: usize, handles: usize, given: usize, pages: usize, slots: usize) -> isize;
+
+#[system_call = "wait"]
+unsafe fn raw_wait(child: usize) -> isize;

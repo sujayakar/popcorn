@@ -4,7 +4,7 @@ from PopcornModel.Isolation use Each
 from PopcornModel.Names use Name, put
 from PopcornModel.Promises use
     AreReal, After, AfterCall, AfterClosing, AfterConnecting, AfterFreeing, AfterMessage, AfterOpening,
-    AfterPassing, AfterReceiving, AfterSending, AfterSpawning, AfterTaking, AfterWaiting, IsAnyone,
+    AfterPassing, AfterReceiving, AfterSending, AfterSpawning, AfterTaking, AfterWaiting, EndsWell, ExitsAnyone, IsAnyone,
     IsKept, KeepsTo, Known, MayAnyone, PassesOpen, When, known
 from PopcornModel.Proofs.Lists use added, each_both, emptied, looked_up, picked, put_all
 use PopcornModel.System as Model
@@ -22,12 +22,13 @@ from std.Option use Option, none, some
 
 from std.Path use refl, ◌≡◌
 
-mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name → Known cpu → Type 0)
-    (channels : Name → Channel cpu.Words) (kids : ℕ → Process cpu)
-    (all_may : (name : Name) → Each (May name) (channels name).queue) (self : Name) where
+mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Exits : Name → (status : ℕ) → Type 0)
+    (Is : Name → Known cpu → Type 0) (channels : Name → Channel cpu.Words) (kids : ℕ → Process cpu)
+    (all_may : (name : Name) → Each (May name) (channels name).queue) (self : Name)
+    (ends_well : (number : ℕ) → EndsWell Exits (number ∷ self) (kids number).ending) where
   -- What isn't running isn't bound by anything.
   abbrev pub Fits : Name → Process cpu → Type 0
-  Fits name it = it.is_running ≡ true → Is name (known it)
+  Fits name it = (it.is_running ≡ true → Is name (known it)) × EndsWell Exits name it.ending
 
   abbrev pub IsFine : Effect cpu → Type 0
   IsFine (alone it) = Fits self it
@@ -53,12 +54,12 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
     ended_for_good _ none = fits
     ended_for_good stopped (some (_, child)) =
         either (Model.has_ended cpu (kids child)) _ _
-          (λ runs. absurd (grind_qf only (runs, stopped))) fits
+          (λ runs. absurd (grind_qf only (runs, stopped)), fits.1) fits
 
     mod _ (runs : me.is_running ≡ true) where
       refused : Is self (known (Model.answer cpu me Answer.refused)) → IsFine (Model.refuse cpu me)
-      unfolding Model.refuse
-      refused fine _ = fine
+      unfolding Model.refuse Model.answer
+      refused fine = (λ _. fine, fits.1)
 
       queued : (name : Name) (words : cpu.Words) (passed : Option Name)
           → May name (record { words = words; passed = passed })
@@ -69,16 +70,16 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
             (all_may name) (may, tt)
 
       passed_on : (name : Name) (words : cpu.Words) (place : ℕ) (found : Option End)
-          → AfterPassing May Is self (known me) name words place found
+          → AfterPassing May Exits Is self (known me) name words place found
           → IsFine (Model.send_end cpu me name (channels name) words place found)
       unfolding Model.send_end Model.answer
       passed_on _ _ _ none fine = refused fine
       passed_on _ _ _ (some (record { side = Side.receiving; channel = _ })) fine = refused fine
       passed_on name words _ (some (record { side = Side.sending; channel = passed })) (may, fine) =
-          (λ _. fine, queued name words (some passed) may)
+          ((λ _. fine, fits.1), queued name words (some passed) may)
 
       sent_to : (words : cpu.Words) (passed : Option ℕ) (found : Option End)
-          → AfterSending May Is self (known me) words passed found
+          → AfterSending May Exits Is self (known me) words passed found
           → IsFine (Model.send_to cpu me channels words passed found)
       unfolding Model.send_to Model.send_some Model.answer
       sent_to _ _ none fine = refused fine
@@ -88,39 +89,39 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
             (closed, may, fine) =
           either (channels name).has_receiver _ _
             (either (leb cpu.capacity (length (channels name).queue)) _ _ fits
-              (λ _. fine, queued name words none may))
-            λ _. closed
+              ((λ _. fine, fits.1), queued name words none may))
+            (λ _. closed, fits.1)
       sent_to words (some place) (some (record { side = Side.sending; channel = name }))
             (closed, fine) =
           either (channels name).has_receiver _ _
             (either (leb cpu.capacity (length (channels name).queue)) _ _ fits
               (passed_on name words place _ fine))
-            λ _. closed
+            (λ _. closed, fits.1)
 
       took_first : (name : Name) (queue : List (Message cpu.Words))
           → Each (May name) queue
           → Is self (known (Model.answer cpu me Answer.closed))
           → ((message : Message cpu.Words)
               → May name message
-              → AfterMessage May Is self (known me) message)
+              → AfterMessage May Exits Is self (known me) message)
           → IsFine (Model.take_first cpu me name (channels name) queue)
       unfolding Model.take_first Model.take_end Model.answer
-      took_first name [] _ closed _ = either (channels name).has_sender _ _ fits λ _. closed
+      took_first name [] _ closed _ = either (channels name).has_sender _ _ fits (λ _. closed, fits.1)
       took_first _ (record { words = words; passed = none } ∷ _) (may, all) _ fine =
-          (λ _. fine (record { words = words; passed = none }) may, all)
+          ((λ _. fine (record { words = words; passed = none }) may, fits.1), all)
       took_first name (record { words = words; passed = some passed } ∷ rest) (may, all) _ fine =
           by_room (add (sender_of passed) me.handles)
             (fine (record { words = words; passed = some passed }) may)
         where
           by_room : (found : Option (ℕ × Table End))
-              → AfterTaking May Is self (known me) words found
+              → AfterTaking May Exits Is self (known me) words found
               → IsFine
                   (Model.take_end cpu me name (record (channels name) { queue = rest }) words found)
           by_room none fine = refused fine
-          by_room (some _) fine = (λ _. fine, all)
+          by_room (some _) fine = ((λ _. fine, fits.1), all)
 
       received_from : (found : Option End)
-          → AfterReceiving May Is self (known me) found
+          → AfterReceiving May Exits Is self (known me) found
           → IsFine (Model.receive_from cpu me channels found)
       unfolding Model.receive_from Model.answer
       received_from none fine = refused fine
@@ -129,54 +130,54 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
           took_first name (channels name).queue (all_may name) closed fine
 
       closed_at : (place : ℕ) (found : Option End)
-          → AfterClosing May Is self (known me) place found
+          → AfterClosing May Exits Is self (known me) place found
           → IsFine (Model.close_at cpu me place found)
       unfolding Model.close_at Model.answer
       closed_at _ none fine = refused fine
-      closed_at _ (some _) fine = λ _. fine
+      closed_at _ (some _) fine = (λ _. fine, fits.1)
 
       opened_with : (sender : ℕ) (found : Option (ℕ × Table End))
-          → AfterOpening May Is self (known me) sender found
+          → AfterOpening May Exits Is self (known me) sender found
           → IsFine (Model.open_with cpu me (me.made ∷ self) sender found)
       unfolding Model.open_with Model.answer
       opened_with _ none fine = refused fine
-      opened_with _ (some _) fine = (λ _. fine, tt)
+      opened_with _ (some _) fine = ((λ _. fine, fits.1), tt)
 
       opened_one : (found : Option (ℕ × Table End))
-          → AfterConnecting May Is self (known me) found
+          → AfterConnecting May Exits Is self (known me) found
           → IsFine (Model.open_one cpu me (me.made ∷ self) found)
       unfolding Model.open_one Model.answer
       opened_one none fine = refused fine
       opened_one (some (sender, _)) fine = opened_with sender _ fine
 
       freed : (place : ℕ) (found : Option cpu.Page)
-          → AfterFreeing May Is self (known me) place found
+          → AfterFreeing May Exits Is self (known me) place found
           → IsFine (Model.free_at cpu me place found)
       unfolding Model.free_at Model.answer
       freed _ none fine = refused fine
-      freed _ (some _) fine = λ _. fine
+      freed _ (some _) fine = (λ _. fine, fits.1)
 
-      ended : IsFine (Model.end_it cpu me)
+      ended : (ending : Model.Ending) → EndsWell Exits self ending → IsFine (Model.end_it cpu me ending)
       unfolding Model.end_it
-      ended never = grind_qf only never
+      ended _ well = (λ never. grind_qf only never, well)
 
       spawned_at : (estate : Estate cpu.Registers) (found : Option (ℕ × Table ℕ))
-          → AfterSpawning May Is self (known me) estate found
+          → AfterSpawning May Exits Is self (known me) estate found
           → IsFine (Model.spawn_at cpu me estate found)
       unfolding Model.spawn_at Model.left_after Model.child_of Model.answer
       spawned_at _ none fine = refused fine
-      spawned_at _ (some _) fine = (λ _. fine.0, λ _. fine.1)
+      spawned_at _ (some _) fine = ((λ _. fine.0, fits.1), (λ _. fine.1, tt))
 
       waited_for : (place : ℕ) (found : Option ℕ)
-          → AfterWaiting May Is self (known me) place found
+          → AfterWaiting May Exits Is self (known me) place found
           → IsFine (Model.wait_for cpu me place kids found)
       unfolding Model.wait_for Model.take_back Model.answer
       waited_for _ none fine = refused fine
       waited_for _ (some child) fine =
-          either (Model.has_ended cpu (kids child)) _ _ (λ _. fine) fits
+          either (Model.has_ended cpu (kids child)) _ _ (λ _. fine (kids child).ending (ends_well child), fits.1) fits
 
       called : (it : Call cpu.Registers cpu.Words)
-          → AfterCall May Is self (known me) it
+          → AfterCall May Exits Is self (known me) it
           → IsFine (Model.on_call cpu self me channels kids it)
       unfolding Model.on_call Model.open_new Model.spawn_new Model.allocate_at Model.answer
       called (Call.send _ words passed) fine = sent_to words passed _ fine
@@ -193,20 +194,20 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
               memory = set place (some cpu.blank) me.memory;
               budget = Model.pays cpu Model.Resource.page 1 me.budget;
             }))
-            _ (λ _. fine) (refused not_now)
+            _ (λ _. fine, fits.1) (refused not_now)
       called (Call.free place) fine = freed place _ fine
-      called Call.exit _ = ended
+      called (Call.exit status) well = ended (Model.Ending.exited status) well
 
       moved : (it : Move cpu.Registers cpu.Page cpu.Words)
-          → After May Is self (known me) it
+          → After May Exits Is self (known me) it
           → IsFine (Model.on_move cpu self me channels kids it)
       unfolding Model.on_move
-      moved (Move.compute _ _) fine = λ _. fine
+      moved (Move.compute _ _) fine = (λ _. fine, fits.1)
       moved (Move.call it) fine = called it fine
-      moved Move.fault _ = ended
+      moved Move.fault _ = ended Model.Ending.crashed tt
 
     fine_turn : {Real : cpu.Choice → Type 0}
-        → KeepsTo May Is Real self
+        → KeepsTo May Exits Is Real self
         → (choice : cpu.Choice) → Real choice
         → (closing : List End) → IsFine (Model.on_turn cpu choice self me channels kids closing)
     unfolding Model.on_turn
@@ -219,50 +220,65 @@ mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name
                 cond test
                   (Model.on_move cpu self me channels kids (cpu.next choice me.registers me.memory))
                   (Model.on_end cpu me kids (first_in me.children)))
-        by_test true runs = moved runs _ (keeps choice is_real (known me) (fits runs))
+        by_test true runs = moved runs _ (keeps choice is_real (known me) (fits.0 runs))
         by_test false stopped = ended_for_good stopped (first_in me.children)
 
-mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Is : Name → Known cpu → Type 0)
-    (Real : cpu.Choice → Type 0) (keeps : (self : Name) → KeepsTo May Is Real self) where
+mod _ {cpu : Processor} (May : Name → Message cpu.Words → Type 0) (Exits : Name → (status : ℕ) → Type 0)
+    (Is : Name → Known cpu → Type 0) (Real : cpu.Choice → Type 0)
+    (keeps : (self : Name) → KeepsTo May Exits Is Real self) where
   abbrev Fine : Name → Process cpu → Type 0
-  Fine name it = it.is_running ≡ true → Is name (known it)
+  Fine name it = (it.is_running ≡ true → Is name (known it)) × EndsWell Exits name it.ending
+
+  -- All that is asked of the processes
+  abbrev AllFine : (Name → Process cpu) → Type 0
+  AllFine all = (name : Name) → Fine name (all name)
+
+  are_fine : {system : System cpu} → IsKept May Exits Is system → AllFine system.processes
+  are_fine good name = (good.processes name, good.endings name)
+
+  is_kept : {system : System cpu}
+      → AllFine system.processes
+      → ((name : Name) → Each (May name) (system.channels name).queue)
+      → IsKept May Exits Is system
+  is_kept fine channels = record {
+    processes = λ name. (fine name).0;
+    channels = channels;
+    endings = λ name. (fine name).1;
+  }
 
   kept_after : (choice : cpu.Choice)
       → Real choice
-      → (self : Name) (old : System cpu) → IsKept May Is old
-      → IsKept May Is (turn cpu choice self old)
+      → (self : Name) (old : System cpu) → IsKept May Exits Is old
+      → IsKept May Exits Is (turn cpu choice self old)
   unfolding turn Model.apply
   kept_after choice is_real self old good = apply _ (
-      fine_turn May Is old.channels (λ child. old.processes (child ∷ self)) good.channels self
-        (old.processes self) (good.processes self) (keeps self) choice is_real
+      fine_turn May Exits Is old.channels (λ child. old.processes (child ∷ self)) good.channels self
+        (λ child. good.endings (child ∷ self))
+        (old.processes self) (are_fine good self) (keeps self) choice is_real
         (old.processes self).closing)
     where
       apply : (effect : Effect cpu)
-          → IsFine May Is old.channels
+          → IsFine May Exits Is old.channels
               (λ child. old.processes (child ∷ self))
-              good.channels self effect
-          → IsKept May Is (Model.apply cpu self effect old)
-      apply (alone it) fine = record {
-        processes = λ name. put_all Fine self it old.processes fine name (good.processes name);
-        channels = good.channels;
-      }
-      apply (on_channel it name channel) (fine, all) = record {
-        processes = λ name. put_all Fine self it old.processes fine name (good.processes name);
-        channels = λ other.
+              good.channels self (λ child. good.endings (child ∷ self)) effect
+          → IsKept May Exits Is (Model.apply cpu self effect old)
+      apply (alone it) fine =
+          is_kept (λ name. put_all Fine self it old.processes fine name (are_fine good name)) good.channels
+      apply (on_channel it name channel) (fine, all) =
+          is_kept (λ name. put_all Fine self it old.processes fine name (are_fine good name)) λ other.
             put_all (λ name (it : Channel cpu.Words). Each (May name) it.queue) name channel
-              old.channels all other (good.channels other);
-      }
-      apply (on_child it number child) (fine, new) = record {
-        processes = λ name.
-            put_all Fine self it (put (number ∷ self) child old.processes) fine name
-              (put_all Fine (number ∷ self) child old.processes new name (good.processes name));
-        channels = good.channels;
-      }
+              old.channels all other (good.channels other)
+      apply (on_child it number child) (fine, new) =
+          is_kept
+            (λ name.
+              put_all Fine self it (put (number ∷ self) child old.processes) fine name
+                (put_all Fine (number ∷ self) child old.processes new name (are_fine good name)))
+            good.channels
 
   pub kept_always : (order : List (Model.Turn cpu))
       → AreReal Real order
-      → (old : System cpu) → IsKept May Is old
-      → IsKept May Is (run cpu order old)
+      → (old : System cpu) → IsKept May Exits Is old
+      → IsKept May Exits Is (run cpu order old)
   unfolding run
   kept_always [] _ _ good = good
   kept_always ((self, choice) ∷ later) (is_real, are_real) old good =
@@ -288,14 +304,17 @@ from_first true _ it = it
 from_first false never _ = grind_qf only never
 
 mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Message cpu.Words → Type 0)
-    (Is : Name → Known cpu → Type 0) (self : Name) (unproved : is_proved self ≡ false)
+    (Exits : Name → (status : ℕ) → Type 0) (Is : Name → Known cpu → Type 0) (self : Name) (unproved : is_proved self ≡ false)
     (makes : (number : ℕ)
       → (is_proved (number ∷ self) ≡ false) × (is_open (number ∷ self) ≡ true)) where
   abbrev MayAny : Name → Message cpu.Words → Type 0
-  MayAny = MayAnyone is_proved is_open May Is
+  MayAny = MayAnyone is_proved is_open May Exits Is
+
+  abbrev ExitsAny : Name → (status : ℕ) → Type 0
+  ExitsAny = ExitsAnyone is_proved is_open May Exits Is
 
   abbrev IsAny : Name → Known cpu → Type 0
-  IsAny = IsAnyone is_proved is_open May Is
+  IsAny = IsAnyone is_proved is_open May Exits Is
 
   abbrev AreOpen : List End → Type 0
   AreOpen = Each λ (it : End). is_open it.channel ≡ true
@@ -306,7 +325,7 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
   mod _ (me : Known cpu) (all : AreOpen (contents me.handles)) where
     sends : (words : cpu.Words) (passed : Option ℕ) (found : Option End)
         → ((it : End) → found ≡ some it → is_open it.channel ≡ true)
-        → AfterSending MayAny IsAny self me words passed found
+        → AfterSending MayAny ExitsAny IsAny self me words passed found
     sends _ none none _ = fine all
     sends _ (some _) none _ = fine all
     sends _ none (some (record { side = Side.receiving; channel = _ })) _ = fine all
@@ -318,7 +337,7 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
       where
         passes : (found : Option End)
             → look place me.handles ≡ found
-            → AfterPassing MayAny IsAny self me name words place found
+            → AfterPassing MayAny ExitsAny IsAny self me name words place found
         passes none _ = fine all
         passes (some (record { side = Side.receiving; channel = _ })) _ = fine all
         passes (some (record { side = Side.sending; channel = passed })) found =
@@ -328,7 +347,7 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
 
     receives : (found : Option End)
         → ((it : End) → found ≡ some it → is_open it.channel ≡ true)
-        → AfterReceiving MayAny IsAny self me found
+        → AfterReceiving MayAny ExitsAny IsAny self me found
     receives none _ = fine all
     receives (some (record { side = Side.sending; channel = _ })) _ = fine all
     receives (some (record { side = Side.receiving; channel = name })) held =
@@ -336,21 +355,21 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
       where
         takes : (message : Message cpu.Words)
             → PassesOpen is_open message.passed
-            → AfterMessage MayAny IsAny self me message
+            → AfterMessage MayAny ExitsAny IsAny self me message
         takes (record { words = _; passed = none }) _ = fine all
         takes (record { words = words; passed = some passed }) is_it =
             by_room (add (sender_of passed) me.handles) refl
           where
             by_room : (found : Option (ℕ × Table End))
                 → add (sender_of passed) me.handles ≡ found
-                → AfterTaking MayAny IsAny self me words found
+                → AfterTaking MayAny ExitsAny IsAny self me words found
             by_room none _ = fine all
             by_room (some (place, handles)) found =
                 fine (added (sender_of passed) me.handles is_it all place handles found)
 
     opens : (found : Option (ℕ × Table End))
         → add (record { side = Side.sending; channel = me.made ∷ self }) me.handles ≡ found
-        → AfterConnecting MayAny IsAny self me found
+        → AfterConnecting MayAny ExitsAny IsAny self me found
     opens none _ = fine all
     opens (some (sender, handles)) first =
         second (add (record { side = Side.receiving; channel = me.made ∷ self }) handles) refl
@@ -360,35 +379,35 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
 
         second : (found : Option (ℕ × Table End))
             → add (record { side = Side.receiving; channel = me.made ∷ self }) handles ≡ found
-            → AfterOpening MayAny IsAny self me sender found
+            → AfterOpening MayAny ExitsAny IsAny self me sender found
         second none _ = fine all
         second (some (receiver, after)) found = fine (
             added _ handles is_ours (added _ me.handles is_ours all sender handles first) receiver
               after found)
 
-    closes : (place : ℕ) (found : Option End) → AfterClosing MayAny IsAny self me place found
+    closes : (place : ℕ) (found : Option End) → AfterClosing MayAny ExitsAny IsAny self me place found
     closes _ none = fine all
     closes place (some _) = fine (emptied place me.handles all)
 
-    frees : (place : ℕ) (found : Option cpu.Page) → AfterFreeing MayAny IsAny self me place found
+    frees : (place : ℕ) (found : Option cpu.Page) → AfterFreeing MayAny ExitsAny IsAny self me place found
     frees _ none = fine all
     frees _ (some _) = fine all
 
     spawns : (estate : Estate cpu.Registers) (found : Option (ℕ × Table ℕ))
-        → AfterSpawning MayAny IsAny self me estate found
+        → AfterSpawning MayAny ExitsAny IsAny self me estate found
     spawns _ none = fine all
     spawns estate (some _) = (fine (picked (λ place. not (estate.handles place)) me.handles all),
         to_other (is_proved (me.made ∷ self)) (makes me.made).0
           (picked estate.handles me.handles all))
 
-    waits : (place : ℕ) (found : Option ℕ) → AfterWaiting MayAny IsAny self me place found
+    waits : (place : ℕ) (found : Option ℕ) → AfterWaiting MayAny ExitsAny IsAny self me place found
     waits _ none = fine all
-    waits _ (some _) = fine all
+    waits _ (some _) = λ _ _. fine all
 
     held : (place : ℕ) (it : End) → look place me.handles ≡ some it → is_open it.channel ≡ true
     held place it found = looked_up place me.handles it found all
 
-    calls : (it : Call cpu.Registers cpu.Words) → AfterCall MayAny IsAny self me it
+    calls : (it : Call cpu.Registers cpu.Words) → AfterCall MayAny ExitsAny IsAny self me it
     calls (Call.send handle words passed) =
         sends words passed (look handle me.handles) (held handle)
     calls (Call.receive handle) = receives (look handle me.handles) (held handle)
@@ -398,15 +417,15 @@ mod _ {cpu : Processor} (is_proved is_open : Name → Bool) (May : Name → Mess
     calls (Call.wait place) = waits place (look place me.children)
     calls (Call.allocate _) = (fine all, fine all)
     calls (Call.free place) = frees place (look place me.memory)
-    calls Call.exit = tt
+    calls (Call.exit _) = to_other (is_proved self) unproved tt
 
-  pub anyone_keeps : (Real : cpu.Choice → Type 0) → KeepsTo MayAny IsAny Real self
+  pub anyone_keeps : (Real : cpu.Choice → Type 0) → KeepsTo MayAny ExitsAny IsAny Real self
   anyone_keeps _ choice _ me it = does (cpu.next choice me.registers me.memory)
     where
       all : AreOpen (contents me.handles)
       all = from_other (is_proved self) unproved it
 
-      does : (move : Move cpu.Registers cpu.Page cpu.Words) → After MayAny IsAny self me move
+      does : (move : Move cpu.Registers cpu.Page cpu.Words) → After MayAny ExitsAny IsAny self me move
       does (Move.compute _ _) = fine all
       does (Move.call it) = calls me all it
       does Move.fault = tt

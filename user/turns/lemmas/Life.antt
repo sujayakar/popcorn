@@ -4,15 +4,15 @@
 from Alone.ByItself use Real
 from Alone.Registers use allowed
 from Rattle.turns.specs.Lemmas.Settings use Cores
-from PopcornModel.Facts use running
-from PopcornModel.Machine use cpu as cpu_of, move_of
+from PopcornModel.Programs use running
+from PopcornModel.Machine use cpu as cpu_of, is_chosen, move_of
 from PopcornModel.Names use Name
 from PopcornModel.Promises use Known
 from PopcornModel.System use Answer, Call, Message, Move, rewrite
 from PopcornModel.Tables use Table as Places, look
 from PopcornModel.X86 use
-    Frame, IsRun, Page, Run, are_same, asks, call_of, code_in, code_of, contents_now, image_of,
-    no_words, page_in, registers_in, resumed, starting, to_pass, x86 as processes
+    Frame, IsRun, Page, Run, after_run, are_same, asks, call_of, code_in, code_of, contents_now, image_of,
+    no_words, page_in, registers_in, resumed, starting, x86 as processes
 from PopcornUser.Lives use Comes, Lives, Spoken
 from PopcornUserCalls.Goal use AllShow, Shows
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
@@ -20,13 +20,13 @@ from Rattle.bare.specs.Lemmas.Runs use steps_append
 from Rattle.turns.specs.Lemmas.ATurn use a_turn
 from Rattle.turns.specs.Lemmas.Allocating use finds_first, gets_no_page, gets_page, opens_with
 from Rattle.turns.specs.Lemmas.Answering use
-    and_one_more, closes_nothing, closes_there, nobody_to_hear, nobody_to_send_to, passed_on,
-    receives_nothing, receives_there, same_lists, sends_nothing, sends_there, words_sent
+    GoesOn, and_one_more, closes, connects, gives_no_pages, receives_none, receives_there, same_lists, sends, spawns,
+    waits as waits_for
 from Rattle.turns.specs.Lemmas.Calls use Taking, is_panic, is_trap, process_service, word_in
 from Rattle.turns.specs.Lemmas.Images use byte_at
 from Rattle.turns.specs.Lemmas.Letters use set_there
 from Rattle.turns.specs.Lemmas.Outcomes use
-    Came, allocate_comes, close_comes, compute_comes, exit_comes, receive_comes, send_comes
+    Came, IsPlain, allocate_comes, compute_comes, crash_comes, exit_comes, plain_comes, receive_comes
 from Rattle.turns.specs.Lemmas.Program use
     IsAllocating, IsBlank, IsProgram, early_loaded, early_writable, first_bytes, in_range_at,
     opening
@@ -37,12 +37,13 @@ from Rattle.turns.specs.Lemmas.Stopping use AsksFor, HasStopped, Resting
 from Rattle.turns.specs.Lemmas.Turns use IsExact, place_for
 from Rattle.x86_processor.specs.Instruction use Registers, is_classic
 from Rattle.x86_processor.specs.Processor use Abi
-from RattleBehavior.Behavior use panicked
+from RattleBehavior.Behavior use exited, panicked
 from RattleDenotation.Platform use Event
 from RattleFunction.Processor use Image
 from RattleGuarantees.Calls use calls_of
+from RattleGuarantees.Guarantee use Claim
 from RattleLanguage.Bytes use Range, range
-from RattleLists.Cases use both_true
+from RattleLists.Cases use same_some
 from RattleThreads.Kernel use Service, ends_process
 from RattleThreads.Machine use KernelStep, ProcessStep, UserStep
 from RattleThreads.Runs use ProcessSteps
@@ -58,6 +59,7 @@ use X86.Std.BitVec
 from X86.Std.Fin use Fin
 from native.Bool use eqb, eqb-eq-true_iff
 from native.List use length
+from native.Nat use zero-div
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ∥∥₁_map, ◌⊎◌
@@ -97,10 +99,13 @@ by_test : {A : Type 1} (test : Bool) → (test ≡ true → A) → (test ≡ fal
 by_test true holds _ = holds refl
 by_test false _ fails = fails refl
 
-passes_so :
-    (words : ℕ → ℕ) (nothing : Bool) → to_pass words nothing ≡ cond nothing none (some (words 10))
-passes_so _ true = refl
-passes_so _ false = refl
+by_case : {A : Type 0} (test : Bool) → (test ≡ true → A) → (test ≡ false → A) → A
+by_case true holds _ = holds refl
+by_case false _ fails = fails refl
+
+-- A process whose code the compiler made gives away none of its pages.
+no_page : (place : ℕ) → is_chosen 0 place ≡ false
+no_page place = rw (zero-div (2 ^ place)) refl
 
 goes_up : (Flags-ofBits (allowed (0 # 32))).df ≡ false
 unfolding Flags-ofBits Bits.bit BitVec.getLsbD BitVec.toNat BitVec.◌>>>◌ BitVec.ofNat Bits.zext
@@ -148,13 +153,22 @@ first_words _ _ Gpr.r31 never = absurd (false≢true never)
 
 mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {abi : Abi}
     {image : Image} {taking : Taking} {stack_room : Range} {is_loaded is_loaded_writable : ℕ → Bool}
-    {pages : ℕ} {Always : List Event → Type 0} {code : List ℕ} {is_16384 : length code ≡ 16384}
+    {pages : ℕ} {claim : Claim {0, 0}} {code : List ℕ} {is_16384 : length code ≡ 16384}
     {left_out : ℕ → ℕ}
     (program : IsProgram machine its_cores abi image taking stack_room is_loaded is_loaded_writable
-      pages Always code is_16384 left_out) where
+      pages claim code is_16384 left_out) where
+  -- A turn on any of the cores
+  abbrev OnSome : (before after : List ℕ) → Type 0
+  OnSome before after = (k : Fin (suc cores)) × Real ⦃home = its_cores.home_on k⦄ (machine.cpu k) before after
+
   -- The claim allows some events that these calls are part of.
   abbrev pub Shown : List (Spoken running) → Type 0
-  Shown said = ∥ ((events : List Event) × Always events × AllShow said (calls_of events)) ∥₁
+  Shown said = ∥ ((events : List Event) × claim.always events × AllShow said (calls_of events)) ∥₁
+
+  -- It exits with this status.
+  abbrev pub ShownAtEnd : (status : ℕ) → List (Spoken running) → Type 0
+  ShownAtEnd status said =
+      ∥ ((events : List Event) × claim.ensures status events × AllShow said (calls_of events)) ∥₁
 
   nothing_yet : {said : List (Spoken running)} → AllShow said [] → Shown said
   nothing_yet shown = ∥∥₁_map program.starts_well λ well. ([], well, shown)
@@ -172,7 +186,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
   shown_at (Stage.in_stretch (Goal.allocates _ _ shown) _ _ _) = nothing_yet shown
   shown_at (Stage.in_stretch (Goal.leaves _ _ shown) _ _ _) = nothing_yet shown
   shown_at (Stage.in_stretch (Goal.launches shown) _ _ _) = nothing_yet shown
-  shown_at (Stage.in_stretch (Goal.takes under _ _ _ _ shown) _ _ _) = under_claim under shown
+  shown_at (Stage.in_stretch (Goal.takes under _ _ _ _ _ shown) _ _ _) = under_claim under shown
 
   shown_asking : {said : List (Spoken running)} {words : ℕ → ℕ} {table : Places Page}
       → AsksFor program said words table
@@ -190,6 +204,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
     pub has_code : code_of me.registers ≡ code
     pub has_16 : length me.memory ≡ 16
     pub few_handles : length me.handles ≤ 16
+    pub few_children : length me.children ≤ 16
     pub state : State said me.registers.words me.memory
 
   pub shown_alive : {said : List (Spoken running)} {me : Known running} → Alive said me → Shown said
@@ -202,12 +217,120 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
       go (State.waits _ asking) = shown_asking asking
       go (State.is_over _ shown) = shown
 
+  -- ## What it asks for in `main`
+
+  trap_there : {registers : Registers} {service : Service}
+      → process_service image taking registers ≡ some service
+      → is_trap image taking registers ≡ true
+  trap_there {registers} asked = go (is_trap image taking registers) refl
+    where
+      go : (b : Bool)
+          → is_trap image taking registers ≡ b
+          → is_trap image taking registers ≡ true
+      go true is = is
+      go false off = absurd (cc only (rw off at asked))
+
+  mod _ {now : Proc program} (under : IsUnder program now) {words : ℕ → ℕ} {table : Places Page}
+      (resting : Resting program words table image is_loaded is_loaded_writable program.fits now)
+      where
+    -- What the source never does ends in a panic, which Rattle has ruled out.
+    never_there :
+        process_service image taking resting.rests.registers ≡ some (ends_process panicked) → ⊥
+    never_there asked =
+        under.rattles.never_panics _ _
+          (steps_append under.steps (
+            ProcessSteps.then_steps 0 under.goes_on
+              (ProcessStep.by_user resting.rests.is_ready (UserStep.enters asked))
+              (ProcessSteps.then_steps 0 under.goes_on
+                (ProcessStep.by_kernel refl KernelStep.ends) ProcessSteps.stays)))
+          refl
+
+    exits_there : {said : List (Spoken running)} {status : ℕ}
+        → AllShow said (calls_of now.trace)
+        → process_service image taking resting.rests.registers
+          ≡ some (ends_process (exited status))
+        → ShownAtEnd status said
+    exits_there {said} {status} shown asked =
+        ∥∥₁_map
+          (under.rattles.ends_well _ _
+            (steps_append under.steps (
+              ProcessSteps.then_steps 0 under.goes_on
+                (ProcessStep.by_user resting.rests.is_ready (UserStep.enters asked))
+                (ProcessSteps.then_steps 0 under.goes_on
+                  (ProcessStep.by_kernel refl KernelStep.ends) ProcessSteps.stays)))
+            status refl)
+          λ it. (it.0, it.1, subst⁻¹ (AllShow said) it.2 shown)
+
+  -- An exit of the model comes from an exit of the source.
+  abbrev status_of : Move running.Registers Page (List ℕ) → Option ℕ
+  status_of (Move.call (Call.exit status)) = some status
+  status_of _ = none
+
+  no_exit : (it : Frame) (number : ℕ)
+      → eqb number 0x18 ≡ false
+      → status_of (move_of processes (call_of it number)) ≡ none
+  no_exit it number isnt = grind_qf only isnt
+
+  exits_so : {said : List (Spoken running)} {me : Known running}
+      → Alive said me
+      → (choice : Option Run) {status : ℕ}
+      → running.next choice me.registers me.memory ≡ Move.call (Call.exit status)
+      → ShownAtEnd status said
+  exits_so {said} {me} alive choice {status} exits = go alive.state
+    where
+      words : ℕ → ℕ
+      words = me.registers.words
+
+      moves : Move running.Registers Page (List ℕ)
+      moves = running.next choice me.registers me.memory
+
+      is_none : status_of moves ≡ none → ShownAtEnd status said
+      is_none nothing = absurd (cc only (sym nothing ∙ ap status_of exits))
+
+      run_on : (choice : Option Run)
+          → status_of (move_of processes (after_run choice me.registers me.memory)) ≡ none
+      run_on none = refl
+      run_on (some run) =
+          by_case (are_same (image_of (code_of me.registers) words me.memory) run.before)
+            (λ is. rw is refl) (λ isnt. rw isnt refl)
+
+      go : State said words me.memory → ShownAtEnd status said
+      go (State.runs is_32 _) = is_none (rw is_32 (run_on choice))
+      go (State.is_over (inl is_7) _) = is_none (rw is_7 refl)
+      go (State.is_over (inr is_14) _) = is_none (rw is_14 refl)
+      go (State.waits is_6 (AsksFor.leaves is_0 _)) = is_none (rw (is_6, is_0) refl)
+      go (State.waits is_6 (AsksFor.allocates _ _ _ _ exact allocating _)) =
+          is_none (rw (is_6, sym (exact Gpr.rax refl) ∙ allocating.rax) refl)
+      go (State.waits is_6 (AsksFor.calls under shown resting exact asked)) =
+          let before = resting.rests.registers in
+          let at_trap = trap_there {registers = before} asked in
+          by_case (eqb (word_in before Gpr.rax) 0x18)
+            (λ is.
+              let is_exit = (eqb-eq-true_iff (word_in before Gpr.rax) 0x18).0 is in
+              by_case (is_panic image taking before)
+                (λ panics. absurd (never_there under resting (rw (at_trap, panics) refl)))
+                λ no_panic.
+                  exits_there under resting shown (
+                    rw (at_trap, no_panic, is_exit) (
+                      ap (λ status. some (ends_process (exited status))) (
+                        same_some (
+                          sym (
+                            rw (is_6, sym (exact Gpr.rax refl) ∙ is_exit, sym (exact Gpr.rdi refl))
+                              refl)
+                          ∙ ap status_of exits)))))
+            λ isnt.
+              is_none (
+                rw is_6 (
+                  no_exit me.registers (words 14) (
+                    ap (λ number. eqb number 0x18) (sym (exact Gpr.rax refl)) ∙ isnt)))
+
   -- ## It runs, or it has stopped
 
   abbrev Move_ : Type 0
   Move_ = Move running.Registers Page (List ℕ)
 
-  mod _ {May : Name → Message (List ℕ) → Type 0} {self : Name} where
+  mod _ {May : Name → Message (List ℕ) → Type 0} {Exits : Name → (status : ℕ) → Type 0} {self : Name}
+      where
     mod _ {said : List (Spoken running)} {me : Known running} (alive : Alive said me) where
       abbrev words : ℕ → ℕ
       words = me.registers.words
@@ -226,11 +349,13 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
           → next.registers ≡ me.registers
           → next.memory ≡ me.memory
           → length next.handles ≡ length me.handles
+          → length next.children ≡ length me.children
           → Alive (said ++ more) next
-      stands {more} {next} nothing registers memory handles = record {
+      stands {more} {next} nothing registers memory handles children = record {
         has_code = ap code_of registers ∙ alive.has_code;
         has_16 = ap length memory ∙ alive.has_16;
         few_handles = omega (handles, alive.few_handles);
+        few_children = omega (children, alive.few_children);
         state =
             subst⁻¹ (λ said'. State said' next.registers.words next.memory)
               (ap (said ++◌) nothing ∙ append-nil said)
@@ -243,12 +368,14 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
           → next.registers ≡ record me.registers { words = registers_in after }
           → next.memory ≡ rewrite (cpu_of processes) (page_in after) me.memory
           → length next.handles ≡ length me.handles
+          → length next.children ≡ length me.children
           → State said (registers_in after) (rewrite (cpu_of processes) (page_in after) me.memory)
           → Alive (said ++ more) next
-      runs_on {after} {more} {next} nothing registers memory handles state = record {
+      runs_on {after} {more} {next} nothing registers memory handles children state = record {
         has_code = ap code_of registers ∙ alive.has_code;
         has_16 = ap length memory ∙ rewrite_long (page_in after) me.memory ∙ alive.has_16;
         few_handles = omega (handles, alive.few_handles);
+        few_children = omega (children, alive.few_children);
         state =
             subst⁻¹ (λ said'. State said' next.registers.words next.memory)
               (ap (said ++◌) nothing ∙ append-nil said)
@@ -256,15 +383,12 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
                 (subst⁻¹ (State said (registers_in after)) memory state));
       }
 
-      abbrev OnSome : (before after : List ℕ) → Type 0
-      OnSome before after = (k : Fin (suc cores)) × Real ⦃home = its_cores.home_on k⦄ (machine.cpu k) before after
-
       after_a_turn :
           words 15 ≡ 32
           → Stage program (Resting program words me.memory) said
           → (choice : Option Run) → IsRun OnSome choice
           → {move : Move_} {more : List (Spoken running)} {next : Known running}
-          → Comes May self me move more next
+          → Comes May Exits self me move more next
           → move ≡ running.next choice me.registers me.memory
           → Alive (said ++ more) next
       after_a_turn is_32 stage none _ comes same =
@@ -275,16 +399,17 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
                 × (next.registers ≡ me.registers)
                 × (next.memory ≡ rewrite running (contents_now me.memory) me.memory)
                 × (next.handles ≡ me.handles)
+                × (next.children ≡ me.children)
               → Alive (said ++ more) next
-          stood (nothing, registers, memory, handles) =
+          stood (nothing, registers, memory, handles, children) =
               stands nothing registers (memory ∙ rewrite_same _ me.memory λ _. refl)
-                (ap length handles)
+                (ap length handles) (ap length children)
       after_a_turn is_32 stage (some run) (core, real) comes same =
           by_test (are_same (image_of (code_of me.registers) words me.memory) run.before)
             (λ is.
-              let (nothing, registers, memory, handles) =
+              let (nothing, registers, memory, handles, children) =
                 compute_comes comes (same ∙ rw (is_32, is) refl) in
-              runs_on nothing registers memory (ap length handles) (
+              runs_on nothing registers memory (ap length handles) (ap length children) (
                 stopped (shown_at stage) (
                   a_turn program core stage (
                     subst⁻¹ (λ before. Real ⦃home = its_cores.home_on core⦄ (machine.cpu core) before run.after)
@@ -292,10 +417,10 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
                         ∙ same_lists _ _ is)
                       real))))
             λ isnt.
-              let (nothing, registers, memory, handles) =
+              let (nothing, registers, memory, handles, children) =
                 compute_comes comes (same ∙ rw (is_32, isnt) refl) in
               stands nothing registers (memory ∙ rewrite_same _ me.memory λ _. refl)
-                (ap length handles)
+                (ap length handles) (ap length children)
 
       -- ## It has asked, and there is an answer
 
@@ -307,16 +432,19 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
           → next.memory ≡ table
           → length table ≡ 16
           → length next.handles ≡ length me.handles
+          → length next.children ≡ length me.children
           → (resumed me.registers answer).words 15 ≡ 32
           → Stage program
               (Resting program (resumed me.registers answer).words table)
               (said ++ [ record { call = call; answer = answer } ])
           → Alive (said ++ more) next
-      answered_so {call} {answer} {next} {table} says registers memory is_16 handles is_32 stage =
+      answered_so {call} {answer} {next} {table} says registers memory is_16 handles children is_32
+            stage =
           record {
             has_code = ap code_of registers ∙ alive.has_code;
             has_16 = ap length memory ∙ is_16;
             few_handles = omega (handles, alive.few_handles);
+        few_children = omega (children, alive.few_children);
             state =
                 subst⁻¹ (λ more. State (said ++ more) next.registers.words next.memory) says
                   (subst⁻¹ (λ (it : Frame). State _ it.words next.memory) registers
@@ -327,14 +455,14 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
       came_so :
           {call : Call running.Registers (List ℕ)} {answer : Answer (List ℕ)}
           {more : List (Spoken running)} {next : Known running}
-          → Came {May = May} {self = self} {me = me} call answer more next
+          → Came {May = May} {Exits = Exits} {self = self} {me = me} call answer more next
           → (resumed me.registers answer).words 15 ≡ 32
           → Stage program
               (Resting program (resumed me.registers answer).words me.memory)
               (said ++ [ record { call = call; answer = answer } ])
           → Alive (said ++ more) next
       came_so came is_32 stage =
-          answered_so came.says came.registers came.memory alive.has_16 came.handles is_32 stage
+          answered_so came.says came.registers came.memory alive.has_16 came.handles came.children is_32 stage
 
       -- What the model has it ask for
       asks_so :
@@ -362,7 +490,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
               (byte_at (image_of code words me.memory))
           → (choice : Option Run) {move : Move_} {more : List (Spoken running)}
             {next : Known running}
-          → Comes May self me move more next
+          → Comes May Exits self me move more next
           → move ≡ running.next choice me.registers me.memory
           → Alive (said ++ more) next
       asks_for_page is_6 {had} few shown resting exact allocating is_blank choice comes same =
@@ -372,7 +500,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
           elim (allocate_comes {place = had} comes call_is) [
             | inl got ↦
                 answered_so got.says got.registers got.memory
-                  (set_there had (some no_words) me.memory ∙ alive.has_16) got.handles refl
+                  (set_there had (some no_words) me.memory ∙ alive.has_16) got.handles got.children refl
                   (gets_page program {frame = me.registers} alive.has_16 few resting allocating
                     is_blank (and_one_more shown Shows.allocated))
             | inr came ↦ came_so came refl (
@@ -385,11 +513,11 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
           → words 14 ≡ 0
           → (choice : Option Run) {move : Move_} {more : List (Spoken running)}
             {next : Known running}
-          → Comes May self me move more next
+          → Comes May Exits self me move more next
           → move ≡ running.next choice me.registers me.memory
           → ⊥
       gives_up is_6 is_0 choice comes same =
-          exit_comes comes (same ∙ asks_so is_6 choice ∙ rw is_0 refl)
+          crash_comes comes (same ∙ asks_so is_6 choice ∙ rw is_0 refl)
 
       mod _ (is_6 : words 15 ≡ 6) {now : Proc program} (under : IsUnder program now)
           (shown : AllShow said (calls_of now.trace))
@@ -397,7 +525,7 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
             now)
           (exact : IsExact resting.rests.registers words) (choice : Option Run) {move : Move_}
           {more : List (Spoken running)} {next : Known running}
-          (comes : Comes May self me move more next)
+          (comes : Comes May Exits self me move more next)
           (same : move ≡ running.next choice me.registers me.memory) where
         abbrev before : Registers
         before = resting.rests.registers
@@ -405,62 +533,17 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
         abbrev rax_is : {number : ℕ} → word_in before Gpr.rax ≡ number → words 14 ≡ number
         rax_is is = sym (exact Gpr.rax refl) ∙ is
 
-        abbrev sending : (handle a b c d : ℕ) (passed : Option ℕ) → Move_
-        sending handle a b c d passed = Move.call (Call.send handle [ a, b, c, d ] passed)
-
-        after_send :
-            is_trap image taking before ≡ true
-            → is_panic image taking before ≡ false
-            → word_in before Gpr.rax ≡ 0x10
+        -- What it asks for is what the source has it ask for.
+        after_plain : {asked : Call running.Registers (List ℕ)}
+            → move_of processes (call_of me.registers (words 14)) ≡ Move.call asked
+            → IsPlain asked
+            → GoesOn program {frame = me.registers} under resting asked said
             → Alive (said ++ more) next
-        after_send at_trap no_panic is_send =
-            let asks : move_of processes (call_of me.registers (words 14))
-                ≡ sending (words 9) (words 5) (words 7) (words 6) (words 13)
-                    (to_pass words (eqb (words 11) 0)) =
-              rw (rax_is is_send) refl in
-            let there : sending (words 9) (words 5) (words 7) (words 6) (words 13)
-                  (to_pass words (eqb (words 11) 0))
-                ≡ sending (word_in before Gpr.rdi) (word_in before Gpr.r10) (word_in before Gpr.r8)
-                    (word_in before Gpr.r9) (word_in before Gpr.rbx)
-                    (cond (eqb (word_in before Gpr.rdx) 0) none (some (word_in before Gpr.rsi))) =
-              rw (passes_so words (eqb (words 11) 0), exact Gpr.rdi refl, exact Gpr.rsi refl,
-                  exact Gpr.rdx refl, exact Gpr.r10 refl, exact Gpr.r8 refl, exact Gpr.r9 refl,
-                  exact Gpr.rbx refl)
-                refl in
-            let call_is = same ∙ asks_so is_6 choice ∙ asks ∙ there in
-            elim (send_comes {handle = word_in before Gpr.rdi}
-              {words = words_sent program {frame = me.registers} under resting at_trap no_panic
-                is_send}
-              {passed = passed_on program {frame = me.registers} under resting at_trap no_panic
-                is_send}
-              comes call_is) [
-                | inl came ↦ came_so came refl (
-                    sends_there program {frame = me.registers} under resting at_trap no_panic
-                      is_send shown)
-                | inr (inl came) ↦ came_so came refl (
-                    sends_nothing program {frame = me.registers} under resting at_trap no_panic
-                      is_send shown)
-                | inr (inr came) ↦ came_so came refl (
-                    nobody_to_send_to program {frame = me.registers} under resting at_trap no_panic
-                      is_send shown)
-              ]
-
-        after_close :
-            is_trap image taking before ≡ true
-            → is_panic image taking before ≡ false
-            → word_in before Gpr.rax ≡ 0x12
-            → Alive (said ++ more) next
-        after_close at_trap no_panic is_close =
-            let call_is =
-              same ∙ asks_so is_6 choice ∙ rw (rax_is is_close, sym (exact Gpr.rdi refl)) refl in
-            elim (close_comes {handle = word_in before Gpr.rdi} comes call_is) [
-              | inl came ↦ came_so came refl (
-                  closes_there program {frame = me.registers} under resting at_trap no_panic
-                    is_close shown)
-              | inr came ↦ came_so came refl (
-                  closes_nothing program {frame = me.registers} under resting at_trap no_panic
-                    is_close shown)
-            ]
+        after_plain asks plain goes_on =
+            let gives =
+              plain_comes comes (same ∙ asks_so is_6 choice ∙ asks) plain alive.few_handles
+                alive.few_children in
+            came_so gives.came refl (goes_on gives.answer gives.is_plain gives.fits gives.allowed)
 
         after_receive :
             is_trap image taking before ≡ true
@@ -472,37 +555,33 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
             let call_is =
               same ∙ asks_so is_6 choice ∙ rw (rax_is is_receive, sym (exact Gpr.rdi refl)) refl in
             elim (receive_comes {handle = word_in before Gpr.rdi} comes call_is) [
-              | inl heard ↦ came_so heard.came (still_32 {letter = heard.letter} heard.passed) (
+              | inl heard ↦ came_so heard.came refl (
                   receives_there program {frame = me.registers} under resting at_trap no_panic
                     is_receive at_ud2 heard.letter heard.passed
                     (λ place is. omega (heard.has_place place is, alive.few_handles)) shown)
-              | inr (inl came) ↦ came_so came refl (
-                  receives_nothing program {frame = me.registers} under resting at_trap no_panic
-                    is_receive at_ud2 shown)
-              | inr (inr came) ↦ came_so came refl (
-                  nobody_to_hear program {frame = me.registers} under resting at_trap no_panic
-                    is_receive at_ud2 shown)
+              | inr gives ↦ came_so gives.came refl (
+                  receives_none program {frame = me.registers} under resting at_trap no_panic
+                    is_receive at_ud2 gives.answer gives.is_plain gives.fits
+                    (gives.allowed) shown)
             ]
-          where
-            still_32 : {letter : List ℕ} (passed : Option ℕ)
-                → (resumed me.registers (Answer.received letter passed)).words 15 ≡ 32
-            still_32 none = refl
-            still_32 (some _) = refl
 
-        -- What the source never does ends in a panic, which Rattle has ruled out.
-        never_there : process_service image taking before ≡ some (ends_process panicked) → ⊥
-        never_there asked =
-            under.rattles.never_panics _ _
-              (steps_append under.steps (
-                ProcessSteps.then_steps 0 under.goes_on
-                  (ProcessStep.by_user resting.rests.is_ready (UserStep.enters asked))
-                  (ProcessSteps.then_steps 0 under.goes_on
-                    (ProcessStep.by_kernel refl KernelStep.ends) ProcessSteps.stays)))
-              refl
-
-        exits_there : words 14 ≡ 0 ⊎ words 14 ≡ 1 → ⊥
-        exits_there (inl is_0) = exit_comes comes (same ∙ asks_so is_6 choice ∙ rw is_0 refl)
-        exits_there (inr is_1) = exit_comes comes (same ∙ asks_so is_6 choice ∙ rw is_1 refl)
+        after_spawn :
+            is_trap image taking before ≡ true
+            → is_panic image taking before ≡ false
+            → word_in before Gpr.rax ≡ 0x14
+            → Alive (said ++ more) next
+        after_spawn at_trap no_panic is_spawn =
+            let none_given : words 11 ≡ 0 =
+              sym (exact Gpr.rdx refl)
+              ∙ gives_no_pages program {frame = me.registers} under resting at_trap no_panic
+                  is_spawn in
+            after_plain
+              (rw (rax_is is_spawn, none_given, sym (exact Gpr.rdi refl), sym (exact Gpr.rsi refl),
+                  sym (exact Gpr.r10 refl), sym (exact Gpr.r8 refl))
+                refl)
+              no_page
+              (spawns program {frame = me.registers} under resting at_trap no_panic is_spawn
+                me.registers.programs shown)
 
         abbrev number : ℕ
         number = word_in before Gpr.rax
@@ -513,45 +592,76 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
         after_any : is_trap image taking before ≡ true → Alive (said ++ more) next
         after_any at_trap =
             by_test (is_panic image taking before)
-              (λ panics. absurd (never_there (rw (at_trap, panics) refl)))
+              (λ panics. absurd (never_there under resting (rw (at_trap, panics) refl)))
               λ no_panic.
-                by_test (eqb number 0x10) (λ is. after_send at_trap no_panic (is_number is))
-                  λ not_send.
-                    by_test (eqb number 0x12) (λ is. after_close at_trap no_panic (is_number is))
-                      λ not_close.
-                        by_test (eqb number 0x11 && eqb (toNat before.rip) taking.asks_at)
-                          (λ is.
-                            let (is_receive, at_ud2) =
-                              both_true (eqb number 0x11) (eqb (toNat before.rip) taking.asks_at)
-                                is in
-                            after_receive at_trap no_panic (is_number is_receive)
-                              ((eqb-eq-true_iff (toNat before.rip) taking.asks_at).0 at_ud2))
-                          λ not_receive.
-                            by_test (eqb number 0)
-                              (λ is. absurd (exits_there (inl (rax_is (is_number is)))))
-                              λ not_0.
-                                by_test (eqb number 1)
-                                  (λ is. absurd (exits_there (inr (rax_is (is_number is)))))
-                                  λ not_1. absurd (never_there (
-                                      rw (at_trap, no_panic, not_send, not_receive, not_close,
-                                          not_0, not_1)
-                                        refl))
-
-      trap_there : {registers : Registers} {service : Service}
-          → process_service image taking registers ≡ some service
-          → is_trap image taking registers ≡ true
-      trap_there {registers} asked = go (is_trap image taking registers) refl
-        where
-          go : (b : Bool)
-              → is_trap image taking registers ≡ b
-              → is_trap image taking registers ≡ true
-          go true is = is
-          go false off = absurd (cc only (rw off at asked))
+                by_test (eqb number 0x10)
+                  (λ is.
+                    after_plain
+                      (rw (rax_is (is_number is), sym (exact Gpr.rdi refl),
+                          sym (exact Gpr.rsi refl), sym (exact Gpr.rdx refl),
+                          sym (exact Gpr.r10 refl), sym (exact Gpr.r8 refl),
+                          sym (exact Gpr.r9 refl))
+                        refl)
+                      tt
+                      (sends program {frame = me.registers} under resting at_trap no_panic
+                        (is_number is) shown))
+                  λ not_send. by_test (eqb number 0x11)
+                    (λ is.
+                      by_test (eqb (toNat before.rip) taking.asks_at)
+                        (λ at_ud2.
+                          after_receive at_trap no_panic (is_number is)
+                            ((eqb-eq-true_iff (toNat before.rip) taking.asks_at).0 at_ud2))
+                        λ elsewhere.
+                          absurd (never_there under resting (rw (at_trap, no_panic, is_number is, elsewhere) refl)))
+                    λ not_receive. by_test (eqb number 0x12)
+                      (λ is.
+                        after_plain
+                          (rw (rax_is (is_number is), sym (exact Gpr.rdi refl)) refl)
+                          tt
+                          (closes program {frame = me.registers} under resting at_trap no_panic
+                            (is_number is) shown))
+                      λ not_close. by_test (eqb number 0x13)
+                        (λ is.
+                          after_plain (rw (rax_is (is_number is)) refl) tt
+                            (connects program {frame = me.registers} under resting at_trap no_panic
+                              (is_number is) shown))
+                        λ not_connect. by_test (eqb number 0x14)
+                          (λ is. after_spawn at_trap no_panic (is_number is))
+                          λ not_spawn. by_test (eqb number 0x15)
+                            (λ is.
+                              after_plain
+                                (rw (rax_is (is_number is), sym (exact Gpr.rdi refl)) refl)
+                                tt
+                                (waits_for program {frame = me.registers} under resting at_trap no_panic
+                                  (is_number is) shown))
+                            λ not_wait. by_test (eqb number 0x18)
+                              (λ is.
+                                absurd (
+                                  exit_comes {status = words 9 % 256} comes (
+                                    same ∙ asks_so is_6 choice ∙ rw (rax_is (is_number is)) refl)))
+                              λ not_exit. by_test (eqb number 0)
+                                (λ is.
+                                  absurd (
+                                    crash_comes comes (
+                                      same ∙ asks_so is_6 choice
+                                      ∙ rw (rax_is (is_number is)) refl)))
+                                λ not_0. by_test (eqb number 1)
+                                  (λ is.
+                                    absurd (
+                                      crash_comes comes (
+                                        same ∙ asks_so is_6 choice
+                                        ∙ rw (rax_is (is_number is)) refl)))
+                                  λ not_1.
+                                    absurd (
+                                      never_there under resting (
+                                        rw (at_trap, no_panic, not_send, not_receive, not_close,
+                                            not_connect, not_spawn, not_wait, not_exit, not_1, not_0)
+                                          refl))
 
       goes_on_living : (choice : Option Run)
           → IsRun OnSome choice
           → {more : List (Spoken running)} {next : Known running}
-          → Comes May self me (running.next choice me.registers me.memory) more next
+          → Comes May Exits self me (running.next choice me.registers me.memory) more next
           → Alive (said ++ more) next
       goes_on_living choice real {more} {next} comes = go alive.state
         where
@@ -565,13 +675,13 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
               after_any is_6 under shown resting exact choice comes refl
                 (trap_there {registers = resting.rests.registers} asked)
           -- The kernel has ended it.
-          go (State.is_over (inl is_7) _) = absurd (exit_comes comes (rw is_7 refl))
-          go (State.is_over (inr is_14) _) = absurd (exit_comes comes (rw is_14 refl))
+          go (State.is_over (inl is_7) _) = absurd (crash_comes comes (rw is_7 refl))
+          go (State.is_over (inr is_14) _) = absurd (crash_comes comes (rw is_14 refl))
 
     pub lives_on : {start : Known running} {said : List (Spoken running)} {now : Known running}
         → Alive [] start
-        → Lives May
-            (IsRun λ before after. (k : Fin (suc cores)) × Real ⦃home = its_cores.home_on k⦄ (machine.cpu k) before after)
+        → Lives May Exits
+            (IsRun OnSome)
             self start said now
         → Alive said now
     lives_on alive Lives.begins = alive
@@ -595,12 +705,14 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
       → {start : Known running} → start.registers ≡ starting programs it
       → length start.memory ≡ 16
       → length start.handles ≤ 16
+      → length start.children ≤ 16
       → Alive [] start
   unfolding first_registers
-  is_born programs it is_code {start} same is_16 few = record {
+  is_born programs it is_code {start} same is_16 few few_children = record {
     has_code = ap code_of same ∙ is_code;
     has_16 = is_16;
     few_handles = few;
+    few_children = few_children;
     state =
         subst⁻¹ (λ (frame : Frame). State [] frame.words start.memory) same
           (State.runs refl (
@@ -637,17 +749,24 @@ mod _ {cores : ℕ} {machine : Config (suc cores)} {its_cores : Cores machine} {
       general gpr classic =
           first_words programs it gpr classic ∙ sym (ap toNat (Table.get_ofFn _ gpr))
 
-  -- **At every moment of its life, a process has only made calls that its source's claim allows.**
+  -- **At every moment of its life, a process has only made calls that its source's claim allows. If it exits then, it does
+  -- so as the claim says too.**
   pub keeps_its_claim :
-      {May : Name → Message (List ℕ) → Type 0} {self : Name} (programs : List (List ℕ)) (it : ℕ)
+      {May : Name → Message (List ℕ) → Type 0} {Exits : Name → (status : ℕ) → Type 0} {self : Name}
+      (programs : List (List ℕ)) (it : ℕ)
       → code_in programs it ≡ code
       → {start : Known running} → start.registers ≡ starting programs it
       → length start.memory ≡ 16
       → length start.handles ≤ 16
+      → length start.children ≤ 16
       → {said : List (Spoken running)} {now : Known running}
-      → Lives May
-          (IsRun λ before after. (k : Fin (suc cores)) × Real ⦃home = its_cores.home_on k⦄ (machine.cpu k) before after)
-          self start said now
-      → ∥ ((events : List Event) × Always events × AllShow said (calls_of events)) ∥₁
-  keeps_its_claim programs it is_code same is_16 few lived =
-      shown_alive (lives_on (is_born programs it is_code same is_16 few) lived)
+      → Lives May Exits (IsRun OnSome) self start said now
+      → Shown said
+        × ((choice : Option Run)
+            → IsRun OnSome choice
+            → (status : ℕ)
+            → running.next choice now.registers now.memory ≡ Move.call (Call.exit status)
+            → ShownAtEnd status said)
+  keeps_its_claim programs it is_code same is_16 few few_children lived =
+      let alive = lives_on (is_born programs it is_code same is_16 few few_children) lived in
+      (shown_alive alive, λ choice _ status. exits_so alive choice)

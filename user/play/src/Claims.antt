@@ -1,0 +1,178 @@
+-- What the source of a program claims, if it is one of a game's proved ones: `main` says so in its `always io` and
+-- `ensures io`. It is the same for every program of every game.
+
+from PopcornModel.Isolation use Each
+from PopcornModel.Machine use is_chosen
+from PopcornModel.Names use Name
+from PopcornModel.Promises use PassesOpen, When
+from PopcornModel.System use End, Message, Side, sender_of
+from PopcornModel.Tables use Table, add, contents, look, pick, set
+from PopcornUser.Game use Game, Start, is_there
+from PopcornUserCalls.Goal use letter_of
+from PopcornUserCalls.Rows use close_name, connect_name, find_named, receive_name, send_name, spawn_name, wait_name
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Exchange, SystemRequest
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.List use get_or, replicate
+from std.Bool use not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a process holds. It can tell from the calls that it has made.
+pub record Holds : Type 0 where
+  pub handles : Table End
+  pub children : Table ℕ
+  -- How many channels and processes it has made
+  pub made : ℕ
+
+abbrev pub at_first : Start → Holds
+at_first start = record { handles = start.handles; children = replicate 16 none; made = 0 }
+
+abbrev pub sending : Name → End
+sending channel = record { side = Side.sending; channel = channel }
+
+abbrev pub receiving : Name → End
+receiving channel = record { side = Side.receiving; channel = channel }
+
+abbrev pub given : (handles : ℕ) → Table End → Table End
+given handles = pick (is_chosen (handles % 2 ^ 16))
+
+abbrev pub kept : (handles : ℕ) → Table End → Table End
+kept handles = pick λ place. not (is_chosen (handles % 2 ^ 16) place)
+
+mod _ (game : Game) (self : Name) where
+  -- What may be on a channel. Anybody may use the open ones, and pass on ends of these.
+  abbrev pub MayBeOn : Name → Message (List ℕ) → Type 0
+  MayBeOn channel message =
+      When (game.is_open channel) (PassesOpen game.is_open message.passed) (game.May channel message)
+
+  -- ## What it learns from an answer
+
+  abbrev pub HasTaken : (passed : Option Name) (number : ℕ) (before after : Table End) → Type 0
+  HasTaken none number before after = (number ≡ 0) × (after ≡ before)
+  HasTaken (some channel) number before after =
+      (place : ℕ) × (number ≡ suc place) × (add (sender_of channel) before ≡ some (place, after))
+
+  pub record Hears (handle : ℕ) (received : List (List ℕ)) (number : ℕ) (now next : Holds) : Type 0 where
+    pub channel : Name
+    pub message : Message (List ℕ)
+    pub is_from : look handle now.handles ≡ some (receiving channel)
+    pub may_be : MayBeOn channel message
+    pub letter : received ≡ [ letter_of message.words ]
+    pub handles : Table End
+    pub has_taken : HasTaken message.passed number now.handles handles
+    pub is_next : next ≡ record now { handles = handles }
+
+  abbrev pub without_passed : (passed : ℕ) → Table End → Table End
+  without_passed zero handles = handles
+  without_passed (suc place) handles = set place none handles
+
+  -- A child that is proved exits with 0, or crashes.
+  abbrev pub HasEnded : (child number : ℕ) → Type 0
+  HasEnded child number = When (is_there (game.plan (child ∷ self))) ((number ≡ 0) ⊎ (number ≡ 256)) Unit
+
+  -- Each has the call's arguments, by their places.
+  abbrev Learns : Type 1
+  Learns =
+      (argument : ℕ → ℕ) (received : List (List ℕ)) (number : ℕ) (now next : Holds) → Type 0
+
+  abbrev learned : List (String × Learns)
+  learned = [
+    (receive_name, λ argument. Hears (argument 0)),
+    (send_name, λ argument _ _ now next.
+        next ≡ record now { handles = without_passed (argument 1) now.handles }),
+    (close_name, λ argument _ _ now next.
+        next ≡ record now { handles = set (argument 0) none now.handles }),
+    (connect_name, λ _ _ number now next.
+        (some_handles handles : Table End)
+        × (add (sending (now.made ∷ self)) now.handles ≡ some (number % 16, some_handles))
+        × (add (receiving (now.made ∷ self)) some_handles ≡ some (number / 16, handles))
+        × (next ≡ record now { handles = handles; made = now.made + 1 })),
+    (spawn_name, λ argument _ number now next.
+        (children : Table ℕ) × (add now.made now.children ≡ some (number, children))
+        × (next ≡ record {
+          handles = kept (argument 1) now.handles;
+          children = children;
+          made = now.made + 1;
+        })),
+    (wait_name, λ argument _ number now next.
+        (child : ℕ) × (look (argument 0) now.children ≡ some child) × HasEnded child number
+        × (next ≡ record now { children = set (argument 0) none now.children })),
+  ]
+
+  abbrev by_place : List ℕ → ℕ → ℕ
+  by_place arguments i = get_or arguments i 0
+
+  -- A call that fails does nothing.
+  abbrev Follows : Option Learns → Learns
+  Follows none _ _ _ now next = next ≡ now
+  Follows (some Does) argument received number now next = Does argument received number now next
+
+  abbrev pub Comes : SystemRequest → List (List ℕ) → ℤ → (now next : Holds) → Type 0
+  Comes request received (pos number) now next =
+      Follows (find_named learned request.name) (by_place request.arguments) received number now next
+  Comes _ _ (negsuc _) now next = next ≡ now
+
+  -- All that it can hold after these calls.
+  abbrev pub Reaches : Holds → List Exchange → Holds → Type 0
+  Reaches now [] last = now ≡ last
+  Reaches now (call ∷ rest) last =
+      (next : Holds) × Comes call.request call.received call.result now next × Reaches next rest last
+
+  -- ## What it has to keep to
+
+  abbrev pub MaySend : (passed : ℕ) (words : List ℕ) (channel : Name) → Holds → Type 0
+  MaySend zero words channel _ = MayBeOn channel (record { words = words; passed = none })
+  MaySend (suc place) words channel now =
+      (other : Name)
+      → look place now.handles ≡ some (sending other)
+      → MayBeOn channel (record { words = words; passed = some other })
+
+  -- One that is to be proved has to be as the game says. Any other may have only open channels.
+  abbrev pub MayStart : Option Start → (program : ℕ) → Table End → Type 0
+  MayStart none _ handles = Each (λ (it : End). game.is_open it.channel ≡ true) (contents handles)
+  MayStart (some start) program handles = (program ≡ start.program) × (handles ≡ start.handles)
+
+  abbrev Rule : Type 1
+  Rule = (argument : ℕ → ℕ) (now : Holds) → Type 0
+
+  abbrev rules : List (String × Rule)
+  rules = [
+    (send_name, λ argument now.
+        (channel : Name)
+        → look (argument 0) now.handles ≡ some (sending channel)
+        → MaySend (argument 1) [ argument 2, argument 3, argument 4, argument 5 ] channel now),
+    (spawn_name, λ argument now.
+        MayStart (game.plan (now.made ∷ self)) (argument 0) (given (argument 1) now.handles)),
+  ]
+
+  abbrev IsBound : Option Rule → Rule
+  IsBound none _ _ = Unit
+  IsBound (some Rules) argument now = Rules argument now
+
+  abbrev pub PlaysBy : SystemRequest → Holds → Type 0
+  PlaysBy request = IsBound (find_named rules request.name) (by_place request.arguments)
+
+mod _ (game : Game) (program : ℕ) where
+  -- **What `main` says in `always io`**: its last call was fair, in whichever part of the game the program plays.
+  abbrev pub PlaysFair : List Exchange → Type 0
+  PlaysFair calls =
+      (self : Name) (start : Start)
+      → game.plan self ≡ some start → start.program ≡ program
+      → (early : List Exchange) (last : Exchange)
+      → early ++ [ last ] ≡ calls
+      → (now : Holds)
+      → Reaches game self (at_first start) early now
+      → PlaysBy game self last.request now
+
+  -- **And in `ensures io`**: it has no complaint.
+  abbrev pub EndsFair : (status : ℕ) → List Exchange → Type 0
+  EndsFair status calls =
+      (self : Name) (start : Start)
+      → game.plan self ≡ some start → start.program ≡ program
+      → (now : Holds)
+      → Reaches game self (at_first start) calls now
+      → status ≡ 0

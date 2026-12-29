@@ -1,15 +1,15 @@
 -- The code that a program has for popcorn's processes. `src/lib.rt` says what each piece is for.
 
-from Prim.Native.Nat use ℕ, ◌-◌
+from Prim.Native.Nat use ℕ
 from Rattle.assembler.specs.Assembler use
     Binds, Fragment, Is, Label, RefersToLabel, RefersToSymbol, WithLabel, ◌▹◌
 from Rattle.assembler.types use
-    Add, Alu, Bits32, Bits64, Call, Cmp, Imm, Imul, JumpIf, Lea, LoadAddress, Mov, MovAbs, NotEqual, R10, R11,
-    R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Store, Ud2, ZeroExtend
+    Above, Add, Alu, Bits64, Call, Cmp, Imm, JumpIf, Lea, LoadAddress, Mov, MovAbs, NotEqual, R10, R11, R12, R13,
+    R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Store, Ud2
 from Rattle.object.types use LocalsEnd, symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.runtime.specs.Launch use RecordsSettings
 from Rattle.runtime.specs.Routines use FillsInPointers, offset_from
-from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleIntegers.Integer use pos, ℤ
 
 abbrev pub Asks : (number : ℤ) → Fragment
 Asks number = Is (Mov Rax (Imm number)) ▹ Is Ud2
@@ -17,6 +17,10 @@ Asks number = Is (Mov Rax (Imm number)) ▹ Is Ud2
 -- The return never runs. A second `ud2` there would make it a panic.
 abbrev pub Ends : (number : ℤ) → Fragment
 Ends number = Asks number ▹ Is Ret
+
+-- The kernel has no call of this number.
+abbrev pub Crashes : Fragment
+Crashes = Ends (pos 0)
 
 -- ## The start
 
@@ -55,10 +59,14 @@ SetsUp main tables top reserve =
 
 abbrev pub StartCode : (main : Symbol) (tables : ℕ) (pages top reserve : ℤ) → Fragment
 StartCode main tables pages top reserve = WithLabel λ failed.
-    AllocatesPages pages failed ▹ SetsUp main tables top reserve ▹ Binds failed ▹ Ends (pos 0)
+    AllocatesPages pages failed
+    ▹ SetsUp main tables top reserve
+    ▹ Ends (pos 0x18)
+    ▹ Binds failed
+    ▹ Crashes
 
 abbrev pub OverflowCode : Fragment
-OverflowCode = Ends (pos 1)
+OverflowCode = Crashes
 
 -- `rax` may hold anything. No verified program gets there.
 abbrev pub PanicCode : Fragment
@@ -66,57 +74,24 @@ PanicCode = Is Ud2 ▹ Is Ud2
 
 -- ## The calls
 
-abbrev pub TakesHandle : Fragment
-TakesHandle = Is (ZeroExtend Rdi Bits32)
-
--- The letter's place is in `r11`, and `rbx` waits in `rcx`.
-abbrev pub TakesLetter : Fragment
-TakesLetter = TakesHandle ▹ Is (Mov R11 (Reg Rsi)) ▹ Is (Mov Rcx (Reg Rbx))
+-- Compiled code has its first six arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`. The kernel takes them from there,
+-- but for `rcx`, which it would find in `r10`. For a panic's report the number is 1. The kernel has no such call, so it ends
+-- the process there.
+abbrev pub PlainCode : (number : ℤ) → Fragment
+PlainCode number = Is (Mov R10 (Reg Rcx)) ▹ Asks number ▹ Is Ret
 
 abbrev pub StoresLetter : Fragment
 StoresLetter =
-    Is (Store Bits64 (offset_from R11 (pos 0)) R10)
-    ▹ Is (Store Bits64 (offset_from R11 (pos 8)) R8)
-    ▹ Is (Store Bits64 (offset_from R11 (pos 16)) Rdx)
-    ▹ Is (Store Bits64 (offset_from R11 (pos 24)) Rsi)
+    Is (Store Bits64 (offset_from R11 (pos 0)) Rdx)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 8)) R10)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 16)) R8)
+    ▹ Is (Store Bits64 (offset_from R11 (pos 24)) R9)
 
--- From where a call has its arguments to where the kernel wants them. The second argument is 0, or 1 more than the place
--- of the handle that goes with the letter. The kernel gets that place by itself in `rsi`.
-abbrev pub GivesLetter : Fragment
-GivesLetter =
-    TakesHandle
-    ▹ Is (ZeroExtend Rsi Bits32)
-    ▹ Is (Mov R10 (Reg Rdx))
-    ▹ Is (Mov R8 (Reg Rcx))
-    ▹ Is (Mov R9 (Imm (pos 0)))
-    ▹ Is (Mov Rcx (Reg Rbx))
-    ▹ Is (Mov Rbx (Imm (pos 0)))
-    ▹ Is (Mov Rdx (Reg Rsi))
-    ▹ Is (Lea Rsi (offset_from Rsi (negsuc 0)))
-
--- It turns the kernel's 1 and 2 into -1 and -2.
-abbrev pub GivesAnswer : Fragment
-GivesAnswer = Is (Imul Rax (Imm (negsuc 0)))
-
-abbrev pub GoesBack : Fragment
-GoesBack = GivesAnswer ▹ Is (Mov Rbx (Reg Rcx)) ▹ Is Ret
-
--- With a letter, `rax` is 0. If there is none, the registers have nothing to store.
+-- With a letter, `rax` is at most 16. If there is none, the registers have nothing to store.
 abbrev pub KeepsLetter : (done : Label) → Fragment
 KeepsLetter done =
-    Is (Alu Cmp Rax (Imm (pos 0))) ▹ RefersToLabel (JumpIf NotEqual) done ▹ StoresLetter ▹ Binds done ▹ GoesBack
+    Is (Alu Cmp Rax (Imm (pos 16))) ▹ RefersToLabel (JumpIf Above) done ▹ StoresLetter ▹ Binds done ▹ Is Ret
 
+-- The letter's place is in `r11`, which a call leaves alone.
 abbrev pub ReceiveCode : Fragment
-ReceiveCode = WithLabel λ done. TakesLetter ▹ Asks (pos 0x11) ▹ KeepsLetter done
-
-abbrev pub SendCode : Fragment
-SendCode = GivesLetter ▹ Asks (pos 0x10) ▹ GoesBack
-
-abbrev pub CloseCode : Fragment
-CloseCode = TakesHandle ▹ Asks (pos 0x12) ▹ GivesAnswer ▹ Is Ret
-
--- No process has a handle with this number, so the kernel does nothing. Where the message is stays in `r11`, and its size in
--- `rsi`.
-abbrev pub ReportCode : Fragment
-ReportCode =
-    Is (Mov R11 (Reg Rdi)) ▹ Is (Mov Rdi (Imm (negsuc 0))) ▹ Asks (pos 0x12) ▹ GivesAnswer ▹ Is Ret
+ReceiveCode = WithLabel λ done. Is (Mov R11 (Reg Rsi)) ▹ Asks (pos 0x11) ▹ KeepsLetter done

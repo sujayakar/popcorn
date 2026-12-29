@@ -1,11 +1,12 @@
 -- What compiled code in a process asks of the kernel. It does so by `ud2`, with the number of the call in `rax`, as
 -- `../../stubs/src/lib.rt` has it.
 
-from PopcornModel.X86 use listed
-from PopcornUserCalls.Goal use nowhere
+from PopcornModel.X86 use pick_call
+from PopcornUserCalls.Goal use bytes_of
 from PopcornUserCalls.Rows use
-    answer_for, close_name, letter_size, receive_name, report_name, send_name, user_calls
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+    answer_for, close_name, connect_name, letter_size, receive_name, report_name, send_name, spawn_name, user_calls,
+    wait_name
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from Prim.Native.String use String
 from Rattle.x86_processor.specs.Instruction use
     Host as Chip, MayRun, Registers, at_first, decode_code, has_byte, is_code
@@ -28,7 +29,7 @@ from X86.State.Regs use Gpr
 from X86.Std.Fin use first
 from X86.Syntax.Instr use Instr
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -38,16 +39,13 @@ word_in registers it = toNat (Table.get registers.gpr it)
 
 -- ## Letters
 
-abbrev pub bytes_of : ℕ → List ℕ
-bytes_of number = listed 8 λ i. number / 2 ^ (8 * i) % 256
-
--- As a letter would have it, if it had these four words
+-- The four words that a message comes in, as the source gets them
 abbrev pub letter_in : Registers → List ℕ
 letter_in registers =
-    bytes_of (word_in registers Gpr.r10)
+    bytes_of (word_in registers Gpr.rdx)
+    ++ bytes_of (word_in registers Gpr.r10)
     ++ bytes_of (word_in registers Gpr.r8)
-    ++ bytes_of (word_in registers Gpr.rdx)
-    ++ bytes_of (word_in registers Gpr.rsi)
+    ++ bytes_of (word_in registers Gpr.r9)
 
 abbrev pub letter_at : Registers → Range
 letter_at registers = range (word_in registers Gpr.r11) letter_size
@@ -64,8 +62,11 @@ call_of name arguments sent filled = record {
 
 abbrev pub send_call : Registers → Transfer
 send_call registers =
-    call_of send_name [ word_in registers Gpr.rdi, word_in registers Gpr.rdx,
-        word_in registers Gpr.r10, word_in registers Gpr.r8 ]
+    call_of send_name
+      [
+        word_in registers Gpr.rdi, word_in registers Gpr.rsi, word_in registers Gpr.rdx,
+        word_in registers Gpr.r10, word_in registers Gpr.r8, word_in registers Gpr.r9,
+      ]
       [] []
 
 abbrev pub receive_call : Registers → Transfer
@@ -75,26 +76,31 @@ receive_call registers =
 abbrev pub close_call : Registers → Transfer
 close_call registers = call_of close_name [ word_in registers Gpr.rdi ] [] []
 
--- A panic's message comes with a handle that no process has.
+abbrev pub connect_call : Transfer
+connect_call = call_of connect_name [] [] []
+
+-- It gives no pages.
+abbrev pub spawn_call : Registers → Transfer
+spawn_call registers =
+    call_of spawn_name
+      [
+        word_in registers Gpr.rdi, word_in registers Gpr.rsi, 0, word_in registers Gpr.r10,
+        word_in registers Gpr.r8,
+      ]
+      [] []
+
+abbrev pub finds_spawn : Registers → (bytes : ℕ → ℕ) → Option Transfer
+finds_spawn registers _ =
+    cond (eqb (word_in registers Gpr.rdx) 0) (some (spawn_call registers)) none
+
+abbrev pub wait_call : Registers → Transfer
+wait_call registers = call_of wait_name [ word_in registers Gpr.rdi ] [] []
+
+-- For a panic's message. The kernel ends the process here.
 abbrev pub report_call : Registers → Transfer
 report_call registers =
     call_of report_name [ word_in registers Gpr.rsi ]
-      [ range (word_in registers Gpr.r11) (word_in registers Gpr.rsi) ] []
-
-abbrev pub closing_call : Registers → Transfer
-closing_call registers =
-    cond (eqb (word_in registers Gpr.rdi) nowhere) (report_call registers) (close_call registers)
-
--- The source has one word for what goes with the letter, and the kernel gets two. So the second has to follow from the
--- first. Nor does the source say the message's last two words.
-abbrev pub passes_as_said : Registers → Bool
-passes_as_said registers =
-    (eqb (word_in registers Gpr.rdx) 0
-      || eqb (word_in registers Gpr.rsi + 1) (word_in registers Gpr.rdx))
-    && (eqb (word_in registers Gpr.r9) 0 && eqb (word_in registers Gpr.rbx) 0)
-
-abbrev pub finds_letter : Registers → (bytes : ℕ → ℕ) → Option Transfer
-finds_letter registers _ = cond (passes_as_said registers) (some (send_call registers)) none
+      [ range (word_in registers Gpr.rdi) (word_in registers Gpr.rsi) ] []
 
 -- ## The services
 
@@ -122,14 +128,21 @@ mod _ (image : Image) (taking : Taking) where
   abbrev pub is_panic : Registers → Bool
   is_panic registers = has_byte image (toNat registers.rip + 2) 0x0F
 
-  -- `ud2` is also for what the source never does.
+  -- `ud2` is also for what the source never does. The number 0 is for a process that is out of stack.
   abbrev pub service_for : Registers → (number : ℕ) → Service
-  service_for registers number = cond (eqb number 0x10) (finds_transfer (finds_letter registers)) (
-      cond (eqb number 0x11 && eqb (toNat registers.rip) taking.asks_at)
-        (asks_for (receive_call registers))
-        (cond (eqb number 0x12) (asks_for (closing_call registers)) (
-          cond (eqb number 0) (ends_process (exited (word_in registers Gpr.rdi % 256)))
-            (cond (eqb number 1) (ends_process overflowed) (ends_process panicked)))))
+  service_for registers = pick_call (ends_process panicked) [
+    (0x10, asks_for (send_call registers)),
+    (0x11,
+        cond (eqb (toNat registers.rip) taking.asks_at) (asks_for (receive_call registers))
+          (ends_process panicked)),
+    (0x12, asks_for (close_call registers)),
+    (0x13, asks_for connect_call),
+    (0x14, finds_transfer (finds_spawn registers)),
+    (0x15, asks_for (wait_call registers)),
+    (0x18, ends_process (exited (word_in registers Gpr.rdi % 256))),
+    (1, asks_for (report_call registers)),
+    (0, ends_process overflowed),
+  ]
 
   abbrev pub process_service : Registers → Option Service
   process_service registers =
@@ -153,7 +166,7 @@ mod _ (image : Image) (taking : Taking) where
     pub rip : toNat after.rip ≡ taking.done_at
     pub rax : word_in after Gpr.rax ≡ result
     pub rsp : Table.get after.gpr Gpr.rsp ≡ Table.get before.gpr Gpr.rsp
-    pub rcx : Table.get after.gpr Gpr.rcx ≡ Table.get before.gpr Gpr.rcx
+    pub rbx : Table.get after.gpr Gpr.rbx ≡ Table.get before.gpr Gpr.rbx
     pub rbp : Table.get after.gpr Gpr.rbp ≡ Table.get before.gpr Gpr.rbp
     pub r12 : Table.get after.gpr Gpr.r12 ≡ Table.get before.gpr Gpr.r12
     pub r13 : Table.get after.gpr Gpr.r13 ≡ Table.get before.gpr Gpr.r13
@@ -162,12 +175,14 @@ mod _ (image : Image) (taking : Taking) where
     pub copies_forward : after.flags.df ≡ false
     pub resumes : after.resumes ≡ false
 
-  -- `rax` has the kernel's number. The stub makes of that what the source gets.
+  -- `rax` has the kernel's number, and as an `i64` that is what the source gets.
   pub data Resumes (before : Registers) : ℤ → Registers → Type 0 where
     goes_on : (number : ℕ)
+        → number < 2 ^ 64
         → is_receiving before ≡ false
         → Resumes before (answer_for number) (with_result before (toNat before.rip + 2) number)
     has_taken : {number : ℕ} {after : Registers}
+        → number < 2 ^ 64
         → is_receiving before ≡ true
         → HasTaken before number after
         → Resumes before (answer_for number) after

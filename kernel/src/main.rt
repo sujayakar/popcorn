@@ -1,7 +1,7 @@
 //! The kernel. It runs in ring 0, on every core that `../boot` sets up, and there is one of it.
 //!
-//! It asks for the machine code of a process, runs that in ring 3 next to two processes that are proved, and
-//! prints what the first of them has written.
+//! It asks for the machine code of a process. Then it runs init in ring 3, which may run that, and at the end it says how
+//! init has ended.
 
 #![total]
 #![targets("x86_64-linux")]
@@ -10,7 +10,6 @@ mod image;
 mod kept;
 mod memory;
 mod objects;
-mod programs;
 mod registers;
 mod report;
 mod serial;
@@ -20,18 +19,19 @@ mod turns;
 mod typing;
 
 use core::mem::forget_linear;
-use kept::{Kept, PAGE};
+use kept::Kept;
 use ledger::Part;
 use memory::MEMORY;
-use objects::{Fault, Slot};
+use objects::Slot;
 use os::session::{self, Session};
 use os::threads::{self, Work};
 use shared::{SHARED, Shared};
+use system::process::Ending;
 
 ghost { from Rattle.ledger.specs.Held use first_held, slot };
 ghost { from Rattle.ledger.specs.Cells use Shows };
 
-/// The first core stops after so much work. It counts one for each time that it goes through all the processes,
+/// The first core stops once init has ended, or after so much work. It counts one for each time that it goes through all the processes,
 const WORK: usize = 300_000;
 
 /// and this much for each turn of one in ring 3, which may take 50 ms. So the end comes after
@@ -44,63 +44,66 @@ const SHIFT: usize = 1 << 62;
 /// `../klink` calls this on the first core, and reports the result to QEMU.
 fn main() -> u8
     always io { specs.Keeps {0} io.log }
-    ensures io { (result ≡ 0) × specs.IsDone io.log }
+    ensures io { specs.IsDone result io.log }
 {
     let mut console = session::start();
     serial::start(&mut console);
     serial::write(
         &mut console,
-        "Two proved processes are ready. Type the machine code of a third, in hex:\n".as_bytes(),
+        "Type the machine code of a process, in hex, for init to run:\n".as_bytes(),
     );
     let typed = typing::read_code(&mut console);
-    let (first, fault) = run(Kept::first(typed));
-    report::write(&mut console, &first_page(&first), fault);
+    let init = run(Kept::init(typed));
+    let code = report::write(&mut console, how_ended(&init));
     console.end();
-    0
+    code
 }
 
 /// Runs it, with all the processes that it makes, on all the cores. This gives what it is in the end.
 ///
 /// Only the first call can have the memory for that. If there were another, no process would have a turn.
-fn run(first: Kept) -> (Option<Kept>, Option<Fault>)
-    requires starts { first ≡ first_held first.programs }
+fn run(init: Kept) -> Option<Kept>
+    requires starts { init ≡ first_held init.programs }
     requires io { 0 < length io.old }
     always io { specs.Keeps {0} io.log }
-    ensures shows { specs.IsLast this-call.ends first.programs result.0 }
+    ensures shows { specs.IsLast this-call.ends init.programs result }
 {
-    let Some(memory) = MEMORY.take() else { return (Some(first), None) };
+    let Some(memory) = MEMORY.take() else { return Some(init) };
     let mut part = Part::nothing();
     let mut others = Part::nothing();
     if !ledger::open(&mut part, &mut others) {
-        return (Some(first), None);
+        return Some(init);
     }
     if let Err(unused) = SHARED.set(memory.open(others)) {
         // Nobody else sets it.
         unsafe { forget_linear(unused) };
     }
-    let Some(shared) = SHARED.get() else { return (Some(first), None) };
-    let mut slot = Slot { at: 0, body: Some(first), part };
+    let Some(shared) = SHARED.get() else { return Some(init) };
+    let mut slot = Slot { at: 0, body: Some(init), part };
     if let Some(core) = shared.core() {
         rounds(&mut slot, shared, &mut core.session);
         shared.give_core(core);
     }
     let Slot { at: _, body, mut part } = slot;
     part.know();
-    (body, shared.first_fault())
+    body
 }
 
-fn rounds(first: &mut Slot, shared: &Shared, session: &mut Session)
+fn rounds(init: &mut Slot, shared: &Shared, session: &mut Session)
     requires { session.old.id ≢ 1 }
     ensures { session.new.id ≡ session.old.id }
-    ensures { first.new.at ≡ first.old.at }
-    ensures same_programs { specs.HasSamePrograms first.new.body first.old.body }
+    ensures { init.new.at ≡ init.old.at }
+    ensures same_programs { specs.HasSamePrograms init.new.body init.old.body }
 {
     let mut work = 0;
     for _ in 0..WORK {
         // Another core may have nothing to do yet.
         threads::start::<Helper>();
-        if turns::turn(first, shared, session) {
+        if turns::turn(init, shared, session) {
             work += TURN;
+        }
+        if let Some(kept) = &init.body && !kept.process.is_running() {
+            return;
         }
         work += 1 + TURN * turns::round(shared, session);
         if work >= WORK {
@@ -123,16 +126,10 @@ impl Work for Helper {
     }
 }
 
-/// Its first page, unless it has ended.
-fn first_page(first: &Option<Kept>) -> Option<[u64; PAGE]>
-    ensures { specs.seen_page result ≡ specs.page_shown first.now }
+/// This is nothing while it runs.
+fn how_ended(init: &Option<Kept>) -> Option<Ending>
+    ensures { specs.seen_ending result ≡ specs.how_ended init.now }
 {
-    let Some(kept) = first else { return None };
-    if !kept.process.is_running() {
-        return None;
-    }
-    match kept.pages.get(0) {
-        Some(page) => Some(page.words),
-        None => Some([0; PAGE]),
-    }
+    let Some(kept) = init else { return None };
+    if kept.process.is_running() { None } else { Some(kept.process.ending()) }
 }

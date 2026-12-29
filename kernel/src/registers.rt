@@ -1,17 +1,17 @@
 //! The registers of a process that isn't running, and what such a process asks for.
 //!
-//! It asks with `ud2`, an instruction that always traps. `rax` has the call's number, from 0x10 on, and rdi,
-//! rsi, rdx, r10, r8, r9 and rbx have the words 1 to 7. The answer is in the same registers.
+//! It asks with `ud2`, an instruction that always traps. `rax` has the call's number, and rdi, rsi, rdx, r10, r8 and r9
+//! have what else it says. The answer is a number in `rax`. A message that it receives is in the last four of those.
 
-use crate::image::{R8, R9, R10, RAX, RBX, RDI, RDX, REGISTERS, RIP, RSI, RSP, START, TOP, VECTOR};
-use crate::objects::Fault;
-use crate::programs::LISTENS;
-use compiled::{FIRST_HALF, SECOND_HALF};
+use crate::image::{R8, R9, R10, RAX, RDI, RDX, REGISTERS, RIP, RSI, RSP, START, TOP, VECTOR};
 use system::asking::{Answer, Ask};
-use system::process::{Budget, Estate};
+use system::process::{Budget, Ending, Estate};
 
 /// How many words of code can be typed.
 pub const TYPED: usize = 32;
+
+/// The program of the first process. What is typed is number 0, and then come those of `../../compiled`.
+pub const INIT: u64 = 1;
 
 /// The trap of an undefined instruction.
 const CALL: u64 = 6;
@@ -46,12 +46,7 @@ impl Registers {
         requires { i < 16384 }
         ensures { result ≡ specs.words_of (specs.code_of (specs.seen self.now)) i }
     {
-        match self.program {
-            0 => word_or_zero(&self.typed, i),
-            1 => word_or_zero(&LISTENS, i),
-            2 => if i < 8192 { word_or_zero(&FIRST_HALF, i) } else { word_or_zero(&SECOND_HALF, i - 8192) },
-            _ => 0,
-        }
+        if self.program == 0 { word_or_zero(&self.typed, i) } else { compiled::word_of(self.program - 1, i) }
     }
 
     pub fn word(&self, at: usize) -> u64
@@ -75,39 +70,37 @@ impl Registers {
         self.word(VECTOR) != TIMER
     }
 
-    /// What it has stopped on, unless that is a call.
-    pub fn fault(&self) -> Option<Fault> {
-        let trap = self.word(VECTOR);
-        if trap == CALL || trap == TIMER { None } else { Some(Fault { trap, at: self.word(RIP) }) }
-    }
-
     /// What it has stopped for.
     pub fn ask(&self) -> Ask<Registers>
         ensures { specs.to_ask specs.seen result ≡ specs.asks (specs.seen self.now) }
     {
         if self.word(VECTOR) != CALL {
-            return Ask::Exit;
+            return Ask::Crash;
         }
         match self.word(RAX) {
             0x10 => {
-                let passed = if self.word(RDX) == 0 { None } else { Some(self.word(RSI) as usize) };
-                let words = [self.word(R10), self.word(R8), self.word(R9), self.word(RBX)];
+                let words = [self.word(RDX), self.word(R10), self.word(R8), self.word(R9)];
+                let passed = match self.word(RSI) {
+                    0 => None,
+                    more => Some((more - 1) as usize),
+                };
                 Ask::Send { handle: self.word(RDI) as usize, words, passed }
             }
             0x11 => Ask::Receive { handle: self.word(RDI) as usize },
             0x12 => Ask::Close { handle: self.word(RDI) as usize },
             0x13 => Ask::Connect,
             0x14 => {
-                let budget = Budget { pages: self.word(R10) as usize, slots: self.word(R8) as usize };
-                let pages = (self.word(RSI) % 0x1_0000) as u16;
-                let handles = (self.word(RDX) % 0x1_0000) as u16;
                 let registers = Registers::starting(self.typed, self.word(RDI));
+                let handles = (self.word(RSI) % 0x1_0000) as u16;
+                let pages = (self.word(RDX) % 0x1_0000) as u16;
+                let budget = Budget { pages: self.word(R10) as usize, slots: self.word(R8) as usize };
                 Ask::Spawn { registers, estate: Estate { pages, handles, budget } }
             }
             0x15 => Ask::Wait { child: self.word(RDI) as usize },
             0x16 => Ask::Allocate { place: self.word(RDI) as usize },
             0x17 => Ask::Free { place: self.word(RDI) as usize },
-            _ => Ask::Exit,
+            0x18 => Ask::Exit { status: (self.word(RDI) % 0x100) as u8 },
+            _ => Ask::Crash,
         }
     }
 
@@ -116,36 +109,31 @@ impl Registers {
         ensures { specs.seen self.new ≡ specs.resumed (specs.seen self.old) (specs.to_answer answer) }
     {
         let next = self.word(RIP).wrapping_add(2);
-        let status = match answer {
-            Answer::Done => 0,
-            Answer::Refused => 1,
-            Answer::Closed => 2,
-            Answer::Opened { sender, receiver } => {
-                self.set(RDI, sender as u64);
-                self.set(RSI, receiver as u64);
-                0
-            }
-            Answer::Spawned { child } => {
-                self.set(RDI, child as u64);
-                0
-            }
-            Answer::Received { words, passed } => {
-                self.set(R10, words[0]);
-                self.set(R8, words[1]);
-                self.set(R9, words[2]);
-                self.set(RBX, words[3]);
-                if let Some(handle) = passed {
-                    self.set(RSI, handle as u64);
-                    self.set(RDX, 1);
-                } else {
-                    self.set(RDX, 0);
-                }
-                0
-            }
-        };
-        self.set(RAX, status);
+        if let Answer::Received { words, .. } = answer {
+            self.set(RDX, words[0]);
+            self.set(R10, words[1]);
+            self.set(R8, words[2]);
+            self.set(R9, words[3]);
+        }
+        self.set(RAX, number_of(answer));
         self.set(VECTOR, TIMER);
         self.set(RIP, next);
+    }
+}
+
+/// What the kernel answers, as one number. No other answer is as large as the first two.
+fn number_of(answer: Answer) -> u64
+    ensures { result ≡ specs.answer_number (specs.to_answer answer) }
+{
+    match answer {
+        Answer::Refused => u64::MAX,
+        Answer::Closed => u64::MAX - 1,
+        Answer::Done | Answer::Received { passed: None, .. } => 0,
+        Answer::Received { passed: Some(handle), .. } => (handle as u64).wrapping_add(1),
+        Answer::Opened { sender, receiver } => (sender as u64).wrapping_add((receiver as u64).wrapping_mul(16)),
+        Answer::Spawned { child } => child as u64,
+        Answer::Ended { ending: Ending::Exited { status } } => status as u64,
+        Answer::Ended { ending: Ending::Crashed } => 256,
     }
 }
 
