@@ -80,7 +80,7 @@ image_theorem = rule(
             aspects = [_caches],
         ),
         "code": attr.label_keyed_string_dict(doc = "What ulink makes of those.", allow_files = True),
-        "game": attr.string(mandatory = True, doc = "The module of `//user/games` that has the game's rules."),
+        "game": attr.string(mandatory = True, doc = "One of those in `theorem.py`."),
         "init": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "kernel": attr.label(mandatory = True, doc = "Its rattle_object.", aspects = [_caches]),
         "klink": attr.label(mandatory = True, aspects = [_caches]),

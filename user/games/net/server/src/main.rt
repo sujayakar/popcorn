@@ -1,0 +1,208 @@
+//! The server that keeps the network card. Whoever sends a number in a datagram gets what the guest makes of it, if that is
+//! even. The machine has the address 10.0.2.15, and this listens at port 4444.
+//!
+//! It is proved that it only sends what `IsAnswer` in `../../../src/Answers.antt` allows, whatever arrives and whatever the
+//! guest says.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.os.specs use Own };
+ghost { from PopcornGames.Keeper use server_one };
+ghost { from PopcornGames.Fair use IsFairAtLast };
+ghost { from RattleDescriptions.Io.Sessions use all_calls };
+
+use keeper::{hear, tell};
+use lines::line_of;
+use ne2000::{FIRST, LAST, NEXT, acknowledge, free, next_page, send_frame, start, take};
+use os::{Page, Refusal, Right, listen};
+
+/// Init has started it with these.
+const CARD: Right = Right { place: 3 };
+const LINE: Right = Right { place: 4 };
+
+/// How a frame starts that has its protocols, from where it says what is in it.
+const REQUEST: [u8; 10] = [8, 6, 0, 1, 8, 0, 6, 4, 0, 1];
+const INTERNET: [u8; 3] = [8, 0, 0x45];
+
+const DATAGRAM: u8 = 17;
+
+/// This machine, and the port 4444
+const ADDRESS: [u8; 4] = [10, 0, 2, 15];
+const PORT: [u8; 2] = [0x11, 0x5c];
+
+fn main() -> u8
+    always io { Own specs.IsFair io.log }
+    ensures io { IsFairAtLast specs.its_game server_one result (all_calls io.log) }
+{
+    // This ends with the guest, or if the kernel refuses it something.
+    let _ = serve();
+    0
+}
+
+/// Answers whatever arrives, and then waits for the card to say that there is more.
+fn serve() -> Result<(), Refusal>
+    always io { Own (specs.IsFairFrom io.old) io.log }
+{
+    let mut page = Page { bytes: [0; 4096] };
+    let mut next = NEXT;
+    start(CARD)?;
+    loop {
+        acknowledge(CARD)?;
+        while next_page(CARD)? != next {
+            take(CARD, next, &mut page)?;
+            answer(&page)?;
+            next = go_on(&page)?;
+        }
+        listen(LINE)?;
+    }
+}
+
+/// Gives the frame's pages back to the card, and says where the next one starts.
+fn go_on(page: &Page) -> Result<u8, Refusal>
+    always io { Own (specs.IsFairFrom io.old) io.log }
+    ensures io { specs.StillServes io.old io.new }
+{
+    let next = page.bytes[1];
+    if next < FIRST || next >= LAST {
+        // There is no telling where the frames are.
+        start(CARD)?;
+        return Ok(NEXT);
+    }
+    // The card fills the pages up to the one that it has got back last.
+    let last = if next == FIRST { LAST - 1 } else { next - 1 };
+    free(CARD, last)?;
+    Ok(next)
+}
+
+/// Answers this frame, if it is for this machine and makes sense.
+fn answer(page: &Page) -> Result<(), Refusal>
+    always io { Own (specs.IsFairFrom io.old) io.log }
+    ensures io { specs.StillServes io.old io.new }
+{
+    if has(page, 12, &REQUEST, 10) && has(page, 38, &ADDRESS, 4) {
+        return send_frame(CARD, &here(page));
+    }
+    if !(has(page, 12, &INTERNET, 3) && at(page, 23) == DATAGRAM && has(page, 30, &ADDRESS, 4) && has(page, 36, &PORT, 2)) {
+        return Ok(());
+    }
+    tell([number_in(page), 0, 0, 0])?;
+    let Some([number, _, _, _]) = hear() else { return Err(Refusal::Closed) };
+    if number % 2 != 0 {
+        return Ok(());
+    }
+    send_frame(CARD, &datagram(page, line_of(number)))
+}
+
+// ---- What has arrived
+
+/// A byte of the frame, which starts behind four of the card's.
+#[total]
+fn at(page: &Page, i: usize) -> u8
+    requires { i < 60 }
+{
+    page.bytes[4 + i]
+}
+
+/// Whether the frame has these bytes there. This also gets how many it is, since a slice's `len` is generic, and `ulink`
+/// doesn't take that yet.
+#[total]
+fn has(page: &Page, from: usize, bytes: &[u8], count: usize) -> bool
+    requires { (length bytes.now ≡ count) × (from + count ≤ 60) }
+{
+    for i in 0..count {
+        if at(page, from + i) != bytes[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The number that the datagram starts with. It has at most 15 digits.
+#[total]
+fn number_in(page: &Page) -> u64 {
+    // Its header has eight bytes.
+    let end = (at(page, 39) as usize) + 34;
+    let mut number: u64 = 0;
+    for i in 42..57 {
+        let byte = at(page, i);
+        if i >= end || byte < 48 || byte > 57 {
+            break;
+        }
+        number = number.wrapping_mul(10).wrapping_add((byte - 48) as u64);
+    }
+    number
+}
+
+// ---- What is sent
+
+/// Tells whoever has asked for this address that it is here.
+#[total]
+fn here(page: &Page) -> [u8; 60]
+    ensures { specs.IsAnswer result }
+{
+    [
+        at(page, 6), at(page, 7), at(page, 8), at(page, 9), at(page, 10), at(page, 11),
+        0x52, 0x54, 0, 0x12, 0x34, 0x56,
+        8, 6, 0, 1, 8, 0, 6, 4, 0, 2,
+        0x52, 0x54, 0, 0x12, 0x34, 0x56,
+        10, 0, 2, 15,
+        at(page, 22), at(page, 23), at(page, 24), at(page, 25), at(page, 26), at(page, 27), at(page, 28),
+        at(page, 29), at(page, 30), at(page, 31),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+/// A datagram to whoever has sent this one, with a line that they get.
+#[total]
+fn datagram(page: &Page, line: [u64; 3]) -> [u8; 60]
+    requires { specs.IsEvenLine line }
+    ensures { specs.IsAnswer result }
+{
+    let [count, a, b] = line;
+    let [high, low] = checksum(page, 28 + count);
+    let text = text_of(a, b);
+    [
+        at(page, 6), at(page, 7), at(page, 8), at(page, 9), at(page, 10), at(page, 11),
+        0x52, 0x54, 0, 0x12, 0x34, 0x56,
+        8, 0, 0x45, 0, 0, 28 + count as u8,
+        0, 0, 0, 0, 64,
+        DATAGRAM, high, low,
+        10, 0, 2, 15,
+        at(page, 26), at(page, 27), at(page, 28), at(page, 29),
+        0x11, 0x5c, at(page, 34), at(page, 35),
+        0, 8 + count as u8, 0, 0,
+        text[0], text[1], text[2], text[3], text[4], text[5], text[6], text[7], text[8], text[9], text[10],
+        text[11], text[12], text[13], text[14], text[15], text[16], text[17],
+    ]
+}
+
+/// Of the Internet Protocol's header, for a datagram of this size
+#[total]
+fn checksum(page: &Page, size: u64) -> [u8; 2]
+    requires { size < 65536 }
+{
+    let from = pair(10, 0) + pair(2, 15);
+    let to = pair(at(page, 26), at(page, 27)) + pair(at(page, 28), at(page, 29));
+    let sum = pair(0x45, 0) + size + pair(64, DATAGRAM) + from + to;
+    let sum = sum % 65536 + sum / 65536;
+    let sum = sum % 65536 + sum / 65536;
+    (!(sum as u16)).to_be_bytes()
+}
+
+#[total]
+fn pair(high: u8, low: u8) -> u64
+    ensures { result < 65536 }
+{
+    256 * high as u64 + low as u64
+}
+
+/// The line's bytes. Zeros fill up the frame.
+#[total]
+fn text_of(a: u64, b: u64) -> [u8; 18]
+    ensures { result ≡ (specs.bytes_of a ++ specs.bytes_of b) ++ [ 0, 0 ] }
+{
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.to_le_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.to_le_bytes();
+    [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, 0, 0]
+}

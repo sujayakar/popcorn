@@ -13,7 +13,7 @@ ffc2 b810000000 0f0b ebf5
 
 Init starts a driver for the screen, a server, and your code, which can send the server requests. Init checks each number that the server answers with, and has the driver show it. If a check fails, init exits with status 1. It is proved that you can't get there. **Whatever code is on the disk for you, init never aborts, and the screen shows nothing but lines with even numbers.** Nor need the rest of the disk be right: init checks the server and the driver by their SHA-256 before it runs them.
 
-It isn't a whole microkernel yet. There are drivers for the serial port and for the disk, but none for a network card. Init, the drivers and the server are compiled from Rattle, and run in ring 3 the same way as your code.
+There are drivers for the serial port, the disk and a network card. Init, the drivers and the servers are compiled from Rattle, and run in ring 3 the same way as your code.
 
 ## Running it
 
@@ -22,7 +22,7 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, Python 3, QEMU 9 or la
 ```sh
 ./setup.sh         # get our fork of Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
-./run.sh --game gate   # the same with another game, or with `driver` or `files`
+./run.sh --game gate   # the same with another game, or with `driver`, `files` or `net`
 ./run.sh --guest FILE  # with the machine code in this file, rather than asking for it
 ./run.sh --unverified  # the same without the kernel's proofs, but the proofs of its programs and their linker are checked
 bazel build //...  # check our proofs
@@ -35,7 +35,7 @@ The first build also builds the proof checker and our linkers, and checks the lo
 
 ## Breaking it
 
-Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are four games. In two of them you are next to a server that computes:
+Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are five games. In two of them you are next to a server that computes:
 
 | | The server | Init aborts if it hears of, and the screen never shows |
 |---|---|---|
@@ -51,10 +51,22 @@ In the third, [`driver`](user/games/driver), **you are the driver**. Your proces
 31ff be02000000 b811000000 0f0b 49ba796f752061726520 49b8206472697665722e 31ff 31f6 ba10000000 b81a000000 0f0b ebcc
 ```
 
-In the fourth, [`files`](user/games/files), you are next to **a server that keeps the disk**. You have the serial port, and may ask the server for a file, 32 bytes at a time. There is also a secret on the disk, from its sector 8192 on, and you win if the disk ever reads that, or is told to do anything but read. It is proved that this never happens in any of the games, whatever you ask for. The same goes for init, which reads the programs. The file is [the rules of this game](user/games/src/Files.antt), and this prints it:
+In the fourth, [`files`](user/games/files), you are next to **a server that keeps the disk**. You have the serial port, and may ask the server for a file, 32 bytes at a time. There is also a secret on the disk, from its sector 8192 on, and you win if the disk ever reads that, or is told to do anything but read. It is proved that this never happens in any of the games, whatever you ask for. The same goes for init, which reads the programs. [These are the rules](user/games/src/Keeper.antt). The file is [what they say of the disk and the other devices](user/games/src/Machine.antt), and this prints it:
 
 ```
 31ff be01000000 ba01000000 41ba02000000 b81a000000 0f0b 31ff 31f6 4889da b810000000 0f0b bf08000000 31f6 b811000000 0f0b 4885d2 7458 4989d4 4d89d5 4d89c6 4d89cf 31ff be02000000 b811000000 0f0b 31ff 31f6 ba10000000 4d89e2 4d89e8 b81a000000 0f0b 31ff be02000000 b811000000 0f0b 31ff 31f6 ba10000000 4d89f2 4d89f8 b81a000000 0f0b ffc3 eb87 31ff b818000000 0f0b
+```
+
+In the fifth, [`net`](user/games/net), you are next to **a server that keeps the network card**. The machine is at 10.0.2.15. Whoever sends a number to its UDP port 4444 gets an answer from you: the server passes the number on to you, and sends back what you say. You win if the card ever sends anything but where the machine is, as an answer by ARP, or a line as in the first game, with an even number. It is proved that this never happens, whatever you say and whatever arrives, so the server only sends your answer if that is even. This one doubles the numbers:
+
+```
+bf08000000 31f6 b811000000 0f0b 4801d2 31ff 31f6 b810000000 0f0b ebe2
+```
+
+`run.sh` passes on what is sent to port 4444 of your own machine. The game only lasts until time is up, which is half a minute or so. Until then, this shows `42` in another terminal:
+
+```sh
+echo 21 | nc -u -w1 127.0.0.1 4444
 ```
 
 The kernel itself writes nothing to the screen. How init has ended is the machine's exit status, and `run.sh` puts that into words: 0 if init exited with status 0, 1 if it aborted, 2 if it crashed, and 3 if it still ran when time was up. In QEMU that is after half a minute to two minutes, by what the processes do.
@@ -80,6 +92,7 @@ The kernel itself writes nothing to the screen. How init has ended is the machin
 | `0x1c` | stop | the child `rdi`, and all processes that come of it. It still has to be waited for, and its exit status is then 257 | 0 |
 | `0x1d` | load | the page of yours that starts at the address `rsi`, as page `rdi` of the 32 that the next child's code has. Each takes one page of your budget, which comes back with the child | 0 |
 | `0x1e` | fill | the page of yours that starts at the address `rdx`, with 4096 bytes from the port at `rsi` in the range that right `rdi` is for | 0 |
+| `0x1f` | pour | the first `rdx` words of the page of yours that starts at the address `rsi`, and at most 512, to ports in the range that right `rdi` is for, with nothing in between. The lowest byte of a word is what to write, and the next one says which port of the range that goes to. The others are 0 | 0 |
 
 The answer is -1 if the call is refused, and -2 if the channel's other end is gone. For a message, `receive` answers with 32 times its place among the handles, plus 0, or one more than the handle that came along. If no process can send on the handle at place n any more, it answers -512 - n, and if the line that right n is for has rung, -1024 - n. If there is more than one of these, the lowest handle comes first, and lines come last. Anything else that traps is a crash, and ends the process. A page of a child's code that nobody has loaded is all zeros. Handle 0 is yours at the start, and sends to the server. Outside the `driver` game you have no right to any port. In that, right 0 is for the port, right 1 for its line, and you have no handle. So the code above counts up in `edx`, sends that, and starts again.
 
@@ -142,7 +155,7 @@ Those with one server need even less: [`OneServer.antt`](user/games/src/OneServe
 
 And the machine gets to its end, whatever the processes do. By `finishes` in the same file, there is no run that goes on forever in which neither the kernel writes to the port that ends the machine, nor a process tries something the model leaves out. This asks for three things: the machine is fair, so nothing that can happen is put off forever; the timer's interrupt is taken even if a process keeps delaying it; and a processor that is told to reset gets up at some time after that. That the kernel tells each one so, before it counts on it, is proved. The proof is by contradiction, so it doesn't say when the end comes.
 
-The other points hold until the kernel writes to that port. In the `driver` and `files` games you have the serial port, so there is nothing to say about the screen. For those the last theorem is `init_never_aborts` or `only_reads_the_disk` in place of `shows_only_lines`: it says all but that of what comes next, and only needs the proof of init, or of init and the server. By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, and [the disk is only read](#what-the-disk-is-told), whatever code is yours. That one also needs the proofs of the driver and the server, and supposes one thing [about the disk](#what-the-disk-may-hold).
+The other points hold until the kernel writes to that port. In the `driver`, `files` and `net` games you have the serial port, so there is nothing to say about the screen. For those the last theorem is `init_never_aborts`, `only_reads_the_disk` or `only_sends_answers` in place of `shows_only_lines`: it says all but that of what comes next, and only needs the proof of init, or of init and the server. The last two also say [what the card sends](#what-the-card-sends). By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, and [the disk is only read](#what-the-disk-is-told), whatever code is yours. That one also needs the proofs of the driver and the server, and supposes one thing [about the disk](#what-the-disk-may-hold).
 
 How the proof goes, from the top of the kernel down:
 
@@ -177,6 +190,14 @@ What a disk does when a byte is written to one of its eight ports depends on tho
 
 That this is how a disk takes its bytes is an assumption, like the x86 model for the processor, and only matters for this one statement.
 
+### What the card sends
+
+The card is an NE2000, which QEMU has and which needs only ports. It has 16 KiB of memory of its own. To send a frame, the driver writes it there, a byte at a time, says where it is and how long, and gives a command. So what one byte makes the card send depends on many before it, and frames that arrive go to the same memory in between. [`Ne2000.antt`](user/play/src/Ne2000.antt) has a model of all that. It says which whole scripts of writes a driver may use, and proves of any number of these, in any order, that the card only sends the frames that the scripts say, whatever arrives and whatever is read.
+
+That is why there is `pour`: it does all writes of a script in one go, and the model of the kernel has them as one step. Even if the driver is stopped halfway through its work, the card never sees half a script.
+
+[`OnlyAnswers`](whole/shows/src/Network.antt) says of all that the machine does at the card's ports that every frame the card then sends is an answer as [`Answers.antt`](user/games/src/Answers.antt) spells it out, byte by byte. This is so if the card is as it is after a reset, so that no frame goes into its memory before the driver has said where. And it is as true as the model of the card is, which is an assumption like that of the disk. It includes that an arriving frame stays in the part of the memory that the driver has set aside for those.
+
 ### The assumption about Rattle
 
 There is one, `RattleIsVerified` in [`Builds.antt`](toolchain/specs/Builds.antt): **each file that Rattle writes is what Rattle's source is proved to write**. For an executable that is `IsBuiltFrom`, and for an object `Compiles`, both from Rattle's own contracts. We use it six times: for the two linkers' executables, and for the objects of the kernel, init, the server and the driver.
@@ -195,6 +216,7 @@ It is only about compiling. That the kernel, its programs and the linkers keep t
 - **How numbers follow from each other.** The rules are about one message at a time. So it isn't proved that the server's answer is twice what *you* sent, only that it is even. Nor is it proved that a line shows a number that init has just heard of, only that it is one which init may hear of.
 - **That a line rings when it should.** No device interrupts a core. While a process waits for a line, the kernel asks the PC's old interrupt controller whether that is up. What the controller answers is open in the theorems, so a driver may wait forever, or be told of a line that isn't up.
 - **That the server hands out the right file.** In the `files` game it is proved what the server may do to the disk and that it only sends messages which the guest may have, but not that they are what is on the disk.
+- **That the server on the network answers.** In the `net` game it is proved what the card may send, but not that it sends anything, that it goes to whoever has asked, or that the number is twice theirs. The server fills in the checksum of the Internet Protocol, and leaves out that of UDP, which allows that. Neither is part of what is proved.
 - **That the screen shows what it is sent.** The theorem is about the bytes that the serial port is given. That there is room for them is the driver's business: it waits for the port's line before it writes, but its contract doesn't say so.
 - **That a core comes up once it is told to.** The kernel sends each core an INIT and then a start-up message, just once. That it sends the INIT is proved. But in the x86 model a start-up message may get lost, and then the core would sleep forever. So that it does come up is an assumption of the proof that the machine gets to its end. The rest holds without it. Real processors also want some time between the two messages, which `boot.S` doesn't give them.
 - **That Rattle's executable does what its source is proved to do.** This is [the assumption about Rattle](#the-assumption-about-rattle).
@@ -261,7 +283,3 @@ That needs page tables that are set up well. [`Tables.antt`](ring3/src/Tables.an
 - Of what the processor notes when a program faults, the kernel can't rely on `CR2`, `DR6`, `DR7.GD` and `DEBUGCTL` being as it left them, and doesn't use them.
 - Where the model says that it doesn't cover some behaviour, it is stuck, and the theorems say nothing about what comes next.
 - Devices write only to pages that are theirs and don't interrupt, which has to be assumed of them. The boot stub turns off the pins by which the PC's old interrupt controller could.
-
-## What is next
-
-A driver for a network card, in ring 3 and loaded from the disk like the rest.

@@ -7,11 +7,11 @@ from PopcornModel.Isolation use Each
 from PopcornModel.Names use Name
 from PopcornModel.System use
     Answer, Call, End, Ending, Estate, Message, Move, Process, Processor, Right, Side, System,
-    Use, all_read, back_from, given, halves, if_there, lend, line_in, port_in, rewrite, sender_of
+    Use, all_at, all_read, all_wrote, back_from, given, halves, if_there, lend, line_in, port_in, rewrite, poured, sender_of, wrote
 from PopcornModel.Tables use Table, add, contents, look, pick, set
 from Prim.Native.Nat use ℕ, ◌+◌
 from native.List use length
-from std.Bool use Bool, false, not, true
+from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -54,8 +54,8 @@ answered {cpu} me it = record me { registers = cpu.resume me.registers it }
 pub record Promises (cpu : Processor) : Type 1 where
   -- What may be sent on each channel
   pub May : Name → Message cpu.Words → Type 0
-  -- What may be written to each port at once
-  pub Tells : (port : ℕ) (bytes : List ℕ) → Type 0
+  -- What may be written to the ports at once, each byte with its port
+  pub Tells : (writes : List (ℕ × ℕ)) → Type 0
   -- What a device may say in one go to fill a page. That isn't up to any process, so whoever relies on it has to suppose it.
   pub Says : (bytes : List ℕ) → Type 0
   -- With what status each process may exit
@@ -198,10 +198,9 @@ mod _ {cpu : Processor} (promises : Promises cpu) where
           memory = set place (some (cpu.page_of bytes)) me.memory;
         })
 
-    abbrev pub AfterWriting : List ℕ → Option ℕ → Type 0
-    AfterWriting _ none = promises.Is self (answered me Answer.refused)
-    AfterWriting bytes (some port) =
-        promises.Tells port bytes × promises.Is self (answered me Answer.done)
+    abbrev pub AfterWriting : Option (List (ℕ × ℕ)) → Type 0
+    AfterWriting none = promises.Is self (answered me Answer.refused)
+    AfterWriting (some writes) = promises.Tells writes × promises.Is self (answered me Answer.done)
 
     abbrev pub AfterSplitting : Option (ℕ × Table Right) → Type 0
     AfterSplitting none = promises.Is self (answered me Answer.refused)
@@ -234,7 +233,9 @@ mod _ {cpu : Processor} (promises : Promises cpu) where
     AfterCall (Call.exit status) = promises.Exits self status
     AfterCall (Call.read_port right offset _) = AfterReading (port_in (look right me.rights) offset)
     AfterCall (Call.write_port right offset bytes) =
-        AfterWriting bytes (port_in (look right me.rights) offset)
+        AfterWriting (all_at bytes (port_in (look right me.rights) offset))
+    AfterCall (Call.pour right place count) =
+        AfterWriting (poured cpu count (look place me.memory) (look right me.rights))
     AfterCall (Call.fill right offset place) =
         AfterFilling place
           (if_there (look place me.memory) (port_in (look right me.rights) offset))
@@ -299,13 +300,18 @@ abbrev pub HoldsOpen :
 HoldsOpen is_open is_free handles rights =
     Each (λ (it : End). is_open it.channel ≡ true) (contents handles) × OnlyFree is_free rights
 
+-- Whether all these ports are free.
+unfoldable pub all_free : (is_free : ℕ → Bool) → (writes : List (ℕ × ℕ)) → Bool
+all_free _ [] = true
+all_free is_free ((port, _) ∷ rest) = is_free port && all_free is_free rest
+
 mod _ (is_proved is_open : Name → Bool) (is_free : ℕ → Bool) where
   -- The same promises, where some processes make none.
   abbrev pub beside_anyone : {cpu : Processor} → Promises cpu → Promises cpu
   beside_anyone promises = record {
     May = λ name message.
         When (is_open name) (PassesOpen is_open message.passed) (promises.May name message);
-    Tells = λ port bytes. When (is_free port) Unit (promises.Tells port bytes);
+    Tells = λ writes. When (all_free is_free writes) Unit (promises.Tells writes);
     Says = promises.Says;
     Exits = λ name status. When (is_proved name) (promises.Exits name status) Unit;
     Is = λ name it.
@@ -313,10 +319,19 @@ mod _ (is_proved is_open : Name → Bool) (is_free : ℕ → Bool) where
           (HoldsOpen is_open is_free it.handles it.rights);
   }
 
--- ## Texts
+-- ## One after another
 
--- This text consists of pieces like that.
-pub data MadeOf (IsPiece : List ℕ → Type 0) : List ℕ → Type 0 where
+-- This list consists of pieces like that.
+pub data MadeOf {A : Type 0} (IsPiece : List A → Type 0) : List A → Type 0 where
   no_more : MadeOf IsPiece []
-  and_more :
-      {piece rest : List ℕ} → IsPiece piece → MadeOf IsPiece rest → MadeOf IsPiece (piece ++ rest)
+  and_more : {piece rest : List A} → IsPiece piece → MadeOf IsPiece rest → MadeOf IsPiece (piece ++ rest)
+
+-- It writes nothing.
+abbrev pub IsAsked : Use → Type 0
+IsAsked (wrote _ _) = ⊥
+IsAsked _ = Unit
+
+-- What one call does to the ports: it writes something that was promised, or nothing.
+pub data IsPromised (Tells : List (ℕ × ℕ) → Type 0) : List Use → Type 0 where
+  told : {writes : List (ℕ × ℕ)} → Tells writes → IsPromised Tells (all_wrote writes)
+  asks : {uses : List Use} → Each IsAsked uses → IsPromised Tells uses

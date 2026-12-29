@@ -2,7 +2,7 @@
 
 This compiles Rattle programs to run in ring 3 on popcorn. What Rattle proves of a program's source is also proved of the process, next to any others, down to the boot image.
 
-The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. There are up to three such programs in each game: init, which is the first process and is in the kernel's image, and a server and the driver for the screen, which init loads from a disk. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts, that the screen only shows what the game allows, and that the disk is only read.
+The linker of such programs, `ulink`, is proved: a process that runs what it writes makes only the calls that the program's contract allows, and only exits as that allows. There are up to three such programs in each game: init, which is the first process and is in the kernel's image, and a server and the driver for the screen, which init loads from a disk. All play a *game*: rules for what may be on their channels, for what may be written to a port, and for when init aborts. `//whole` joins that with the linker's theorem and the kernel's, so it is proved of the boot image that init never aborts, that the screen only shows what the game allows, that the disk is only read, and that the network card only sends what the game allows.
 
 ```sh
 bazel build //user/...                             # check the proofs, and build the rest
@@ -14,8 +14,9 @@ bazel build //user/games:init_code --define=game=gate # the same for another gam
 |---|---|
 | `os/` | the system calls, as a program sees them |
 | `theory/` | what a game is, and the proof in the model that nobody can make its init abort, or write to its ports what it doesn't allow |
-| `games/` | four games. Each has its rules in `games/src`, and an init that is proved to play by them. Three have a server too, which also is. Where the screen is the game's, it has the same driver, `games/console`, which is proved for any such game. In `driver`, the guest has the screen at first, and a clock says for how long. In `files` it has it for good, and the server has the disk |
+| `games/` | five games. Each has its rules in `games/src`, and an init that is proved to play by them. Four have a server too, which also is. Where the screen is the game's, it has the same driver, `games/console`, which is proved for any such game. In `driver`, the guest has the screen at first, and a clock says for how long. In `files` and `net` it has it for good, and the server has the disk or the network card. These two have the same rules and the same init, `games/keeper`, but for which device that is |
 | `ide/` | the driver for the disk, as a crate for whichever program has it. It only ever has the disk read, and only its first part |
+| `ne2000/` | the driver for the network card. It only ever has the card send the frames that its caller gives it |
 | `loader/` | what an init loads a program from the disk with, a page at a time, and compares each page's digest |
 | `sha256/` | that digest, proved to be SHA-256 |
 | `play/` | the proof that a compiled program plays by a game's rules if its contract says so |
@@ -36,13 +37,15 @@ bazel build //user/games:init_code --define=game=gate # the same for another gam
 
 **Source.** A crate with a `main`, which may use `os`. No other crate of ours may declare system calls.
 
-**System calls.** `receive`, `send`, `close`, `connect`, `spawn`, `wait` and `stop`, and for ports `read`, `write`, `fill` and `split`. `load` gives the next child a page of its code. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. A program can receive from several handles at once, and wait for interrupt lines with them. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `load` and `fill` are about a whole page of the program's memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
+**System calls.** `receive`, `send`, `close`, `connect`, `spawn`, `wait` and `stop`, and for ports `read`, `write`, `fill`, `pour` and `split`. `load` gives the next child a page of its code. Each is a function of `os` with types of its own, such as `Handle`, `Right` and `Refusal`. A program can receive from several handles at once, and wait for interrupt lines with them. Below that they are all alike: a call has up to six numbers, one number is its answer, and what `receive` gets goes to four words in memory. `load`, `fill` and `pour` are about a whole page of the program's memory. `calls/src/Rows.antt` has the table of them, with what each may ask and what may come back. These are the kernel's own calls, with its own names. Nothing is left in them of Linux's.
 
 Exiting is no call of `os`: a program ends when its `main` returns, and that is its exit status. Allocate and free are left out. A page that comes or goes while a program runs would need an owner in its contracts, and there is none for that yet. So a program has the memory that it starts with. Nor can it give pages to a child, only a budget to allocate them from.
 
 **Code.** `ulink` makes one piece of code that works at any address and starts at its first byte. Each program has 128 KiB of its own. Init loads all of that from the disk before it spawns the program.
 
 Most of the library's constants are tables that a program never reads. `ulink` puts those first and leaves them out. That it leaves out only such constants isn't proved. If a program did read one, the kernel would end it there. So the theorem still holds, as that is only about what a process does.
+
+A program can't call functions that are generic, such as a slice's `len`. The compiler makes tables with pointers for those, and `ulink` refuses constants that have pointers.
 
 **Memory.** A program starts with no pages. Its start code allocates all 16, calls `main`, and exits with what that returns. If it doesn't get them, it crashes, so that nobody takes it for an exit. So its maker has to give it a budget. These 64 KiB hold its variables, and above them its stack. `ulink` refuses a program whose variables leave no room for that.
 

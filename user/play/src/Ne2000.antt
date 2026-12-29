@@ -1,0 +1,712 @@
+-- **An NE2000 network card, as far as its driver needs it.** It has 16 registers, a port for data, and some memory of its own.
+-- Frames that arrive go to a ring of pages in that memory. To send one, the driver writes it there, says which page it is on
+-- and how long it is, and gives the command. So what a command sends depends on much that was written before, and on what
+-- has arrived meanwhile.
+--
+-- So here are whole scripts, each written in one go. If the card only gets these, then it only sends frames that are good:
+-- `only_sends`. It doesn't matter what arrives, or when, or what is read between them.
+
+from PopcornModel.Isolation use Each
+from PopcornModel.Promises use MadeOf
+from PopcornModel.X86 use listed
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The card
+
+-- The registers that matter here. Places in its memory are given by the page, of 256 bytes, or by the byte.
+pub record Registers : Type 0 where
+  -- This also says which registers are at the other ports.
+  pub command : ℕ
+  -- The ring is from this page to before that one.
+  pub first : ℕ
+  pub last : ℕ
+  -- What to send
+  pub page : ℕ
+  pub size : ℕ
+  -- What the data port gives or takes, and how much is left of it
+  pub from : ℕ
+  pub count : ℕ
+
+pub record Card : Type 0 where
+  pub registers : Registers
+  -- The page for the next frame that arrives
+  pub next : ℕ
+  pub memory : (place : ℕ) → ℕ
+
+pub data Access : Type 0 where
+  writes : (register byte : ℕ) → Access
+  reads : (register : ℕ) → Access
+
+abbrev pub data_register : ℕ
+data_register = 16
+
+abbrev with_low : (byte old : ℕ) → ℕ
+with_low byte old = old / 256 * 256 + byte
+
+abbrev with_high : (byte old : ℕ) → ℕ
+with_high byte old = old % 256 + 256 * byte
+
+-- Some of the registers have two parts, and so two ports. Only one bank of registers has something to say here, but for
+-- one register in another.
+unfoldable pub after_write : (register byte : ℕ) → Registers → Registers
+after_write register byte now =
+    cond (eqb register 0) (record now { command = byte }) (cond (eqb (now.command / 64) 0) in_first_bank now)
+  where
+    in_first_bank : Registers
+    in_first_bank =
+        cond (eqb register 1) (record now { first = byte }) (
+        cond (eqb register 2) (record now { last = byte }) (
+        cond (eqb register 4) (record now { page = byte }) (
+        cond (eqb register 5) (record now { size = with_low byte now.size }) (
+        cond (eqb register 6) (record now { size = with_high byte now.size }) (
+        cond (eqb register 8) (record now { from = with_low byte now.from }) (
+        cond (eqb register 9) (record now { from = with_high byte now.from }) (
+        cond (eqb register 10) (record now { count = with_low byte now.count }) (
+        cond (eqb register 11) (record now { count = with_high byte now.count })
+          now))))))))
+
+unfoldable pub is_for_next : (register : ℕ) → Registers → Bool
+is_for_next register now = eqb register 7 && eqb (now.command / 64) 1
+
+-- After each byte of data. At the end of the ring it goes on at its start.
+unfoldable pub moved_on : Registers → Registers
+moved_on now =
+    record now { from = cond (eqb (now.from + 1) (now.last * 256)) (now.first * 256) (now.from + 1); count = now.count - 1 }
+
+unfoldable pub after_access : Access → Card → Card
+after_access (writes register byte) card =
+    cond (eqb register data_register)
+      (cond (eqb card.registers.count 0) card (record {
+        registers = moved_on card.registers;
+        next = card.next;
+        memory = λ place. cond (eqb place card.registers.from) byte (card.memory place);
+      }))
+      (record {
+        registers = after_write register byte card.registers;
+        next = cond (is_for_next register card.registers) byte card.next;
+        memory = card.memory;
+      })
+after_access (reads register) card =
+    cond (eqb register data_register)
+      (record { registers = moved_on card.registers; next = card.next; memory = card.memory })
+      card
+
+-- Two bits of a command: one stops the card, and the other has it send.
+unfoldable pub is_stopped : (command : ℕ) → Bool
+is_stopped command = eqb (command % 2) 1
+
+unfoldable pub is_sending : (register byte : ℕ) → Bool
+is_sending register byte = eqb register 0 && (eqb (byte % 2) 0 && eqb (byte / 4 % 2) 1)
+
+abbrev pub frame_in : Card → List ℕ
+frame_in card = listed card.registers.size λ place. card.memory (card.registers.page * 256 + place)
+
+unfoldable pub sent_by : Access → Card → List (List ℕ)
+sent_by (writes register byte) card = cond (is_sending register byte) [ frame_in card ] []
+sent_by (reads _) _ = []
+
+-- **What is supposed of a card when a frame arrives.** It keeps to its ring, if that has room for the longest of frames and
+-- `next` is in it. If it is stopped or has no ring then it drops the frame.
+pub record Arrives (card after : Card) : Type 0 where
+  pub registers : after.registers ≡ card.registers
+  pub drops : (is_stopped card.registers.command ≡ true) ⊎ (card.registers.last ≤ card.registers.first)
+      → (after.next ≡ card.next) × ((place : ℕ) → after.memory place ≡ card.memory place)
+  pub in_ring : card.registers.first + 6 ≤ card.registers.last
+      → card.next < card.registers.last
+      → (after.next < card.registers.last)
+        × ((place : ℕ) → card.registers.last * 256 ≤ place → after.memory place ≡ card.memory place)
+
+-- The frames that it sends while it is used like this. Between two uses anything may arrive.
+pub data Sends : Card → List Access → (frames : List (List ℕ)) → Type 0 where
+  nothing_more : {card : Card} → Sends card [] []
+  arrives : {card after : Card} {uses : List Access} {frames : List (List ℕ)}
+      → Arrives card after
+      → Sends after uses frames
+      → Sends card uses frames
+  goes_on : {card : Card} {use_it : Access} {uses : List Access} {frames : List (List ℕ)}
+      → Sends (after_access use_it card) uses frames
+      → Sends card (use_it ∷ uses) (sent_by use_it card ++ frames)
+
+-- After a reset it has no ring.
+abbrev pub IsReset : Card → Type 0
+IsReset card = card.registers.last ≡ 0
+
+-- ## What may be written
+
+-- The ring is before this page, and what is sent is on it.
+abbrev pub sending_page : ℕ
+sending_page = 0x7a
+
+-- All frames have this size, and that is the least.
+abbrev pub frame_size : ℕ
+frame_size = 60
+
+abbrev pub start : ℕ
+start = 0x22
+
+-- Stopped, for bytes, only what is for it or for everyone, no loopback, an interrupt for each frame, and the ring
+abbrev pub while_stopped : List (ℕ × ℕ)
+while_stopped = [
+  (14, 0x48), (10, 0), (11, 0), (12, 4), (13, 0),
+  (1, 0x40), (2, sending_page), (3, 0x40), (7, 0xff), (15, 1),
+  (0, 0x61), (7, 0x41), (0, start) ]
+
+abbrev pub set_up : List (ℕ × ℕ)
+set_up = (0, 0x21) ∷ while_stopped
+
+abbrev pub data_of : (bytes : List ℕ) → List (ℕ × ℕ)
+data_of [] = []
+data_of (byte ∷ rest) = (data_register, byte) ∷ data_of rest
+
+abbrev pub before_data : List (ℕ × ℕ)
+before_data = [ (0, start), (10, frame_size), (11, 0), (8, 0), (9, sending_page), (0, 0x12) ]
+
+abbrev pub after_data : List (ℕ × ℕ)
+after_data = [ (0, start), (4, sending_page), (5, frame_size), (6, 0) ]
+
+abbrev pub send : List (ℕ × ℕ)
+send = [ (0, 0x26) ]
+
+-- **All that the card may be told**, each in one go
+pub data IsScript (IsGood : (frame : List ℕ) → Type 0) : List (ℕ × ℕ) → Type 0 where
+  sets_up : IsScript IsGood set_up
+  -- The next reads of the data port give this much from there.
+  asks_for : (count_low count_high from_low from_high : ℕ)
+      → IsScript IsGood [ (0, start), (10, count_low), (11, count_high), (8, from_low), (9, from_high), (0, 0x0a) ]
+  -- The next read of register 7 says where the next frame goes.
+  looks : IsScript IsGood [ (0, 0x62) ]
+  -- The ring is free again up to that page.
+  frees : (page : ℕ) → IsScript IsGood [ (0, start), (3, page) ]
+  -- These interrupts have been seen to.
+  has_heard : (which : ℕ) → IsScript IsGood [ (0, start), (7, which) ]
+  sends : {frame : List ℕ}
+      → length frame ≡ frame_size
+      → IsGood frame
+      → IsScript IsGood (before_data ++ (data_of frame ++ (after_data ++ send)))
+
+pub wider : {One Other : (frame : List ℕ) → Type 0} {script : List (ℕ × ℕ)}
+    → ((frame : List ℕ) → One frame → Other frame)
+    → IsScript One script
+    → IsScript Other script
+wider _ IsScript.sets_up = IsScript.sets_up
+wider _ (IsScript.asks_for a b c d) = IsScript.asks_for a b c d
+wider _ IsScript.looks = IsScript.looks
+wider _ (IsScript.frees page) = IsScript.frees page
+wider _ (IsScript.has_heard which) = IsScript.has_heard which
+wider they_are (IsScript.sends {frame} long good) = IsScript.sends long (they_are frame good)
+
+abbrev pub written : List (ℕ × ℕ) → List Access
+written [] = []
+written ((register, byte) ∷ rest) = writes register byte ∷ written rest
+
+pub data IsUse (IsGood : (frame : List ℕ) → Type 0) : List Access → Type 0 where
+  told : {script : List (ℕ × ℕ)} → IsScript IsGood script → IsUse IsGood (written script)
+  read : (register : ℕ) → IsUse IsGood [ reads register ]
+
+-- ## What it sends then
+
+-- Everything from the page for sending on is the driver's: no frame that arrives gets there.
+abbrev kept_from : ℕ
+kept_from = sending_page * 256
+
+record IsCalm (card : Card) : Type 0 where
+  before_sending : card.registers.last ≤ sending_page
+  has_ring : (card.registers.last ≤ card.registers.first)
+      ⊎ ((card.registers.first + 6 ≤ card.registers.last) × (card.next < card.registers.last))
+
+SameKept : (one other : Card) → Type 0
+SameKept one other = (place : ℕ) → kept_from ≤ place → one.memory place ≡ other.memory place
+
+calm_still : {card after : Card} → Arrives card after → IsCalm card → IsCalm after × SameKept after card
+unfolding SameKept
+calm_still {card} {after} it is = elim is.has_ring [
+  | inl none ↦
+      let (_, same) = it.drops (inr none) in
+      (record { before_sending = subst (λ (at : Registers). at.last ≤ sending_page) (sym it.registers) is.before_sending;
+                has_ring = inl (subst (λ (at : Registers). at.last ≤ at.first) (sym it.registers) none); },
+        λ place _. same place)
+  | inr (room, inside) ↦
+      let (still_inside, same) = it.in_ring room inside in
+      (record { before_sending = subst (λ (at : Registers). at.last ≤ sending_page) (sym it.registers) is.before_sending;
+                has_ring = inr (
+                  subst (λ (at : Registers). (at.first + 6 ≤ at.last) × (after.next < at.last)) (sym it.registers) (room, still_inside)); },
+        λ place kept. same place (let small = is.before_sending in omega))
+]
+
+-- What holds before one use of the card, whatever has arrived until then
+record OneUse (P : Card → Type 0) (use_it : Access) (uses : List Access) (frames : List (List ℕ)) : Type 0 where
+  now : Card
+  has : P now
+  later : List (List ℕ)
+  is_sent : frames ≡ sent_by use_it now ++ later
+  goes_on : Sends (after_access use_it now) uses later
+
+IsStable : (Card → Type 0) → Type 0
+IsStable P = (card after : Card) → Arrives card after → P card → P after
+
+one_use : {P : Card → Type 0} → IsStable P
+    → {card : Card} {use_it : Access} {uses : List Access} {frames : List (List ℕ)}
+    → P card
+    → Sends card (use_it ∷ uses) frames
+    → OneUse P use_it uses frames
+unfolding IsStable
+one_use stable has (Sends.arrives it more) = one_use stable (stable _ _ it has) more
+one_use _ has (Sends.goes_on {card} {frames} more) =
+    record { now = card; has = has; later = frames; is_sent = refl; goes_on = more; }
+
+-- ### Writes that only set registers
+
+-- It isn't data, it sends nothing, and it isn't for `next`. And then the ring is this.
+abbrev Facts : Type 0
+Facts = Bool × Bool × Bool × ℕ × ℕ
+
+abbrev facts : (register byte : ℕ) → Registers → Facts
+facts register byte now =
+    let after = after_write register byte now in
+    (eqb register data_register, is_sending register byte, is_for_next register now, after.first, after.last)
+
+abbrev quiet : Registers → Facts
+quiet now = (false, false, false, now.first, now.last)
+
+abbrev all_facts : List (ℕ × ℕ) → Registers → List Facts
+all_facts [] _ = []
+all_facts ((register, byte) ∷ rest) now = facts register byte now ∷ all_facts rest (after_write register byte now)
+
+abbrev all_quiet : List (ℕ × ℕ) → Registers → List Facts
+all_quiet [] _ = []
+all_quiet ((register, byte) ∷ rest) now = quiet now ∷ all_quiet rest (after_write register byte now)
+
+-- For a script that is given, all of that holds by computing.
+abbrev AllQuiet : List (ℕ × ℕ) → Registers → Type 0
+AllQuiet script now = all_facts script now ≡ all_quiet script now
+
+one_and_others : {A : Type 0} {one other : A} {rest more : List A} → one ∷ rest ≡ other ∷ more → (one ≡ other) × (rest ≡ more)
+one_and_others same = (grind_qf only same, grind_qf only same)
+
+abbrev all_set : List (ℕ × ℕ) → Registers → Registers
+all_set [] now = now
+all_set ((register, byte) ∷ rest) now = all_set rest (after_write register byte now)
+
+-- The card has just these registers, and what it has to send is that.
+record At (registers : Registers) (kept : ℕ → ℕ) (card : Card) : Type 0 where
+  is_at : card.registers ≡ registers
+  is_calm : IsCalm card
+  has_kept : (place : ℕ) → kept_from ≤ place → card.memory place ≡ kept place
+
+at_stable : (registers : Registers) (kept : ℕ → ℕ) → IsStable (At registers kept)
+unfolding IsStable SameKept
+at_stable registers kept _ _ it has =
+    let (calm, same) = calm_still it has.is_calm in
+    record {
+      is_at = it.registers ∙ has.is_at;
+      is_calm = calm;
+      has_kept = λ place from. same place from ∙ has.has_kept place from;
+    }
+
+one_quiet : {register byte : ℕ} {registers : Registers} {kept : ℕ → ℕ} {card : Card}
+    → facts register byte registers ≡ quiet registers
+    → At registers kept card
+    → (sent_by (writes register byte) card ≡ []) × At (after_write register byte registers) kept (after_access (writes register byte) card)
+unfolding after_access sent_by
+one_quiet {register} {byte} {registers} {kept} {card} is_quiet has =
+    let isnt_data = ap (λ (it, _, _, _, _). it) is_quiet in
+    let sends_nothing = ap (λ (_, it, _, _, _). it) is_quiet in
+    let isnt_next = ap (λ (_, _, it, _, _). it) is_quiet in
+    let same_first = ap (λ (_, _, _, it, _). it) is_quiet in
+    let same_last = ap (λ (_, _, _, _, it). it) is_quiet in
+    let now_first =
+        ap (λ at. (after_write register byte at).first) has.is_at
+          ∙ (same_first ∙ sym (ap (λ (at : Registers). at.first) has.is_at)) in
+    let now_last =
+        ap (λ at. (after_write register byte at).last) has.is_at
+          ∙ (same_last ∙ sym (ap (λ (at : Registers). at.last) has.is_at)) in
+    let not_next = ap (is_for_next register) has.is_at ∙ isnt_next in
+    let calm = has.is_calm in
+    rw (isnt_data, sends_nothing, not_next) (refl, record {
+      is_at = ap (after_write register byte) has.is_at;
+      is_calm = record {
+        before_sending = subst (λ last. last ≤ sending_page) (sym now_last) calm.before_sending;
+        has_ring =
+          subst (λ (ends : ℕ × ℕ). (ends.1 ≤ ends.0) ⊎ ((ends.0 + 6 ≤ ends.1) × (card.next < ends.1)))
+            (λ i. (sym now_first i, sym now_last i)) calm.has_ring;
+      };
+      has_kept = has.has_kept;
+    })
+
+record Went (P : Card → Type 0) (uses : List Access) (frames : List (List ℕ)) : Type 0 where
+  now : Card
+  has : P now
+  goes_on : Sends now uses frames
+
+walks : (script : List (ℕ × ℕ)) {registers : Registers} {kept : ℕ → ℕ} {card : Card} {rest : List Access} {frames : List (List ℕ)}
+    → AllQuiet script registers
+    → At registers kept card
+    → Sends card (written script ++ rest) frames
+    → Went (At (all_set script registers) kept) rest frames
+walks [] {card = card} _ has more = record { now = card; has = has; goes_on = more; }
+walks ((register, byte) ∷ script) {registers} {kept} {rest = rest} all_are has more =
+    let (is_quiet, others) = one_and_others all_are in
+    let it = one_use (at_stable registers kept) has more in
+    let (nothing, still) = one_quiet is_quiet it.has in
+    walks script others still (subst (Sends _ (written script ++ rest)) (sym (it.is_sent ∙ ap (◌++ it.later) nothing)) it.goes_on)
+
+-- ### The data
+
+-- That is what these places hold.
+Holds : (place : ℕ) (bytes : List ℕ) (memory : ℕ → ℕ) → Type 0
+Holds _ [] _ = Unit
+Holds place (byte ∷ bytes) memory = (memory place ≡ byte) × Holds (suc place) bytes memory
+
+-- The driver is about to write that many bytes from this place on.
+record Pours (place count : ℕ) (kept : ℕ → ℕ) (card : Card) : Type 0 where
+  is_from : card.registers.from ≡ place
+  has_left : card.registers.count ≡ count
+  is_calm : IsCalm card
+  has_kept : (other : ℕ) → kept_from ≤ other → card.memory other ≡ kept other
+
+pours_stable : (place count : ℕ) (kept : ℕ → ℕ) → IsStable (Pours place count kept)
+unfolding IsStable SameKept
+pours_stable place count kept _ _ it has =
+    let (calm, same) = calm_still it has.is_calm in
+    record {
+      is_from = ap (λ (at : Registers). at.from) it.registers ∙ has.is_from;
+      has_left = ap (λ (at : Registers). at.count) it.registers ∙ has.has_left;
+      is_calm = calm;
+      has_kept = λ other from. same other from ∙ has.has_kept other from;
+    }
+
+abbrev also : (place byte : ℕ) (kept : ℕ → ℕ) → ℕ → ℕ
+also place byte kept other = cond (eqb other place) byte (kept other)
+
+one_byte : {place count byte : ℕ} {kept : ℕ → ℕ} {card : Card}
+    → kept_from ≤ place
+    → Pours place (suc count) kept card
+    → Pours (suc place) count (also place byte kept) (after_access (writes data_register byte) card)
+unfolding after_access moved_on
+one_byte {place} {count} {byte} {kept} {card} far has = rw left record {
+  is_from =
+      ap (λ (test : Bool). cond test (card.registers.first * 256) (card.registers.from + 1)) no_end ∙ (let at = has.is_from in omega);
+  has_left = (let left = has.has_left in omega);
+  is_calm = record { before_sending = has.is_calm.before_sending; has_ring = has.is_calm.has_ring; };
+  has_kept = λ other from. λ i. cond (eqb other (has.is_from i)) byte (has.has_kept other from i);
+}
+  where
+    left : eqb card.registers.count 0 ≡ false
+    left = grind only has.has_left
+
+    no_end : eqb (card.registers.from + 1) (card.registers.last * 256) ≡ false
+    no_end = go (eqb (card.registers.from + 1) (card.registers.last * 256)) refl
+      where
+        go : (test : Bool) → eqb (card.registers.from + 1) (card.registers.last * 256) ≡ test → test ≡ false
+        go false _ = refl
+        go true same =
+            let met = (eqb-eq-true_iff (card.registers.from + 1) (card.registers.last * 256)).0 same in
+            let at = has.is_from in
+            let before = has.is_calm.before_sending in
+            absurd omega
+
+abbrev poured : (place : ℕ) (bytes : List ℕ) (kept : ℕ → ℕ) → ℕ → ℕ
+poured _ [] kept = kept
+poured place (byte ∷ bytes) kept = poured (suc place) bytes (also place byte kept)
+
+data_sends_nothing : (byte : ℕ) (card : Card) → sent_by (writes data_register byte) card ≡ []
+unfolding sent_by is_sending
+data_sends_nothing _ _ = refl
+
+pours : (bytes : List ℕ) {place : ℕ} {kept : ℕ → ℕ} {card : Card} {rest : List Access} {frames : List (List ℕ)}
+    → kept_from ≤ place
+    → Pours place (length bytes) kept card
+    → Sends card (written (data_of bytes) ++ rest) frames
+    → Went (λ card. IsCalm card × ((other : ℕ) → kept_from ≤ other → card.memory other ≡ poured place bytes kept other)) rest frames
+pours [] {card = card} _ has more = record { now = card; has = (has.is_calm, has.has_kept); goes_on = more; }
+pours (byte ∷ bytes) {place} {kept} {rest = rest} far has more =
+    let it = one_use (pours_stable place (suc (length bytes)) kept) has more in
+    pours bytes (omega far) (one_byte far it.has)
+      (subst (Sends _ (written (data_of bytes) ++ rest))
+        (sym (it.is_sent ∙ ap (◌++ it.later) (data_sends_nothing byte it.now))) it.goes_on)
+
+not_touched : (bytes : List ℕ) (place other : ℕ) (kept : ℕ → ℕ) → other < place → poured place bytes kept other ≡ kept other
+not_touched [] _ _ _ _ = refl
+not_touched (byte ∷ bytes) place other kept before =
+    not_touched bytes (suc place) other (also place byte kept) omega ∙ go (eqb other place) refl
+  where
+    go : (test : Bool) → eqb other place ≡ test → cond test byte (kept other) ≡ kept other
+    go false _ = refl
+    go true same = absurd (let met = (eqb-eq-true_iff other place).0 same in omega)
+
+holds : (bytes : List ℕ) (place : ℕ) (kept : ℕ → ℕ) → Holds place bytes (poured place bytes kept)
+unfolding Holds
+holds [] _ _ = tt
+holds (byte ∷ bytes) place kept =
+    (not_touched bytes (suc place) place (also place byte kept) omega ∙ grind only,
+      holds bytes (suc place) (also place byte kept))
+
+is_frame : (bytes : List ℕ) (place : ℕ) {memory : ℕ → ℕ} (them : ℕ → ℕ)
+    → ((i : ℕ) → them i ≡ memory (place + i))
+    → Holds place bytes memory
+    → listed (length bytes) them ≡ bytes
+unfolding listed Holds
+is_frame [] _ _ _ _ = refl
+is_frame (_ ∷ bytes) place {memory} them same (first, others) =
+    let at_first : place + 0 ≡ place = omega in
+    let one = same 0 ∙ (ap memory at_first ∙ first) in
+    let rest = is_frame bytes (suc place) (λ i. them (suc i))
+      (λ i. same (suc i) ∙ ap memory (let next : place + suc i ≡ suc place + i = omega in next)) others in
+    λ i. one i ∷ rest i
+
+-- ### Before it has started
+
+-- As long as it is stopped nothing comes to it.
+record IsIn (registers : Registers) (next : ℕ) (card : Card) : Type 0 where
+  is_at : card.registers ≡ registers
+  has_next : card.next ≡ next
+
+abbrev while_it_is : List (ℕ × ℕ) → Registers → List (Bool × Bool × Bool)
+while_it_is [] _ = []
+while_it_is ((register, byte) ∷ rest) now =
+    (is_stopped now.command, eqb register data_register, is_sending register byte)
+    ∷ while_it_is rest (after_write register byte now)
+
+abbrev AllStopped : List (ℕ × ℕ) → Registers → Type 0
+AllStopped script now = while_it_is script now ≡ map (λ _. (true, false, false)) script
+
+abbrev next_after : List (ℕ × ℕ) → Registers → ℕ → ℕ
+next_after [] _ next = next
+next_after ((register, byte) ∷ rest) now next =
+    next_after rest (after_write register byte now) (cond (is_for_next register now) byte next)
+
+is_in_stable : (registers : Registers) (next : ℕ) → is_stopped registers.command ≡ true → IsStable (IsIn registers next)
+unfolding IsStable
+is_in_stable _ _ stopped _ _ it has = record {
+  is_at = it.registers ∙ has.is_at;
+  has_next = (it.drops (inl (ap (λ (at : Registers). is_stopped at.command) has.is_at ∙ stopped))).0 ∙ has.has_next;
+}
+
+prepares : (script : List (ℕ × ℕ)) {registers : Registers} {next : ℕ} {card : Card} {rest : List Access} {frames : List (List ℕ)}
+    → AllStopped script registers
+    → IsIn registers next card
+    → Sends card (written script ++ rest) frames
+    → Went (IsIn (all_set script registers) (next_after script registers next)) rest frames
+unfolding after_access sent_by
+prepares [] {card = card} _ has more = record { now = card; has = has; goes_on = more; }
+prepares ((register, byte) ∷ script) {registers} {next} {rest = rest} all_are has more =
+    let (is, others) = one_and_others all_are in
+    let stopped = ap (λ (it, _, _). it) is in
+    let it = one_use (is_in_stable registers next stopped) has more in
+    let (nothing, still) =
+      one (ap (λ (_, it, _). it) is) (ap (λ (_, _, it). it) is) it.now it.has in
+    prepares script others still (subst (Sends _ (written script ++ rest)) (sym (it.is_sent ∙ ap (◌++ it.later) nothing)) it.goes_on)
+  where
+    one : eqb register data_register ≡ false → is_sending register byte ≡ false → (card : Card) → IsIn registers next card
+        → (sent_by (writes register byte) card ≡ [])
+          × IsIn (after_write register byte registers) (cond (is_for_next register registers) byte next)
+            (after_access (writes register byte) card)
+    one isnt_data sends_nothing card has = rw (isnt_data, sends_nothing) (refl, record {
+      is_at = ap (after_write register byte) has.is_at;
+      has_next = λ i. cond (is_for_next register (has.is_at i)) byte (has.has_next i);
+    })
+
+-- ### One use after the other
+
+calm_stable : IsStable IsCalm
+unfolding IsStable
+calm_stable _ _ it is = (calm_still it is).0
+
+here : (card : Card) → IsCalm card → At card.registers card.memory card
+here card is = record { is_at = refl; is_calm = is; has_kept = λ _ _. refl; }
+
+mod _ (IsGood : (frame : List ℕ) → Type 0) where
+  record GoesWell (uses : List Access) (frames : List (List ℕ)) : Type 0 where
+    now : Card
+    is_calm : IsCalm now
+    sent : List (List ℕ)
+    are_good : Each IsGood sent
+    later : List (List ℕ)
+    is_sent : frames ≡ sent ++ later
+    goes_on : Sends now uses later
+
+  quietly : (script : List (ℕ × ℕ)) → ((registers : Registers) → AllQuiet script registers)
+      → {card : Card} {rest : List Access} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card (written script ++ rest) frames
+      → GoesWell rest frames
+  quietly script is_quiet {card} {frames = frames} is more =
+      let it = walks script (is_quiet card.registers) (here card is) more in
+      record {
+        now = it.now; is_calm = it.has.is_calm; sent = []; are_good = tt; later = frames; is_sent = refl; goes_on = it.goes_on;
+      }
+
+  reads_well : (register : ℕ) {card : Card} {rest : List Access} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card (reads register ∷ rest) frames
+      → GoesWell rest frames
+  unfolding after_access sent_by moved_on
+  reads_well register is more =
+      let it = one_use calm_stable is more in
+      record {
+        now = after_access (reads register) it.now;
+        is_calm = go (eqb register data_register) it.now it.has;
+        sent = []; are_good = tt; later = it.later; is_sent = it.is_sent; goes_on = it.goes_on;
+      }
+    where
+      go : (test : Bool) (card : Card) → IsCalm card
+          → IsCalm (cond test (record { registers = moved_on card.registers; next = card.next; memory = card.memory }) card)
+      go false _ is = is
+      go true _ is = record { before_sending = is.before_sending; has_ring = is.has_ring; }
+
+  sets_well : {card : Card} {rest : List Access} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card (written set_up ++ rest) frames
+      → GoesWell rest frames
+  unfolding after_write is_sending is_stopped is_for_next after_access sent_by
+  sets_well {frames = frames} is more =
+      let it = one_use calm_stable is more in
+      let up = prepares while_stopped {registers = record it.now.registers { command = 0x21 }} refl
+        (record { is_at = refl; has_next = refl; }) it.goes_on in
+      record {
+        now = up.now;
+        is_calm = record {
+          before_sending = subst⁻¹ (λ (at : Registers). at.last ≤ sending_page) up.has.is_at omega;
+          has_ring = inr (
+            subst⁻¹ (λ (its : Registers × ℕ). (its.0.first + 6 ≤ its.0.last) × (its.1 < its.0.last))
+              (λ i. (up.has.is_at i, up.has.has_next i)) (omega, omega));
+        };
+        sent = []; are_good = tt; later = it.later; is_sent = it.is_sent; goes_on = up.goes_on;
+      }
+
+  sends_well : (frame : List ℕ) → length frame ≡ frame_size → IsGood frame
+      → {card : Card} {rest : List Access} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card (written before_data ++ (written (data_of frame) ++ (written after_data ++ (written send ++ rest)))) frames
+      → GoesWell rest frames
+  unfolding after_write is_sending is_for_next after_access sent_by
+  sends_well frame long good {card} is more =
+      let first = walks before_data {registers = card.registers} {kept = card.memory}
+        refl (here card is) more in
+      let ready : Pours kept_from (length frame) card.memory first.now = record {
+        is_from = ap (λ (at : Registers). at.from) first.has.is_at ∙ omega;
+        has_left = ap (λ (at : Registers). at.count) first.has.is_at ∙ omega long;
+        is_calm = first.has.is_calm;
+        has_kept = first.has.has_kept;
+      } in
+      let second = pours frame omega ready first.goes_on in
+      let third = walks after_data {registers = second.now.registers} {kept = poured kept_from frame card.memory}
+        refl 
+        (record { is_at = refl; is_calm = second.has.0; has_kept = second.has.1; }) second.goes_on in
+      let last = one_use (at_stable _ _) third.has third.goes_on in
+      let size = ap (λ (at : Registers). at.size) last.has.is_at ∙ omega long in
+      let page = ap (λ (at : Registers). at.page) last.has.is_at in
+      let is_it : frame_in last.now ≡ frame =
+        ap (λ size. listed size λ place. last.now.memory (last.now.registers.page * 256 + place)) size
+        ∙ is_frame frame kept_from (λ place. last.now.memory (last.now.registers.page * 256 + place))
+          (λ i. ap (λ page. last.now.memory (page * 256 + i)) page ∙ last.has.has_kept (kept_from + i) omega)
+          (holds frame kept_from card.memory) in
+      record {
+        now = after_access (writes 0 0x26) last.now;
+        is_calm = record { before_sending = last.has.is_calm.before_sending; has_ring = last.has.is_calm.has_ring; };
+        sent = [ frame ]; are_good = (good, tt);
+        later = last.later; is_sent = last.is_sent ∙ ap (λ frame. frame ∷ last.later) is_it; goes_on = last.goes_on;
+      }
+
+  one_script : (script : List (ℕ × ℕ)) → IsScript IsGood script
+      → {card : Card} {rest : List Access} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card (written script ++ rest) frames
+      → GoesWell rest frames
+  unfolding after_write is_sending is_for_next
+  one_script _ IsScript.sets_up is more = sets_well is more
+  one_script _ (IsScript.asks_for count_low count_high from_low from_high) is more =
+      quietly [ (0, start), (10, count_low), (11, count_high), (8, from_low), (9, from_high), (0, 0x0a) ]
+        (λ _. refl) is more
+  one_script _ IsScript.looks is more = quietly [ (0, 0x62) ] (λ _. refl) is more
+  one_script _ (IsScript.frees page) is more =
+      quietly [ (0, start), (3, page) ] (λ _. refl) is more
+  one_script _ (IsScript.has_heard which) is more =
+      quietly [ (0, start), (7, which) ] (λ _. refl) is more
+  one_script _ (IsScript.sends {frame} long good) {card} {rest} {frames} is more =
+      sends_well frame long good is (subst (λ uses. Sends card uses frames) (in_parts frame rest) more)
+    where
+      written_both : (one two : List (ℕ × ℕ)) (rest : List Access)
+          → written (one ++ two) ++ rest ≡ written one ++ (written two ++ rest)
+      written_both [] _ _ = refl
+      written_both ((register, byte) ∷ one) two rest = ap (writes register byte ∷◌) (written_both one two rest)
+
+      in_parts : (frame : List ℕ) (rest : List Access)
+          → written (before_data ++ (data_of frame ++ (after_data ++ send))) ++ rest
+            ≡ written before_data ++ (written (data_of frame) ++ (written after_data ++ (written send ++ rest)))
+      in_parts frame rest = ap (written before_data ++◌) (written_both (data_of frame) (after_data ++ send) rest)
+
+  one_way : {uses : List Access} → IsUse IsGood uses → {card : Card} {rest : List Access} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card (uses ++ rest) frames
+      → GoesWell rest frames
+  one_way (IsUse.told {script} is_script) is more = one_script script is_script is more
+  one_way (IsUse.read register) is more = reads_well register is more
+
+  each_both : (one two : List (List ℕ)) → Each IsGood one → Each IsGood two → Each IsGood (one ++ two)
+  each_both [] _ _ more = more
+  each_both (_ ∷ one) two (first, rest) more = (first, each_both one two rest more)
+
+  each_first : (one two : List (List ℕ)) → Each IsGood (one ++ two) → Each IsGood one
+  each_first [] _ _ = tt
+  each_first (_ ∷ one) two (first, rest) = (first, each_first one two rest)
+
+  sends_nothing : {card : Card} {frames : List (List ℕ)} → Sends card [] frames → frames ≡ []
+  sends_nothing Sends.nothing_more = refl
+  sends_nothing (Sends.arrives _ more) = sends_nothing more
+
+  all_well : {uses : List Access} → MadeOf (IsUse IsGood) uses → {card : Card} {frames : List (List ℕ)}
+      → IsCalm card
+      → Sends card uses frames
+      → Each IsGood frames
+  all_well MadeOf.no_more _ more = subst⁻¹ (Each IsGood) (sends_nothing more) tt
+  all_well (MadeOf.and_more use_it others) is more =
+      let it = one_way use_it is more in
+      subst⁻¹ (Each IsGood) it.is_sent (each_both it.sent it.later it.are_good (all_well others it.is_calm it.goes_on))
+
+  -- It can go on using it like that, and then more may be sent.
+  could_go_on : {card : Card} {uses : List Access} {frames : List (List ℕ)} (to_come : List Access)
+      → Sends card uses frames
+      → (more : List (List ℕ)) × Sends card (uses ++ to_come) (frames ++ more)
+  could_go_on {card} to_come Sends.nothing_more = all_of_it card to_come
+    where
+      all_of_it : (card : Card) (uses : List Access) → (frames : List (List ℕ)) × Sends card uses frames
+      all_of_it _ [] = ([], Sends.nothing_more)
+      all_of_it card (use_it ∷ uses) =
+          let (frames, rest) = all_of_it (after_access use_it card) uses in (sent_by use_it card ++ frames, Sends.goes_on rest)
+  could_go_on to_come (Sends.arrives it rest) = let (more, all) = could_go_on to_come rest in (more, Sends.arrives it all)
+  could_go_on to_come (Sends.goes_on {card} {use_it} {frames} rest) =
+      let (more, all) = could_go_on to_come rest in
+      (more, subst (Sends _ _) (sym (append_assoc (sent_by use_it card) frames more)) (Sends.goes_on all))
+
+  -- **Whatever arrives, it only sends good frames**, also in the middle of all that.
+  pub only_sends : (uses to_come : List Access) → MadeOf (IsUse IsGood) (uses ++ to_come)
+      → (card : Card) → IsReset card
+      → (frames : List (List ℕ)) → Sends card uses frames
+      → Each IsGood frames
+  only_sends uses to_come are card reset frames it =
+      let (more, all) = could_go_on to_come it in
+      each_first frames more (all_well are (record { before_sending = omega reset; has_ring = inl (omega reset); }) all)
+
+  -- And a script only goes to its ports.
+  pub at_its_ports : (script : List (ℕ × ℕ)) → IsScript IsGood script → Each (λ (register, _). register < 32) script
+  at_its_ports _ IsScript.sets_up =
+      (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))))))))))
+  at_its_ports _ (IsScript.asks_for _ _ _ _) = (omega, (omega, (omega, (omega, (omega, (omega, tt))))))
+  at_its_ports _ IsScript.looks = (omega, tt)
+  at_its_ports _ (IsScript.frees _) = (omega, (omega, tt))
+  at_its_ports _ (IsScript.has_heard _) = (omega, (omega, tt))
+  at_its_ports _ (IsScript.sends {frame} _ _) =
+      (omega, (omega, (omega, (omega, (omega, (omega, in_data frame (omega, (omega, (omega, (omega, (omega, tt)))))))))))
+    where
+      in_data : {rest : List (ℕ × ℕ)} (bytes : List ℕ)
+          → Each (λ (register, _). register < 32) rest
+          → Each (λ (register, _). register < 32) (data_of bytes ++ rest)
+      in_data [] small = small
+      in_data (_ ∷ bytes) small = (omega, in_data bytes small)

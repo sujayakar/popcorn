@@ -1,0 +1,146 @@
+//! Drives an NE2000 network card, which copies frames through a port.
+//!
+//! Whatever is written to it is a whole script, in one go. `../../play/src/Ne2000.antt` says what these come to. So whoever
+//! uses this only has the card send the frames that they give to `send_frame`, whatever arrives.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.os.specs use Own };
+
+use os::{Page, Refusal, Right, fill, pour, read};
+
+/// Every frame that this sends has so many bytes. It is the least that Ethernet allows.
+pub const SIZE: usize = 60;
+
+/// Frames that arrive go to a ring from this page of the card's memory to before that one.
+pub const FIRST: u8 = 0x40;
+pub const LAST: u8 = 0x7a;
+
+/// The first one after `start` goes to this page.
+pub const NEXT: u8 = 0x41;
+
+const DATA: usize = 16;
+const CURRENT: usize = 7;
+
+/// Resets the card, and has it take the frames that are for it, or for everyone.
+pub fn start(card: Right) -> Result<(), Refusal>
+    always io { Own (specs.IsUsing card.place specs.Nothing io.old) io.log }
+    ensures io { specs.Used card.place specs.Nothing io.old io.new }
+{
+    tell(
+        card,
+        &[
+            (0, 0x21),
+            (14, 0x48),
+            (10, 0),
+            (11, 0),
+            (12, 4),
+            (13, 0),
+            (1, 0x40),
+            (2, 0x7a),
+            (3, 0x40),
+            (7, 0xff),
+            (15, 1),
+            (0, 0x61),
+            (7, 0x41),
+            (0, 0x22),
+        ],
+        14,
+    )
+}
+
+/// Turns its interrupt off until something else arrives.
+pub fn acknowledge(card: Right) -> Result<(), Refusal>
+    always io { Own (specs.IsUsing card.place specs.Nothing io.old) io.log }
+    ensures io { specs.Used card.place specs.Nothing io.old io.new }
+{
+    tell(card, &[(0, 0x22), (7, 0xff)], 2)
+}
+
+/// The page that the next frame will go to. If it isn't the one that was read last, there are frames before that.
+pub fn next_page(card: Right) -> Result<u8, Refusal>
+    always io { Own (specs.IsUsing card.place specs.Nothing io.old) io.log }
+    ensures io { specs.Used card.place specs.Nothing io.old io.new }
+{
+    tell(card, &[(0, 0x62)], 1)?;
+    let page = read(card, CURRENT, 1)?;
+    Ok((page % 256) as u8)
+}
+
+/// The first 64 bytes of this page of the ring. The card starts a frame with four bytes of its own.
+pub fn take(card: Right, page: u8, into: &mut Page) -> Result<(), Refusal>
+    always io { Own (specs.IsUsing card.place specs.Nothing io.old) io.log }
+    ensures io { specs.Used card.place specs.Nothing io.old io.new }
+{
+    tell(card, &[(0, 0x22), (10, 64), (11, 0), (8, 0), (9, page), (0, 0x0a)], 6)?;
+    fill(card, DATA, into)
+}
+
+/// Gives the ring back to the card, up to this page.
+pub fn free(card: Right, page: u8) -> Result<(), Refusal>
+    always io { Own (specs.IsUsing card.place specs.Nothing io.old) io.log }
+    ensures io { specs.Used card.place specs.Nothing io.old io.new }
+{
+    tell(card, &[(0, 0x22), (3, page)], 2)
+}
+
+/// Sends this frame.
+pub fn send_frame(card: Right, frame: &[u8; 60]) -> Result<(), Refusal>
+    always io { Own (specs.IsUsing card.place (specs.Only frame.now) io.old) io.log }
+    ensures io { specs.Used card.place (specs.Only frame.now) io.old io.new }
+{
+    let mut page = Page { bytes: [0; 4096] };
+    let count = add(&mut page, 0, &[(0, 0x22), (10, 60), (11, 0), (8, 0), (9, 0x7a), (0, 0x12)], 6);
+    let count = add_data(&mut page, count, frame);
+    let count = add(&mut page, count, &[(0, 0x22), (4, 0x7a), (5, 60), (6, 0), (0, 0x26)], 5);
+    pour(card, &page, count)
+}
+
+// These get the number of writes as well, since a slice's `len` is generic, and `ulink` doesn't take that yet.
+
+/// Writes these bytes to these registers in one go.
+fn tell(card: Right, script: &[(u8, u8)], size: usize) -> Result<(), Refusal>
+    requires { (length script.now ≡ size) × (size ≤ 512) }
+    always io { Own (specs.Tells card.place script.now io.old) io.log }
+    ensures io { specs.Tells card.place script.now io.old io.new }
+{
+    let mut page = Page { bytes: [0; 4096] };
+    let count = add(&mut page, 0, script, size);
+    pour(card, &page, count)
+}
+
+/// Adds these to the writes that the page has, and gives how many there are then.
+#[total]
+fn add(page: &mut Page, count: usize, more: &[(u8, u8)], size: usize) -> usize
+    requires { (length more.now ≡ size) × (count + size ≤ 512) }
+    ensures { specs.Adds count more.now page.old.bytes page.new.bytes result }
+{
+    for i in 0..size {
+        let (register, byte) = more[i];
+        put(page, count + i, register, byte);
+    }
+    count + size
+}
+
+/// The same, with all of these bytes for the data port.
+#[total]
+fn add_data(page: &mut Page, count: usize, data: &[u8; 60]) -> usize
+    requires { count + 60 ≤ 512 }
+    ensures { specs.Adds count (specs.data_of data.now) page.old.bytes page.new.bytes result }
+{
+    for i in 0..60 {
+        put(page, count + i, 16, data[i]);
+    }
+    count + 60
+}
+
+/// Has the page say this too, after so many others.
+#[total]
+fn put(page: &mut Page, count: usize, register: u8, byte: u8)
+    requires { count < 512 }
+    ensures { specs.Adds count [ (register, byte) ] page.old.bytes page.new.bytes (count + 1) }
+{
+    page.bytes[8 * count] = byte;
+    page.bytes[8 * count + 1] = register;
+}

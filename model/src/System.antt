@@ -15,7 +15,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
 from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 -- ## What there is
@@ -113,6 +113,15 @@ port_in (some (held (ports range))) offset =
     cond (ltb offset range.size) (some (range.first + offset)) none
 port_in _ _ = none
 
+abbrev pub with_first : (byte : ℕ) → Option ℕ → Option (List (ℕ × ℕ)) → Option (List (ℕ × ℕ))
+with_first byte (some port) (some writes) = some ((port, byte) ∷ writes)
+with_first _ _ _ = none
+
+-- The same for some bytes, each with the port that it is for.
+unfoldable pub writes_in : Option Right → List (ℕ × ℕ) → Option (List (ℕ × ℕ))
+writes_in _ [] = some []
+writes_in right ((offset, byte) ∷ rest) = with_first byte (port_in right offset) (writes_in right rest)
+
 -- The line that it means, if it may wait for that.
 unfoldable pub line_in : Option Right → Option ℕ
 line_in (some (held (line number))) = some number
@@ -131,19 +140,27 @@ unfoldable pub all_read : (port : ℕ) (bytes : List ℕ) → List Use
 all_read _ [] = []
 all_read port (byte ∷ rest) = read port byte ∷ all_read port rest
 
-unfoldable pub all_wrote : (port : ℕ) (bytes : List ℕ) → List Use
-all_wrote _ [] = []
-all_wrote port (byte ∷ rest) = wrote port byte ∷ all_wrote port rest
+unfoldable pub all_wrote : (writes : List (ℕ × ℕ)) → List Use
+all_wrote [] = []
+all_wrote ((port, byte) ∷ rest) = wrote port byte ∷ all_wrote rest
+
+-- That port for each of these bytes
+abbrev pub all_to : (port : ℕ) (bytes : List ℕ) → List (ℕ × ℕ)
+all_to port = map λ byte. (port, byte)
+
+abbrev pub all_at : (bytes : List ℕ) → Option ℕ → Option (List (ℕ × ℕ))
+all_at _ none = none
+all_at bytes (some port) = some (all_to port bytes)
 
 -- That port, if there is also a page for what it says
 abbrev pub if_there : {Page : Type 0} → Option Page → Option ℕ → Option ℕ
 if_there none _ = none
 if_there (some _) port = port
 
--- It asks for a port, or a line, that it may use.
-abbrev pub uses_port : (ℕ → List Use) → Option ℕ → List Use
-uses_port _ none = []
-uses_port how (some port) = how port
+-- What comes of it if a process asks for something, a port for example, that it may use.
+abbrev pub uses_it : {A : Type 0} → (A → List Use) → Option A → List Use
+uses_it _ none = []
+uses_it how (some it) = how it
 
 -- ## What a process may ask for
 
@@ -180,6 +197,8 @@ pub data Call (Words : Type 0) : Type 0 where
   write_port : (right offset : ℕ) (bytes : List ℕ) → Call Words
   -- Fills a page of its memory with what a port says.
   fill : (right offset place : ℕ) → Call Words
+  -- Writes what a page of its memory says: so many bytes, each to a port of that range. Nothing comes between them.
+  pour : (right place count : ℕ) → Call Words
   -- Makes two rights of one. The first keeps its place, and has so many ports.
   split : (right size : ℕ) → Call Words
 
@@ -235,6 +254,8 @@ pub record Processor : Type 1 where
   -- How many bytes a page has, and a page of these.
   pub page_size : ℕ
   pub page_of : (bytes : List ℕ) → Page
+  -- What a page says to write: the first so many bytes, each with the place of its port in a range.
+  pub writes_of : Page → (count : ℕ) → List (ℕ × ℕ)
   -- Those of a new process.
   pub at_start : Registers
   -- What a process does may depend on more than its registers and its pages, such as on when it is
@@ -423,7 +444,12 @@ mod _ (cpu : Processor) where
 
   -- ### Rights
 
-  unfoldable pub answer_port : Process → Answer cpu.Words → Option ℕ → Effect
+  -- What a process wants to write, if there is such a page and it may use all these ports.
+  unfoldable pub poured : (count : ℕ) → Option cpu.Page → Option Right → Option (List (ℕ × ℕ))
+  poured _ none _ = none
+  poured count (some it) right = writes_in right (cpu.writes_of it count)
+
+  unfoldable pub answer_port : {A : Type 0} → Process → Answer cpu.Words → Option A → Effect
   answer_port me _ none = refuse me
   answer_port me it (some _) = alone (answer me it)
 
@@ -604,6 +630,8 @@ mod _ (cpu : Processor) where
   on_call bytes _ _ me _ _ (Call.fill right offset place) =
       fill_at me place (listed cpu.page_size bytes)
         (if_there (look place me.memory) (port_in (look right me.rights) offset))
+  on_call _ _ _ me _ _ (Call.pour right place count) =
+      answer_port me done (poured count (look place me.memory) (look right me.rights))
   on_call _ _ _ me _ _ (Call.split right size) =
       split_into me (halves right size (look right me.rights) me.rights)
 
@@ -672,7 +700,7 @@ mod _ (cpu : Processor) where
   uses_line _ _ _ (at_handle _) = []
   uses_line chosen rights byte (at_right place) =
       cond (chosen place)
-        (uses_port (λ number. [ asked number byte ]) (line_in (look place rights))) []
+        (uses_it (λ number. [ asked number byte ]) (line_in (look place rights))) []
 
   abbrev pub uses_of : (from_device : ℕ → ℕ)
       → Glance
@@ -681,11 +709,13 @@ mod _ (cpu : Processor) where
       → Move cpu.Registers cpu.Page cpu.Words
       → List Use
   uses_of bytes _ rights _ (Move.call (Call.read_port right offset count)) =
-      uses_port (λ port. all_read port (listed count bytes)) (port_in (look right rights) offset)
+      uses_it (λ port. all_read port (listed count bytes)) (port_in (look right rights) offset)
   uses_of _ _ rights _ (Move.call (Call.write_port right offset bytes)) =
-      uses_port (λ port. all_wrote port bytes) (port_in (look right rights) offset)
+      uses_it all_wrote (all_at bytes (port_in (look right rights) offset))
+  uses_of _ _ rights memory (Move.call (Call.pour right place count)) =
+      uses_it all_wrote (poured count (look place memory) (look right rights))
   uses_of bytes _ rights memory (Move.call (Call.fill right offset place)) =
-      uses_port (λ port. all_read port (listed cpu.page_size bytes))
+      uses_it (λ port. all_read port (listed cpu.page_size bytes))
         (if_there (look place memory) (port_in (look right rights) offset))
   uses_of bytes glance rights _ (Move.call (Call.receive _ chosen)) =
       uses_line chosen rights (bytes 0) glance

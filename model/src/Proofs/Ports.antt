@@ -35,7 +35,7 @@ from native.Nat use add-zero, zero-add
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 abbrev split_name : (number : ℕ) (maker : Name) → Name → ℕ × Name
@@ -234,7 +234,7 @@ mod _ (cpu : Processor) (thing : Thing) where
     freed _ none = refused
     freed _ (some _) = inl (record { children = refl; rights = same })
 
-    ports : (it : Answer cpu.Words) (found : Option ℕ) → IsRight (Model.answer_port cpu me it found)
+    ports : {A : Type 0} (it : Answer cpu.Words) (found : Option A) → IsRight (Model.answer_port cpu me it found)
     unfolding Model.answer_port Model.answer
     ports _ none = refused
     ports _ (some _) = inl (record { children = refl; rights = same })
@@ -294,6 +294,7 @@ mod _ (cpu : Processor) (thing : Thing) where
     called _ _ (Call.exit _) = inl (record { children = refl; rights = same })
     called _ _ (Call.read_port _ _ _) = ports _ _
     called _ _ (Call.write_port _ _ _) = ports _ _
+    called _ _ (Call.pour _ _ _) = ports _ _
     called _ _ (Call.fill _ _ place) = fills place _ _
     called _ _ (Call.split place size) = split place size _ refl
 
@@ -749,6 +750,41 @@ mod _ (cpu : Processor) (thing : Thing) where
           good.all_usable in
       unfold is_kept in omega all
 
+-- What is so of each port that it may use is so of all that a call writes to.
+pub all_in_range : {Fine : ℕ → Type 0} (right : Option Right) (offsets writes : List (ℕ × ℕ))
+    → Model.writes_in right offsets ≡ some writes
+    → ((offset port : ℕ) → Model.port_in right offset ≡ some port → Fine port)
+    → Each (λ (port, _). Fine port) writes
+unfolding Model.writes_in
+all_in_range _ [] [] _ _ = tt
+all_in_range _ [] (_ ∷ _) never _ = grind_qf only never
+all_in_range {Fine} right ((offset, byte) ∷ rest) writes is fine =
+    go (λ others there. all_in_range {Fine = Fine} right rest others there fine) (Model.port_in right offset)
+      (Model.writes_in right rest) refl refl writes is
+  where
+    go : ((others : List (ℕ × ℕ)) → Model.writes_in right rest ≡ some others → Each (λ (port, _). Fine port) others)
+        → (port : Option ℕ) (others : Option (List (ℕ × ℕ)))
+        → Model.port_in right offset ≡ port
+        → Model.writes_in right rest ≡ others
+        → (writes : List (ℕ × ℕ))
+        → Model.with_first byte port others ≡ some writes
+        → Each (λ (port, _). Fine port) writes
+    go _ none _ _ _ _ never = grind_qf only never
+    go _ (some _) none _ _ _ never = grind_qf only never
+    go all (some port) (some others) here there writes is =
+        subst (Each (λ (port, _). Fine port)) (some-injective _ _ is)
+          (fine offset port here, all others there)
+
+pub all_poured : (cpu : Processor) {Fine : ℕ → Type 0} (page : Option cpu.Page) (right : Option Right) (count : ℕ)
+    (writes : List (ℕ × ℕ))
+    → Model.poured cpu count page right ≡ some writes
+    → ((offset port : ℕ) → Model.port_in right offset ≡ some port → Fine port)
+    → Each (λ (port, _). Fine port) writes
+unfolding Model.poured
+all_poured _ none _ _ _ never _ = grind_qf only never
+all_poured cpu {Fine} (some it) right count writes is fine =
+    all_in_range {Fine = Fine} right (cpu.writes_of it count) writes is fine
+
 -- A process uses only ports that it has a right to, and lines.
 pub in_range : (table : Table Right) (place offset port : ℕ)
     → Model.port_in (look place table) offset ≡ some port
@@ -813,12 +849,12 @@ mod _ (cpu : Processor) where
 
       with_port : (how : ℕ → List Use) (place offset : ℕ)
           → ((port : ℕ) → Each (λ it. thing_of it ≡ a_port port) (how port))
-          → IsAllowed me (Model.uses_port how (Model.port_in (look place me.rights) offset))
+          → IsAllowed me (Model.uses_it how (Model.port_in (look place me.rights) offset))
       with_port how place offset is_its = by_port (Model.port_in (look place me.rights) offset) refl
         where
           by_port : (found : Option ℕ)
               → Model.port_in (look place me.rights) offset ≡ found
-              → IsAllowed me (Model.uses_port how found)
+              → IsAllowed me (Model.uses_it how found)
           by_port none _ = tt
           by_port (some port) found =
               every (how port) (in_range me.rights place offset port found) (is_its port)
@@ -830,14 +866,14 @@ mod _ (cpu : Processor) where
         where
           by_line : (found : Option ℕ)
               → Model.line_in (look place me.rights) ≡ found
-              → IsAllowed me (Model.uses_port (λ number. [ Use.asked number byte ]) found)
+              → IsAllowed me (Model.uses_it (λ number. [ Use.asked number byte ]) found)
           by_line none _ = tt
           by_line (some number) found = (on_its_line me.rights place number found, tt)
 
           by_test : (test : Bool)
               → IsAllowed me (
                   cond test
-                    (Model.uses_port
+                    (Model.uses_it
                       (λ number. [ Use.asked number byte ])
                       (Model.line_in (look place me.rights)))
                     [])
@@ -849,10 +885,29 @@ mod _ (cpu : Processor) where
       reads _ [] = tt
       reads port (_ ∷ rest) = (refl, reads port rest)
 
-      writes : (port : ℕ) (bytes : List ℕ)
-          → Each (λ it. thing_of it ≡ a_port port) (Model.all_wrote port bytes)
-      writes _ [] = tt
-      writes port (_ ∷ rest) = (refl, writes port rest)
+      writes : (writes : List (ℕ × ℕ))
+          → Each (λ (port, _). 1 ≤ times_usable (a_port port) me.rights) writes
+          → IsAllowed me (Model.all_wrote writes)
+      writes [] _ = tt
+      writes (_ ∷ rest) (first, more) = (first, writes rest more)
+
+      writes_one : (right offset : ℕ) (bytes : List ℕ) (found : Option ℕ)
+          → Model.port_in (look right me.rights) offset ≡ found
+          → IsAllowed me (Model.uses_it Model.all_wrote (Model.all_at bytes found))
+      writes_one _ _ _ none _ = tt
+      writes_one right offset bytes (some port) found = writes (Model.all_to port bytes) (go bytes)
+        where
+          go : (bytes : List ℕ)
+              → Each (λ (port, _). 1 ≤ times_usable (a_port port) me.rights) (Model.all_to port bytes)
+          go [] = tt
+          go (_ ∷ rest) = (in_range me.rights right offset port found, go rest)
+
+      pours : (right count : ℕ) (page : Option cpu.Page) (found : Option (List (ℕ × ℕ)))
+          → Model.poured cpu count page (look right me.rights) ≡ found
+          → IsAllowed me (Model.uses_it Model.all_wrote found)
+      pours _ _ _ none _ = tt
+      pours right count page (some its) found =
+          writes its (all_poured cpu page (look right me.rights) count its found (in_range me.rights right))
 
       by_move : (move : Move cpu.Registers cpu.Page cpu.Words)
           → IsAllowed me (Model.uses_of cpu (cpu.hears choice) (cpu.looks choice) me.rights me.memory move)
@@ -881,16 +936,16 @@ mod _ (cpu : Processor) where
         where
           if_filled : (found : Option cpu.Page) (port : Option ℕ)
               → IsAllowed me (
-                  Model.uses_port
+                  Model.uses_it
                     (λ port. Model.all_read port (listed cpu.page_size (cpu.hears choice))) port)
               → IsAllowed me (
-                  Model.uses_port
+                  Model.uses_it
                     (λ port. Model.all_read port (listed cpu.page_size (cpu.hears choice)))
                     (Model.if_there found port))
           if_filled none _ _ = tt
           if_filled (some _) _ fine = fine
-      by_move (Move.call (Call.write_port place offset bytes)) =
-          with_port (λ port. Model.all_wrote port bytes) place offset λ port. writes port bytes
+      by_move (Move.call (Call.write_port right offset bytes)) = writes_one right offset bytes _ refl
+      by_move (Move.call (Call.pour right place count)) = pours right count (look place me.memory) _ refl
 
       by_test : (runs : Bool)
           → IsAllowed me (

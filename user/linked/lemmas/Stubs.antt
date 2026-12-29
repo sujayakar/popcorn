@@ -5,7 +5,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Prim.Native.String use String
 from PopcornUserCalls.Rows use
     all_rows, answer_for, close_name, close_row, connect_footprint, connect_name, connect_row, fill_name, fill_row, find_named, gives_below,
-    is_closed, letter_size, load_name, load_row, one_footprint, page_size, read_footprint, read_name, read_row, receive_name, receive_row, report_name, report_row, row_with, send_footprint,
+    is_closed, letter_size, load_footprint, load_name, load_row, one_footprint, page_size, pour_footprint, pour_name,
+    pour_row, read_footprint, read_name, read_row, receive_name, receive_row, report_name, report_row, row_with,
+    send_footprint,
     send_name, send_row, spawn_footprint, spawn_name, spawn_row, split_name, split_row, stop_name, stop_row, two_footprint, user_calls,
     wait_name, wait_row, with_words, write_footprint, write_name, write_row
 from Rattle.assembler.specs.Assembler use HasFragment, Is, Placement, ◌▹◌
@@ -47,6 +49,7 @@ from RattleGuarantees.Calls use is_named
 from RattleInstances.Behavior use MayReach
 from RattleInstances.Proofs.Calls.Trees use may_perform
 from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use range
 from RattleLanguage.Proofs.Value use fits-from_bits
 from RattleLanguage.Syntax use Ty, i64, u64
 from RattleLanguage.Types use scalar
@@ -529,40 +532,71 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
                   _ runs (continues report_name operands)
                   start.registers (shows_itself wired.follows start)))))
 
-  abbrev load_operands : (place : ℕ) → Pointer → List Value
-  load_operands place p = [ int u64 (pos place), ptr p ]
-
-  -- The source has no page at address 0.
-  does_load : (place : ℕ) (p : Pointer)
-      → eqb p.address 0 ≡ false
-      → DoesIt load_name (load_operands place p) load_row
-  does_load place p isnt_null called =
-      let operands = load_operands place p in
-      let (is_at, passed) = called in
-      let is_entry = sym (wired.entry (Routine.system_call load_name) refl) ∙ is_at in
-      let has_place = has_u64 Rdi passed.has_arguments.0 in
-      let (has_start, is_public) = has_pointer Rsi passed.has_arguments.1.0 in
+  -- A call that sends the page at its second argument. The source has none at address 0.
+  does_page :
+      (name : String) (operands : List Value) (p : Pointer) (arguments : List ℕ) (number : ℕ)
+      (footprint : List Value → Option Footprint) (may_answer : ℤ → Bool)
+      → HasStub host interface linked taking build name (PlainCode (pos number))
+      → eqb number 0x11 ≡ false
+      → footprint operands
+        ≡ some (record (with_words arguments) { sent = [ record { start = p; size = page_size } ] })
+      → (IsCallOf name operands → IsPublicIn build known p.provenance)
+      → (IsCallOf name operands
+          → (registers : Registers)
+          → AreWords registers
+          → service_for image taking registers number ≡ asks_for (call_of name arguments [ range p.address page_size ] []))
+      → DoesIt name operands (row_with footprint may_answer)
+  does_page name operands p arguments number footprint may_answer stub brings_none reads is_public serves called =
+      let is_entry = sym (wired.entry (Routine.system_call name) refl) ∙ called.0 in
       let is_shared =
         one_more_shared known.memory (record { start = p; size = page_size }) []
-          (is_shared_at p is_public) λ _ _ never. absurd (none-ne-some _ never) in
-      let frame = has_whole_frame load_name operands called in
-      let runs = starts wired.load is_entry (runs_plain frame 0x1d refl) in
+          (is_shared_at p (is_public called)) λ _ _ never. absurd (none-ne-some _ never) in
+      let frame = has_whole_frame name operands called in
+      let runs = starts stub is_entry (runs_plain frame number brings_none) in
       (λ _ never. cc only never,
         λ header _ _. (λ _ never. cc only never,
-          λ listed footprint _ found.
-            subst (Stubs.DoesRow build region known (Routine.system_call load_name) operands start
-                load_name load_row _ header listed)
-              (some-injective _ _ (rw isnt_null at found))
+          λ listed footprint_ _ found.
+            subst (Stubs.DoesRow build region known (Routine.system_call name) operands start
+                name (row_with footprint may_answer) _ header listed)
+              (some-injective _ _ (sym reads ∙ found))
               (inr (refl, is_shared, λ _ _ never. cc only never, none,
                 λ _ never. cc only never, [], λ _. 0, λ _ never. absurd (cc only never), _,
                 λ _ _ _ _ _. refl,
                 asks wired
                   (λ _ _ registers shows request.
-                    let words = are_words registers shows request.passes in
                     traps_there wired registers shows request.trap
-                    ∙ rw (words.rdi ∙ has_place, words.rsi ∙ has_start, isnt_null) refl)
-                  _ runs (continues load_name operands)
+                    ∙ ap some (serves called registers (are_words registers shows request.passes)))
+                  _ runs (continues name operands)
                   start.registers (shows_itself wired.follows start)))))
+
+  abbrev load_operands : (place : ℕ) → Pointer → List Value
+  load_operands place p = [ int u64 (pos place), ptr p ]
+
+  does_load : (place : ℕ) (p : Pointer)
+      → eqb p.address 0 ≡ false
+      → DoesIt load_name (load_operands place p) load_row
+  does_load place p isnt_null =
+      does_page load_name (load_operands place p) p [ place, 1 ] 0x1d load_footprint (gives_below 1) wired.load refl
+        (rw isnt_null refl)
+        (λ (_, passed). (has_pointer Rsi passed.has_arguments.1.0).1)
+        λ (_, passed) registers words.
+          let given = passed.has_arguments in
+          rw (words.rdi ∙ has_u64 Rdi given.0, words.rsi ∙ (has_pointer Rsi given.1.0).0, isnt_null) refl
+
+  abbrev pour_operands : (right : ℕ) → Pointer → (count : ℕ) → List Value
+  pour_operands right p count = [ int u64 (pos right), ptr p, int u64 (pos count) ]
+
+  does_pour : (right : ℕ) (p : Pointer) (count : ℕ)
+      → eqb p.address 0 ≡ false
+      → DoesIt pour_name (pour_operands right p count) pour_row
+  does_pour right p count isnt_null =
+      does_page pour_name (pour_operands right p count) p [ right, 1, count ] 0x1f pour_footprint (gives_below 1) wired.pour
+        refl (rw isnt_null refl)
+        (λ (_, passed). (has_pointer Rsi passed.has_arguments.1.0).1)
+        λ (_, passed) registers words.
+          let given = passed.has_arguments in
+          rw (words.rdi ∙ has_u64 Rdi given.0, words.rsi ∙ (has_pointer Rsi given.1.0).0,
+              words.rdx ∙ has_u64 Rdx given.1.1.0, isnt_null) refl
 
   abbrev fill_operands : (right offset : ℕ) → Pointer → List Value
   fill_operands right offset p = [ int u64 (pos right), int u64 (pos offset), ptr p ]
@@ -780,6 +814,20 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
   does_any_write _ _ _ = λ _.
       (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
 
+  does_any_pour : DoesAny pour_name pour_row
+  does_any_pour [ int u64 (pos right), ptr p, int u64 (pos count) ] arguments passed = by_address (eqb p.address 0) refl
+    where
+      by_address : (is_null : Bool)
+          → eqb p.address 0 ≡ is_null
+          → DoesWith pour_name (pour_operands right p count) arguments pour_row
+      by_address false isnt_null =
+          if_all_passed pour_name (pour_operands right p count) pour_row refl passed (does_pour right p count isnt_null)
+      by_address true is_null = λ _.
+          (λ _ never. cc only never,
+            λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. absurd (none-ne-some _ (rw is_null at never))))
+  does_any_pour _ _ _ = λ _.
+      (λ _ never. cc only never, λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. cc only never))
+
   does_any_split : DoesAny split_name split_row
   does_any_split [ int u64 (pos right), int u64 (pos size) ] _ passed =
       if_all_passed split_name (split_operands right size) split_row refl passed (does_split right size)
@@ -805,8 +853,8 @@ mod _ {host : Host} {interface : Interface} {linked : Linked} {taking : Taking}
 
   does_all : DoesAll all_rows
   does_all = (does_any_receive, (does_any_send, (does_any_close, (does_any_connect, (does_any_spawn,
-      (does_any_load, (does_any_wait, (does_any_stop, (does_any_read, (does_any_fill, (does_any_write, (does_any_split,
-      (does_any_report, tt)))))))))))))
+      (does_any_load, (does_any_wait, (does_any_stop, (does_any_read, (does_any_fill, (does_any_write, (does_any_pour,
+      (does_any_split, (does_any_report, tt))))))))))))))
 
   mod _ (same_calls : build.source.program.system_calls ≡ user_calls)
       (only_calls : (o : Builtin)

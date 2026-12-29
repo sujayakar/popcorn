@@ -16,6 +16,12 @@ PROVED = {
     "Gate": ["init", "server", "console"],
     "Driver": ["init"],
     "Files": ["init", "server"],
+    "Net": ["init", "server"],
+}
+# What a server keeps in the games that have the rules of `../user/games/src/Keeper.antt`
+KEPT = {
+    "Files": "the_disk",
+    "Net": "the_card",
 }
 # What the last theorem is called
 LAST = {
@@ -23,6 +29,7 @@ LAST = {
     "Gate": "shows_only_lines",
     "Driver": "init_never_aborts",
     "Files": "only_reads_the_disk",
+    "Net": "only_sends_answers",
 }
 CONTENTS = "Rattle-mir_file-specs.Lemmas.Contents"
 TARGET = '("RattleSpecs.ThisTarget.targeting" "RattleLanguage.Target.x86_64")'
@@ -148,7 +155,7 @@ def _theorem(statement):
 def text(theorems, mirs, code, called, game):
     """`theorems` has the line of the theorem about each program, and `mirs` its file. `code` has what
     ulink made of those that init loads. `called` has the names of modules in the
-    check of one program, as they are here. `game` is a module of `../user/games`."""
+    check of one program, as they are here. `game` is one of those above."""
     parts, limits, main, of_kernel = _file("kernel", mirs["kernel"], theorems["kernel"], called("klink", CONTENTS))
     given = {}
     for it in PROVED[game]:
@@ -217,6 +224,9 @@ def text(theorems, mirs, code, called, game):
 
     refl = lambda kind, it: f'("std.Path.refl" {{0}} {kind} {it})'
     rules = f'"PopcornGames.{game}.game"'
+    if game in KEPT:
+        kept = f'"PopcornGames.Keeper.{KEPT[game]}"'
+        rules = f'("PopcornGames.Keeper.game" {kept})'
     others = PROVED[game][1:]
     lists = _list(f"({_list(NAT)})")
     codes = _items(written[it] for it in others)
@@ -247,7 +257,7 @@ def text(theorems, mirs, code, called, game):
         claim = f'({guarantee} {{0}} {TARGET} "RattleLinuxInputs.Inputs.no_inputs")'
         computed = "(λ events it. it) (λ status events it. it)"
         is_init = it == "init"
-        numbered_in = "Files" if game == "Files" else "OneServer"
+        numbered_in = "Keeper" if game in KEPT else "OneServer"
         number = '"PopcornUser.Game.init_one"' if is_init else f'"PopcornGames.{numbered_in}.{it}_one"'
         its_pages = f'("PopcornModel.Programs.paged" {init_code})' if is_init else f'("PopcornWhole.Disk.in_pages" {written[it]})'
         its_words = init_code if is_init else written[it]
@@ -275,12 +285,13 @@ def text(theorems, mirs, code, called, game):
         f'("Popcorn.{it}_plays" Wrote rattle ulinks_sizes ulink wrote_ulink {it} wrote_{it} ran_ulink_on_{it})'
         for it in PROVED[game]
     ]
-    lines = f'("PopcornWhole.Shows.ShowsLines" {is_good})'
-    anything = '"PopcornWhole.Shows.Anything"'
-    says, by = {
-        "Driver": (anything, 'of_driver"'),
-        "Files": (anything, 'of_files"'),
-    }.get(game, (lines, f'of_one_server" {is_good}'))
+    of_seen = lambda it: f'("PopcornWhole.Seen.IsFine" {it})'
+    if game in KEPT:
+        says, by = '"PopcornWhole.Shows.IsKept"', f'of_keeper" {kept}'
+    elif game == "Driver":
+        says, by = of_seen('"PopcornWhole.Shows.Anything"'), 'of_driver"'
+    else:
+        says, by = of_seen(f'("PopcornWhole.Shows.ShowsLines" {is_good})'), f'of_one_server" {is_good}'
     supposed = f'("PopcornWhole.Disk.IsUnforged" {codes})'
     theorem(
         LAST[game],
@@ -288,7 +299,7 @@ def text(theorems, mirs, code, called, game):
             *rattle_is_verified, *built("ulink"), *[line for it in PROVED[game] for line in run_of("ulink", it, written[it])],
             file("image"), *built("klink"), *run_of("klink", "kernel", "image"),
         ],
-        f'"Cores.Screen.ShowsOnly" {the_init} {supposed} ("PopcornWhole.Seen.IsFine" {says}) image',
+        f'"Cores.Screen.ShowsOnly" {the_init} {supposed} {says} image',
         f'"PopcornWhole.Shows.{by} {init_code} {" ".join(written[it] for it in others)} image'
         f" {' '.join(plays)}"
         ' ("Popcorn.image_is_correct" Wrote rattle image klinks_sizes klink wrote_klink kernel wrote_kernel'
