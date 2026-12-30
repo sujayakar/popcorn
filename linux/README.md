@@ -24,6 +24,7 @@ linux/run.sh hello   # one program that calls `write` and `exit_group`
 linux/run.sh pipe    # two of our own programs, joined by a pipe and then by a file
 linux/busybox.sh     # fetch BusyBox's source, and build it with musl (needs `apt-get install musl-tools bzip2`)
 linux/run.sh shell   # BusyBox. `exit` ends the machine.
+linux/run.sh boxes   # BusyBox twice. The second one waits for `telnet 127.0.0.1 4445` in another terminal
 linux/check.sh       # check the server's types in a second, without Bazel
 ```
 
@@ -35,6 +36,12 @@ The disk has a file for you too, which the proved server next to the box hands o
 ```
 
 `attack` in the shell is a program that tries to do harm: it writes to the kernel, runs privileged instructions, makes popcorn's own calls, passes bad addresses, and returns from a signal with nonsense in every register.
+
+## Two boxes
+
+With `boxes`, two of them run at once, in the [`boxes` game](../user/games/boxes). The first one has the terminal, and the second one the other serial port. There is no server for the disk, so `/dev/disk` is empty. A file that you write in one isn't there in the other, and `attack` in one does nothing to the other. The machine ends once both have ended.
+
+Here the theorem is `each_box_is_on_its_own`: [each serial port sees what it would on a machine that has only that box](../README.md#two-boxes), whatever is in the two. How long things take isn't part of that. One box computing slows the other one down, and both can notice.
 
 | | |
 |---|---|

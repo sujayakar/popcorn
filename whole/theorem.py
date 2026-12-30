@@ -17,6 +17,7 @@ PROVED = {
     "Driver": ["init"],
     "Files": ["init", "server"],
     "Net": ["init", "server"],
+    "Boxes": ["init"],
 }
 # What a server keeps in the games that have the rules of `../user/games/src/Keeper.antt`
 KEPT = {
@@ -30,6 +31,7 @@ LAST = {
     "Driver": "init_never_aborts",
     "Files": "only_reads_the_disk",
     "Net": "only_sends_answers",
+    "Boxes": "each_box_is_on_its_own",
 }
 CONTENTS = "Rattle-mir_file-specs.Lemmas.Contents"
 TARGET = '("RattleSpecs.ThisTarget.targeting" "RattleLanguage.Target.x86_64")'
@@ -261,11 +263,15 @@ def text(theorems, mirs, code, called, game):
         number = '"PopcornUser.Game.init_one"' if is_init else f'"PopcornGames.{numbered_in}.{it}_one"'
         the_words = init_code if is_init else f'("PopcornWhole.Disk.in_words" {written[it]})'
         its_words = init_code if is_init else written[it]
+        claimed = f'"PopcornWhole.Shows.PlaysAs" ({rules} {programs}) {number} {the_words}'
         # The console is the same in all games, and the driver's init knows of no other program.
         if it == "console":
             by, is_program = f'console_plays_as" {is_good} {programs}', '"Popcorn.console_is_program"'
         elif not is_init:
             by, is_program = f'plays_as" {rules} {number} {programs}', f'"Popcorn.{it}_is_program"'
+        elif game == "Boxes":
+            by, is_program = 'boxes_play_as"', refl(BOOL, TRUE)
+            claimed = f'"PopcornWhole.Shows.KeepsApart" {init_code}'
         elif game == "Driver":
             by, is_program = f'driver_plays_as" {programs}', refl(BOOL, TRUE)
         else:
@@ -273,7 +279,7 @@ def text(theorems, mirs, code, called, game):
         theorem(
             f"{it}_plays",
             [*rattle_is_verified, *built("ulink"), *run_of("ulink", it, written[it])],
-            f'"PopcornWhole.Shows.PlaysAs" ({rules} {programs}) {number} {the_words}',
+            claimed,
             f'"PopcornWhole.Shows.{by} {its_limits} {its_code} {its_main} {claim}'
             f" ({_theorem(theorems[it])} {{0}}) {refl(BOOL, FALSE)} {computed} {its_words} {is_program}"
             f' ("Popcorn.{it}_is_right" Wrote rattle {written[it]} ulinks_sizes ulink wrote_ulink {it} wrote_{it}'
@@ -293,13 +299,16 @@ def text(theorems, mirs, code, called, game):
     else:
         says, by = of_seen(f'("PopcornWhole.Shows.ShowsLines" {is_good})'), f'of_one_server" {is_good}'
     supposed = f'("PopcornWhole.Disk.IsUnforged" {codes})'
+    shown = f'"Cores.Screen.ShowsOnly" {the_init} {supposed} {says} image'
+    if game == "Boxes":
+        shown, by = f'"Cores.Screen.ShowsRuns" {the_init} "PopcornWhole.Shows.AreApart" image', 'of_boxes"'
     theorem(
         LAST[game],
         [
             *rattle_is_verified, *built("ulink"), *[line for it in PROVED[game] for line in run_of("ulink", it, written[it])],
             file("image"), *built("klink"), *run_of("klink", "kernel", "image"),
         ],
-        f'"Cores.Screen.ShowsOnly" {the_init} {supposed} {says} image',
+        shown,
         f'"PopcornWhole.Shows.{by} {init_code} {" ".join(written[it] for it in others)} image'
         f' {" ".join(_named(f"{it}_is_program") for it in others)}'
         f" {' '.join(plays)}"

@@ -1,6 +1,7 @@
-//! The terminal, on the first serial port.
+//! The terminal, on the serial port that the box has.
 
 use crate::errors::Stop;
+use os::Terminal;
 
 const DATA: u16 = 0;
 const INTERRUPT_ENABLE: u16 = 1;
@@ -30,6 +31,7 @@ const VMIN: usize = 6;
 pub const SETTINGS: usize = 36;
 
 pub struct Console {
+    terminal: Terminal,
     input: u32,
     output: u32,
     control: u32,
@@ -49,20 +51,21 @@ pub struct Console {
 
 impl Console {
     /// 115200 baud, 8 bits, no parity and one stop bit, with an interrupt for what is typed.
-    pub fn start() -> Console {
-        os::write_port(INTERRUPT_ENABLE, 0);
-        os::write_port(LINE_CONTROL, 0x80); // The next two set the divisor.
-        os::write_port(DATA, 1);
-        os::write_port(INTERRUPT_ENABLE, 0);
-        os::write_port(LINE_CONTROL, 0x03);
-        os::write_port(FIFO_CONTROL, 0x07);
-        os::write_port(MODEM_CONTROL, 0x0b);
-        os::write_port(INTERRUPT_ENABLE, 1);
+    pub fn start(terminal: Terminal) -> Console {
+        terminal.write(INTERRUPT_ENABLE, &[0]);
+        terminal.write(LINE_CONTROL, &[0x80]); // The next two set the divisor.
+        terminal.write(DATA, &[1]);
+        terminal.write(INTERRUPT_ENABLE, &[0]);
+        terminal.write(LINE_CONTROL, &[0x03]);
+        terminal.write(FIFO_CONTROL, &[0x07]);
+        terminal.write(MODEM_CONTROL, &[0x0b]);
+        terminal.write(INTERRUPT_ENABLE, &[1]);
         let mut rest = [0; SETTINGS - 16];
         // Ctrl-C, Ctrl-\, Delete, Ctrl-U, Ctrl-D, 0 and 1 for VTIME and VMIN, and Ctrl-Q, Ctrl-S, Ctrl-Z
         let characters = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26];
         rest[1..12].copy_from_slice(&characters);
         Console {
+            terminal,
             input: ICRNL,
             output: OPOST | ONLCR,
             control: 0x10b2,
@@ -135,17 +138,22 @@ impl Console {
         let mut count = 0;
         for &byte in bytes {
             if byte == b'\n' && self.output & OPOST != 0 && self.output & ONLCR != 0 {
-                push_out(b'\r', &mut out, &mut count);
+                push_out(self.terminal, b'\r', &mut out, &mut count);
             }
-            push_out(byte, &mut out, &mut count);
+            push_out(self.terminal, byte, &mut out, &mut count);
         }
-        send(&out[..count]);
+        send(self.terminal, &out[..count]);
+    }
+
+    /// Waits until one of these children stands still, or something was typed.
+    pub fn wait(&self, children: u64) {
+        self.terminal.wait(children);
     }
 
     /// Takes in what was typed. The result is a signal for `group`, if one of the keys means that.
     pub fn poll(&mut self) -> Option<u32> {
-        while self.count < ROOM && os::read_port(LINE_STATUS) & HAS_KEY != 0 {
-            let signal = self.take_key(os::read_port(DATA));
+        while self.count < ROOM && self.terminal.read(LINE_STATUS) & HAS_KEY != 0 {
+            let signal = self.take_key(self.terminal.read(DATA));
             if signal.is_some() {
                 return signal;
             }
@@ -204,19 +212,19 @@ impl Console {
     }
 }
 
-fn push_out(byte: u8, out: &mut [u8; FIFO], count: &mut usize) {
+fn push_out(terminal: Terminal, byte: u8, out: &mut [u8; FIFO], count: &mut usize) {
     out[*count] = byte;
     *count += 1;
     if *count == FIFO {
-        send(out);
+        send(terminal, out);
         *count = 0;
     }
 }
 
 /// Waits until the port has sent all that it had before.
-fn send(bytes: &[u8]) {
+fn send(terminal: Terminal, bytes: &[u8]) {
     if !bytes.is_empty() {
-        while os::read_port(LINE_STATUS) & IS_EMPTY == 0 {}
-        os::write_ports(DATA, bytes);
+        while terminal.read(LINE_STATUS) & IS_EMPTY == 0 {}
+        terminal.write(DATA, bytes);
     }
 }

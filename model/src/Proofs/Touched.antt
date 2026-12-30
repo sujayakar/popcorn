@@ -1,0 +1,222 @@
+-- What one turn does to the guard of whoever has it, and to a child.
+
+from PopcornModel.Names use Name
+from PopcornModel.Proofs.Handled use IsAdjusted, Stops, allocates, fetches, frees, gets, if_still, on_end, puts, received, stopped
+use PopcornModel.System as Model
+from PopcornModel.System use
+    Answer, Call, Channel, Effect, End, Gift, Message, Move, Process, Processor, Resource, Right, Side, alone,
+    on_channel, on_child, with_new
+from PopcornModel.Tables use Table, add, first_in, look
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- `Asks` is whatever is known of a call that it makes in this turn.
+mod _ (cpu : Processor) (Asks : Call cpu.Words → Type 0) (me : Process cpu) (kids : ℕ → Process cpu) where
+  -- What becomes of a child that it does something to
+  pub data Touches (child : ℕ) (it : Process cpu) : Type 0 where
+    stops : Stops cpu me kids child it → Touches child it
+    -- It stood still, and now has other registers or other memory.
+    adjusts : Model.stands_still cpu (kids child) ≡ true → IsAdjusted (kids child) it → Touches child it
+    releases : (place : ℕ) (is_watched : Bool) (gift : Gift)
+        → Asks (Call.release place is_watched gift)
+        → look place me.children ≡ some child
+        → Model.stands_still cpu (kids child) ≡ true
+        → it ≡ Model.released cpu me is_watched gift (kids child)
+        → Touches child it
+    pauses : (place : ℕ) → Asks (Call.pause place) → Touches child it
+
+  pub record Makes (child : ℕ) (it : Process cpu) : Type 0 where
+    pub budget : Resource → ℕ
+    pub asked : Asks (Call.spawn budget)
+    pub is_next : child ≡ me.made
+    pub is_new : it ≡ Model.child_of cpu me budget
+
+  -- Its own guard is not for it to change, and what it has made stays made.
+  pub record GoesOn (it : Process cpu) : Type 0 where
+    pub guard : it.guard ≡ me.guard
+    pub grows : me.made ≤ it.made
+
+  goes_on : {it : Process cpu} → it.guard ≡ me.guard → it.made ≡ me.made → GoesOn it
+  goes_on same made = record { guard = same; grows = omega made }
+
+  as_before : GoesOn me
+  as_before = goes_on refl refl
+
+  abbrev pub IsSo : Effect cpu → Type 0
+  IsSo (alone it) = GoesOn it
+  IsSo (on_channel it _ _) = GoesOn it
+  IsSo (with_new it child new) = GoesOn it × Makes child new
+  IsSo (on_child it child now) = GoesOn it × Touches child now
+
+  either : (test : Bool) (one other : Effect cpu) → IsSo one → IsSo other → IsSo (cond test one other)
+  either true _ _ first _ = first
+  either false _ _ _ second = second
+
+  answers : (it : Answer cpu.Words) → IsSo (alone (Model.answer cpu me it))
+  unfolding Model.answer
+  answers _ = goes_on refl refl
+
+  refused : IsSo (Model.refuse cpu me)
+  unfolding Model.refuse
+  refused = answers Answer.refused
+
+  ended : IsSo (Model.on_end cpu me kids (first_in me.children))
+  unfolding Model.take_back
+  ended =
+      on_end cpu me kids IsSo as_before (λ _ stops. (goes_on refl refl, Touches.stops stops)) (λ _ _ _ _. goes_on refl refl)
+        (first_in me.children) refl
+
+  mod _ (self : Name) (channels : Name → Channel cpu.Words) where
+    closed : (it : End) (rest : List End) → IsSo (Model.close_one cpu me channels it rest)
+    unfolding Model.close_one Model.close_to
+    closed (record { side = Side.sending; channel = _ }) _ = goes_on refl refl
+    closed (record { side = Side.receiving; channel = _ }) _ = goes_on refl refl
+
+    sent_to : (words : cpu.Words) (passed : Option ℕ) (found : Option End)
+        → IsSo (Model.send_to cpu me channels words passed found)
+    unfolding Model.send_to Model.send_some Model.send_end Model.answer
+    sent_to _ _ none = refused
+    sent_to _ _ (some (record { side = Side.receiving; channel = _ })) = refused
+    sent_to words none (some (record { side = Side.sending; channel = name })) =
+        either (channels name).has_receiver _ _
+          (either (leb cpu.capacity (length (channels name).queue)) _ _ (goes_on refl refl) (goes_on refl refl)) (goes_on refl refl)
+    sent_to words (some place) (some (record { side = Side.sending; channel = name })) =
+        either (channels name).has_receiver _ _
+          (either (leb cpu.capacity (length (channels name).queue)) _ _ (goes_on refl refl) (passes (look place me.handles))) (goes_on refl refl)
+      where
+        passes : (found : Option End) → IsSo (Model.send_end cpu me name (channels name) words place found)
+        passes none = refused
+        passes (some (record { side = Side.sending; channel = _ })) = goes_on refl refl
+        passes (some (record { side = Side.receiving; channel = _ })) = refused
+
+    took : (handle : ℕ) (name : Name) (old : Channel cpu.Words) (queue : List (Message cpu.Words))
+        → IsSo (Model.take_first cpu me handle name old queue)
+    unfolding Model.take_first Model.take_end Model.answer
+    took _ _ old [] = either old.has_sender _ _ (goes_on refl refl) (goes_on refl refl)
+    took _ _ _ (record { words = _; passed = none } ∷ _) = goes_on refl refl
+    took handle name old (record { words = words; passed = some passed } ∷ rest) =
+        by_room (add (Model.sender_of passed) me.handles)
+      where
+        by_room : (found : Option (ℕ × Table End))
+            → IsSo (Model.take_end cpu me handle name (record old { queue = rest }) words found)
+        by_room none = refused
+        by_room (some _) = goes_on refl refl
+
+    closed_at : (place : ℕ) (found : Option End) → IsSo (Model.close_at cpu me place found)
+    unfolding Model.close_at Model.answer
+    closed_at _ none = refused
+    closed_at _ (some _) = goes_on refl refl
+
+    opened_one : (name : Name) (found : Option (ℕ × Table End)) → IsSo (Model.open_one cpu me name found)
+    unfolding Model.open_one Model.open_with Model.answer
+    opened_one _ none = refused
+    opened_one name (some (sender, handles)) = opens (add (record { side = Side.receiving; channel = name }) handles)
+      where
+        opens : (found : Option (ℕ × Table End)) → IsSo (Model.open_with cpu me name sender found)
+        opens none = refused
+        opens (some _) = record { guard = refl; grows = omega }
+
+    waited_for : (place : ℕ) (found : Option ℕ) → IsSo (Model.wait_for cpu me place kids found)
+    unfolding Model.wait_for Model.take_back Model.answer
+    waited_for _ none = refused
+    waited_for _ (some child) = either (Model.has_ended cpu (kids child)) _ _ (goes_on refl refl) (goes_on refl refl)
+
+    at_port : {A : Type 0} (it : Answer cpu.Words) (found : Option A) → IsSo (Model.answer_port cpu me it found)
+    unfolding Model.answer_port
+    at_port _ none = refused
+    at_port it (some _) = answers it
+
+    split_into : (found : Option (ℕ × Table Right)) → IsSo (Model.split_into cpu me found)
+    unfolding Model.split_into Model.answer
+    split_into none = refused
+    split_into (some _) = goes_on refl refl
+
+    adjusts_itself : (now : Process cpu) → IsAdjusted me now → IsSo (alone (Model.answer cpu now Answer.done))
+    unfolding Model.answer
+    adjusts_itself now is_so = rw is_so.as_it_is (goes_on refl refl)
+
+    called : (bytes : ℕ → ℕ) (glance : Model.Glance) (it : Call cpu.Words)
+        → Asks it
+        → IsSo (Model.on_call cpu bytes glance self me channels kids it)
+    unfolding Model.on_call Model.open_new Model.spawn_new Model.spawn_at Model.release_it Model.pause_for Model.end_it
+        Model.ended_as Model.left_after Model.answer Model.put_it Model.get_it Model.fetched
+    called _ _ (Call.send handle words passed) _ = sent_to words passed (look handle me.handles)
+    called bytes glance (Call.receive handles rights children) _ =
+        received cpu me kids IsSo channels refused as_before answers
+          (λ handle name _. took handle name (channels name) (channels name).queue) (bytes 0) handles rights children glance
+    called _ _ (Call.close place) _ = closed_at place (look place me.handles)
+    called _ _ Call.connect _ = either (leb 1 (me.budget Resource.slot)) _ _ (opened_one (me.made ∷ self) _) refused
+    called _ _ (Call.spawn budget) is =
+        either
+          (leb (budget Resource.page) (me.budget Resource.page)
+            && leb (budget Resource.slot + 1) (me.budget Resource.slot))
+          _ _ (by_room (add me.made me.children)) refused
+      where
+        by_room : (found : Option (ℕ × Table ℕ)) → IsSo (Model.spawn_at cpu me budget found)
+        by_room none = refused
+        by_room (some _) = (record { guard = refl; grows = omega }, record { budget = budget; asked = is; is_next = refl; is_new = refl })
+    called _ _ (Call.release place is_watched gift) is =
+        if_still cpu me kids IsSo refused (Model.release_it cpu me place is_watched gift) place λ child found still.
+          (goes_on refl refl, Touches.releases place is_watched gift is found still refl)
+    called _ _ (Call.pause place) is = by_child (look place me.children)
+      where
+        by_child : (found : Option ℕ) → IsSo (Model.pause_for cpu me kids found)
+        by_child none = refused
+        by_child (some _) = (goes_on refl refl, Touches.pauses place is)
+    called _ _ (Call.put_bytes child its place start count) _ =
+        puts cpu me kids IsSo refused adjusts_itself (λ _ _ still _ is_so. (goes_on refl refl, Touches.adjusts still is_so)) child its _
+    called _ _ (Call.get_bytes child its place start count) _ =
+        gets cpu me kids IsSo refused adjusts_itself (λ _ _ still _ is_so. (goes_on refl refl, Touches.adjusts still is_so)) child its
+          place start count
+    called _ _ (Call.wait place) _ = waited_for place (look place me.children)
+    called _ _ (Call.stop place) _ =
+        stopped cpu me kids IsSo refused as_before (answers Answer.done) (λ _ stops. (goes_on refl refl, Touches.stops stops)) place _ refl
+    called _ _ (Call.allocate child place) _ =
+        allocates cpu me kids IsSo refused adjusts_itself (λ _ _ still _ is_so. (goes_on refl refl, Touches.adjusts still is_so)) child
+          place
+    called _ _ (Call.free child place) _ =
+        frees cpu me kids IsSo refused adjusts_itself (λ _ _ still _ is_so. (goes_on refl refl, Touches.adjusts still is_so)) child place
+    called _ _ (Call.exit _) _ = goes_on refl refl
+    called bytes _ (Call.read_port right offset _) _ = at_port _ (Model.port_in (look right me.rights) offset)
+    called _ _ (Call.write_port right offset _) _ = at_port _ (Model.port_in (look right me.rights) offset)
+    called bytes _ (Call.fill right offset place start) _ =
+        fetches cpu me kids IsSo refused adjusts_itself (λ _ _ still _ is_so. (goes_on refl refl, Touches.adjusts still is_so)) place
+          start _
+    called _ _ (Call.pour right place start count) _ =
+        at_port _ (Model.poured cpu start count (look place me.memory) (look right me.rights))
+    called _ _ (Call.split right size) _ = split_into (Model.halves right size (look right me.rights) me.rights)
+
+    moves : (bytes : ℕ → ℕ) (glance : Model.Glance) (it : Move cpu.Registers cpu.Page cpu.Words)
+        → ((call : Call cpu.Words) → it ≡ Move.call call → Asks call)
+        → IsSo (Model.on_move cpu bytes glance self me channels kids it)
+    unfolding Model.on_move Model.end_it Model.ended_as
+    moves _ _ (Move.compute _ _) _ = goes_on refl refl
+    moves bytes glance (Move.call it) is = called bytes glance it (is it refl)
+    moves _ _ Move.fault _ = goes_on refl refl
+
+    pub one_turn : (choice : cpu.Choice) (closing : List End)
+        → (me.is_running ≡ true
+            → Model.stands_still cpu me ≡ false
+            → (call : Call cpu.Words) → cpu.next choice me.registers me.memory ≡ Move.call call → Asks call)
+        → IsSo (Model.on_turn cpu choice self me channels kids closing)
+    unfolding Model.on_turn
+    one_turn _ (it ∷ rest) _ = closed it rest
+    one_turn choice [] asks = by_tests me.is_running (Model.stands_still cpu me) refl refl
+      where
+        by_tests : (runs still : Bool)
+            → me.is_running ≡ runs
+            → Model.stands_still cpu me ≡ still
+            → IsSo (
+                cond runs
+                  (cond still (alone me)
+                    (Model.on_move cpu (cpu.hears choice) (cpu.looks choice) self me channels kids
+                      (cpu.next choice me.registers me.memory)))
+                  (Model.on_end cpu me kids (first_in me.children)))
+        by_tests true true _ _ = goes_on refl refl
+        by_tests true false runs goes = moves (cpu.hears choice) (cpu.looks choice) _ (asks runs goes)
+        by_tests false _ _ _ = ended

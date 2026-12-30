@@ -1,0 +1,958 @@
+-- What each child of the first process does by itself.
+
+from PopcornModel.Boxes use
+    HasRun, IsAlone, IsAlwaysFair, IsFair, IsStarted, MayCall, SeesOnlyIt, at_ports, gone, on_its_own
+use PopcornModel.Isolation as Isolation
+from PopcornModel.Isolation use AreApart, LeadTo, LeavesAlone, LookSame, StaysOn
+from PopcornModel.Names use Name, comes_of, is_below, is_same, put
+from PopcornModel.Promises use AreReal, Known, OnlyFree, known, wards_of
+from PopcornModel.Holdings use pages_of
+from PopcornModel.Proofs.Alone use is_apart, looks_same
+from PopcornModel.Proofs.Apart use before as before_that, is_fine, put_elsewhere, put_in_both, stays_apart, turn_in_both, turn_unseen
+from PopcornModel.Proofs.Children use none_first
+from PopcornModel.Proofs.Counting use none_picked
+from PopcornModel.Proofs.Handled use IsAdjusted, Stops
+from PopcornModel.Proofs.Lists use each_both, is_itself, put_all, put_here, put_past, put_same, same_name
+from PopcornModel.Proofs.OnItsOwn use first_is_gone, first_isnt_below, looks_alone, only_uses_its, this_below, whose
+from PopcornModel.Proofs.Seen use at_both, log_one_more, nothing_more, run_one_more, uses_others
+from PopcornModel.Proofs.Tidy use IsNewcomer, IsTidy, starts_tidy, stays_tidy
+from PopcornModel.Proofs.Touched use GoesOn, IsSo, Makes, Touches, one_turn
+from PopcornModel.Proofs.Sides use IsFine
+use PopcornModel.System as Model
+from PopcornModel.System use
+    Call, Effect, Ending, Guard, Process, Processor, Resource, System, Turn, Use, alone, log, on_channel, on_child, run,
+    turn, uses_by, with_new
+from PopcornModel.Tables use contents, first_in, look, one_further
+from Prim use grind, grind_qf
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (cpu : Processor) where
+  -- ## Processes that a turn doesn't change
+
+  abbrev effect_of : cpu.Choice → Name → System cpu → Effect cpu
+  effect_of = Isolation.effect_of cpu (λ _. false) (λ _. false)
+
+  abbrev Spares : (self at : Name) → Effect cpu → Type 0
+  Spares self at (with_new _ child _) = is_same (child ∷ self) at ≡ false
+  Spares self at (on_child _ child _) = is_same (child ∷ self) at ≡ false
+  Spares _ _ _ = Unit
+
+  spared : (self at : Name) (old : System cpu)
+      → is_same self at ≡ false
+      → (effect : Effect cpu) → Spares self at effect
+      → (Model.apply cpu self effect old).processes at ≡ old.processes at
+  unfolding Model.apply
+  spared self at old isnt (alone me) _ = put_past self me old.processes at isnt
+  spared self at old isnt (on_channel me _ _) _ = put_past self me old.processes at isnt
+  spared self at old isnt (with_new me child it) other =
+      put_past self me (put (child ∷ self) it old.processes) at isnt ∙ put_past (child ∷ self) it old.processes at other
+  spared self at old isnt (on_child me child it) other =
+      put_past self me (put (child ∷ self) it old.processes) at isnt ∙ put_past (child ∷ self) it old.processes at other
+
+  -- ## One that does nothing
+
+  data IsStill (it : Process cpu) : Type 0 where
+    has_ended : it.is_running ≡ false → contents it.children ≡ [] → it.closing ≡ [] → IsStill it
+    is_halted : it.is_running ≡ true → it.guard ≡ Guard.halted → it.closing ≡ [] → IsStill it
+
+  mod _ (choice : cpu.Choice) (self : Name) (old : System cpu) where
+    abbrev me : Process cpu
+    me = old.processes self
+
+    waits : IsStill me → effect_of choice self old ≡ alone me
+    unfolding Isolation.effect_of Model.on_turn Model.on_end Model.stands_still Model.is_held
+    waits (has_ended ended no_children closes_none) = rw (closes_none, ended, none_first me.children no_children) refl
+    waits (is_halted runs halted closes_none) = rw (closes_none, runs, halted) refl
+
+    same : Model.apply cpu self (alone me) old ≡ old
+    unfolding Model.apply
+    same = λ i. record {
+      processes = fun_ext (put_same self me old.processes refl) i;
+      channels = old.channels;
+    }
+
+    nothing_done : IsStill me → turn cpu choice self old ≡ old
+    unfolding turn Isolation.effect_of
+    nothing_done still = ap (λ effect. Model.apply cpu self effect old) (waits still) ∙ same
+
+    nothing_used : IsStill me → uses_by cpu choice self old ≡ []
+    unfolding uses_by Model.uses_on_turn Model.stands_still Model.is_held
+    nothing_used (has_ended ended _ closes_none) = rw (closes_none, ended) refl
+    nothing_used (is_halted runs halted closes_none) = rw (closes_none, runs, halted) refl
+
+    ended_uses_none : me.is_running ≡ false → uses_by cpu choice self old ≡ []
+    unfolding uses_by Model.uses_on_turn
+    ended_uses_none ended = by_closing me.closing
+      where
+        by_closing : (closing : List Model.End) → Model.uses_on_turn cpu choice me closing ≡ []
+        by_closing [] = rw ended refl
+        by_closing (_ ∷ _) = refl
+
+  -- ## Before a child has started, and after it could no longer
+
+  record Waits (budget : Resource → ℕ) (it : Process cpu) : Type 0 where
+    runs : it.is_running ≡ true
+    halted : it.guard ≡ Guard.halted
+    made_none : it.made ≡ 0
+    no_handles : contents it.handles ≡ []
+    no_children : contents it.children ≡ []
+    closes_none : it.closing ≡ []
+    ending : it.ending ≡ Ending.crashed
+    slots : it.budget Resource.slot ≡ budget Resource.slot
+    pages : pages_of cpu it ≡ budget Resource.page
+
+  record IsOver (it : Process cpu) : Type 0 where
+    ended : it.is_running ≡ false
+    made_none : it.made ≡ 0
+    no_children : contents it.children ≡ []
+    closes_none : it.closing ≡ []
+
+  mod _ (child : ℕ) where
+    data IsQuiet (budget : Resource → ℕ) (old : System cpu) : Type 0 where
+      unborn : (old.processes []).made ≤ child → IsQuiet budget old
+      not_yet : child < (old.processes []).made → Waits budget (old.processes [ child ]) → IsQuiet budget old
+      is_over : child < (old.processes []).made → IsOver (old.processes [ child ]) → IsQuiet budget old
+
+    nobody_still : IsStill (Model.nobody cpu)
+    nobody_still = unfold Model.nobody contents in IsStill.has_ended refl refl refl
+
+    nobody_new : IsOver (Model.nobody cpu)
+    nobody_new = unfold Model.nobody contents in record { ended = refl; made_none = refl; no_children = refl; closes_none = refl }
+
+    -- Nothing comes of one that has made nothing.
+    none_below : (old : System cpu)
+        → IsTidy cpu old
+        → (old.processes [ child ]).made ≡ 0
+        → (name : Name) → is_below [ child ] name ≡ true
+        → (name ≡ [ child ]) ⊎ (old.processes name ≡ Model.nobody cpu)
+    unfolding is_below
+    none_below old tidy made_none [] never = absurd (grind_qf only (never, first_isnt_below child))
+    none_below old tidy made_none (number ∷ maker) below =
+        by_test (is_same [ child ] (number ∷ maker)) refl (none_below old tidy made_none maker) below
+      where
+        by_test : (test : Bool)
+            → is_same [ child ] (number ∷ maker) ≡ test
+            → (is_below [ child ] maker ≡ true → (maker ≡ [ child ]) ⊎ (old.processes maker ≡ Model.nobody cpu))
+            → is_below [ child ] (number ∷ maker) ≡ true
+            → (number ∷ maker ≡ [ child ]) ⊎ (old.processes (number ∷ maker) ≡ Model.nobody cpu)
+        by_test true same _ _ = inl (sym (same_name [ child ] (number ∷ maker) same))
+        by_test false isnt further below =
+            inr (tidy.unmade_process number maker (few (further (subst (λ test. cond test true (is_below [ child ] maker) ≡ true) isnt below))))
+          where
+            few : (maker ≡ [ child ]) ⊎ (old.processes maker ≡ Model.nobody cpu) → (old.processes maker).made ≤ number
+            few (inl same) = omega (ap (λ name. (old.processes name).made) same, made_none)
+            few (inr is) = omega (ap (λ (it : Process cpu). it.made) is, nobody_new.made_none)
+
+    all_still : (budget : Resource → ℕ) (old : System cpu)
+        → IsTidy cpu old
+        → IsQuiet budget old
+        → (name : Name) → is_below [ child ] name ≡ true
+        → IsStill (old.processes name)
+    all_still budget old tidy quiet name below = go quiet
+      where
+        this : (old.processes [ child ]).made ≡ 0 → IsStill (old.processes [ child ]) → IsStill (old.processes name)
+        this made_none still = elim (none_below old tidy made_none name below) [
+            | inl same ↦ subst⁻¹ (λ name. IsStill (old.processes name)) same still
+            | inr is ↦ subst⁻¹ IsStill is nobody_still
+          ]
+
+        go : IsQuiet budget old → IsStill (old.processes name)
+        go (unborn unmade) =
+            let is = tidy.unmade_process child [] unmade in
+            this (ap (λ (it : Process cpu). it.made) is ∙ nobody_new.made_none) (subst⁻¹ IsStill is nobody_still)
+        go (not_yet _ it) = this it.made_none (IsStill.is_halted it.runs it.halted it.closes_none)
+        go (is_over _ it) = this it.made_none (IsStill.has_ended it.ended it.no_children it.closes_none)
+
+  -- ## Names
+
+  not_same : (one other : Name) → is_same one other ≡ false → is_same other one ≡ false
+  not_same one other isnt = by_test (is_same other one) refl
+    where
+      by_test : (test : Bool) → is_same other one ≡ test → test ≡ false
+      by_test true same =
+          absurd (grind_qf only
+            (isnt, subst (λ name. is_same one name ≡ true) (sym (same_name other one same)) (is_itself one)))
+      by_test false _ = refl
+
+  not_below : (child : ℕ) (name : Name) → is_below [ child ] name ≡ false → is_same name [ child ] ≡ false
+  unfolding is_below
+  not_below child [] _ = unfold is_same in refl
+  not_below child (number ∷ maker) outside = not_same [ child ] (number ∷ maker) (by_test (is_same [ child ] (number ∷ maker)) outside)
+    where
+      by_test : (test : Bool) → cond test true (is_below [ child ] maker) ≡ false → test ≡ false
+      by_test true never = absurd (grind_qf only never)
+      by_test false _ = refl
+
+  still_not_below : (child number : ℕ) (name : Name)
+      → is_below [ child ] name ≡ false
+      → is_same (number ∷ name) [ child ] ≡ false
+      → is_below [ child ] (number ∷ name) ≡ false
+  unfolding is_below
+  still_not_below child number name outside isnt = rw (not_same (number ∷ name) [ child ] isnt, outside) refl
+
+  leaves_alone : (child : ℕ) (self : Name)
+      → is_below [ child ] self ≡ false
+      → (effect : Effect cpu)
+      → Spares self [ child ] effect
+      → LeavesAlone cpu (is_below [ child ]) (comes_of [ child ]) self effect
+  leaves_alone _ _ _ (alone _) _ = tt
+  leaves_alone _ _ _ (on_channel _ _ _) _ = tt
+  leaves_alone _ _ _ (with_new _ _ _) _ = tt
+  leaves_alone child self outside (on_child _ number _) spares = λ _. still_not_below child number self outside spares
+
+  leaves_its_own : (child : ℕ) (self : Name)
+      → is_below [ child ] self ≡ true
+      → (effect : Effect cpu)
+      → LeavesAlone cpu (is_below [ child ]) (comes_of [ child ]) self effect
+  leaves_its_own _ _ _ (alone _) = tt
+  leaves_its_own _ _ _ (on_channel _ _ _) = tt
+  leaves_its_own _ _ _ (with_new _ _ _) = tt
+  leaves_its_own _ _ inside (on_child _ _ _) = λ never. absurd (grind_qf only (inside, never))
+
+  -- Whoever is below the first process changes neither this nor another child.
+  spares_shorter : (number : ℕ) (maker : Name) (effect : Effect cpu)
+      → Spares (number ∷ maker) [] effect × ((child : ℕ) → Spares (number ∷ maker) [ child ] effect)
+  unfolding is_same
+  spares_shorter _ _ (alone _) = (tt, λ _. tt)
+  spares_shorter _ _ (on_channel _ _ _) = (tt, λ _. tt)
+  spares_shorter _ _ (with_new _ other _) = (refl, λ child. longer (eqb other child))
+    where
+      longer : (test : Bool) → (test && false) ≡ false
+      longer true = refl
+      longer false = refl
+  spares_shorter _ _ (on_child _ other _) = (refl, λ child. longer (eqb other child))
+    where
+      longer : (test : Bool) → (test && false) ≡ false
+      longer true = refl
+      longer false = refl
+
+  first_kept : (choice : cpu.Choice) (number : ℕ) (maker : Name) (old : System cpu)
+      → (turn cpu choice (number ∷ maker) old).processes [] ≡ old.processes []
+  unfolding turn Isolation.effect_of is_same
+  first_kept choice number maker old =
+      let effect = effect_of choice (number ∷ maker) old in
+      spared (number ∷ maker) [] old refl effect (spares_shorter number maker effect).0
+
+  mod _ (child : ℕ) (choice : cpu.Choice) where
+    first_stays : (self : Name) (old : System cpu)
+        → is_below [ child ] self ≡ true
+        → (turn cpu choice self old).processes [] ≡ old.processes []
+    first_stays [] _ never = absurd (grind_qf only (never, first_isnt_below child))
+    first_stays (number ∷ maker) old _ = first_kept choice number maker old
+
+    -- A process doesn't change its own guard, and what comes of the child doesn't change the child.
+    own_guard_stays : (self : Name) (old : System cpu)
+        → is_below [ child ] self ≡ true
+        → ((turn cpu choice self old).processes [ child ]).guard ≡ (old.processes [ child ]).guard
+    unfolding turn Isolation.effect_of Model.apply
+    own_guard_stays [] _ never = absurd (grind_qf only (never, first_isnt_below child))
+    own_guard_stays (number ∷ maker) old _ = by_test (is_same (number ∷ maker) [ child ]) refl
+      where
+        self : Name
+        self = number ∷ maker
+
+        effect : Effect cpu
+        effect = effect_of choice self old
+
+        after : Effect cpu → Process cpu
+        after it = (Model.apply cpu self it old).processes self
+
+        guard_of : {one other : Process cpu} {guard : Guard} → one ≡ other → other.guard ≡ guard → one.guard ≡ guard
+        guard_of same is = ap (λ (it : Process cpu). it.guard) same ∙ is
+
+        of_effect : (it : Effect cpu)
+            → IsSo cpu (λ _. Unit) (old.processes self) (λ child. old.processes (child ∷ self)) it
+            → (after it).guard ≡ (old.processes self).guard
+        of_effect (alone me) goes = guard_of (put_here self me old.processes) goes.guard
+        of_effect (on_channel me _ _) goes = guard_of (put_here self me old.processes) goes.guard
+        of_effect (with_new me other it) (goes, _) =
+            guard_of (put_here self me (put (other ∷ self) it old.processes)) goes.guard
+        of_effect (on_child me other it) (goes, _) =
+            guard_of (put_here self me (put (other ∷ self) it old.processes)) goes.guard
+
+        by_test : (test : Bool)
+            → is_same self [ child ] ≡ test
+            → ((turn cpu choice self old).processes [ child ]).guard ≡ (old.processes [ child ]).guard
+        by_test true same =
+            subst (λ name. ((turn cpu choice self old).processes name).guard ≡ (old.processes name).guard)
+              (same_name self [ child ] same)
+              (of_effect effect
+                (one_turn cpu (λ _. Unit) (old.processes self) (λ child. old.processes (child ∷ self)) self old.channels
+                  choice (old.processes self).closing λ _ _ _ _. tt))
+        by_test false isnt =
+            ap (λ (it : Process cpu). it.guard) (spared self [ child ] old isnt effect ((spares_shorter number maker effect).1 child))
+
+  mod _ (Real : cpu.Choice → Type 0) (budget : Resource → ℕ) (ports_of : (child port : ℕ) → Bool)
+      (IsChild : List Use → (child : ℕ) → Known cpu → Type 0)
+      (differ : (one other port : ℕ) → ports_of one port ≡ true → ports_of other port ≡ true → one ≡ other)
+      (starts_alone : (before : List Use) (child : ℕ) (it : Known cpu) → IsChild before child it → IsAlone cpu (ports_of child) it)
+      where
+    -- ## What has started looks just as it would by itself
+
+    record Lives (child : ℕ) (before : List Use) (old : System cpu) : Type 0 where
+      is_made : child < (old.processes []).made
+      has_run : HasRun cpu budget ports_of IsChild Real child before
+      looks : LookSame cpu (is_below [ child ]) (comes_of [ child ]) old
+          (run cpu has_run.turns (on_its_own cpu child has_run.first))
+      apart : AreApart cpu (is_below [ child ]) (comes_of [ child ]) old
+      unwatched : (old.processes [ child ]).guard ≡ Guard.unwatched
+      first_is : (run cpu has_run.turns (on_its_own cpu child has_run.first)).processes [] ≡ gone cpu child
+
+    data Phase (child : ℕ) (before : List Use) (old : System cpu) : Type 0 where
+      quiet : IsQuiet child budget old → at_ports (ports_of child) before ≡ [] → Phase child before old
+      lives : Lives child before old → Phase child before old
+
+    is_new : (child : ℕ) {before : List Use} (it : HasRun cpu budget ports_of IsChild Real child before) → IsNewcomer cpu it.first
+    is_new child it = record {
+      no_handles = (starts_alone it.before child (known it.first) it.is_child).no_handles;
+      closes_none = it.is_started.closes_none;
+      made_none = it.is_started.made_none;
+      no_children = it.is_started.no_children;
+    }
+
+    abbrev has_more : (child : ℕ) {before : List Use} (it : HasRun cpu budget ports_of IsChild Real child before)
+        → (more : List Use) (turns : List (Turn cpu))
+        → AreReal Real turns
+        → at_ports (ports_of child) (it.since ++ more) ≡ at_ports (ports_of child) (log cpu turns (on_its_own cpu child it.first))
+        → HasRun cpu budget ports_of IsChild Real child (before ++ more)
+    has_more child it more turns are_real same = record {
+      before = it.before;
+      since = it.since ++ more;
+      is_split = ap (λ (uses : List Use). uses ++ more) it.is_split ∙ append_assoc it.before it.since more;
+      first = it.first;
+      is_child = it.is_child;
+      is_started = it.is_started;
+      silent = it.silent;
+      turns = turns;
+      are_real = are_real;
+      same = same;
+    }
+
+    -- So it has never used what isn't its own.
+    keeps_to_its : (child other : ℕ) → ¬ (child ≡ other)
+        → (choice : cpu.Choice) (self : Name) (before : List Use) (old : System cpu)
+        → IsTidy cpu old
+        → Phase child before old
+        → is_below [ child ] self ≡ true
+        → at_ports (ports_of other) (uses_by cpu choice self old) ≡ []
+    unfolding at_ports
+    keeps_to_its child other isnt choice self before old tidy (quiet it _) below =
+        rw (nothing_used choice self old (all_still child budget old tidy it self below)) refl
+    keeps_to_its child other isnt choice self before old tidy (lives it) below = by_test (old.processes self).is_running refl
+      where
+        lone : System cpu
+        lone = run cpu it.has_run.turns (on_its_own cpu child it.has_run.first)
+
+        there : lone.processes self ≡ old.processes self
+        there = sym (it.looks.processes self below)
+
+        by_test : (runs : Bool)
+            → (old.processes self).is_running ≡ runs
+            → at_ports (ports_of other) (uses_by cpu choice self old) ≡ []
+        by_test false ended = rw (ended_uses_none choice self old ended) refl
+        by_test true runs =
+            uses_others (ports_of other) cpu (ports_of child) choice self old
+              (subst (λ (it : Process cpu). OnlyFree (ports_of child) it.rights) there
+                (only_uses_its cpu child it.has_run.first (is_new child it.has_run) (ports_of child)
+                  (starts_alone it.has_run.before child (known it.has_run.first) it.has_run.is_child).only_its
+                  it.has_run.turns self below (ap (λ (it : Process cpu). it.is_running) there ∙ runs)))
+              λ port ours. isnt_so port ours (ports_of other port) refl
+          where
+            isnt_so : (port : ℕ) → ports_of child port ≡ true → (test : Bool) → ports_of other port ≡ test → test ≡ false
+            isnt_so port ours true theirs = absurd (isnt (differ child other port ours theirs))
+            isnt_so _ _ false _ = refl
+
+    -- ## One turn of what isn't there
+
+    mod _ (choice : cpu.Choice) (self : Name) (before : List Use) (old : System cpu) (tidy : IsTidy cpu old) where
+      abbrev more : List Use
+      more = uses_by cpu choice self old
+
+      no_effect : (child : ℕ)
+          → is_below [ child ] self ≡ true
+          → IsQuiet child budget old
+          → at_ports (ports_of child) before ≡ []
+          → Phase child (before ++ more) (turn cpu choice self old)
+      no_effect child below it silent =
+          let still = all_still child budget old tidy it self below in
+          subst⁻¹ (Phase child (before ++ more)) (nothing_done choice self old still)
+            (Phase.quiet it
+              (nothing_more (ports_of child) before more (rw (nothing_used choice self old still) unfold at_ports in refl) ∙ silent))
+
+      abbrev now : System cpu
+      now = turn cpu choice self old
+
+      -- ## One turn of another
+
+      untouched : (child : ℕ)
+          → is_below [ child ] self ≡ false
+          → Spares self [ child ] (effect_of choice self old)
+          → (old.processes []).made ≤ (now.processes []).made
+          → at_ports (ports_of child) more ≡ []
+          → Phase child before old
+          → Phase child (before ++ more) now
+      unfolding turn Isolation.effect_of
+      untouched child outside spares grows silent = go
+        where
+          isnt : is_same self [ child ] ≡ false
+          isnt = not_below child self outside
+
+          same : now.processes [ child ] ≡ old.processes [ child ]
+          same = spared self [ child ] old isnt (effect_of choice self old) spares
+
+          still_silent : at_ports (ports_of child) before ≡ [] → at_ports (ports_of child) (before ++ more) ≡ []
+          still_silent was = nothing_more (ports_of child) before more silent ∙ was
+
+          unborn_yet : (old.processes []).made ≤ child → (test : Bool)
+              → leb (now.processes []).made child ≡ test
+              → IsQuiet child budget now
+          unborn_yet _ true few = IsQuiet.unborn (grind only few)
+          unborn_yet unmade false many =
+              IsQuiet.is_over (grind only many) (subst⁻¹ IsOver (same ∙ tidy.unmade_process child [] unmade) (nobody_new child))
+
+          go : Phase child before old → Phase child (before ++ more) now
+          go (quiet (unborn unmade) was) =
+              Phase.quiet (unborn_yet unmade (leb (now.processes []).made child) refl) (still_silent was)
+          go (quiet (not_yet made it) was) =
+              Phase.quiet (IsQuiet.not_yet (omega (made, grows)) (subst⁻¹ (Waits budget) same it)) (still_silent was)
+          go (quiet (is_over made it) was) =
+              Phase.quiet (IsQuiet.is_over (omega (made, grows)) (subst⁻¹ IsOver same it)) (still_silent was)
+          go (lives it) = Phase.lives (unseen_by it)
+            where
+              unseen_by : Lives child before old → Lives child (before ++ more) now
+              unseen_by it =
+                  let leaves = leaves_alone child self outside (effect_of choice self old) spares in
+                  record {
+                    is_made = omega (it.is_made, grows);
+                    has_run =
+                        has_more child it.has_run more it.has_run.turns it.has_run.are_real
+                          (nothing_more (ports_of child) it.has_run.since more silent ∙ it.has_run.same);
+                    looks =
+                        before_that cpu (is_below [ child ]) (comes_of [ child ])
+                          (turn_unseen cpu (is_below [ child ]) (comes_of [ child ]) choice self old it.apart outside leaves)
+                          it.looks;
+                    apart = stays_apart cpu (is_below [ child ]) (comes_of [ child ]) choice self old it.apart leaves;
+                    unwatched = ap (λ (it : Process cpu). it.guard) same ∙ it.unwatched;
+                    first_is = it.first_is;
+                  }
+
+      -- ## One turn of its own
+
+      in_step : (child : ℕ)
+          → Real choice
+          → is_below [ child ] self ≡ true
+          → Lives child before old
+          → Lives child (before ++ more) now
+      unfolding uses_by turn Isolation.effect_of
+      in_step child is_real below it = record {
+        is_made = omega (it.is_made, ap (λ (it : Process cpu). it.made) (first_stays child choice self old below));
+        has_run =
+            has_more child it.has_run more (it.has_run.turns ++ [ (self, choice) ])
+              (each_both it.has_run.turns [ (self, choice) ] it.has_run.are_real (is_real, tt)) sees_more;
+        looks = subst⁻¹ (λ (other : System cpu). LookSame cpu (is_below [ child ]) (comes_of [ child ]) now other) one_more
+            (turn_in_both cpu (is_below [ child ]) (comes_of [ child ]) choice self old lone it.apart it.looks below);
+        apart =
+            stays_apart cpu (is_below [ child ]) (comes_of [ child ]) choice self old it.apart
+              (leaves_its_own child self below _);
+        unwatched = own_guard_stays child choice self old below ∙ it.unwatched;
+        first_is = ap (λ (system : System cpu). system.processes []) one_more ∙ first_stays child choice self lone below ∙ it.first_is;
+      }
+        where
+          start : System cpu
+          start = on_its_own cpu child it.has_run.first
+
+          lone : System cpu
+          lone = run cpu it.has_run.turns start
+
+          one_more : run cpu (it.has_run.turns ++ [ (self, choice) ]) start ≡ turn cpu choice self lone
+          one_more = run_one_more cpu choice self it.has_run.turns start
+
+          sees_more :
+              at_ports (ports_of child) (it.has_run.since ++ more)
+              ≡ at_ports (ports_of child) (log cpu (it.has_run.turns ++ [ (self, choice) ]) start)
+          sees_more =
+              at_both (ports_of child) it.has_run.since more
+              ∙ ap (λ uses. uses ++ at_ports (ports_of child) more) it.has_run.same
+              ∙ sym (at_both (ports_of child) (log cpu it.has_run.turns start) more)
+              ∙ ap (λ uses. at_ports (ports_of child) (log cpu it.has_run.turns start ++ uses)) same_uses
+              ∙ ap (at_ports (ports_of child)) (sym (log_one_more cpu choice self it.has_run.turns start))
+            where
+              same_uses : more ≡ uses_by cpu choice self lone
+              same_uses =
+                  ap (λ (it : Process cpu). Model.uses_on_turn cpu choice it it.closing) (it.looks.processes self below)
+
+    -- ## One turn of the first process
+
+    mod _ (choice : cpu.Choice) (before : List Use) (old : System cpu) (tidy : IsTidy cpu old) (is_real : Real choice)
+        (fair : IsFair cpu budget ports_of IsChild before choice old) where
+      abbrev first_does : List Use
+      first_does = uses_by cpu choice [] old
+
+      abbrev kids : ℕ → Process cpu
+      kids child = old.processes [ child ]
+
+      abbrev MayDo : Call cpu.Words → Type 0
+      MayDo = MayCall cpu budget ports_of IsChild before (known (old.processes [])) (wards_of old [])
+
+      abbrev after : Effect cpu → System cpu
+      after effect = Model.apply cpu [] effect old
+
+      still_silent : (child : ℕ)
+          → at_ports (ports_of child) before ≡ []
+          → at_ports (ports_of child) (before ++ first_does) ≡ []
+      still_silent child was = nothing_more (ports_of child) before first_does (fair.uses_none child) ∙ was
+
+      -- It has made no fewer.
+      grows : (effect : Effect cpu)
+          → IsSo cpu MayDo (old.processes []) kids effect
+          → (old.processes []).made ≤ ((after effect).processes []).made
+      unfolding Model.apply
+      grows effect = of_effect effect
+        where
+          with_it : (me : Process cpu) (others : Name → Process cpu)
+              → GoesOn cpu MayDo (old.processes []) kids me
+              → (old.processes []).made ≤ (put [] me others []).made
+          with_it me others goes = omega (goes.grows, ap (λ (it : Process cpu). it.made) (put_here [] me others))
+
+          of_effect : (effect : Effect cpu)
+              → IsSo cpu MayDo (old.processes []) kids effect
+              → (old.processes []).made ≤ ((after effect).processes []).made
+          of_effect (alone me) goes = with_it me old.processes goes
+          of_effect (on_channel me _ _) goes = with_it me old.processes goes
+          of_effect (with_new me other it) (goes, _) = with_it me (put [ other ] it old.processes) goes
+          of_effect (on_child me other it) (goes, _) = with_it me (put [ other ] it old.processes) goes
+
+      mod _ (child : ℕ) (me it : Process cpu) where
+        -- What it does something to is there.
+        abbrev changed : System cpu
+        changed = after (on_child me child it)
+
+        changed_there : changed.processes [ child ] ≡ it
+        unfolding after Model.apply is_same
+        changed_there = put_past [] me (put [ child ] it old.processes) [ child ] refl ∙ put_here [ child ] it old.processes
+
+        is_made : IsTidy cpu changed → it.is_running ≡ true → child < (changed.processes []).made
+        is_made tidy runs = by_test (leb (changed.processes []).made child) refl
+          where
+            by_test : (test : Bool)
+                → leb (changed.processes []).made child ≡ test
+                → child < (changed.processes []).made
+            by_test true few =
+                absurd (grind_qf only
+                  (ap (λ (it : Process cpu). it.is_running) (sym changed_there ∙ tidy.unmade_process child [] (grind only few)),
+                    runs, (nobody_new child).ended))
+            by_test false many = grind only many
+
+      never_still : (it : Process cpu) → it.guard ≡ Guard.unwatched → Model.stands_still cpu it ≡ true → ⊥
+      unfolding Model.stands_still Model.is_held
+      never_still it unwatched = subst⁻¹ (λ guard. (it.is_running && Model.is_held cpu guard it.registers) ≡ true → ⊥) unwatched (by_test it.is_running)
+        where
+          by_test : (runs : Bool) → (runs && false) ≡ true → ⊥
+          by_test true never = grind_qf only never
+          by_test false never = grind_qf only never
+
+      -- Only one that hasn't started yet stands still.
+      hasnt_started : (child : ℕ)
+          → Model.stands_still cpu (kids child) ≡ true
+          → Phase child before old
+          → (child < (old.processes []).made) × Waits budget (kids child) × (at_ports (ports_of child) before ≡ [])
+      unfolding Model.stands_still Model.is_held
+      hasnt_started child still (quiet (unborn unmade) _) =
+          absurd (grind_qf only
+            (still, ap (λ (it : Process cpu). it.is_running) (tidy.unmade_process child [] unmade), (nobody_new child).ended))
+      hasnt_started child still (quiet (not_yet made it) silent) = (made, it, silent)
+      hasnt_started child still (quiet (is_over _ it) _) = absurd (grind_qf only (still, it.ended))
+      hasnt_started child still (lives it) = absurd (never_still (kids child) it.unwatched still)
+
+      stays : {effect : Effect cpu} → effect_of choice [] old ≡ effect → IsTidy cpu (after effect)
+      unfolding turn Isolation.effect_of
+      stays is = subst (λ effect. IsTidy cpu (Model.apply cpu [] effect old)) is (stays_tidy cpu choice [] old tidy)
+
+      -- ### Starting one
+
+      starts_as : (child place : ℕ) (gift : Model.Gift) (is_watched : Bool)
+          → MayDo (Call.release place is_watched gift)
+          → look place (old.processes []).children ≡ some child
+          → Waits budget (kids child)
+          → IsChild before child (known (Model.released cpu (old.processes []) is_watched gift (kids child)))
+      unfolding Model.released
+      starts_as child place gift is_watched may found waits =
+          may child found (known (kids child)) (rw (waits.runs, waits.halted) refl)
+
+      starts : (child : ℕ) (me it : Process cpu)
+          → IsTidy cpu (changed child me it)
+          → Waits budget (kids child) × (at_ports (ports_of child) before ≡ [])
+          → {is_watched : Bool} {gift : Model.Gift}
+          → IsChild before child (known (Model.released cpu (old.processes []) is_watched gift (kids child)))
+          → it ≡ Model.released cpu (old.processes []) is_watched gift (kids child)
+          → Lives child (before ++ first_does) (changed child me it)
+      unfolding run log at_ports
+      starts child me it there (waits, silent) {is_watched} {gift} is_child so = record {
+        is_made = made;
+        has_run = has_run;
+        looks = before_that cpu (is_below [ child ]) (comes_of [ child ]) sees (looks_alone cpu child it);
+        apart = is_apart cpu (changed child me it) there [ child ] made is_new_there;
+        unwatched = ap (λ (it : Process cpu). it.guard) is_it ∙ (starts_alone before child (known it) has_run.is_child).unwatched;
+        first_is = first_is_gone cpu child it;
+      }
+        where
+          is_it : (changed child me it).processes [ child ] ≡ it
+          is_it = changed_there child me it
+
+          started : IsStarted cpu budget it
+          started = subst⁻¹ (IsStarted cpu budget) so unfold Model.released pages_of in record {
+            runs = waits.runs;
+            closes_none = waits.closes_none;
+            made_none = waits.made_none;
+            no_children = waits.no_children;
+            ending = waits.ending;
+            slots = waits.slots;
+            pages = waits.pages;
+          }
+
+          made : child < ((changed child me it).processes []).made
+          made = is_made child me it there started.runs
+
+          has_run : HasRun cpu budget ports_of IsChild Real child (before ++ first_does)
+          has_run = record {
+            before = before;
+            since = first_does;
+            is_split = refl;
+            first = it;
+            is_child = subst⁻¹ (λ (it : Process cpu). IsChild before child (known it)) so is_child;
+            is_started = started;
+            silent = silent;
+            turns = [];
+            are_real = tt;
+            same = fair.uses_none child;
+          }
+
+          is_new_there : IsNewcomer cpu ((changed child me it).processes [ child ])
+          is_new_there = subst⁻¹ (IsNewcomer cpu) is_it (is_new child has_run)
+
+          sees :
+              LookSame cpu (is_below [ child ]) (comes_of [ child ]) (changed child me it) (Model.only cpu [ child ] it)
+          sees =
+              subst
+                (λ (first : Process cpu).
+                  LookSame cpu (is_below [ child ]) (comes_of [ child ]) (changed child me it) (Model.only cpu [ child ] first))
+                is_it (looks_same cpu (changed child me it) there [ child ] made is_new_there)
+
+      -- ### Stopping one
+
+      mod _ (child : ℕ) where
+        abbrev inside : Name → Bool
+        inside = is_below [ child ]
+
+        abbrev inside_channels : Name → Bool
+        inside_channels = comes_of [ child ]
+
+        ends : (me it : Process cpu)
+            → effect_of choice [] old ≡ on_child me child it
+            → GoesOn cpu MayDo (old.processes []) kids me
+            → Stops cpu (old.processes []) kids child it
+            → Lives child before old
+            → Lives child (before ++ first_does) (changed child me it)
+        unfolding Isolation.effect_of turn at_ports gone Model.nobody Model.apply Model.on_turn Model.on_end Model.stop_it Model.is_empty Model.ended_as first_in one_further
+        ends me it is goes so living = record {
+          is_made = omega (living.is_made, grows (on_child me child it) (goes, Touches.stops so));
+          has_run =
+              has_more child living.has_run first_does (living.has_run.turns ++ [ ([], choice) ])
+                (each_both living.has_run.turns [ ([], choice) ] living.has_run.are_real (is_real, tt)) sees_more;
+          looks =
+              subst⁻¹ (λ (other : System cpu). LookSame cpu inside inside_channels (changed child me it) other) one_more
+                (record {
+                  processes = λ name below.
+                      put_elsewhere inside [] me (put [ child ] it old.processes) outside name below
+                      ∙ put_in_both inside [ child ] it old.processes lone.processes living.looks.processes name below
+                      ∙ sym (put_elsewhere inside [] (gone cpu child) (put [ child ] it lone.processes) outside name below);
+                  channels = living.looks.channels;
+                });
+          apart = record {
+            processes = λ name.
+                put_all (λ name. StaysOn cpu inside inside_channels (inside name) name) [] me (put [ child ] it old.processes)
+                  stays.0 name (
+                    put_all (λ name. StaysOn cpu inside inside_channels (inside name) name) [ child ] it old.processes
+                      it_stays name (living.apart.processes name));
+            channels = living.apart.channels;
+          };
+          unwatched =
+              ap (λ (it : Process cpu). it.guard) (changed_there child me it ∙ so.as_ended)
+              ∙ (unfold Model.ended_as in living.unwatched);
+          first_is = ap (λ (system : System cpu). system.processes []) one_more ∙ put_here [] (gone cpu child) _;
+        }
+          where
+            outside : inside [] ≡ false
+            outside = first_isnt_below child
+
+            start : System cpu
+            start = on_its_own cpu child living.has_run.first
+
+            lone : System cpu
+            lone = run cpu living.has_run.turns start
+
+            stays : IsFine cpu inside inside_channels (inside []) [] kids (on_child me child it)
+            stays =
+                subst (λ effect. IsFine cpu inside inside_channels (inside []) [] kids effect) is
+                  (is_fine cpu inside inside_channels choice [] old living.apart)
+
+            it_stays : StaysOn cpu inside inside_channels (inside [ child ]) [ child ] it
+            it_stays = subst⁻¹ (StaysOn cpu inside inside_channels (inside [ child ]) [ child ]) so.as_ended unfold Model.ended_as in
+                (record {
+                  handles =
+                      subst⁻¹ (LeadTo cpu inside inside_channels (inside [ child ])) (none_picked (kids child).handles) tt;
+                  closing = (living.apart.processes [ child ]).handles;
+                  next = (living.apart.processes [ child ]).next;
+                  children = (living.apart.processes [ child ]).children;
+                })
+
+            -- What is left of the first process there does the same.
+            stops_too : turn cpu choice [] lone ≡ Model.apply cpu [] (on_child (gone cpu child) child it) lone
+            stops_too =
+                ap (λ effect. Model.apply cpu [] effect lone)
+                  (acts (lone.processes []) living.first_is (λ other. lone.processes [ other ])
+                    (sym (living.looks.processes [ child ] (this_below child))))
+              where
+                acts : (first : Process cpu)
+                    → first ≡ gone cpu child
+                    → (kids_there : ℕ → Process cpu)
+                    → kids_there child ≡ kids child
+                    → Model.on_turn cpu choice [] first lone.channels kids_there first.closing
+                      ≡ on_child (gone cpu child) child it
+                acts first is_gone kids_there same =
+                    rw (is_gone, same, so.was_running, so.closes_none) (ap (λ it. on_child (gone cpu child) child it) (sym so.as_ended))
+
+            one_more :
+                run cpu (living.has_run.turns ++ [ ([], choice) ]) start
+                ≡ Model.apply cpu [] (on_child (gone cpu child) child it) lone
+            one_more = run_one_more cpu choice [] living.has_run.turns start ∙ stops_too
+
+            sees_more :
+                at_ports (ports_of child) (living.has_run.since ++ first_does)
+                ≡ at_ports (ports_of child) (log cpu (living.has_run.turns ++ [ ([], choice) ]) start)
+            sees_more =
+                nothing_more (ports_of child) living.has_run.since first_does (fair.uses_none child)
+                ∙ living.has_run.same
+                ∙ sym (nothing_more (ports_of child) (log cpu living.has_run.turns start) (uses_by cpu choice [] lone) none_there)
+                ∙ ap (at_ports (ports_of child)) (sym (log_one_more cpu choice [] living.has_run.turns start))
+              where
+                none_there : at_ports (ports_of child) (uses_by cpu choice [] lone) ≡ []
+                none_there = rw (ended_uses_none choice [] lone (ap (λ (it : Process cpu). it.is_running) living.first_is ∙ refl)) refl
+
+      -- What becomes of a child that it does something to
+      touches : (child : ℕ) (me it : Process cpu)
+          → effect_of choice [] old ≡ on_child me child it
+          → GoesOn cpu MayDo (old.processes []) kids me
+          → Touches cpu MayDo (old.processes []) kids child it
+          → Phase child before old
+          → Phase child (before ++ first_does) (after (on_child me child it))
+      touches child me it is goes (Touches.pauses _ never) _ = absurd never
+      touches child me it is goes (Touches.adjusts still so) phase =
+          let (made, waits, silent) = hasnt_started child still phase in
+          let now : Waits budget it = still_waits so waits in
+          Phase.quiet
+            (IsQuiet.not_yet (is_made child me it (stays is) now.runs) (subst⁻¹ (Waits budget) (changed_there child me it) now))
+            (still_silent child silent)
+        where
+          still_waits : {one other : Process cpu} → IsAdjusted one other → Waits budget one → Waits budget other
+          still_waits so waits = subst⁻¹ (Waits budget) so.as_it_is
+              (record {
+                runs = waits.runs;
+                halted = waits.halted;
+                made_none = waits.made_none;
+                no_handles = waits.no_handles;
+                no_children = waits.no_children;
+                closes_none = waits.closes_none;
+                ending = waits.ending;
+                slots = so.slots ∙ waits.slots;
+                pages = (unfold pages_of in so.pages) ∙ waits.pages;
+              })
+      touches child me it is goes (Touches.releases place is_watched gift may found still so) phase =
+          let (made, waits, silent) = hasnt_started child still phase in
+          Phase.lives (starts child me it (stays is) (waits, silent) (starts_as child place gift is_watched may found waits) so)
+      touches child me it is goes (Touches.stops so) (quiet (unborn unmade) _) =
+          absurd (grind_qf only
+            (so.was_running, ap (λ (it : Process cpu). it.is_running) (tidy.unmade_process child [] unmade), (nobody_new child).ended))
+      touches child me it is goes (Touches.stops so) (quiet (is_over _ ended) _) = absurd (grind_qf only (so.was_running, ended.ended))
+      touches child me it is goes (Touches.stops so) (quiet (not_yet made waits) silent) =
+          Phase.quiet
+            (IsQuiet.is_over (omega (made, grows (on_child me child it) (goes, Touches.stops so)))
+              (subst⁻¹ IsOver (changed_there child me it ∙ so.as_ended) unfold Model.ended_as in
+                record {
+                  ended = refl;
+                  made_none = waits.made_none;
+                  no_children = waits.no_children;
+                  closes_none = waits.no_handles;
+                }))
+            (still_silent child silent)
+      touches child me it is goes (Touches.stops so) (lives living) =
+          Phase.lives (ends child me it is goes so living)
+
+      makes : (child : ℕ) (me it : Process cpu)
+          → effect_of choice [] old ≡ with_new me child it
+          → Makes cpu MayDo (old.processes []) kids child it
+          → Phase child before old
+          → Phase child (before ++ first_does) (after (with_new me child it))
+      unfolding Model.child_of pages_of contents Model.apply
+      makes child me it is made phase = Phase.quiet (IsQuiet.not_yet (is_made child me it (stays is) now.runs) (subst⁻¹ (Waits budget) (changed_there child me it) now))
+          (still_silent child (was_silent phase))
+        where
+          now : Waits budget it
+          now = subst⁻¹ (Waits budget) (made.is_new ∙ ap (Model.child_of cpu (old.processes [])) made.asked) (record {
+            runs = refl;
+            halted = refl;
+            made_none = refl;
+            no_handles = none_picked (old.processes []).handles;
+            no_children = none_picked (old.processes []).children;
+            closes_none = refl;
+            ending = refl;
+            slots = refl;
+            pages = omega (ap length (none_picked (old.processes []).memory));
+          })
+
+          was_silent : Phase child before old → at_ports (ports_of child) before ≡ []
+          was_silent (quiet _ silent) = silent
+          was_silent (lives living) = absurd (omega (living.is_made, made.is_next))
+
+    -- ## One turn of anyone
+
+    abbrev AllFine : List Use → System cpu → Type 0
+    AllFine before old = (child : ℕ) → Phase child before old
+
+    first_turn : (choice : cpu.Choice) (before : List Use) (old : System cpu)
+        → IsTidy cpu old
+        → Real choice
+        → IsFair cpu budget ports_of IsChild before choice old
+        → AllFine before old
+        → AllFine (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)
+    unfolding turn Isolation.effect_of is_same
+    first_turn choice before old tidy is_real fair all child =
+        by_effect (effect_of choice [] old) refl
+          (one_turn cpu _ (old.processes []) (λ child. old.processes [ child ]) [] old.channels choice
+            (old.processes []).closing fair.calls)
+      where
+        Goes : Effect cpu → Type 0
+        Goes =
+            IsSo cpu (MayCall cpu budget ports_of IsChild before (known (old.processes [])) (wards_of old [])) (old.processes [])
+              λ child. old.processes [ child ]
+
+        elsewhere : {effect : Effect cpu}
+            → effect_of choice [] old ≡ effect
+            → Goes effect
+            → Spares [] [ child ] effect
+            → Phase child (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)
+        elsewhere {effect} is goes spares =
+            untouched choice [] before old tidy child (first_isnt_below child) (subst⁻¹ (Spares [] [ child ]) is spares)
+              (subst⁻¹
+                (λ effect. (old.processes []).made ≤ ((Model.apply cpu [] effect old).processes []).made)
+                is (grows choice before old tidy is_real fair effect goes))
+              (fair.uses_none child) (all child)
+
+        this_one : (other : ℕ) {effect : Effect cpu}
+            → effect_of choice [] old ≡ effect
+            → other ≡ child
+            → Phase other (before ++ uses_by cpu choice [] old) (Model.apply cpu [] effect old)
+            → Phase child (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)
+        this_one other is same phase =
+            subst (λ child. Phase child (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)) same
+              (subst⁻¹ (λ effect. Phase other (before ++ uses_by cpu choice [] old) (Model.apply cpu [] effect old)) is phase)
+
+        by_effect : (effect : Effect cpu)
+            → effect_of choice [] old ≡ effect
+            → Goes effect
+            → Phase child (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)
+        by_effect (alone me) is goes = elsewhere is goes tt
+        by_effect (on_channel me name channel) is goes = elsewhere is goes tt
+        by_effect (with_new me other it) is goes = by_test (eqb other child) refl
+          where
+            by_test : (test : Bool) → eqb other child ≡ test → Phase child (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)
+            by_test false isnt = elsewhere is goes (rw isnt refl)
+            by_test true same = this_one other is ((eqb-eq-true_iff other child).0 same) (makes choice before old tidy is_real fair other me it is goes.1 (all other))
+        by_effect (on_child me other it) is goes = by_test (eqb other child) refl
+          where
+            by_test : (test : Bool) → eqb other child ≡ test → Phase child (before ++ uses_by cpu choice [] old) (turn cpu choice [] old)
+            by_test false isnt = elsewhere is goes (rw isnt refl)
+            by_test true same = this_one other is ((eqb-eq-true_iff other child).0 same) (touches choice before old tidy is_real fair other me it is goes.0 goes.1 (all other))
+
+    one_turn_more : (choice : cpu.Choice) (self : Name) (before : List Use) (old : System cpu)
+        → IsTidy cpu old
+        → Real choice
+        → (self ≡ [] → IsFair cpu budget ports_of IsChild before choice old)
+        → AllFine before old
+        → AllFine (before ++ uses_by cpu choice self old) (turn cpu choice self old)
+    one_turn_more choice [] before old tidy is_real fair all child =
+        first_turn choice before old tidy is_real (fair refl) all child
+    one_turn_more choice (number ∷ maker) before old tidy is_real _ all child =
+        by_test (is_below [ child ] self) refl (all child)
+      where
+        self : Name
+        self = number ∷ maker
+
+        others : is_below [ child ] self ≡ false → at_ports (ports_of child) (uses_by cpu choice self old) ≡ []
+        others outside =
+            let (other, below) = whose number maker in
+            keeps_to_its other child
+              (λ same. grind_qf only
+                (outside, subst (λ child. is_below [ child ] self ≡ true) same below))
+              choice self before old tidy (all other) below
+
+        by_test : (test : Bool)
+            → is_below [ child ] self ≡ test
+            → Phase child before old
+            → Phase child (before ++ uses_by cpu choice self old) (turn cpu choice self old)
+        by_test true below (quiet it silent) = no_effect choice self before old tidy child below it silent
+        by_test true below (lives it) = Phase.lives (in_step choice self before old tidy child is_real below it)
+        by_test false outside phase =
+            untouched choice self before old tidy child outside
+              ((spares_shorter number maker (effect_of choice self old)).1 child)
+              (omega (ap (λ (it : Process cpu). it.made) (first_kept choice number maker old))) (others outside) phase
+
+    all_fine : (order : List (Turn cpu)) (before : List Use) (old : System cpu)
+        → IsTidy cpu old
+        → AreReal Real order
+        → IsAlwaysFair cpu budget ports_of IsChild before order old
+        → AllFine before old
+        → AllFine (before ++ log cpu order old) (run cpu order old)
+    unfolding run log
+    all_fine [] before old _ _ _ all = subst⁻¹ (λ uses. AllFine uses old) (append-nil before) all
+    all_fine ((self, choice) ∷ later) before old tidy (is_real, others) (fair, more) all =
+        subst (λ uses. AllFine uses (run cpu later (turn cpu choice self old)))
+          (append_assoc before (uses_by cpu choice self old) (log cpu later (turn cpu choice self old)))
+          (all_fine later (before ++ uses_by cpu choice self old) (turn cpu choice self old)
+            (stays_tidy cpu choice self old tidy) others more
+            (one_turn_more choice self before old tidy is_real fair all))
+
+    pub sees_only_it : (first : Process cpu)
+        → IsNewcomer cpu first
+        → (order : List (Turn cpu)) → AreReal Real order
+        → IsAlwaysFair cpu budget ports_of IsChild [] order (Model.only cpu [] first)
+        → (child : ℕ) → SeesOnlyIt cpu budget ports_of IsChild Real child (log cpu order (Model.only cpu [] first))
+    sees_only_it first is_new order are_real fair child = seen (all_fine order [] start tidy are_real fair at_first child)
+      where
+        start : System cpu
+        start = Model.only cpu [] first
+
+        tidy : IsTidy cpu start
+        tidy = starts_tidy cpu first is_new
+
+        first_there : start.processes [] ≡ first
+        first_there = unfold Model.only in put_here [] first λ _. Model.nobody cpu
+
+        none_made : (start.processes []).made ≡ 0
+        none_made = ap (λ (it : Process cpu). it.made) first_there ∙ is_new.made_none
+
+        at_first : AllFine [] start
+        at_first _ = Phase.quiet (IsQuiet.unborn (omega none_made)) unfold at_ports in refl
+
+        seen : {uses : List Use} {now : System cpu}
+            → Phase child uses now
+            → SeesOnlyIt cpu budget ports_of IsChild Real child uses
+        seen (quiet _ silent) = inl silent
+        seen (lives living) = inr living.has_run

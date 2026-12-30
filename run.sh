@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the image and a disk with the programs, boots that in QEMU on four processors with the serial port on the terminal,
 # and exits with what the kernel's `main` returned. It asks for the guest's code in hex, or takes it from a file with
-# `--guest FILE`. With `--game gate`, or `driver`, `files` or `net`, init plays that game, which is one of `user/games`. In
-# `net`, the machine has a network card, and whatever is sent to UDP port 4444 of this one goes there. With
+# `--guest FILE`. With `--game gate`, or `driver`, `files`, `net` or `boxes`, init plays that game, which is one of
+# `user/games`. In `net`, the machine has a network card, and whatever is sent to UDP port 4444 of this one goes there. In
+# `boxes`, there have to be two guests, and the second one's serial port is at port 4445 of this machine, for telnet. With
 # `--unverified`, it doesn't wait for the kernel's proofs. Any other options are for QEMU.
 set -euo pipefail
 here=$PWD
@@ -12,13 +13,20 @@ image=image file=kernel.img game=even guest=()
 while true; do
     case "${1:-}" in
         --game) game=${2:?"which game?"}; shift 2 ;;
-        --guest) guest=("$(cd "$here" && realpath "${2:?"which file?"}")"); shift 2 ;;
+        --guest) guest+=("$(cd "$here" && realpath "${2:?"which file?"}")"); shift 2 ;;
         --unverified) image=unverified_image file=unverified.img; shift ;;
         *) break ;;
     esac
 done
-if [[ ! $game =~ ^(even|gate|driver|files|net)$ ]]; then
-    echo "There is no game $game, only even, gate, driver, files and net" >&2
+if [[ ! $game =~ ^(even|gate|driver|files|net|boxes)$ ]]; then
+    echo "There is no game $game, only even, gate, driver, files, net and boxes" >&2
+    exit 1
+fi
+if [[ $game = boxes ]] && (( ${#guest[@]} != 2 )); then
+    echo "The boxes game is for two guests, each in a file: --guest ONE --guest OTHER" >&2
+    exit 1
+elif [[ $game != boxes ]] && (( ${#guest[@]} > 1 )); then
+    echo "The game $game is for one guest" >&2
     exit 1
 fi
 
@@ -33,14 +41,17 @@ bazel build "--define=game=$game" "//:$image" //:programs
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
 python3 user/disk.py "$scratch/disk.img" bazel-bin/{server,console}.bin user/games/src/Machine.antt "${guest[@]}"
-card=()
+card=() other=()
 if [[ $game = net ]]; then
     card=(-netdev user,id=network,hostfwd=udp:127.0.0.1:4444-:4444
         -device ne2k_isa,iobase=0x300,irq=5,netdev=network,mac=52:54:00:12:34:56)
     echo "This asks the machine: echo 21 | nc -u -w1 127.0.0.1 4444"
+elif [[ $game = boxes ]]; then
+    other=(-serial telnet:127.0.0.1:4445,server=on,wait=on)
+    echo "The machine starts once somebody sits at the second guest: telnet 127.0.0.1 4445"
 fi
 status=0
-qemu-system-x86_64 -cpu max,+x2apic -smp 4 -m 256M -display none -serial stdio -no-reboot \
+qemu-system-x86_64 -cpu max,+x2apic -smp 4 -m 256M -display none -serial stdio "${other[@]}" -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -drive "if=ide,format=raw,file=$scratch/disk.img" -kernel "bazel-bin/$file" "${card[@]}" "$@" || status=$?
 

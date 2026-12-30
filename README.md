@@ -25,6 +25,8 @@ $ linux/run.sh shell
 
 [`linux/`](linux/README.md) has it. The box isn't proved, and needn't be: it is one more guest that is any code at all. **Whatever you do as root in there, the disk is never told to read the secret that is on it, nor to do anything but read, and init never aborts.**
 
+`linux/run.sh boxes` boots two of them side by side, each with a serial port of its own. **Neither can harm the other or find out anything about it, but for how long things take**: what is on the one's port is what it could be on a machine that has only this box.
+
 There are drivers for the serial port, the disk and a network card. Init, the drivers and the servers are compiled from Rattle, and run in ring 3 the same way as your code.
 
 ## Running it
@@ -34,7 +36,7 @@ This needs x86-64 Linux with AVX2, 16 GiB of memory, gcc, Python 3, QEMU 9 or la
 ```sh
 ./setup.sh         # get our fork of Rattle and its prebuilt compiler
 ./run.sh           # verify the kernel, build its image, and boot that in QEMU
-./run.sh --game gate   # the same with another game, or with `driver`, `files` or `net`
+./run.sh --game gate   # the same with another game, or with `driver`, `files` or `net`. `boxes` needs two guests
 ./run.sh --guest FILE  # with the machine code in this file, rather than asking for it
 ./run.sh --unverified  # the same without the kernel's proofs, but the proofs of its programs and their linker are checked
 bazel build //...  # check our proofs
@@ -47,7 +49,7 @@ The first build also builds the proof checker and our linkers, and checks the lo
 
 ## Breaking it
 
-Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are five games. In two of them you are next to a server that computes:
+Your process is the attacker. You win if you make init abort, or if you get anything else on the screen than what the game allows. There are six games. In two of them you are next to a server that computes:
 
 | | The server | Init aborts if it hears of, and the screen never shows |
 |---|---|---|
@@ -81,9 +83,19 @@ bf08000000 31f6 31d2 b811000000 0f0b 4801d2 31ff 31f6 b810000000 0f0b ebe0
 echo 21 | nc -u -w1 127.0.0.1 4444
 ```
 
+In the sixth, [`boxes`](user/games/boxes), **there are two guests, and each has a serial port for itself**, with 22 pages and 30 slots. You win if one of them can tell what the other does, other than by the time that things take. It is proved that this never happens, [whatever both are](#two-boxes). `run.sh` wants each of them in a file, and has the second one's serial port on port 4445 of your own machine, for telnet. The machine starts once somebody is there:
+
+```sh
+./run.sh --game boxes --guest ONE --guest OTHER
+```
+
+```sh
+telnet 127.0.0.1 4445
+```
+
 The kernel itself writes nothing to the screen. **The machine runs until init ends.** How that was is the machine's exit status, and `run.sh` puts it into words: 0 if init exited with status 0, 1 if it aborted, and 2 if it crashed. Init waits for your process, so one that never ends keeps the machine running.
 
-`run.sh` takes 64-bit machine code in hex on one line, or up to 2 MiB in a file. It puts that on a disk with the other programs. Your code starts at `0x8000000`. That is your first page, of 2 MiB, with `rsp` at its end and 0 in the other registers. There can be five pages, one behind the other, and you may ask for the other four. With those of the processes that you make, that can be 40 in all. Touching a page that you don't have is a crash. A timer interrupts you, so `ebfe` hangs nothing.
+`run.sh` takes 64-bit machine code in hex on one line, or up to 2 MiB in a file. It puts that on a disk with the other programs. Your code starts at `0x8000000`. That is your first page, of 2 MiB, with `rsp` at its end and 0 in the other registers. There can be five pages, one behind the other, and you may ask for the other four. With those of the processes that you make, that can be 40 in all, or 22 in `boxes`. Touching a page that you don't have is a crash. A timer interrupts you, so `ebfe` hangs nothing.
 
 `ud2` calls the kernel, with the call's number in `rax` and what it needs in `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`, in that order. One number comes back in `rax`.
 
@@ -109,7 +121,7 @@ The kernel itself writes nothing to the screen. **The machine runs until init en
 | `0x21` | start | the child `rdi`, which gets the handles and port rights whose bits are set in `rdx` and `r10`. If `rsi` isn't 0, it is watched | 0 |
 | `0x22` | pause | the child `rdi` | 0 |
 
-The answer is -1 if the call is refused, and -2 if the channel's other end is gone. For a message, `receive` answers with 32 times its place among the handles, plus 0, or one more than the handle that came along. If no process can send on the handle at place n any more, it answers -512 - n. If the line that right n is for is up, that is -1024 - n, and if child n stands still or has ended, -1536 - n. If there is more than one of these, handles come first, and then lines, each with the lowest first. Handle 0 is yours at the start, and sends to the server. In `files` and `net`, its answers come on handle 3. In these and in `driver`, right 0 is for the serial port and right 1 for its line. In the others you have no right to any port, and in `driver` you have no handle. So the code at the top counts up in `edx`, sends that, and starts again.
+The answer is -1 if the call is refused, and -2 if the channel's other end is gone. For a message, `receive` answers with 32 times its place among the handles, plus 0, or one more than the handle that came along. If no process can send on the handle at place n any more, it answers -512 - n. If the line that right n is for is up, that is -1024 - n, and if child n stands still or has ended, -1536 - n. If there is more than one of these, handles come first, and then lines, each with the lowest first. Handle 0 is yours at the start, and sends to the server. In `files` and `net`, its answers come on handle 3. In these, in `driver` and in `boxes`, right 0 is for the serial port and right 1 for its line. The second guest in `boxes` has rights 5 and 6 instead. In the others you have no right to any port, and in `driver` and `boxes` you have no handle. So the code at the top counts up in `edx`, sends that, and starts again.
 
 **A child stands still at first**, and once more whenever you pause it. While it does, you may give it pages and copy bytes to and from them, each time within one page. At the addresses below 1024 you find its registers: 22 words as a trap leaves them, the base of `fs`, and one that says whether it may use the x87 and SSE registers, which are in the last 512 bytes. If a child that is watched traps in any way, `ud2` and `syscall` included, it stands still, and the kernel leaves the rest to you. So a process can be an operating system to others, and the Linux box is one. If a child isn't watched, `ud2` is a call, and any other trap is a crash that ends it.
 
@@ -171,7 +183,7 @@ Those with one server need even less: [`OneServer.antt`](user/games/src/OneServe
 - only processes in ring 3 trap, and never the kernel;
 - nothing leaves what the x86 model describes, but for a process that tries something the model leaves out.
 
-All this holds until the kernel writes to the port that ends the machine. In the `driver`, `files` and `net` games you have the serial port, so there is nothing to say about the screen. For those the last theorem is `init_never_aborts`, `only_reads_the_disk` or `only_sends_answers` in place of `shows_only_lines`: it says all but that of what comes next, and only needs the proof of init, or of init and the server. The last two also say [what the card sends](#what-the-card-sends). By `shows_only_lines`, that never says that init has aborted, and until then the screen only shows what the game allows, and [the disk is only read](#what-the-disk-is-told), whatever code is yours. That one also needs the proofs of the driver and the server, and supposes one thing [about the disk](#what-the-disk-may-hold).
+All this holds until the kernel writes to the port that ends the machine. In the other four games you have the serial port, so there is nothing to say about the screen. For `driver`, `files` and `net` the last theorem is `init_never_aborts`, `only_reads_the_disk` or `only_sends_answers` in place of `shows_only_lines`: it says all but that of what comes next, and only needs the proof of init, or of init and the server. The last two also say [what the card sends](#what-the-card-sends). For `boxes` it is `each_box_is_on_its_own`, which has [a section of its own](#two-boxes). By `shows_only_lines`, the machine's status never says that init has aborted, and until then the screen only shows what the game allows, and [the disk is only read](#what-the-disk-is-told), whatever code is yours. That one also needs the proofs of the driver and the server, and supposes one thing [about the disk](#what-the-disk-may-hold).
 
 How the proof goes, from the top of the kernel down:
 
@@ -195,7 +207,7 @@ The kernel gives ports to processes and knows nothing of a disk, so what a disk 
 
 So `shows_only_lines` has one premise about the devices, [`IsUnforged`](whole/shows/src/Disk.antt): whenever a process fills a block from a port, and the 4096 bytes have the same digest as one of the server or the driver, they are that block. That could only fail if somebody has found two blocks with one digest, which nobody has ever done for SHA-256. It can't be left out, since there are such blocks. That the digests in init are those of the programs that `ulink` wrote isn't supposed. `//whole` computes all 64 again in `antt-core`.
 
-Nothing at all is supposed of your part of the disk. Nor is anything in the `driver` game, where init runs whatever it finds.
+Nothing at all is supposed of your part of the disk. Nor is anything in the `driver` and `boxes` games, where init runs whatever it finds.
 
 ### What the disk is told
 
@@ -212,6 +224,18 @@ The card is an NE2000, which QEMU has and which needs only ports. It has 16 KiB 
 That is why there is `pour`: it does all writes of a script in one go, and the model of the kernel has them as one step. Even if the driver is stopped halfway through its work, the card never sees half a script.
 
 [`OnlyAnswers`](whole/shows/src/Network.antt) says of all that the machine does at the card's ports that every frame the card then sends is an answer as [`Answers.antt`](user/games/src/Answers.antt) spells it out, byte by byte. This is so if the card is as it is after a reset, so that no frame goes into its memory before the driver has said where. And it is as true as the model of the card is, which is an assumption like that of the disk. It includes that an arriving frame stays in the part of the memory that the driver has set aside for those.
+
+### Two boxes
+
+The last theorem about the `boxes` game is `each_box_is_on_its_own`, which says [`AreApart`](whole/shows/src/Shows.antt) of what the machine does at its ports, at every moment and whatever the two guests are:
+
+- **What each box's serial port and line see is what they would see in some run of a machine that has only this box**, up to that moment. That machine has a first process that has crashed, and the box as init has started it: with its one page, 22 pages and 30 slots to use, and the rights to its port and its line. Nothing in this says what the other box is, so nothing of that can show. If a box hasn't started yet, its port has seen nothing at all.
+- Each 4096 bytes of the page that a box starts with are what some device has said in one go. There is no premise about the disk, and the theorem doesn't say which device that was, or which part of the disk. A disk that holds something else has init start something else.
+- The disk is only read, and init never aborts, as in the other games.
+
+For the model this is `each_as_if_alone`, about any first process that starts its children once and then leaves them alone, and only uses the ports that aren't theirs. That init is such a process is the contract of [its `main`](user/games/boxes/init/src/main.rt), in terms of its system calls. [`EachBox.antt`](user/games/src/EachBox.antt) puts the two together.
+
+It says nothing about time, like [the theorems that it comes from](#the-microkernel). Two boxes that share a processor can tell from the clock how busy the other one is, and could use that to send each other messages. The theorem is about what the machine does at the two ports. That a device behind one has nothing to do with the one behind the other is up to the devices.
 
 ### The assumption about Rattle
 
@@ -231,6 +255,7 @@ It is only about compiling. That the kernel, its programs and the linkers keep t
 - **That a number is ever shown.** The theorem says what may be on the screen, and not that it gets there.
 - **How numbers follow from each other.** The rules are about one message at a time. So it isn't proved that the server's answer is twice what *you* sent, only that it is even. Nor is it proved that a line shows a number that init has just heard of, only that it is one which init may hear of.
 - **That a line rings when it should.** No device interrupts a core. While a process waits for a line, the kernel asks the PC's old interrupt controller whether that is up. What the controller answers is open in the theorems, so a driver may wait forever, or be told of a line that isn't up.
+- **That the boxes can't talk by timing**, as [above](#two-boxes). Nor is anything proved of what goes on inside a box.
 - **That the server hands out the right file.** In the `files` game it is proved what the server may do to the disk and that it only sends messages which the guest may have, but not that they are what is on the disk.
 - **That the server on the network answers.** In the `net` game it is proved what the card may send, but not that it sends anything, that it goes to whoever has asked, or that the number is twice theirs. The server fills in the checksum of the Internet Protocol, and leaves out that of UDP, which allows that. Neither is part of what is proved.
 - **That the screen shows what it is sent.** The theorem is about the bytes that the serial port is given. That there is room for them is the driver's business: it waits for the port's line before it writes, but its contract doesn't say so.
@@ -255,12 +280,13 @@ The linkers rest on two promises that the fork adds to the contract of the compi
 
 ## The microkernel
 
-[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. A new process has nothing but a budget, and stands still. Its maker gives it pages, writes its code and its registers there, and starts it. So the kernel needn't know where programs come from. If the maker watches it, it stands still again when it traps, and then the maker can look at all it has and have it go on. A process may also have rights to ranges of ports, and init starts with those to the serial port, the disk and the network card. And it may have the right to wait for an interrupt line. No right is ever copied, and none can be sent. It can only be lent to a new process, and is back in its place once the maker has waited for that to end. Until then the maker can't use it. It can stop the child at any time, and all processes that come of that with it, so nobody can keep a right for good. The kernel does what the model says, on all cores at once, and programs are proved against the model.
+[`System.antt`](model/src/System.antt) is a model of the system calls: processes with their own pages, which make other processes and channels as they run, and pass messages to each other. A message can carry the right to send on another channel. The right to receive can't be sent, only given to a new process, so there is always a process that can receive what is on its way. A new process has nothing but a budget, and stands still. Its maker gives it pages, writes its code and its registers there, and starts it. So the kernel needn't know where programs come from. If the maker watches it, it stands still again when it traps, and then the maker can look at all it has and have it go on. A process may also have rights to ranges of ports, and init starts with those to the two serial ports, the disk and the network card. And it may have the right to wait for an interrupt line. No right is ever copied, and none can be sent. It can only be lent to a new process, and is back in its place once the maker has waited for that to end. Until then the maker can't use it. It can stop the child at any time, and all processes that come of that with it, so nobody can keep a right for good. The kernel does what the model says, on all cores at once, and programs are proved against the model.
 
 These theorems, in [`Theorems.antt`](model/src/Theorems.antt), are proved of the model, for every program and every order in which several cores may run them:
 
 - **`cut_off`**: if no channel leads from some processes to the others, then those inside go through the same states whether the others run or not, and whatever the others hold. So the others can't harm them, and they can't find out anything about the others.
-- **`as_if_alone`**: a new process that got no channel from its maker, with all that comes of it, does what it would do if it were the only process there is. In both theorems nobody outside may stop or pause a process inside, or change it while it stands still. Only its own maker ever could.
+- **`as_if_alone`**: a new process that got no channel from its maker, with all that comes of it, does what it would do if it were the only process there is. In these two nobody outside may stop or pause a process inside, or change it while it stands still. Only its own maker ever could.
+- **`each_as_if_alone`**: if the first process starts children with ports of their own and no channel, and then leaves them alone, each child's ports see what they would see if it were the only one.
 - **`never_runs_out`**: the kernel needs no more memory than it had at the start, whatever processes and channels come and go. The first process is given all pages and slots there are. All pages in use never come to more than that, and nor do all processes and channels.
 - **`nothing_is_lost`**: whatever the processes do and however they end, once the first process has taken back all its children, it has every page again that there was at the start. Once it holds no channel either, it has every slot.
 - **`ports_have_one_owner`**, **`ports_come_back`**: no two processes can ever use the same port at the same time, if the first process had it just once. And once that has taken back all its children, it has every port again.
