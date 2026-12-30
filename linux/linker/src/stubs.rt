@@ -1,0 +1,159 @@
+//! The code that a program has for its process, as in `//user/stubs`. There is one stub for all of the kernel's calls.
+
+use crate::routine;
+use assembler::AluOp::{Add, Cmp};
+use assembler::Instruction::{Alu, Lea, Mov, MovAbs, Ret, Store, Ud2, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol};
+
+/// The settings, and two words after them that only the runtime for Linux uses.
+const SETTINGS_BYTES: u64 = 128;
+
+/// Where the stack is: its first one of the process's pages, how many it has, and its address
+const STACK_AT: i32 = 3;
+const STACK_PAGES: i32 = 2;
+const FRAME: u64 = 0x20_0000;
+const STACK: u64 = 0x800_0000 + STACK_AT as u64 * FRAME;
+
+/// Room for the tables that generic code builds as it runs.
+const TABLE_BYTES: u64 = 64 << 10;
+
+pub fn object(main: Declaration, reserve: i32) -> Object {
+    let definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), reserve)),
+        routine(Runtime::Overflow, "_overflow", overflow()),
+        routine(Runtime::Panic, "_panic", panic()),
+        routine(Runtime::SystemCall(ItemId::root("read")), "_call", call()),
+        routine(Runtime::SystemCall(ItemId::root("report")), "_report", report()),
+        routine(Runtime::SystemCall(ItemId::root("getsid")), "_ticks", ticks()),
+        zeros(Symbol::Runtime(Runtime::Settings), "_settings", SETTINGS_BYTES + TABLE_BYTES),
+        // A program for Linux finds its arguments through these.
+        zeros(Symbol::Static(ItemId::input_bounds()), "_input_bounds", 48),
+    ];
+    Object::new(definitions, vec![main])
+}
+
+fn zeros(symbol: Symbol, name: &str, size: u64) -> Definition {
+    Definition::new(Declaration::new(symbol, Name::new(name), Vec::new()), Contents::Zeroed(size, 8))
+}
+
+/// The process starts here. Its last two pages are for its stack.
+fn start(main: Symbol, reserve: i32) -> Code {
+    let mut asm = Assembler::new();
+    for place in STACK_AT..STACK_AT + STACK_PAGES {
+        asm.emit(Mov(Rdi, Imm(0)));
+        asm.emit(Mov(Rsi, Imm(place)));
+        asm.emit(Mov(Rax, Imm(0x16)));
+        asm.emit(Ud2);
+    }
+    asm.emit(MovAbs(R13, STACK));
+    asm.emit(MovAbs(Rsp, STACK + STACK_PAGES as u64 * FRAME - 16));
+
+    asm.refer(LoadAddress(Rdi), Symbol::Runtime(Runtime::Settings));
+    asm.emit(Lea(Rax, at(Rdi, 128)));
+    asm.emit(MovAbs(Rcx, TABLE_BYTES));
+    asm.emit(MovAbs(R12, 0)); // No thread asks for the default size of a stack.
+    asm.emit(Store(Width::Bits64, at(Rdi, 0), Rax));
+    asm.emit(Store(Width::Bits64, at(Rdi, 8), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rdi, 16), R12));
+
+    fill_in_pointers(&mut asm);
+
+    asm.emit(Mov(Rbx, Reg(R13)));
+    asm.emit(Lea(R15, at(Rbx, reserve)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    asm.refer(Call, main);
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.emit(Mov(Rax, Imm(0x18)));
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+/// The linker's list has three words for each pointer in a static: its place, 8, and its target.
+fn fill_in_pointers(asm: &mut Assembler) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.refer(LoadAddress(Rbx), Symbol::Marker(Marker::LoadAddress));
+    asm.refer(LoadAddress(Rsi), Symbol::Marker(Marker::PointersStart));
+    asm.refer(LoadAddress(Rdi), Symbol::Marker(Marker::PointersEnd));
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rsi, Reg(Rdi)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Mov(Rax, Mem(at(Rsi, 0))));
+    asm.emit(Mov(Rcx, Mem(at(Rsi, 16))));
+    asm.emit(Alu(Add, Rax, Reg(Rbx)));
+    asm.emit(Alu(Add, Rcx, Reg(Rbx)));
+    asm.emit(Store(Width::Bits64, at(Rax, 0), Rcx));
+    asm.emit(Alu(Add, Rsi, Imm(24)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+}
+
+/// Compiled code comes here when it is out of stack.
+fn overflow() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdi, Imm(0x7e)));
+    asm.emit(Mov(Rax, Imm(0x18)));
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+fn panic() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(0))); // There is no such call.
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+/// `fn(number: u32, words: *mut u8, size: usize) -> isize`. The kernel changes no registers but those of the words, and
+/// compiled code expects to find `rbx` as it was.
+fn call() -> Code {
+    const WORDS: [Register; 7] = [Rdi, Rsi, Rdx, R10, R8, R9, Rbx];
+    let mut asm = Assembler::new();
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.emit(Mov(Rax, Reg(Rdi)));
+    asm.emit(Mov(R11, Reg(Rsi)));
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    for i in 0..7 {
+        asm.emit(Mov(WORDS[i], Mem(at(R11, 8 * i as i32))));
+    }
+    asm.emit(Ud2);
+    for i in 0..7 {
+        asm.emit(Store(Width::Bits64, at(R11, 8 * i as i32), WORDS[i]));
+    }
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(start: *const u8, size: usize) -> isize`, with which a panic says what went wrong. It goes straight to the serial
+/// port, which is the first of the process's rights.
+fn report() -> Code {
+    // mov r11, rdi; lea rcx, [rdi + rsi]
+    // next: cmp r11, rcx; je done; movzx r10d, byte [r11]; xor edi, edi; xor esi, esi; mov edx, 1; mov eax, 0x1a; ud2
+    // inc r11; jmp next
+    // done: xor eax, eax; ret
+    Code::new(
+        vec![
+            0x49, 0x89, 0xfb, 0x48, 0x8d, 0x0c, 0x37, 0x49, 0x39, 0xcb, 0x74, 0x19, 0x45, 0x0f,
+            0xb6, 0x13, 0x31, 0xff, 0x31, 0xf6, 0xba, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x1a, 0x00,
+            0x00, 0x00, 0x0f, 0x0b, 0x49, 0xff, 0xc3, 0xeb, 0xe2, 0x31, 0xc0, 0xc3,
+        ],
+        Vec::new(),
+    )
+}
+
+/// `fn(nothing: u32) -> isize`.
+fn ticks() -> Code {
+    // rdtsc; shl rdx, 32; or rax, rdx; ret
+    Code::new(vec![0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3], Vec::new())
+}
+
+fn at(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}

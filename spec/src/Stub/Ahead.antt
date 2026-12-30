@@ -2,8 +2,10 @@
 
 from Microkernel.Stub.Caches use IsTidy, fill_tidy, is_host, no_marks, none_held
 from Microkernel.Stub.States use plain
-from Microkernel.Stub.Tables use Cached, HasTables, free, is_on, same_entry, word
+from Microkernel.Stub.Places use Allows
+from Microkernel.Stub.Tables use Cached, HasTables, Settles, loosened, free, is_on, same_entry, word
 from Microkernel.Stub.Translates use ShowsEntry, found, is_read, unnoted
+from Prim.Native.Nat use ℕ
 from X86.Base.Address use Bytes, Contents, Contents-holds, Loc-place, PAddr
 from X86.Base.Bits use Bits
 from X86.Config.Config use CpuModel
@@ -127,13 +129,21 @@ after_watching x r marks (Req.platform (PlatformReq.portIn _)) held = tt
 after_watching x r marks (Req.platform (PlatformReq.portOut _ _)) held = tt
 
 -- The entry that it watches has not changed, and is as in any memory with these tables.
-abbrev pub IsSettled : Option ReadAhead → Type 0
-IsSettled = Watching λ entry first last.
-    (first ≡ last) × ((contents : Contents) → HasTables contents → last ≡ word contents entry)
+abbrev pub IsSettled : Allows → Option ReadAhead → Type 0
+IsSettled may = Watching λ entry first last.
+    (first ≡ last) × ((contents : Contents) → HasTables may contents → last ≡ word contents entry)
 
-settled_is_steady : {contents : Contents} (ahead : Option ReadAhead)
-    → HasTables contents
-    → IsSettled ahead
+pub settles_more : {may might : Allows} (ahead : Option ReadAhead)
+    → ((k : ℕ) (w : Bits 64) → might k w → may k w)
+    → IsSettled may ahead
+    → IsSettled might ahead
+settles_more none loosens _ = tt
+settles_more (some it) loosens (same, shown) =
+    (same, λ contents tables. shown contents (loosened loosens tables))
+
+settled_is_steady : {may : Allows} {contents : Contents} (ahead : Option ReadAhead)
+    → HasTables may contents
+    → IsSettled may ahead
     → Steady contents ahead
 settled_is_steady none _ _ = tt
 settled_is_steady (some it) tables (same, shown) = record {
@@ -141,9 +151,9 @@ settled_is_steady (some it) tables (same, shown) = record {
   last = shown _ tables;
 }
 
-pub answered : {ahead : Option ReadAhead} (r : Paging) (marks : Bool) (request : Req)
-    → IsSettled ahead
-    → IsSettled (Option.bind ahead λ it. ReadAhead.after it r marks request)
+pub answered : {may : Allows} {ahead : Option ReadAhead} (r : Paging) (marks : Bool) (request : Req)
+    → IsSettled may ahead
+    → IsSettled may (Option.bind ahead λ it. ReadAhead.after it r marks request)
 answered {ahead = none} r marks request settled = tt
 answered {ahead = some it} r marks request settled = after_watching it r marks request settled
 
@@ -194,14 +204,13 @@ abbrev pub IsWide : PageLevel → Type 0
 IsWide level =
     ((e : Bits 64) → PageEntry.trim e level ≡ e) × (PageEntry.PageLevel-entryBytes level ≡ 8)
 
-pub all_wide : {w : Walk} → Cached w → IsWide w.level
+pub all_wide : {may : Allows} {w : Walk} → Cached may w → IsWide w.level
 unfolding PageEntry.trim PageEntry.PageLevel-entryBytes PageEntry.PageLevel-is32
 all_wide Cached.first = (λ e. refl, refl)
 all_wide Cached.second = (λ e. refl, refl)
 all_wide Cached.third = (λ e. refl, refl)
-all_wide Cached.fourth = (λ e. refl, refl)
-all_wide (Cached.ours _ _) = (λ e. refl, refl)
-all_wide (Cached.absent _ _ _) = (λ e. refl, refl)
+all_wide (Cached.ours _ _ _ _ _) = (λ e. refl, refl)
+all_wide (Cached.absent _ _ _ _ _) = (λ e. refl, refl)
 all_wide (Cached.page _ _) = (λ e. refl, refl)
 all_wide (Cached.unmapped _ _ _ _) = (λ e. refl, refl)
 all_wide (Cached.beyond _) = (λ e. refl, refl)
@@ -220,7 +229,7 @@ entry_level la w = go w.result
     go (WalkResult.failed _) e = absurd cc
 
 entry_steady :
-    {contents : Contents} {w : Walk} (cached : Cached w) (a : PAddr) (level : PageLevel)
+    {may : Allows} {contents : Contents} {w : Walk} (cached : Cached may w) (a : PAddr) (level : PageLevel)
     (e la : Bits 64) (next : next_entry la w ≡ some (a, level))
     (shown : Contents-holds contents
         (Loc-place (List.range' a (PageEntry.PageLevel-entryBytes level)) e)
@@ -233,14 +242,15 @@ entry_steady {contents} {w} cached a level e la next shown =
     ∙ (Contents-holds_place contents (List.range' a 8) refl e).0
         (subst (λ n. Contents-holds contents (Loc-place (List.range' a n) e) ≡ true) wide.1 shown)
 
-entry_stays : {contents later : Contents}
-    → HasTables contents
-    → HasTables later
-    → {w : Walk} → Cached w
-    → (la : Bits 64) {a : PAddr} {level : PageLevel} → next_entry la w ≡ some (a, level)
+entry_stays : {may : Allows} {contents later : Contents}
+    → HasTables may contents
+    → HasTables may later
+    → {might : Allows} {w : Walk} → Cached might w
+    → (la : Bits 64) → Settles may la
+    → {a : PAddr} {level : PageLevel} → next_entry la w ≡ some (a, level)
     → word contents a ≡ word later a
 unfolding Walk.entryAddress
-entry_stays {contents} {later} tables still {w} cached la = go w.result refl
+entry_stays {contents} {later} tables still {w} cached la settles = go w.result refl
   where
     go : {a : PAddr} {level : PageLevel} (result : WalkResult)
         → w.result ≡ result
@@ -248,16 +258,17 @@ entry_stays {contents} {later} tables still {w} cached la = go w.result refl
         → word contents a ≡ word later a
     go (WalkResult.table table) is e =
         subst (λ a. word contents a ≡ word later a) (ap (λ p. p.0) (some_inj e))
-          (same_entry tables still cached table is la)
+          (same_entry tables still cached table is la settles)
     go (WalkResult.page _) _ e = absurd cc
     go (WalkResult.failed _) _ e = absurd cc
 
 -- A walk that the translator has, below which it may read.
 pub next_walk :
-    {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy r m) (cpu : CpuModel)
+    {may : Allows} {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy may r m)
+    (cpu : CpuModel)
     (la : Bits 64) (acc : Access) {y : PAddr × PageLevel}
     → y ∈ Mmu.entries cpu (Regs-paging r) m la acc
-    → (w : Walk) × (Cached (unnoted w)) × (next_entry la w ≡ some y)
+    → (w : Walk) × (Cached may (unnoted w)) × (next_entry la w ≡ some y)
 unfolding Mmu.entries Tlb.entries
 next_walk {r} {m} is_plain tidy cpu la acc {y} next =
     let host : Paging = record (Regs-paging r) { inGuest = false } in
@@ -296,42 +307,46 @@ reads_bytes bytes false = refl
 
 -- `later` is any other memory with the same tables.
 step_steady :
-    {contents later : Contents} {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {r : Regs}
-    {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy r m) (tables : HasTables contents)
-    (still : HasTables later) {la : Bits 64} {acc : Access} {old : Option ReadAhead} {e : MemEvent}
+    {may might : Allows} {contents later : Contents} {p : Profile} {cpu : CpuModel}
+    {isRam : PAddr → Bool} {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy may r m)
+    (tables : HasTables may contents) (now : HasTables might contents) (still : HasTables might later)
+    {la : Bits 64} (settles : Settles might la) {acc : Access} {old : Option ReadAhead} {e : MemEvent}
     {m' : Mmu} {x : ReadAhead}
     → ReadAhead.Step p cpu isRam (Regs-paging r) la acc m old e m' x
     → ShowsEntry contents e
     → Steady later old
-    → (is_read e ≡ true) × IsTidy r m' × IsSteady later x
+    → (is_read e ≡ true) × IsTidy may r m' × IsSteady later x
 unfolding Tlb.read ReadAhead.push Walk.entryAddress
-step_steady {cpu} is_plain tidy tables still {la} {acc} {old} (ReadAhead.Step.watch a level e next)
+step_steady {cpu} is_plain tidy tables now still {la} settles {acc} {old} (ReadAhead.Step.watch a level e next)
       shows steady =
     let (w, cached, there) = next_walk is_plain tidy cpu la acc next in
     (refl, tidy,
       see_steady a _ old steady
-        (entry_steady cached a level e la there shows ∙ entry_stays tables still cached la there))
-step_steady is_plain tidy tables still (ReadAhead.Step.fill x e m' watching fill) shows steady =
+        (entry_steady cached a level e la there shows ∙ entry_stays now still cached la settles there))
+step_steady is_plain tidy tables now still settles (ReadAhead.Step.fill x e m' watching fill) shows steady =
     let (reads, tidy) = fill_tidy is_plain tidy _ tables fill shows in
     (reads, tidy, note_steady x e (subst (Steady _) watching steady) reads)
-step_steady is_plain tidy tables still (ReadAhead.Step.dirty x e m' _ marked) shows steady =
+step_steady is_plain tidy tables now still settles (ReadAhead.Step.dirty x e m' _ marked) shows steady =
     absurd (no_marks is_plain tidy _ tables marked)
-step_steady is_plain tidy tables still
+step_steady is_plain tidy tables now still settles
       (ReadAhead.Step.read x w la a values missed code watching _ _) shows steady =
     let steady = subst (Steady _) watching steady in
     (reads_bytes _ code, tidy, record { first = steady.first; last = steady.last })
 
+-- `might` may say less of the tables than `may`.
 pub step_settled :
-    {contents : Contents} {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {r : Regs} {m : Mmu}
-    (is_plain : plain r ≡ r) (tidy : IsTidy r m) (tables : HasTables contents) {la : Bits 64}
-    {acc : Access} {old : Option ReadAhead} {e : MemEvent} {m' : Mmu} {x : ReadAhead}
+    {may might : Allows} {contents : Contents} {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool}
+    {r : Regs} {m : Mmu} (is_plain : plain r ≡ r) (tidy : IsTidy may r m)
+    (tables : HasTables may contents) (now : HasTables might contents) {la : Bits 64}
+    (settles : Settles might la) {acc : Access} {old : Option ReadAhead} {e : MemEvent} {m' : Mmu}
+    {x : ReadAhead}
     → ReadAhead.Step p cpu isRam (Regs-paging r) la acc m old e m' x
     → ShowsEntry contents e
-    → IsSettled old
-    → (is_read e ≡ true) × IsTidy r m' × IsSettled (some x)
-step_settled {contents} is_plain tidy tables {old} step shows settled =
-    let of = λ (later : Contents) (still : HasTables later).
-      step_steady is_plain tidy tables still step shows (settled_is_steady old still settled) in
-    let (reads, tidy, steady) = of contents tables in
+    → IsSettled might old
+    → (is_read e ≡ true) × IsTidy may r m' × IsSettled might (some x)
+step_settled {might} {contents} is_plain tidy tables now settles {old} step shows settled =
+    let of = λ (later : Contents) (still : HasTables might later).
+      step_steady is_plain tidy tables now still settles step shows (settled_is_steady old still settled) in
+    let (reads, tidy, steady) = of contents now in
     (reads, tidy, (steady.first ∙ sym steady.last,
       λ later still. let (_, _, steady) = of later still in steady.last))

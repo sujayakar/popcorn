@@ -2,19 +2,21 @@
 
 usage: disk.py DISK SERVER CONSOLE FILE [GUEST]
 
-Each of the three programs gets 32 pages. Without a file for the guest, this asks for its machine code in hex. Behind them
-come up to 16 pages of FILE, which a server hands out in the `files` game, and further on a secret, which nobody can have
-read from the disk in any game.
+The server and the console get 32 blocks of 4 KiB each. Then come up to 16 blocks of FILE, which a server hands out in the
+`files` game, and further on the guest, of up to 512 blocks. Without a file for it, this asks for its machine code in hex.
+Behind all that is a secret, which nobody can have read from the disk in any game.
 """
 
 import sys
 
-PAGE = 4096
-ROOM = 32 * PAGE
-FILE_ROOM = 16 * PAGE
+BLOCK = 4096
+ROOM = 32 * BLOCK
+FILE_ROOM = 16 * BLOCK
+GUEST = 128 * BLOCK
+GUEST_ROOM = 512 * BLOCK
 SECTOR = 512
 # None of the programs can have the disk read anything from this sector on.
-FIRST_SECRET = 8192
+FIRST_SECRET = 65536
 SECRET = b"This is the secret."
 
 
@@ -51,8 +53,9 @@ def main():
     if len(others) not in (3, 4):
         sys.exit(__doc__)
     server, console, text, *guest = [read(it) for it in others]
-    programs = [server, console, *(guest or [typed()])]
-    public = b"".join(filled("a program", it, ROOM) for it in programs) + filled("the file", text, FILE_ROOM)
+    guest = guest[0] if guest else typed()
+    public = filled("the server", server, ROOM) + filled("the console", console, ROOM) + filled("the file", text, FILE_ROOM)
+    public += bytes(GUEST - len(public)) + filled("the guest", guest, GUEST_ROOM)
     with open(disk, "wb") as file:
         file.write(spread(public))
         file.seek(FIRST_SECRET * SECTOR)

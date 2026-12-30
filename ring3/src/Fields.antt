@@ -1,0 +1,346 @@
+-- What saving and loading registers by a list of fields does for user code.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.OfArea
+use Ring3.OfVecOperand
+use Ring3.OfProgress
+use Ring3.Stays.{Each, Holds, Kept, World, kept}
+use Ring3.Trees
+from std.Path use ◌∙◌
+use X86.Base.Address.{Loc}
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Nat, Option, [], divNat, eqBits, eqNat, inl, inr, modNat, none, refl, some, ◌++◌,
+  ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Insn.Xsave.Area
+use X86.Insn.Xsave.Area.{AreaWrite}
+use X86.Insn.Xsave.Fields
+use X86.Insn.Xsave.Fields.{RegUpdate, XsaveComponent, XsaveField, XsaveView}
+use X86.Insn.Xsave.StateInstr
+use X86.State.X87.{X87}
+use X86.Config.Config.{CpuModel}
+use X86.Base.Size.{Size32Up}
+use Ring3.OfFault
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem}
+use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{Regs}
+use X86.Std.List
+use X86.Std.Sum
+use X86.Init.{addNat, false, true, if◌then◌else◌, ◌+◌}
+from std.Path use ap, sym
+use X86.Sem.Registers
+use X86.Sem.Progress
+use X86.Syntax.Operand.{Address}
+
+-- An update that leaves the kernel's registers alone.
+unfoldable pub Quiet : RegUpdate → Type 0
+Quiet u = (r : Regs) → kept (u r) ≡ kept r
+
+module _ {world : World} where
+  -- A field whose loading is quiet.
+  unfoldable pub Fits : XsaveField → Type 0
+  Fits c = (x : Bits 512) → Safe world (c.parse x) Quiet
+
+  -- A write that needs no more than a place that is the program's.
+  unfoldable pub Writes : AreaWrite → Type 0
+  Writes w = (loc : Loc) → Each world.own loc → Safe world (w.perform loc) λ _. Unit {0}
+
+  valueWrites_ok : {offset bytes : Nat} {v : Bits 512} {p : List AreaWrite → Type 0}
+      → ((ws : List AreaWrite) → Each Writes ws → p ws)
+      → Safe world (Area.valueWrites offset bytes v) p
+  unfolding Area.valueWrites Writes
+  valueWrites_ok h = Acts.then_ok (OfArea.valueParts_ok λ parts. Acts.pure_ok (h _ (
+          Trees.every_mapped λ part loc mine. search (mine, OfVecOperand.rules) depth 40 fits 6000)))
+
+  field_ok : {r : Regs} {free : Bool} {c : XsaveField} {p : List AreaWrite → Type 0}
+      → ((ws : List AreaWrite) → Each Writes ws → p ws)
+      → Safe world (Area.XsaveField-writes r free c) p
+  unfolding Area.XsaveField-writes
+  field_ok h = search (valueWrites_ok, OfVecOperand.rules) depth 40 fits 6000
+
+  pub fieldWrites_ok : {r : Regs} {fields : List XsaveField} {p : List AreaWrite → Type 0}
+      → ((ws : List AreaWrite) → Each Writes ws → p ws)
+      → Safe world (Area.fieldWrites r fields) p
+  unfolding Area.fieldWrites
+  fieldWrites_ok {fields} h = Acts.then_ok (Acts.shows_ok λ free. Acts.then_ok (
+        Acts.mapM_ok {P = λ _. Unit {0}} {Q = Each Writes} fields (λ c q _ then_. field_ok then_)
+          (Trees.every fields λ _. tt)
+          λ wss all. Acts.pure_ok (h _ (Trees.flattened wss all))))
+
+  run_ok : {a : Address} {w : AreaWrite} {p : Unit → Type 0}
+      → Writes w
+      → p tt
+      → Safe world (Area.AreaWrite-run a w) p
+  unfolding Area.AreaWrite-run Writes
+  run_ok {w} fine h = Acts.then_ok (Acts.onFault_ok
+      (OfArea.AreaWrite-locate_ok λ loc mine. Acts.weaken (λ _ _. h) (fine loc mine))
+      λ e. search (OfArea.rules, later) depth 40 fits 6000)
+    where
+      later : {a : Address} {n : Nat} {q : Unit → Type 0}
+          → q tt
+          → Safe world
+              (Sem.◌>>=◌ (Area.AreaWrite-locate a (record w { bytes = n })) λ loc. w.perform loc) q
+      later done = Acts.then_ok (
+          OfArea.AreaWrite-locate_ok λ loc mine. Acts.weaken (λ _ _. done) (fine loc mine))
+
+  placed : (ws : List AreaWrite) (locs : List Loc)
+      → Each Writes ws
+      → Each (Each world.own) locs
+      → Each (λ m. Safe world m λ _. Unit {0})
+          (List.map (λ (x : AreaWrite × Loc). x.0.perform x.1) (List.zip ws locs))
+  unfolding Each Writes List.zip
+  placed [] _ _ _ = tt
+  placed (w ∷ ws) [] _ _ = tt
+  placed (w ∷ ws) (loc ∷ locs) (fine, rest) (mine, others) =
+      (fine loc mine, placed ws locs rest others)
+
+  pub writeArea_ok : {order : Choice} {a : Address} {ws : List AreaWrite} {p : Unit → Type 0}
+      → Each Writes ws
+      → p tt
+      → Safe world (Area.writeArea order a ws) p
+  unfolding Area.writeArea
+  writeArea_ok {a} {ws} fine h = Acts.then_ok (Acts.shows_ok λ part. Acts.if_ok
+      (λ _. Acts.void_ok (Acts.parAllUnder_free
+            (Trees.mapped _ ws (Trees.each_by ws (λ w good. run_ok good tt) fine)) λ _. h))
+      λ _. Acts.then_ok (
+        Acts.mapM_ok {P = λ _. Unit {0}} {Q = Each world.own} ws
+          (λ w q _ then_. OfArea.AreaWrite-locate_ok then_) (Trees.every ws λ _. tt)
+          λ locs all. Acts.void_ok (Acts.parAllUnder_free (placed ws locs fine all) λ _. h)))
+
+  pub load_ok : {a : Address} {c : XsaveField} {p : RegUpdate → Type 0}
+      → Fits c
+      → ((u : RegUpdate) → Quiet u → p u)
+      → Safe world (Area.XsaveField-load a c) p
+  unfolding Area.XsaveField-load Fits
+  load_ok fits_ h = Acts.then_ok (OfArea.valueParts_ok λ parts. Acts.then_ok (
+        Acts.parAll_free
+          (Trees.every_mapped λ part. search OfArea.rules depth 40 fits 6000)
+          λ values. Acts.weaken h (fits_ _)))
+
+  pub reset_ok : {c : XsaveField} {p : RegUpdate → Type 0}
+      → Fits c
+      → ((u : RegUpdate) → Quiet u → p u)
+      → Safe world (Area.XsaveField-reset c) p
+  unfolding Area.XsaveField-reset Fits
+  reset_ok fits_ h = Acts.then_ok (Acts.regs_ok λ r _. Acts.weaken h (fits_ _))
+
+  -- ## Loading registers
+
+  -- A field, and an update for it from somewhere.
+  unfoldable pub Sound : XsaveField × Sem RegUpdate → Type 0
+  Sound (c, m) = Fits c × Safe world m Quiet
+
+  QuietIf : Exception ⊎ RegUpdate → Type 0
+  QuietIf (inl _) = Unit {0}
+  QuietIf (inr u) = Quiet u
+
+  attempts : (sources : List (XsaveField × Sem RegUpdate))
+      → Each Sound sources
+      → Each (λ m. Safe world m QuietIf) (List.map (λ s. Sem.attempt s.1) sources)
+  unfolding Each Sound QuietIf
+  attempts [] _ = tt
+  attempts ((c, m) ∷ rest) ((_, quiet), all) =
+      (Acts.attempt_ok quiet λ _. tt, attempts rest all)
+
+  rights : (xs : List (Exception ⊎ RegUpdate))
+      → Each QuietIf xs
+      → Each Quiet (List.filterMap Sum.getRight? xs)
+  unfolding Each QuietIf List.filterMap Sum.getRight?
+  rights [] _ = tt
+  rights (inl _ ∷ rest) (_, all) = rights rest all
+  rights (inr _ ∷ rest) (quiet, all) = (quiet, rights rest all)
+
+  some_of : {α : Type 0} {P : α → Type 0} {optional : α → Bool} (xs : List α)
+      {p : List α → Type 0}
+      → Each P xs
+      → ((ys : List α) → Each P ys → p ys)
+      → Safe world (Area.dropAny optional xs) p
+  unfolding Each Area.dropAny
+  some_of [] _ h = Acts.pure_ok (h [] tt)
+  some_of {α} {P} {optional} (x ∷ xs) (fine, all) h = Acts.then_ok (some_of xs all λ ys good.
+        Acts.then_ok (either (optional x) λ keep. Acts.pure_ok (h _ (kept_or keep fine good))))
+    where
+      kept_or : (b : Bool) {ys : List α}
+          → P x
+          → Each P ys
+          → Each P (if b then x ∷ ys else ys)
+      kept_or true good all = (good, all)
+      kept_or false good all = all
+
+      either : (b : Bool) {q : Bool → Type 0}
+          → ((keep : Bool) → q keep)
+          → Safe world (if b then Sem.anyBool else Sem.pure true) q
+      either b done = Acts.if_ok (λ _. Acts.anyBool_ok done) λ _. Acts.pure_ok (done true)
+
+  changes_ok : {us : List RegUpdate} {p : Unit → Type 0}
+      → Each Quiet us
+      → p tt
+      → Safe world (Sem.forM Sem.modifyRegs us) p
+  unfolding Quiet
+  changes_ok {us} quiet h =
+      Acts.forM_ok us (λ u q same done. Acts.modify_same (λ r _. same r) done) quiet h
+
+  resets_ok : {sources : List (XsaveField × Sem RegUpdate)} {p : List RegUpdate → Type 0}
+      → Each Sound sources
+      → ((us : List RegUpdate) → Each Quiet us → p us)
+      → Safe world (Sem.mapM (λ x. Area.XsaveField-reset x.0) sources) p
+  unfolding Sound
+  resets_ok {sources} sound h = Acts.mapM_ok sources
+      (λ x q good then_. reset_ok good.0 then_) sound h
+
+  -- Notices of the user's interrupts are as they were.
+  again : (start r : Regs) → Holds world start → Holds world r
+      → Holds world (record r { uintr = start.uintr })
+  unfolding Holds
+  again start r before now =
+      ap (λ (k : Kept). record (kept r) { system.uintr = k.system.uintr }) before
+      ∙ sym (ap (λ (k : Kept). record (kept r) { system.uintr = k.system.uintr }) now)
+      ∙ now
+
+  faults_ok : {faults : List Exception} {x : Sem Unit} {f : Exception → List Exception → Sem Unit}
+      {p : Unit → Type 0}
+      → Safe world x p
+      → ((e : Exception) (rest : List Exception) → Safe world (f e rest) p)
+      → Safe world (elim faults [ [] ↦ x | e ∷ rest ↦ f e rest ]) p
+  faults_ok {faults = []} h _ = h
+  faults_ok {faults = e ∷ rest} _ h = h e rest
+
+  pub restoreFields_ok : {tiles : Bool} {probe : Sem Unit}
+      {sources : List (XsaveField × Sem RegUpdate)} {p : Unit → Type 0}
+      → Safe world probe (λ _. Unit {0})
+      → Each Sound sources
+      → p tt
+      → Safe world (Area.restoreFields tiles probe sources) p
+  unfolding Area.restoreFields Registers.setUintr
+  restoreFields_ok {sources} probing sound h = Acts.then_ok (
+      Acts.par_ok probing
+        (Acts.parAll_ok _ (attempts sources sound) λ xs all. all)
+        λ _ results _ all.
+          faults_ok (changes_ok (rights results all) h) λ first rest.
+            Acts.then_ok (Acts.anyOf_ok λ e. Acts.then_ok (Acts.regs_ok λ start before.
+                Acts.then_ok (Acts.shows_ok λ resets. Acts.then_ok (after
+                  (Acts.when_ok
+                      (λ _. Acts.then_ok (some_of sources sound λ some_ good.
+                            Acts.then_ok (resets_ok good λ us quiet. changes_ok quiet tt)))
+                      tt)
+                  (λ _. Acts.then_ok (after
+                      (Acts.when_ok (λ _. Acts.modify_ok (λ r now. again start r before now) tt) tt)
+                      (λ _. Acts.then_ok (some_of _ (rights results all) λ us quiet.
+                          Acts.then_ok (changes_ok quiet (Acts.then_ok (Acts.modify_same (λ _ _. refl)
+                            (Acts.then_ok (Acts.when_ok
+                              (λ _. OfArea.stopNotifications_ok (ends e)) (ends e)))))))))))))))
+    where
+      after : {α : Type 0} {m : Sem α} {p : α → Type 0}
+          → Safe world m (λ _. Unit {0})
+          → ((a : α) → p a)
+          → Safe world m p
+      after safe done = Acts.weaken (λ a _. done a) safe
+
+      ends : (e : Exception) {p : Unit → Type 0}
+          → Safe world (Sem.◌>>=◌ Progress.commitProgress λ _. Sem.raise e) p
+      ends e = Acts.then_ok (OfProgress.commitProgress_ok Acts.raise_ok)
+
+  -- ## The fields of x87 and SSE
+
+  pub x87_fits : {n offset bytes used : Nat} {get : X87 → Bits n} {set : Bits n → X87 → X87}
+      → Fits (Fields.XsaveField-ofX87 offset bytes used get set)
+  unfolding Fits Quiet Fields.XsaveField-ofX87 Fields.XsaveField-plain
+  x87_fits x = Acts.pure_ok λ r. refl
+
+  pub mxcsr_fits : {c : CpuModel} → Fits (Fields.XsaveField-mxcsr c)
+  unfolding Fits Quiet Fields.XsaveField-mxcsr Fields.parseMxcsr
+  mxcsr_fits x = Acts.then_ok (Acts.cpu_ok λ c. Acts.then_ok (OfFault.gpIf_ok (Acts.pure_ok λ r. refl)))
+
+  vectors_fit : {start first count lo len : Nat}
+      → Each Fits (Fields.XsaveField-vectors start first count lo len)
+  unfolding Fits Quiet Fields.XsaveField-vectors Fields.XsaveField-plain
+  vectors_fit = Trees.every_mapped λ i x. Acts.pure_ok λ r. refl
+
+  address_bits : Safe world Fields.XsaveField-addressBits λ _. Unit {0}
+  unfolding Fields.XsaveField-addressBits
+  address_bits = search OfVecOperand.rules depth 40 fits 6000
+
+  data_bits : Safe world Fields.XsaveField-dataPointerBits λ _. Unit {0}
+  unfolding Fields.XsaveField-dataPointerBits
+  data_bits = search (address_bits, OfVecOperand.rules) depth 40 fits 6000
+
+  by_width : {p : Size32Up} {c d : XsaveField}
+      → Fits c
+      → Fits d
+      → Fits (elim p [ Size32Up.b32 ↦ c | Size32Up.b64 ↦ d ])
+  by_width {p = Size32Up.b32} h _ = h
+  by_width {p = Size32Up.b64} _ h = h
+
+  pointer_fits : {a : XsaveView} {offset : Nat} {width : Sem Nat} {address : X87 → Bits 64}
+      {selector : X87 → Bits 16} {set : Bits 64 → Bits 16 → X87 → X87}
+      → Safe world width (λ _. Unit {0})
+      → Fits (Fields.XsaveField-pointer a offset width address selector set)
+  unfolding Fits Quiet Fields.XsaveField-pointer
+  pointer_fits known = by_width
+      (λ x. Acts.then_ok (Acts.showsIf_ok λ dropped. Acts.pure_ok λ r. refl))
+      (λ x. Acts.then_ok (Acts.weaken
+          (λ n _. Acts.then_ok (Acts.showsIf_ok λ whole. Acts.pure_ok λ r. refl)) known))
+
+  moved : {start : Nat} {cs : List XsaveField}
+      → Each Fits cs
+      → Each Fits (List.map (λ (c : XsaveField). record c { offset = start + c.offset }) cs)
+  unfolding Fits
+  moved {cs} h = Trees.mapped _ cs h
+
+  pub stack_fits : {i : Nat} → Fits (Fields.XsaveField-stack i)
+  unfolding Fields.XsaveField-stack
+  stack_fits = x87_fits
+
+  words_fit : Fits Fields.XsaveField-x87Words
+  unfolding Fields.XsaveField-x87Words
+  words_fit = x87_fits
+
+  last_fits : {a : XsaveView} → Each Fits (Fields.XsaveField-x87Last a)
+  unfolding Fields.XsaveField-x87Last
+  last_fits = Trees.cons x87_fits (Trees.cons (pointer_fits address_bits)
+        (Trees.cons (pointer_fits data_bits) Trees.nil))
+
+  x87_all : {a : XsaveView} → Each Fits (Fields.XsaveComponent-fields a XsaveComponent.x87)
+  unfolding Fields.XsaveComponent-fields Fields.XsaveComponent-contents
+  x87_all = moved (Trees.cons words_fit (
+        Trees.joined _ last_fits (Trees.every_mapped {A = Nat} {xs = List.range 8} λ i. stack_fits {i = i})))
+
+  sse_all : {a : XsaveView} → Each Fits (Fields.XsaveComponent-fields a XsaveComponent.sse)
+  unfolding Fields.XsaveComponent-fields Fields.XsaveComponent-contents
+  sse_all = moved (Trees.joined _ (Trees.each_if (Trees.cons mxcsr_fits Trees.nil) Trees.nil)
+        vectors_fit)
+
+  loose_all : {a : XsaveView} {ks : List XsaveComponent}
+      → Each Fits (Fields.XsaveView-looseFields a ks)
+  unfolding Fields.XsaveView-looseFields
+  loose_all = Trees.each_if (Trees.cons mxcsr_fits Trees.nil) Trees.nil
+
+  pub loaded : {a : Address} (fields : List XsaveField)
+      → Each Fits fields
+      → Each Sound (Area.loadedFrom a fields)
+  unfolding Each Sound Area.loadedFrom
+  loaded [] _ = tt
+  loaded (c ∷ cs) (fits_, all) = ((fits_, load_ok fits_ λ _ quiet. quiet), loaded cs all)
+
+  -- ## FXSAVE and FXRSTOR
+
+  pub legacyFields_ok : {pointers : Size32Up} {a : Address} {p : List XsaveField → Type 0}
+      → ((cs : List XsaveField) → Each Fits cs → p cs)
+      → Safe world (StateInstr.legacyFields pointers a) p
+  unfolding StateInstr.legacyFields
+  legacyFields_ok h = search (h, all_fit, OfArea.rules) depth 40 fits 6000
+    where
+      some_all : {a : XsaveView} (b : Bool)
+          → Each Fits (List.flatMap (Fields.XsaveComponent-fields a)
+                (if b then [ XsaveComponent.x87, XsaveComponent.sse ] else [ XsaveComponent.x87 ]))
+      some_all true = Trees.flattened _ (Trees.cons x87_all (Trees.cons sse_all Trees.nil))
+      some_all false = Trees.flattened _ (Trees.cons x87_all Trees.nil)
+
+      all_fit : {a : XsaveView} {ks : List XsaveComponent} {b : Bool}
+          → Each Fits (List.flatMap (Fields.XsaveComponent-fields a)
+                (if b then [ XsaveComponent.x87, XsaveComponent.sse ] else [ XsaveComponent.x87 ])
+              ++ Fields.XsaveView-looseFields a ks)
+      all_fit = Trees.joined _ (some_all _) loose_all

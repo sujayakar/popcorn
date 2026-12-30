@@ -1,6 +1,11 @@
 -- **Memory serves a processor with memory of its own as if that were alone**, and what it does for the others
 -- changes nothing there.
 
+from X86.Init use ◌!=◌
+from Alone.Lists use in_map
+from Alone.Machine use IsLike, is_like
+from X86.Machine.Memory use Prefetched-miss
+from X86.Machine.Memory use markMissed
 from Alone.Reach use reads_only
 from Prim.Native.Nat use zero, suc
 from Alone.Lists use kept_from, keeps
@@ -18,7 +23,6 @@ from Alone.Memories use copies_other
 from Alone.Memories use land_other
 from Alone.Memories use buffer_other
 from Alone.Memories use note_other
-from Alone.Masks use Apart
 from std.Bool use false≢true
 from Alone.Lists use mem_append
 from X86.Proofs.Basics use mem_of_filter
@@ -66,7 +70,7 @@ from X86.Machine.Memory use
     Agent, BufferEntry, BufferEntry-bytes, Fence, Internal, MemEvent, Memory, Prefetched,
     Prefetched-bytes, RmwKind, RmwKind-noticed, Serve, StoreKind, afterFetch, enqueue, eqAgent, eqRmwKind,
     fetched, land, noteWrites, setBuffer, setPrefetched
-from X86.Proofs.Basics use map_congr_left, mem_split, set_same
+from X86.Proofs.Basics use map_congr_left, set_same
 from X86.Std.Fin use first
 use X86.Std.List
 from X86.Std.List use ◌∈◌
@@ -308,15 +312,22 @@ mod _ {n : ℕ} (p : Profile) (k : Fin n) (ours : Reach) (fits : IsReach ours) (
         still : V (setPrefetched m me (Table.get m.prefetched me)) ≡ V m
         still = ap (λ t. V (record m { prefetched = t })) (set_same m.prefetched me)
 
-    -- Reading any code ahead may only make it drop some of its copies.
+    -- Some of its copies may be gone, or have missed a write.
     pub record Drops (after : Memory (Fin n)) : Type 0 where
       pub same : V after ≡ record (V m) { prefetched = (V after).prefetched }
       pub fewer : (who : Agent (Fin 1)) (copy : Prefetched)
           → copy ∈ Table.get (V after).prefetched who
-          → copy ∈ Table.get (V m).prefetched who
+          → IsLike copy (Table.get (V m).prefetched who)
 
     drops_none : Drops m
-    drops_none = record { same = refl; fewer = λ _ _ listed. listed }
+    drops_none = record { same = refl; fewer = λ _ _ listed. is_like listed }
+
+    seen_so : {middle after : Memory (Fin n)} → V after ≡ V middle → Drops middle → Drops after
+    seen_so {middle} {after} seen drops = record {
+      same = seen ∙ drops.same ∙ ap (λ copies. record (V m) { prefetched = copies }) (sym (ap (λ it. it.prefetched) seen));
+      fewer = λ who copy listed.
+          drops.fewer who copy (subst (λ it. copy ∈ Table.get it.prefetched who) seen listed);
+    }
 
     drops_some : (copies : List Prefetched)
         → ((x : Prefetched) → x ∈ copies → x ∈ Table.get m.prefetched me)
@@ -324,7 +335,7 @@ mod _ {n : ℕ} (p : Profile) (k : Fin n) (ours : Reach) (fits : IsReach ours) (
     unfolding setPrefetched Table.get Table.ofFn
     drops_some copies all = record {
       same = refl;
-      fewer = λ who copy listed. go who copy listed;
+      fewer = λ who copy listed. is_like (go who copy listed);
     }
       where
         go : (who : Agent (Fin 1)) (copy : Prefetched)
@@ -379,45 +390,70 @@ mod _ {n : ℕ} (p : Profile) (k : Fin n) (ours : Reach) (fits : IsReach ours) (
     abbrev pub Keeps : Memory (Fin n) → Type 0
     Keeps after = (a : PAddr) → near a ≡ true → Table.get after.contents a ≡ Table.get m.contents a
 
+    -- What it writes there, early copies of code may miss.
+    lands_there : (bytes : Bytes) (noticed : Bool) → Keeps (land m noticed bytes) → Drops (land m noticed bytes)
+    unfolding land Memory.overwrite markMissed Prefetched-miss Table.get Table.ofFn Table.map
+    lands_there bytes noticed same = record {
+      same = land_other k ours fits frozen m bytes noticed same;
+      fewer = go noticed;
+    }
+      where
+        go : (noticed : Bool) (who : Agent (Fin 1)) (copy : Prefetched)
+            → copy ∈ Table.get (V (land m noticed bytes)).prefetched who
+            → IsLike copy (Table.get (V m).prefetched who)
+        go true _ copy listed = is_like listed
+        go false (Agent.device _) copy listed = elim listed [ ]
+        go false (Agent.processor _) copy listed =
+            let (there, near) = kept_from (is_near_copy ours) _ listed in
+            in_map (λ x. Prefetched-miss x (Bytes-loc (List.filter (λ y. y.1 != Table.get m.contents y.0) bytes)))
+              (λ copy. is_near_copy ours copy ≡ true → IsLike copy (near_only (Table.get m.prefetched me)))
+              (Table.get m.prefetched me)
+              (λ x listed near. record {
+                was = x;
+                missed = _;
+                listed = keeps (is_near_copy ours) _ listed near;
+                is = refl;
+              })
+              copy there near
+
     pub serve_other : {who : Agent (Fin n)} {e : MemEvent} {after : Memory (Fin n)}
         → (me == who) ≡ false
         → Serve p m who e after
         → Keeps after
-        → Apart ours.fetches (Bytes-loc (written_at e))
-        → V after ≡ V m
-    unfolding enqueue Memory.addPrefetched Memory.noteWrites setPrefetched land Memory.overwrite
-    serve_other other (Serve.load _ _ _) _ _ = refl
-    serve_other {who} other (Serve.store kind bytes) _ _ =
-        note_other k ours fits frozen (enqueue m who (BufferEntry.write kind bytes)) who kind _ other
-        ∙ buffer_other k ours fits frozen m who _ other
-    serve_other {who} other (Serve.rmw kind changes _ _) same apart =
-        note_other k ours fits frozen (land m _ (newBytes changes)) who StoreKind.plain _ other
-        ∙ land_other k ours fits frozen m (newBytes changes) _ (same, apart)
-    serve_other {who} other (Serve.buffered _) _ _ = buffer_other k ours fits frozen m who _ other
-    serve_other other (Serve.lfence _) _ _ = refl
-    serve_other other (Serve.drain _) _ _ = refl
-    serve_other {who} other Serve.discardPrefetch _ _ = copies_other k ours fits frozen m who _ other
-    serve_other {who} other Serve.discardRewritten _ _ = copies_other k ours fits frozen m who _ other
-    serve_other {who} other (Serve.fetch _) _ _ = copies_other k ours fits frozen m who _ other
-    serve_other {who} other (Serve.fetchEarly _ _ _ _ _ _ _) _ _ =
-        copies_other k ours fits frozen m who _ other
-    serve_other other (Serve.fetchKeeping _ _) _ _ = refl
-    serve_other other (Serve.fetchPatched _ _ _) _ _ = refl
-    serve_other other (Serve.fetchRewritten _ _ _) _ _ = refl
-    serve_other other (Serve.fetchUnsettled _ _ _) _ _ = refl
-    serve_other {who} other (Serve.prefetch _) _ _ = copies_other k ours fits frozen m who _ other
-    serve_other other (Serve.walkRead _ _) _ _ = refl
-    serve_other other (Serve.walkReadPastBuffer _ _ _) _ _ = refl
-    serve_other other (Serve.walkUpdate changes _ _) same apart =
-        land_other k ours fits frozen m (newBytes changes) false (same, apart)
+        → Drops after
+    unfolding enqueue Memory.addPrefetched Memory.noteWrites setPrefetched
+    serve_other {who} other served same = go served same
+      where
+        copies : {held : List Prefetched} → Drops (setPrefetched m who held)
+        copies {held} = seen_so (copies_other k ours fits frozen m who held other) drops_none
+
+        go : {e : MemEvent} {after : Memory (Fin n)} → Serve p m who e after → Keeps after → Drops after
+        go (Serve.load _ _ _) _ = drops_none
+        go (Serve.store kind bytes) _ =
+            seen_so
+              (note_other k ours fits frozen (enqueue m who (BufferEntry.write kind bytes)) who kind _ other
+                ∙ buffer_other k ours fits frozen m who _ other)
+              drops_none
+        go (Serve.rmw kind changes _ _) same =
+            seen_so (note_other k ours fits frozen (land m _ (newBytes changes)) who StoreKind.plain _ other)
+              (lands_there (newBytes changes) _ same)
+        go (Serve.buffered _) _ = seen_so (buffer_other k ours fits frozen m who _ other) drops_none
+        go (Serve.lfence _) _ = drops_none
+        go (Serve.drain _) _ = drops_none
+        go Serve.discardPrefetch _ = copies
+        go Serve.discardRewritten _ = copies
+        go (Serve.fetch _) _ = copies
+        go (Serve.fetchEarly _ _ _ _ _ _ _) _ = copies
+        go (Serve.fetchKeeping _ _) _ = drops_none
+        go (Serve.fetchPatched _ _ _) _ = drops_none
+        go (Serve.fetchRewritten _ _ _) _ = drops_none
+        go (Serve.fetchUnsettled _ _ _) _ = drops_none
+        go (Serve.prefetch _) _ = copies
+        go (Serve.walkRead _ _) _ = drops_none
+        go (Serve.walkReadPastBuffer _ _ _) _ = drops_none
+        go (Serve.walkUpdate changes _ _) same = lands_there (newBytes changes) false same
 
     -- ## Stores reach memory
-
-    abbrev pub Buffered : (Loc → Type 0) → Agent (Fin n) → Type 0
-    Buffered Holds who =
-        (entry : BufferEntry)
-        → entry ∈ Table.get m.buffer who
-        → Holds (Bytes-loc (BufferEntry-bytes entry))
 
     written : (e : BufferEntry)
         → V (land m true (BufferEntry-bytes e))
@@ -462,13 +498,9 @@ mod _ {n : ℕ} (p : Profile) (k : Fin n) (ours : Reach) (fits : IsReach ours) (
         → (me == who) ≡ false
         → Internal p m who after
         → Keeps after
-        → Buffered (Apart ours.fetches) who
-        → V after ≡ V m
-    unfolding land Memory.overwrite Memory.setBuffer
-    lands_other {who} other (Internal.propagate older e newer held _) same buffered =
-        buffer_other k ours fits frozen (land m _ (BufferEntry-bytes e)) who (older ++ newer) other
-        ∙ land_other k ours fits frozen m (BufferEntry-bytes e) _
-            (same, buffered e (subst⁻¹ (e ∈◌) held (mem_split older newer)))
-    lands_other other (Internal.repeatStore older e newer held _ _ _) same buffered =
-        land_other k ours fits frozen m (BufferEntry-bytes e) _
-          (same, buffered e (subst⁻¹ (e ∈◌) held (mem_split older newer)))
+        → Drops after
+    unfolding Memory.setBuffer
+    lands_other {who} other (Internal.propagate older e newer held _) same =
+        seen_so (buffer_other k ours fits frozen (land m _ (BufferEntry-bytes e)) who (older ++ newer) other)
+          (lands_there (BufferEntry-bytes e) _ same)
+    lands_other other (Internal.repeatStore older e newer held _ _ _) same = lands_there (BufferEntry-bytes e) _ same

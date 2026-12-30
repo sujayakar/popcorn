@@ -1,6 +1,6 @@
-//! Loads programs from the disk, page by page.
+//! Loads programs from the disk, block by block.
 //!
-//! Nobody has to trust the disk. For a program that is known, this checks the digest of each page before the kernel gets it.
+//! Nobody has to trust the disk. For a program that is known, this checks the digest of each block before the process gets it.
 
 #![targets("x86_64-linux")]
 #![never_panics]
@@ -8,32 +8,59 @@
 ghost { from Rattle.os.specs use Own };
 
 use ide::{AT_ONCE, ask_for, next_page};
-use os::{Page, Refusal, Right, load};
+use os::{Budget, Child, Gift, Page, Refusal, Right, allocate, put, spawn, start};
 use sha256::sha256;
 
-/// The digests of a program's 32 pages, eight words for each
+/// The digests of a program's 32 blocks, eight words for each
 pub type Digests = [u32; 256];
 
-/// Loads all the pages of a program for the next child. This is its first page on the disk.
-pub fn load_program(disk: Right, first: usize, digests: Option<&Digests>) -> Result<(), Refusal>
-    requires { first ≤ 64 }
-    always io { Own (specs.IsLoading disk.place io.old) io.log }
-    ensures io { elim result [ Ok _ ↦ specs.HasLoaded disk.place digests io.old io.new | Err _ ↦ ⊤ ] }
+/// Where a program is on the disk, in blocks of 4 KiB.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub first: usize,
+    /// It isn't larger than a page of the machine's.
+    pub count: usize,
+}
+
+// The disk's programs. `../../disk.py` writes them there.
+pub const SERVER: Place = Place { first: 0, count: 32 };
+pub const CONSOLE: Place = Place { first: 32, count: 32 };
+pub const GUEST: Place = Place { first: 128, count: 512 };
+
+/// A program of ours has its code, its variables and its stack in one page. A guest may do a lot more.
+pub const SMALL: Budget = Budget { pages: 1, slots: 0 };
+pub const LARGE: Budget = Budget { pages: 40, slots: 32 };
+
+const BLOCK: usize = 4096;
+
+/// Where a process has its memory
+const START: usize = 0x800_0000;
+
+/// Makes a process and has it run this program. If there are digests then they are for all the blocks.
+pub fn run_program(
+    disk: Right, at: Place, digests: Option<&Digests>, budget: Budget, gift: Gift,
+) -> Result<Child, Refusal>
+    requires { specs.IsThere at digests }
+    always io { Own (specs.IsRunning disk at digests gift io.old) io.log }
+    ensures io { elim result [ Ok child ↦ specs.HasRun disk at digests gift child io.old io.new | Err _ ↦ ⊤ ] }
 {
-    let mut page = Page { bytes: [0; 4096] };
-    for place in 0..32 {
-        read_page(disk, first + place, &mut page)?;
-        if !is_expected(&page, digests, place) {
+    let child = spawn(budget)?;
+    allocate(child, 0)?;
+    let mut page = Page { bytes: [0; BLOCK] };
+    for i in 0..at.count {
+        read_page(disk, at.first + i, &mut page)?;
+        if !is_expected(&page, digests, i) {
             return Err(Refusal::Refused);
         }
-        load(place, &page)?;
+        put(child, START + BLOCK * i, &page)?;
     }
-    Ok(())
+    start(child, gift)?;
+    Ok(child)
 }
 
 #[total]
 fn is_expected(page: &Page, digests: Option<&Digests>, place: usize) -> bool
-    requires { place < 32 }
+    requires { specs.IsShort digests (place + 1) }
     ensures { result ≡ true → specs.IsExpected page.now.bytes digests place }
 {
     match digests {
@@ -59,7 +86,7 @@ fn is_same(digest: [u32; 8], digests: &Digests, place: usize) -> bool
 
 /// Reads this page. The pages have to be read in turn, and one in 16 is asked for with those after it.
 fn read_page(disk: Right, place: usize, page: &mut Page) -> Result<(), Refusal>
-    requires { place < 112 }
+    requires { place < 1024 }
     always io { Own (specs.IsTalking disk.place io.old) io.log }
     ensures io { specs.HasRead disk.place page.old.bytes page.new.bytes io.old io.new result }
 {

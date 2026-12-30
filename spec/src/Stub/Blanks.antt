@@ -1,6 +1,11 @@
 -- The first part of `enter`: it erases what the kernel left in registers that it doesn't load.
 
 pub from Alone.Registers use vectors
+from X86.Init use ◌==◌
+from Microkernel.Stub.Starting use half
+from Microkernel.Stub.Starting use protection_bits
+from Microkernel.Stub.Starting use control_bits
+from Microkernel.Stub.Evaluate use Mem
 from Microkernel.Stub.Careful use Care
 from Microkernel.Stub.Evaluate use at, claim, holds, lefts, rights, same_at
 from Microkernel.Stub.Jumps use settled
@@ -13,7 +18,7 @@ use X86.Base.Bits
 from X86.Base.Bits use Bits
 use X86.Base.Table
 from X86.Base.Table use Table
-from X86.Init use eqBits, ◌#◌, ◌+++◌
+from X86.Init use eqBits, ◌#◌
 use X86.Proofs.Unfold
 from X86.State.Regs use Gpr, Regs, eqGpr
 from X86.State.Control use Flags, Xcr0
@@ -21,13 +26,13 @@ use X86.State.Mxcsr
 use X86.Config.Feature
 use X86.State.X87
 from X86.State.X87 use X87
-from std.Bool use Bool
+from std.Bool use Bool, cond
 from std.List use List
 use X86.Std.List
-from Microkernel.Stub.States use given
+use X86.Std.BitVec
 from std.Bool use true, false
 
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌≡◌
 
 -- The registers that SSE and AVX have
 abbrev pub vectors_blanked : Table (Bits 5) (Bits 512) → Table (Bits 5) (Bits 512)
@@ -38,11 +43,6 @@ vectors_blanked v =
           (Bits.zext 256 (Bits.splice (0 # 512) 0 (Bits.zext 0 (Table.get v (Bits.ofNat 5 n)))))))
       v (List.range 16)
 
--- The x87's registers go by the names of MMX's here.
-abbrev pub mmx_blanked : Table (Bits 3) (Bits 80) → Table (Bits 3) (Bits 80)
-mmx_blanked t =
-    List.foldl (λ t n. Table.set t (Bits.ofNat 3 n) (Bits.allOnes 16 +++ (0 # 64))) t (List.range 8)
-
 abbrev pub blanking : (rip : ℕ) → List Bool → Regs → Regs
 blanking rip bits r = record (settled rip r) {
   systemFlags.vif = at bits 0;
@@ -50,81 +50,103 @@ blanking rip bits r = record (settled rip r) {
   xcr0 = vectors;
 }
 
--- How `cmpl %eax, %eax` leaves them
-abbrev pub equal_flags : Flags
-equal_flags = record {
-  cf = false;
-  pf = true;
-  af = false;
-  zf = true;
-  sf = false;
-  of = false;
-  df = false;
-}
-
-abbrev pub blanked1 : Regs → Regs
-blanked1 r = record r {
-  rip = 0x100e0f # 64;
-  flags = equal_flags;
+abbrev pub blanked : Regs → Regs
+blanked r = record r {
+  rip = 0x100e0d # 64;
   gpr = Table.set r.gpr Gpr.rax (0 # 64);
   cr2 = 0 # 64;
   x87 = record X87.initial { reg = r.x87.reg };
   vec = vectors_blanked r.vec;
 }
 
-abbrev pub blanks1 : PAddr → Piece
-blanks1 place = record {
-  n = 5;
+-- Moving to `cr2` leaves some flags undefined.
+abbrev pub blanks : PAddr → Piece
+blanks place = record {
+  n = 4;
   start =
       λ bits r. record (blanking 0x100e00 bits r) { systemFlags.rf = at bits 2; flags.df = false };
   on = λ _ c. c;
-  last =
-      λ r m a x m'. claim (blanked1 (cleared r), a) (x, a) (same_at place (image m) m' x a holds);
+  last = λ r m a x m'.
+      claim (record (blanked (cleared r)) { flags = record x.flags { df = false } }, a) (x, a)
+        (same_at place (image m) m' x a holds);
 }
 
-abbrev pub blanked2 : Regs → Regs
-blanked2 r = record r {
-  rip = 0x100e27 # 64;
-  x87 = record X87.initial { reg = mmx_blanked r.x87.reg; inUse = Table.const true };
-}
+less_none : (v : Bits 32) → X86.Std.BitVec.sub v (0 # 32) ≡ v
+unfolding X86.Std.BitVec.sub X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+less_none v = X86.Std.BitVec.ext _ _ (omega only (X86.Std.BitVec.toNat_lt v))
 
-abbrev pub blanks2 : PAddr → Piece
-blanks2 place = record {
-  n = 8;
-  start = λ bits r. record (blanking 0x100e0f bits r) {
-    gpr = Table.set r.gpr Gpr.rax (0 # 64);
-    x87 = record X87.initial { reg = r.x87.reg };
-  };
+-- Whether the process has no x87 and SSE registers: a word of its image is 0. The processor compares by subtraction.
+abbrev pub lacks_vectors : Mem → Bool
+lacks_vectors m = X86.Std.BitVec.sub (half m 0x6000b8) (0 # 32) == 0 # 32
+
+-- What the processor's comparison finds, and what the word is
+pub lacks_is : (m : Mem) → lacks_vectors m ≡ (half m 0x6000b8 == 0 # 32)
+lacks_is m = ap (λ v. v == 0 # 32) (less_none (half m 0x6000b8))
+
+-- What there is to choose from
+abbrev pub offered : Table Gpr (Bits 64) → Table Gpr (Bits 64)
+offered g =
+    Table.set
+      (Table.set (Table.set (Table.set g Gpr.rax (control_bits true)) Gpr.rdx (protection_bits true)) Gpr.rsi
+        (control_bits false))
+      Gpr.rdi (protection_bits false)
+
+pub offered_twice : (g : Table Gpr (Bits 64)) → offered (offered g) ≡ offered g
+unfolding Table.set Table.get
+offered_twice g = Table.ext _ _ λ j. go (j == Gpr.rdi) (j == Gpr.rsi) (j == Gpr.rdx) (j == Gpr.rax)
+  where
+    go : (a b c d : Bool) {v w x y z : Bits 64}
+        → cond a v (cond b w (cond c x (cond d y (cond a v (cond b w (cond c x (cond d y z)))))))
+          ≡ cond a v (cond b w (cond c x (cond d y z)))
+    go true _ _ _ = refl
+    go false true _ _ = refl
+    go false false true _ = refl
+    go false false false true = refl
+    go false false false false = refl
+
+-- The comparison leaves flags that say more of the word than that.
+abbrev pub compares : PAddr → Piece
+compares place = record {
+  n = 5;
+  start = λ bits r. record (blanking 0x100e16 bits r) { flags.df = false };
   on = λ _ c. c;
-  last = λ r m a x m'. claim (blanked2 r, a) (x, a) (same_at place (image m) m' x a holds);
+  last = λ r m a x m'.
+      claim (record r {
+        rip = 0x100e32 # 64;
+        gpr = offered r.gpr;
+        flags = record x.flags { zf = lacks_vectors (image m); df = false };
+      }, a) (x, a)
+        (same_at place (image m) m' x a holds);
 }
 
-abbrev pub blanked3 : Regs → Regs
-blanked3 r = record r {
+-- The registers when `cleared` starts: rax and rdx have what cr4 and cr0 get.
+abbrev pub chosen : (lacks : Bool) → Regs → Regs
+chosen lacks r = record r {
   rip = 0x100bc0 # 64;
-  mxcsr = Mxcsr.ofBits (0x1f80 # 32);
-  x87 = record X87.initial { reg = r.x87.reg };
+  gpr = Table.set (Table.set r.gpr Gpr.rax (control_bits lacks)) Gpr.rdx (protection_bits lacks);
 }
 
-abbrev pub blanks3 : PAddr → Piece
-blanks3 place = record {
+-- With them, and with whatever flags the comparison left, `x` goes to `cleared`.
+abbrev pub prepared : (lacks : Bool) → Flags → Regs → Regs
+prepared lacks f x = record (chosen lacks (record x { gpr = offered x.gpr })) { flags = f }
+
+abbrev pub chooses : (lacks : Bool) → PAddr → Piece
+chooses lacks place = record {
   n = 3;
-  start = blanking 0x100e27;
-  on = λ bits. given Feature.misalignedSse (at bits 2);
-  last = λ r m a x m'. claim (blanked3 r, a) (x, a) (same_at place (image m) m' x a holds);
+  start = λ bits r. record (blanking 0x100e32 bits r) { flags.zf = lacks; flags.df = false; gpr = offered r.gpr };
+  on = λ _ c. c;
+  last = λ r m a x m'. claim (chosen lacks r, a) (x, a) (same_at place (image m) m' x a holds);
 }
 
-pub blanks1_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 3 (blanks1 place)
-unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
-    Microkernel.Stub.Code.block14 lefts rights
-blanks1_works place cpu r m a o = refl
+pub blanks_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 3 (blanks place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts rights
+blanks_works place cpu r m a o = refl
 
-pub blanks2_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 2 (blanks2 place)
-unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
-    Microkernel.Stub.Code.block14 lefts rights
-blanks2_works place cpu r m a o = refl
+pub compares_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 2 (compares place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts rights
+compares_works place cpu r m a o = refl
 
-pub blanks3_works : (place : PAddr) → Evaluates Care.any_way entry_fixed 3 (blanks3 place)
-unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
-    Microkernel.Stub.Code.block14 lefts rights
-blanks3_works place cpu r m a o = refl
+pub chooses_works : (lacks : Bool) (place : PAddr) → Evaluates Care.any_way entry_fixed 2 (chooses lacks place)
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block14 lefts rights
+chooses_works true place cpu r m a o = refl
+chooses_works false place cpu r m a o = refl

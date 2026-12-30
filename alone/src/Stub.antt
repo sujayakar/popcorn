@@ -5,12 +5,14 @@ use X86.Std.List
 use X86.Base.Bits
 use X86.Base.Table
 use X86.Machine.Memory
+from Alone.View use view_of
 from X86.Proofs.Basics use and_right
 from native.Bool use ltb-eq-true_iff
 from X86.Proofs.Basics use and_left
 from native.Bool use leb-eq-true_iff
-from std.Bool use not
+from std.Bool use cond, not
 from X86.Config.Config use CpuModel-apicId
+from Prim.Native.Nat use ◌%◌
 from Prim.Native.Nat use ◌^◌
 from X86.Machine.Memory use Prefetched-bytes
 from X86.Base.Bits use Byte
@@ -18,6 +20,7 @@ from X86.Machine.Memory use Prefetched
 from X86.Init use ◌==◌
 from X86.Base.Address use Bytes-loc
 from Prim.Native.Nat use ◌<◌
+from native.Bool use eqb
 from X86.Machine.Memory use BufferEntry, BufferEntry-bytes
 from X86.State.Regs use Gpr, eqGpr
 from std.Bool use ◌&&◌
@@ -30,9 +33,12 @@ from X86.Machine.Processor use Status
 from X86.Machine.Memory use Memory
 from std.Bool use ◌||◌
 from native.Bool use leb
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use suc
 from Prim.Native.Nat use ◌≤◌
-from std.Option use some
+from std.Option use Option, none, some
+from std.Logic use ◌⊎◌, ◌≢◌
+from PopcornModel.Tables use listed
+from PopcornModel.X86 use Image
 from native.List use get_elem?
 from Prim.Native.Nat use ◌+◌
 from Prim.Native.Nat use ◌*◌
@@ -87,14 +93,20 @@ pub in_door : (a : PAddr) → is_door a ≡ true → (0x10_5f00 ≤ a) × (a < 0
 in_door a h =
     ((leb-eq-true_iff 0x10_5f00 a).0 (and_left _ _ h), (ltb-eq-true_iff a 0x10_5f80).0 (and_right (leb 0x10_5f00 a) _ h))
 
--- Nothing writes to the stub's code and tables once the processor is up.
-abbrev pub is_constant : (region : ℕ) → PAddr → Bool
-is_constant region a = (leb (0x10_0000 + region) a && ltb a (0x10_5f80 + region)) || is_door a
+-- Five of the entries of its page tables. Each time that a process runs, they lead to the pages of that one.
+abbrev pub is_entry : (region : ℕ) → PAddr → Bool
+is_entry region a = leb (0x10_3200 + region) a && ltb a (0x10_3228 + region)
 
--- Its first words are the processor's notes for itself.
+-- Nothing writes to the rest of the stub's code and tables once the processor is up.
+abbrev pub is_constant : (region : ℕ) → PAddr → Bool
+is_constant region a =
+    (leb (0x10_0000 + region) a && ltb a (0x10_5f80 + region) && not (is_entry region a)) || is_door a
+
+-- What the processor keeps for itself, and only its stub uses
 abbrev pub is_scratch : (region : ℕ) → PAddr → Bool
 is_scratch region a =
-    (leb (0x10_5f80 + region) a && ltb a (0x10_5f90 + region))
+    is_entry region a
+    || (leb (0x10_5f80 + region) a && ltb a (0x10_5f90 + region))
     || (leb (0x10_5fc8 + region) a && ltb a (0x10_5fd0 + region))
     || (leb (0x5f_ffc0 + region) a && ltb a (0x80_0000 + region))
 
@@ -115,10 +127,6 @@ word_of contents a = Bits.zext 64 (Bits.ofBytes 64 (List.map (Table.get contents
 
 abbrev pub in_range : (start size : ℕ) → PAddr → Bool
 in_range start size a = leb start a && ltb a (start + size)
-
-abbrev pub bytes_from : (contents : Contents) (start size : ℕ) → List ℕ
-bytes_from _ _ zero = []
-bytes_from contents start (suc size) = toNat (Table.get contents start) ∷ bytes_from contents (suc start) size
 
 -- What a gate may use, if the kernel has lent it this to load, and this to store to
 abbrev pub ours : (region : ℕ) (loads stores : PAddr → Bool) → Reach
@@ -165,6 +173,8 @@ pub record Terms : Type 1 where
   pub IsReady : Contents → Type 0
   -- Where that is
   pub Pinned : PAddr → Type 0
+  -- And where the entries are that change with the process. A processor may still hold what they were as if it were code.
+  pub Marked : PAddr → Type 0
 
 mod _ (terms : Terms) where
 
@@ -172,9 +182,9 @@ mod _ (terms : Terms) where
   pub record Sees (seen : Contents) (m : Memory (Fin 1)) : Type 0 where
     pub same : Memory.view m me ≡ seen
     pub spares : (entry : BufferEntry) → entry ∈ Table.get m.buffer me
-        → (a : PAddr) → terms.Pinned a → ¬ (a ∈ Bytes-loc (BufferEntry-bytes entry))
+        → (a : PAddr) → terms.Pinned a ⊎ terms.Marked a → ¬ (a ∈ Bytes-loc (BufferEntry-bytes entry))
     pub quiet : (who : Agent (Fin 1)) → (who == me) ≡ false → Table.get m.buffer who ≡ []
-    pub copies : (who : Agent (Fin 1)) (copy : Prefetched) → copy ∈ Table.get m.prefetched who
+    pub copies : (copy : Prefetched) → copy ∈ Table.get m.prefetched me → terms.Pinned copy.addr
         → (byte : PAddr × Byte) → byte ∈ Prefetched-bytes copy
         → terms.Pinned byte.0
         → byte.1 ≡ Table.get seen byte.0
@@ -270,33 +280,70 @@ wakes core =
     [ record { signal = ApicSignal.init; dest = Destination.one (core # 32) },
       record { signal = ApicSignal.sipi ((7 + core) # 8); dest = Destination.one (core # 32) } ]
 
--- The image of a process, in bytes
-abbrev pub image_size : ℕ
-image_size = 0x300b0
+-- ## What the kernel lends for a run
 
-pub record IsLent (buffer : ℕ) : Type 0 where
-  pub above : 0x10_6000 ≤ buffer
-  pub low : buffer + image_size ≤ 0x200_0000
-  pub apart : (a core : ℕ) → in_range buffer image_size a ≡ true → is_region (region_of core) a ≡ true → ⊥
+-- The registers of the process, in bytes
+abbrev pub registers_size : ℕ
+registers_size = 1024
 
--- The process that is in an image, by words
-abbrev pub words_from : (contents : Contents) (start count : ℕ) → List ℕ
-words_from contents start zero = []
-words_from contents start (suc count) =
-    (number_at contents start + 2 ^ 32 * number_at contents (start + 4)) ∷ words_from contents (start + 8) count
-
-abbrev pub image_at : Contents → (start : ℕ) → List ℕ
-image_at contents start = words_from contents start 24598
+abbrev pub page_size : ℕ
+page_size = 2 ^ 21
 
 abbrev pub first_argument : Regs → ℕ
 first_argument r = toNat (Table.get r.gpr Gpr.rdi)
 
-abbrev pub is_image : Regs → PAddr → Bool
-is_image r = in_range (first_argument r) image_size
+-- Where its pages are, by their place, and 0 for each that it doesn't have
+abbrev pub pages_given : Regs → List ℕ
+pages_given r =
+    [ toNat (Table.get r.gpr Gpr.rsi), toNat (Table.get r.gpr Gpr.rdx), toNat (Table.get r.gpr Gpr.r10),
+      toNat (Table.get r.gpr Gpr.r8), toNat (Table.get r.gpr Gpr.r9) ]
+
+abbrev pub in_page : (start : ℕ) → PAddr → Bool
+in_page start a = not (eqb start 0) && in_range start page_size a
+
+abbrev pub in_pages : List ℕ → PAddr → Bool
+in_pages [] _ = false
+in_pages (start ∷ rest) a = in_page start a || in_pages rest a
+
+abbrev pub is_registers : Regs → PAddr → Bool
+is_registers r = in_range (first_argument r) registers_size
+
+abbrev pub is_lent : Regs → PAddr → Bool
+is_lent r a = is_registers r a || in_pages (pages_given r) a
+
+-- What the kernel promises. It doesn't say that a page is aligned, or that it lends none twice.
+pub record IsLent (r : Regs) : Type 0 where
+  pub above : 0x10_6000 ≤ first_argument r
+  pub low : first_argument r + registers_size ≤ 0x800_0000
+  pub apart : (a core : ℕ) → core < 4 → is_registers r a ≡ true → is_region (region_of core) a ≡ true → ⊥
+  pub pages : (start : ℕ) → start ∈ pages_given r → start ≢ 0
+      → (0x200_0000 ≤ start) × (start + page_size ≤ 0x800_0000)
+
+-- The process that is there: its registers by words, and its pages by bytes
+abbrev pub word_number : Contents → PAddr → ℕ
+word_number contents a = number_at contents a + 2 ^ 32 * number_at contents (a + 4)
+
+abbrev pub bytes_at : Contents → (start : ℕ) → List ℕ
+bytes_at contents start = listed page_size λ i. toNat (Table.get contents (start + i))
+
+abbrev pub page_at : Contents → (start : ℕ) → Option (List ℕ)
+page_at contents start = cond (eqb start 0) none (some (bytes_at contents start))
+
+abbrev pub image_at : Contents → Regs → Image
+image_at contents r = record {
+  registers = listed 128 λ i. word_number contents (first_argument r + 8 * i);
+  pages = List.map (page_at contents) (pages_given r);
+}
 
 -- Nothing is at these addresses, which no memory has. The proof about the gate uses them to say what it may load.
 abbrev pub is_shadow : Regs → PAddr → Bool
-is_shadow r = in_range (first_argument r + 0x1_0000_0000_0000_0000) image_size
+is_shadow r = in_range (first_argument r + 0x1_0000_0000_0000_0000) registers_size
+
+-- What a process may use, with the stub around it. It has its code in its pages too.
+abbrev pub its_own : (region : ℕ) → Regs → Reach
+its_own region r = record (ours region (is_shadow r) (is_lent r)) {
+  fetches = λ a. is_region region a || is_door a || in_pages (pages_given r) a;
+}
 
 abbrev pub is_low : Bits 64 → Type 0
 is_low target = toNat (landing target) < 0x1_0000_0000
@@ -324,7 +371,7 @@ abbrev pub channel : Bits 64
 channel = 0x830 # 64
 
 abbrev pub messages_from : (core : ℕ) → ℕ
-messages_from core = 0x10_523f + core * 0xb6
+messages_from core = 0x10_42ff + core * 0xb6
 
 -- It hands a thread to the processor `core`, and is about to send the messages that wake that.
 pub record Launches (region core : ℕ) (r : Regs) (before : Contents) (y : Regs) (after : Contents) : Type 0 where
@@ -350,9 +397,16 @@ pub record GivesBack (region : ℕ) (r : Regs) (before : Contents) (y : Regs) (a
   pub back : GoesBack r y
   pub others : SameBut (is_scratch region) before after
 
+-- Where a processor goes round that has nothing more to do
+abbrev pub parks_at : (core : ℕ) → ℕ
+parks_at core = 0x10_4248 + region_of core
+
+abbrev pub Parked : (core : ℕ) → Terms → X86Machine 1 → Type 0
+Parked core terms = Home terms λ r _. r.rip ≡ parks_at core # 64
+
 mod _ (cfg : Config 1) (core : ℕ) (terms : Terms)
     -- What the processor can make of an image
-    (Real : (before after : List ℕ) → Type 0)
+    (Real : (before after : Image) → Type 0)
     -- For the call with these registers, the process is about to be entered.
     (Entering : Regs → (before : Contents) → X86Machine 1 → Type 0)
     -- It has stopped, and memory will be the last of these.
@@ -370,8 +424,8 @@ mod _ (cfg : Config 1) (core : ℕ) (terms : Terms)
 
   pub record HasRun (r : Regs) (before : Contents) (s : X86Machine 1) : Type 0 where
     pub after : Contents
-    pub others : SameBut (is_image r) before after
-    pub is_real : Real (image_at before (first_argument r)) (image_at after (first_argument r))
+    pub others : SameBut (is_lent r) before after
+    pub is_real : Real (image_at before r) (image_at after r)
     pub paused : Paused r before after s
     pub is_empty : Table.get s.mem.buffer me ≡ []
 
@@ -421,23 +475,32 @@ mod _ (cfg : Config 1) (core : ℕ) (terms : Terms)
         → Table.get s.mem.buffer me ≡ []
         → Sets-off nothing nothing (wakes other) (Answers region (returning r) (other # 64) nothing seen) s
     pub adopt : {r : Regs} {seen : Contents} {s : X86Machine 1}
-        → Leaves (0x10_5200 + region) r seen s
+        → Leaves (0x10_4280 + region) r seen s
         → is_low (word_of seen (note core 0))
         → Sets-off nothing nothing [] (Adopts region core r seen) s
-    -- The stub sets up the process,
+    -- The stub sets up the process, or stops for good if something is lent twice or a page isn't aligned,
     pub run : {r : Regs} {seen : Contents} {s : X86Machine 1}
         → Leaves (door_at 0x5f00) r seen s
         → is_low (Table.get r.gpr Gpr.rcx)
-        → IsLent (first_argument r)
-        → Visit cfg (ours region (is_image r) (is_shadow r)) [] (Entering r seen) s
+        → IsLent r
+        → Visit cfg (ours region (is_lent r) (is_shadow r)) [] (Entering r seen) s
+          ⊎ Visit cfg (ours region (is_lent r) (is_shadow r)) [] (Parked core terms) s
     pub is_drained : {r : Regs} {seen : Contents} {s : X86Machine 1}
         → Entering r seen s
         → Table.get s.mem.buffer me ≡ []
-    -- it has the processor, and memory outside is as it was.
-    pub proceeds : {r : Regs} {seen : Contents} {s : X86Machine 1}
+    -- each page is aligned then, and there is always something that a process may do,
+    pub is_aligned : {r : Regs} {seen : Contents} {s : X86Machine 1}
         → Entering r seen s
-        → Visit cfg (ours region (is_image r) (is_shadow r)) [] (HasRun r seen) s
-    -- Then its image goes back.
-    pub comes_back : {r : Regs} {before after : Contents} {s : X86Machine 1}
-        → Paused r before after s
-        → Sets-off (is_shadow r) (is_image r) [] (GivesBack region r after) s
+        → (start : ℕ) → start ∈ pages_given r → start % page_size ≡ 0
+    pub may_be : {r : Regs} {seen : Contents} {s : X86Machine 1}
+        → Entering r seen s
+        → (after : Contents) × Real (image_at seen r) (image_at after r)
+    -- it has the processor and its pages, and other memory is as it was. The processor may have fetched code of the pages early.
+    pub proceeds : {r : Regs} {seen : Contents} {n : ℕ} (k : Fin n) (frozen : Contents) (s : X86Machine n)
+        → Entering r seen (view_of k (ours region (is_lent r) (is_shadow r)) frozen s)
+        → Visit cfg (its_own region r) [] (HasRun r seen) (view_of k (its_own region r) frozen s)
+    -- Then its registers go back.
+    pub comes_back : {r : Regs} {before after : Contents} {n : ℕ} (k : Fin n) (frozen : Contents) (s : X86Machine n)
+        → Paused r before after (view_of k (its_own region r) frozen s)
+        → Sets-off (is_shadow r) (is_lent r) [] (GivesBack region r after)
+            (view_of k (ours region (is_shadow r) (is_lent r)) frozen s)

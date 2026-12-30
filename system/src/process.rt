@@ -19,14 +19,12 @@ pub struct Budget {
     pub slots: usize,
 }
 
-/// What a process gives to one that it makes. Bit `n` is for place `n` of its tables.
+/// What a process gives to a child, which gets it at the same places. Bit `n` is for place `n` of its tables.
 #[derive(Clone, Copy)]
-pub struct Estate {
-    pub pages: u16,
+pub struct Gift {
     pub handles: u16,
-    /// These come back once the new process has ended.
+    /// These come back once the child has ended.
     pub rights: u16,
-    pub budget: Budget,
 }
 
 /// How a process has ended.
@@ -38,6 +36,17 @@ pub enum Ending {
     Stopped,
 }
 
+/// Who deals with a process that has trapped.
+#[derive(Clone, Copy)]
+pub enum Guard {
+    /// The kernel does what it asks for.
+    Free,
+    /// It stands still, for its maker to deal with that.
+    Watched,
+    /// It stands still in any case.
+    Held,
+}
+
 #[derive(Drop)]
 pub struct Process {
     handles: Table<End, PLACES>,
@@ -46,6 +55,7 @@ pub struct Process {
     children: Table<u32, PLACES>,
     budget: Budget,
     is_running: bool,
+    guard: Guard,
     /// Until it has ended, this says nothing.
     ending: Ending,
     /// Before it has another turn, the ends to send with of the channels in `left` are closed, and then
@@ -57,8 +67,8 @@ pub struct Process {
 impl Model for Process {
     ghost Value = { specs.process.Process };
     ghost Process = {
-        λ handles rights children budget is_running ending left last.
-          specs.process.standing handles rights children budget is_running ending left last
+        λ handles rights children budget is_running guard ending left last.
+          specs.process.standing handles rights children budget is_running guard ending left last
     };
 }
 
@@ -74,6 +84,7 @@ impl Process {
             children: Table::new(),
             budget,
             is_running: true,
+            guard: Guard::Free,
             ending: Ending::Crashed,
             left: Table::new(),
             last: None,
@@ -84,6 +95,33 @@ impl Process {
         ensures { result ≡ specs.process.Process.is_running self.now }
     {
         self.is_running
+    }
+
+    pub fn guard(&self) -> Guard
+        ensures { result ≡ specs.process.Process.guard self.now }
+    {
+        self.guard
+    }
+
+    /// It stands still until its maker has it go on.
+    pub fn hold(&mut self)
+        ensures { self.new ≡ specs.process.held self.old }
+    {
+        self.guard = Guard::Held;
+    }
+
+    /// The child at this place goes on, and has this from now on.
+    pub fn start(&mut self, place: usize, child: &mut Process, watched: bool, gift: Gift)
+        requires { specs.process.Process.is_running self.old ≡ true }
+        requires { specs.process.Process.is_running child.old ≡ true }
+        ensures {
+            specs.process.started self.old place watched (specs.asking.gift_of gift) child.old
+              ≡ (self.new, child.new)
+        }
+    {
+        self.handles.give(gift.handles, &mut child.handles);
+        self.rights.lend(gift.rights, place, &mut child.rights);
+        child.guard = if watched { Guard::Watched } else { Guard::Free };
     }
 
     pub fn look(&self, handle: usize) -> Option<End>
@@ -192,24 +230,26 @@ impl Process {
         self.rights.split(right, size)
     }
 
-    /// Makes a process, which the kernel will keep at `child`, and says which child of this one it is. If it
-    /// has no room for one more or can't afford it, nothing has changed.
-    pub fn spawn(&mut self, estate: Estate, child: u32) -> Option<(usize, Process)>
+    /// Makes a process that has only this budget and stands still. The kernel will keep it at `child`, and this says which
+    /// child of this one it is. If there is no room for one more or the budget is too large, nothing has changed.
+    pub fn spawn(&mut self, budget: Budget, child: u32) -> Option<(usize, Process)>
         requires { specs.process.is_ready self.old }
-        ensures { specs.process.spawned self.old estate child ≡ (result, self.new) }
+        ensures { specs.process.spawned self.old budget child ≡ (result, self.new) }
     {
-        if self.budget.pages < estate.budget.pages || self.budget.slots <= estate.budget.slots {
+        if self.budget.pages < budget.pages || self.budget.slots <= budget.slots {
             return None;
         }
+        let children = self.children.blank();
         let place = self.children.add(child)?;
-        self.budget.pages -= estate.budget.pages;
-        self.budget.slots -= estate.budget.slots + 1;
+        self.budget.pages -= budget.pages;
+        self.budget.slots -= budget.slots + 1;
         let made = Process {
-            handles: self.handles.give(estate.handles),
-            rights: self.rights.lend(estate.rights, place),
-            children: Table::new(),
-            budget: estate.budget,
+            handles: self.handles.blank(),
+            rights: self.rights.blank(),
+            children,
+            budget,
             is_running: true,
+            guard: Guard::Held,
             ending: Ending::Crashed,
             left: Table::new(),
             last: None,

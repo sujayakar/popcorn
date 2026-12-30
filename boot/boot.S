@@ -1,11 +1,11 @@
 # From a multiboot loader's 32-bit entry to the kernel's 64-bit one, and from there to ring 3 and back.
 #
 # The cores share one kernel, and each has a copy of this stub, in memory of its own: 8 MiB that start at `REGION`,
-# with the core's tables, its stack, and a window that has the process that it runs. The loader starts the first core,
+# with the core's tables, its stack, and the registers of the process that it runs. The loader starts the first core,
 # which goes on to the kernel's `main`. It wakes another one when the kernel starts a thread, and that runs the thread.
 #
-# The tables that this loads are in the image already, and klink lays out the kernel after the first copy, with its
-# .bss as zeros.
+# The tables that this loads are in the image already. klink lays out the kernel behind the last core's region. Its .bss has
+# the pages for processes, and the loader makes that zeros.
 #
 # At the jump to the kernel's entry:
 #   - long mode, ring 0, interrupts off, and memory mapped to itself, all of it writable and executable, but for the
@@ -27,17 +27,18 @@
 .set ENTER, 0xe80
 .set START, 0xf00                       # Where a core goes on that another one woke
 .set TABLES, 0x1000
-.set MORE, 0x5000                       # More code
+.set MORE, 0x4000                       # More code
 .set RUN, MORE
-.set BACK, MORE + 0x80
-.set RESERVE, MORE + 0x100
-.set RELEASE, MORE + 0x180
-.set AWAY, MORE + 0x1a0
-.set PARK, MORE + 0x1c0
-.set ADOPT, MORE + 0x200
-.set LAUNCH, MORE + 0x240
-.set DOORS, MORE + 0xf00                # klink's stubs know these: a kernel goes through them.
-.set OWN, MORE + 0xf80                  # What a core notes for itself
+.set BACK, MORE + 0x120
+.set RESERVE, MORE + 0x180
+.set RELEASE, MORE + 0x200
+.set AWAY, MORE + 0x220
+.set PARK, MORE + 0x240
+.set ADOPT, MORE + 0x280
+.set LAUNCH, MORE + 0x300
+.set CHECK, MORE + 0x600                # Where `run` starts
+.set DOORS, MORE + 0x1f00                # klink's stubs know these: a kernel goes through them.
+.set OWN, MORE + 0x1f80                  # What a core notes for itself
 .set PAYLOAD, 0x6000                    # klink knows this too,
 .set ENTRY_SLOT, 0x100                  # and this.
 .set TRAMPOLINES, 0x8000                # Where the cores wake up, each in a page of its own
@@ -45,12 +46,21 @@
 .set STACKS, 0x400000                   # Where the first core's is
 .set STACK_BOTTOM, REGION + STACKS
 .set STACK_TOP, STACK_BOTTOM + STACK_SIZE
-.set WINDOW, REGION + 0x600000          # The process that runs. Its code comes first, and then its memory.
-.set VIRTUAL, 0x8000000                 # Ring 3 has those two here, and nothing else.
-.set PAGES, 32 + 16                      # Of 4 KiB, for the code and for the memory
-.set PROCESS, WINDOW + 0x1000 * PAGES   # Its registers follow.
-.set PROCESS_END, PROCESS + 22 * 8      # A trap from ring 3 pushes from here down.
-.set IMAGE, PROCESS_END - WINDOW        # All of this, in bytes
+.set WINDOW, REGION + 0x600000          # The registers of the process that runs.
+.set PROCESS, WINDOW                    # First those that `leave` stores and a trap pushes,
+.set PROCESS_END, PROCESS + 22 * 8      # from here down.
+.set THREAD, PROCESS + 22 * 8           # Then where its thread-local data starts, which is the base of `fs`,
+.set HAS_VECTORS, PROCESS + 23 * 8      # and whether it may use the x87 and SSE, which it may not if this is 0.
+.set VECTOR_STATE, WINDOW + 512         # Its x87 and SSE registers, as `fxsave` has them
+.set IMAGE, 1024                        # All of this, in bytes
+.set PAGE, 0x200000
+.set KERNEL_END, 0x8000000              # The kernel's memory goes from the end of the last region to here.
+.set VIRTUAL, 0x8000000                 # Ring 3 has its pages from here on, and nothing else.
+.set PAGES, 5                           # It has at most so many.
+.set PROTECTION, 0x80010033             # What cr0 has: PG, WP, NE, ET, MP and PE,
+.set SWITCHED, 8                        # and TS, with which any use of the x87, SSE or AVX is a trap
+.set CONTROL, 0x620                     # What cr4 has: PAE, OSFXSR and OSXMMEXCPT,
+.set EXTENDED, 0x40000                  # and OSXSAVE, without which there is no AVX
 .set KERNEL, WINDOW - 8 * 8             # The kernel's own, right below the window
 .set VECTORS, 33                        # The processor's own, and the timer's
 .set PERIOD, 50000000                   # Between two interrupts of the timer: 50 ms if its clock has 1 GHz, as QEMU's
@@ -62,7 +72,7 @@
 header:
     .set FLAGS, 0x10000                 # The addresses below are valid, so this needs no ELF32.
     .long 0x1badb002, FLAGS, -(0x1badb002 + FLAGS)
-    .long header, BASE, 0, 0, begin     # The zeros mean the whole file, and no .bss.
+    .long header, BASE, 0, KERNEL_END, begin # The zero means the whole file. From there on the loader makes it zeros.
 
 start:
     cld
@@ -79,7 +89,7 @@ start:
     movl $0x00070406, %edx
     movl %edx, %eax
     wrmsr
-    movl $0x80010033, %eax              # PG, WP, NE, ET, MP, PE
+    movl $PROTECTION, %eax
     movl %eax, %cr0
     movl $0, %esp                       # Or the jump may have its upper half to clear.
     lgdt gdt_pointer
@@ -279,11 +289,14 @@ begin:
 # Runs the process in the window until it traps, and goes on at rcx. The registers that a function must keep are then as
 # they were.
 #
-# Its registers may hold anything here. What `iretq` would trap on is replaced.
+# Its registers may hold anything here. What `iretq` would trap on is replaced. rax and rdx have what is to be in cr4 and
+# cr0 for it.
 .org ERASE + 0x40
 cleared:
-    movl $0x8001003b, %eax              # As above, and TS. This waits for the kernel's own stores, too.
-    movq %rax, %cr0
+    movq %rax, %cr4                     # This waits for the kernel's own stores, too.
+    movq %rdx, %cr0
+    movq %cr3, %rax                     # Forget the last process's pages.
+    movq %rax, %cr3
     movq %rcx, KERNEL
     movq %rsp, KERNEL + 8
     movq %rbx, KERNEL + 16
@@ -336,9 +349,13 @@ leave:
     movq %rdx, PROCESS + 11 * 8
     movq %rcx, PROCESS + 12 * 8
     movq %rbx, PROCESS + 13 * 8
+    clts
+    fxsave64 VECTOR_STATE
     xchgq %rax, PROCESS + 14 * 8        # This one waits for the others, and from here on nothing is stored.
 
-    clts                                # This waits for those stores.
+    movl $CONTROL + EXTENDED, %eax
+    movq %rax, %cr4
+    fninit
     ldmxcsr default_mxcsr(%rip)
     movl $default_flags, %esp
     popfq
@@ -361,26 +378,24 @@ leave:
     movq KERNEL + 56, %r15
     jmp *%rcx
 
-# A process gets no SSE, which the kernel's own code uses: it traps at its first instruction that would
-# touch those registers. What the kernel left in them, in the x87's, and in cr2 is erased all the same, so
-# that there is nothing of the kernel's for a process to find.
+# The process gets its own x87 and SSE registers. What the kernel left in the upper halves of the AVX registers and in cr2
+# is erased, so that there is nothing of the kernel's for a process to find.
+#
+# A process with x87 and SSE has no AVX, whose registers aren't saved. One without them has all three switched off by TS.
 .org ENTERS
 enters:
     vzeroall
     movl $0, %eax
     movq %rax, %cr2
-    cmpl %eax, %eax                     # That left the flags undefined.
-    fninit
-    movd %eax, %mm0
-    movd %eax, %mm1
-    movd %eax, %mm2
-    movd %eax, %mm3
-    movd %eax, %mm4
-    movd %eax, %mm5
-    movd %eax, %mm6
-    movd %eax, %mm7
-    fninit
-    ldmxcsr default_mxcsr(%rip)
+    fninit                              # Some processors would leave the last addresses that the x87 used.
+    fxrstor64 VECTOR_STATE
+    movl $CONTROL + EXTENDED, %eax
+    movl $PROTECTION + SWITCHED, %edx
+    movl $CONTROL, %esi
+    movl $PROTECTION, %edi
+    cmpl $0, HAS_VECTORS
+    cmovneq %rsi, %rax
+    cmovneq %rdi, %rdx
     jmp cleared
 
 # Says that the timer's last interrupt has been dealt with. Until then, there are no more of them. The timer runs on
@@ -418,10 +433,9 @@ start_gdt:
     .quad 0x0000890000000065 + ((task - header) << 16) + ((BASE >> 16 & 0xff) << 32) + (BASE >> 24 << 56)
 .code64
 
-# Memory in pages of 2 MiB, all for ring 0, but for the windows of the other cores. A page of 2 MiB has the process's
-# memory for ring 3, and of that only the first 48 pages of 4 KiB are there. Nothing else is mapped, so the processor
-# can't even read ahead from the window of another core. Every entry is marked as accessed, and as dirty where it maps
-# a page, so the processor never writes to these tables.
+# Memory in pages of 2 MiB, all for ring 0, but for the windows of the other cores. `run` puts the process's pages behind
+# that, for ring 3. Nothing else is mapped, so the processor can't even read ahead from the window of another core. Every
+# entry is marked as accessed, and as dirty where it maps a page, so the processor never writes to these tables.
 .org TABLES
 pml4:
     .quad pdpt + 0x27
@@ -431,36 +445,46 @@ pdpt:
     .fill 511, 8, 0
 pd:
 .set i, 0
-.rept 512
-    .if i < 4 * CORES && (i % 4 != 3 || 0x200000 * i == WINDOW)
-    .quad 0x200000 * i + 0xe3
-    .elseif 0x200000 * i == VIRTUAL
-    .quad pt + 0x27
+.rept KERNEL_END / PAGE
+    .if i >= 4 * CORES || i % 4 != 3 || PAGE * i == WINDOW
+    .quad PAGE * i + 0xe3
     .else
     .quad 0
     .endif
     .set i, i + 1
 .endr
-
-pt:
-.set i, 0
-.rept PAGES
-    .quad WINDOW + 0x1000 * i + 0x67
-    .set i, i + 1
-.endr
-    .fill 512 - PAGES, 8, 0
+space:                                  # The process's pages
+    .fill 512 - KERNEL_END / PAGE, 8, 0
 
 # The kernel's code comes to a door by a jump, with the place to go on at in rcx. Each core goes on in its own copy of
 # this stub, which it knows by where its tables are. The kernel's code is compiled, and it is proved to keep to memory
 # of its own. The windows and these copies aren't.
 
-# Runs a process until it traps. The kernel has its image at rdi. This puts the image into the window, which is where
-# ring 3 has it, and back.
+# Runs a process until it traps. The kernel has its registers at rdi, and its pages at rsi, rdx, r10, r8 and r9. Those are 0
+# where it has none. The registers are copied, so that a trap has a fixed place to push them to. The pages are not.
+#
+# The process needs each page to be aligned, and all of this to be apart. If it weren't, this core would stop for good. The
+# rest of that is at `check`, which comes first.
 .org RUN
 run:
+    movq %rsi, %rax
+    orq %rdx, %rax
+    orq %r10, %rax
+    orq %r8, %rax
+    orq %r9, %rax
+    testl $PAGE - 1, %eax
+    jne park                            # The processor can't map such a page.
     movq %rcx, OWN + BASE
     movq %rbx, OWN + BASE + 8
     movq %rdi, %rbx
+    .set i, 0
+    .irp page, %rsi, %rdx, %r10, %r8, %r9
+    leaq 0xe7(\page), %rax              # A page of 2 MiB: present, for ring 3, writable, accessed and dirty
+    testq \page, \page
+    cmoveq \page, %rax
+    movq %rax, space + 8 * i
+    .set i, i + 1
+    .endr
     movl $0, %edi
 1:  movl %edi, %edx
     addq %rbx, %rdx
@@ -471,6 +495,11 @@ run:
     addl $1, %edi
     cmpl $IMAGE, %edi
     jne 1b
+    andl $0xffff, VECTOR_STATE + 24     # `fxrstor` would trap on other bits of MXCSR.
+    movl THREAD, %eax                   # Below 4 GiB, so it is an address that `wrmsr` takes.
+    movl $0, %edx
+    movl $0xc0000100, %ecx
+    wrmsr
     movl $BASE + BACK, %ecx
     xchgq %rdi, OWN + BASE + 72         # This waits for the stores.
     jmp enter
@@ -601,8 +630,28 @@ launch:
     movq $-11, %rax
     jmp away
 
+# What `run` does first. Here, rax has a bit for each 2 MiB that are in use, by their number. The registers may be in two of
+# these. Nothing that a kernel has is in the first, so the lowest bit stands for no page, and any number of these may go.
+.org CHECK
+check:
+    movl $0, %eax
+    movq %rdi, %r11
+    shrq $21, %r11
+    btsq %r11, %rax
+    leaq IMAGE - 1(%rdi), %r11
+    shrq $21, %r11
+    btsq %r11, %rax
+    .irp page, %rsi, %rdx, %r10, %r8, %r9
+    andq $-2, %rax
+    movq \page, %r11
+    shrq $21, %r11
+    btsq %r11, %rax
+    jc park
+    .endr
+    jmp run
+
 .org DOORS
-.irp gate, RUN, RESERVE, RELEASE, PARK, LAUNCH
+.irp gate, CHECK, RESERVE, RELEASE, PARK, LAUNCH
     .balign 16
     movq %cr3, %rax
     addq $\gate - TABLES, %rax

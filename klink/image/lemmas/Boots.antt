@@ -1,5 +1,4 @@
--- The image that klink writes for the first processor is its boot stub, and then the program at the address that the
--- stub jumps to.
+-- The image that klink writes is the boot stubs, and then the program at the address that they jump to.
 
 from Microkernel.Stub.Booting use loaded_from
 from Microkernel.Stub.Bytes use page0, page1, page2, page3, page4, page5
@@ -7,6 +6,7 @@ from Microkernel.Stub.File use linked
 from Microkernel.Stub.Jumps use landing
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.boot_image.specs.Image use IsBootImage, filled
+from Rattle.boot_image.specs.Lemmas.Places use after, at_the_back, in_front, patches, same_front, ◌IsIn◌
 from Rattle.link.specs.Link use CanLink
 from Rattle.link.specs.Memory use HasProgram
 from Rattle.object.specs.Object use Object
@@ -22,11 +22,10 @@ use X86.Init
 from X86.Init use ◌#◌
 use X86.Std.BitVec
 from X86User.Linux.Execve.Loaded use ProcessImage
--- boot stub leaves the machine.
 from native.Bits use zero-bit_or
-from native.List use drop, get_or, length, length-append, length-drop, length-take, take
+from native.List use drop, get_elem?, get_or, length, length-append, length-drop, length-take, replicate, take
 from native.Nat use mod-eq_of_lt
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `boot0.bin`, which `bazel test //spec:bytes_test` compares with these bytes.
@@ -37,15 +36,22 @@ boot_stub = page0 ++ page1 ++ page2 ++ page3 ++ page4 ++ page5
 abbrev pub read_from : (ℕ → Bits 8) → Bits 64
 read_from slot = loaded_from λ address. slot (address - 0x10_0100)
 
--- The program that the linker made of `objects` is what follows the stub in memory. The process has no meaning but this.
--- Its rights and its registers other than `rip` are Linux's.
-pub record HasPicture (objects : List Object) (slot : ℕ → Bits 8) (kernel : List ℕ) : Type 0 where
+-- The program that the linker made of `objects` is behind the stubs in memory. The process has no meaning but this. Its
+-- rights and its registers other than `rip` are Linux's.
+pub record HasPicture (objects : List Object) (stubs image : List ℕ) : Type 0 where
+  pub slot : ℕ → Bits 8
+  pub kernel : List ℕ
+  pub zeros : ℕ
+  -- The file has the first stub, with that slot, whatever else there is of the stubs, and the kernel.
+  pub has_first : linked slot [] IsIn image
+  pub has_others : (i : ℕ) → 0x104 ≤ i → i < 0x1f0_0000 → get_elem? image i ≡ get_elem? stubs i
+  pub has_kernel : (i : ℕ) → get_elem? image (0x1f0_0000 + i) ≡ get_elem? kernel i
+  pub is_long : length image ≡ 0x1f0_0000 + length kernel
   pub process : ProcessImage
   pub has_program : HasProgram objects process
   pub can_link : CanLink objects
-  pub shows : Shows 0x10_6000 kernel process
-  -- It ends below the stack.
-  pub fits : length kernel ≤ 0x40_0000 - 0x10_6000
+  pub shows : Shows 0x200_0000 (kernel ++ replicate zeros 0) process
+  pub fits : length kernel + zeros ≤ 0x7ff_e000 - 0x200_0000
   pub starts : landing (read_from slot) ≡ process.regs.rip
 
 abbrev slot_of : (entry : ℕ) → ℕ → Bits 8
@@ -54,12 +60,10 @@ slot_of entry i = Bits.ofNat 8 (get_or (to_le_bytes w32 entry) i 0)
 in_the_slot : (byte : ℕ) → toNat (Bits.ofNat 8 (byte % 256)) ≡ byte % 256
 in_the_slot byte = BitVec.toNat_ofNat 8 (byte % 256) ∙ omega
 
-is_linked : (stub : List ℕ) (entry : ℕ) (kernel : List ℕ)
-    → stub ≡ boot_stub
-    → filled stub entry ++ kernel ≡ linked (slot_of entry) kernel
-unfolding page0
-is_linked stub entry kernel same =
-    rw (same, in_the_slot entry, in_the_slot (entry / 256), in_the_slot (entry / 256 / 256),
+is_linked : (entry : ℕ) → filled boot_stub entry ≡ linked (slot_of entry) []
+unfolding page0 page1 page2 page3 page4 page5
+is_linked entry =
+    rw (in_the_slot entry, in_the_slot (entry / 256), in_the_slot (entry / 256 / 256),
         in_the_slot (entry / 256 / 256 / 256))
       refl
 
@@ -75,26 +79,41 @@ lands entry small =
         toNat-zext_wider {n = 32} 32, toNat-or {n = 32}, toNat-shl {n = 32}, word,
         BitVec.toNat_ofNat, zero-bit_or, small))
 
-pub is_pictured : {stub image : List ℕ} {objects : List Object}
-    → stub ≡ boot_stub
-    → IsBootImage stub objects image
-    → (slot : ℕ → Bits 8) × (kernel : List ℕ) × (image ≡ linked slot kernel) × HasPicture objects slot kernel
-is_pictured {stub} same (process, picture, has_program, can_link) =
-    (slot_of picture.entry, picture.kernel,
-      picture.is_image ∙ is_linked stub picture.entry picture.kernel same,
-      record {
-        process = process;
-        has_program = has_program;
-        can_link = can_link;
-        shows = picture.shows;
-        fits = picture.fits.0;
-        starts = lands picture.entry picture.fits.1 ∙ sym picture.starts.rip;
-      })
-
-pub is_short : {stub image : List ℕ} {objects : List Object} → IsBootImage stub objects image → length image ≤ 0x30_0000
-is_short {stub} (_, picture, _, _) =
-    let filling = filled stub picture.entry in
-    rw picture.is_image
-      (omega (length-append filling picture.kernel, length-append (take 0x100 stub ++ to_le_bytes w32 picture.entry) (drop 0x104 stub),
-        length-append (take 0x100 stub) (to_le_bytes w32 picture.entry), length-take 0x100 stub, length-drop 0x104 stub,
-        picture.is_stub, picture.fits.0))
+pub is_pictured : {stubs image : List ℕ} {objects : List Object}
+    → boot_stub IsIn stubs
+    → IsBootImage stubs objects image
+    → HasPicture objects stubs image
+unfolding page0 page1 page2 page3 page4 page5
+is_pictured {stubs} {image} is_first (process, picture, has_program, can_link) =
+    let entry = to_le_bytes w32 picture.entry in
+    let front = filled stubs picture.entry in
+    let enough : 0x100 ≤ length stubs = omega picture.are_stubs in
+    let is_long : length front ≡ 0x1f0_0000 =
+      omega (length-append (take 0x100 stubs ++ entry) (drop 0x104 stubs), length-append (take 0x100 stubs) entry,
+        length-take 0x100 stubs, length-drop 0x104 stubs, picture.are_stubs) in
+    record {
+      slot = slot_of picture.entry;
+      kernel = picture.kernel;
+      zeros = picture.zeros;
+      has_first = λ i n is.
+          let there = patches 0x100 entry boot_stub stubs omega enough is_first i n
+            (ap (λ file. get_elem? file i) (is_linked picture.entry) ∙ is) in
+          ap (λ file. get_elem? file i) picture.is_image ∙ in_front front picture.kernel i n there;
+      has_others = λ i later less.
+          let here = after 0x100 entry stubs enough i later in
+          ap (λ file. get_elem? file i) picture.is_image
+          ∙ same_front front picture.kernel [] i (omega (is_long, less))
+          ∙ ap (λ file. get_elem? file i) (append-nil front)
+          ∙ here;
+      has_kernel = λ i.
+          ap (λ file. get_elem? file (0x1f0_0000 + i)) picture.is_image
+          ∙ ap (λ size. get_elem? (front ++ picture.kernel) (size + i)) (sym is_long)
+          ∙ at_the_back front picture.kernel i;
+      is_long = ap length picture.is_image ∙ length-append front picture.kernel ∙ ap (λ size. size + length picture.kernel) is_long;
+      process = process;
+      has_program = has_program;
+      can_link = can_link;
+      shows = picture.shows;
+      fits = picture.fits.0;
+      starts = lands picture.entry picture.fits.1 ∙ sym picture.starts.rip;
+    }

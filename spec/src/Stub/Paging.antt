@@ -1,13 +1,14 @@
--- Popcorn's tables of pages, as the proof of ring 3 takes them: the kernel's memory in pages of 2 MiB
--- where each address is its own, and for ring 3, 48 small pages of the window at an address of their own.
+-- Popcorn's page tables, as the proof of ring 3 takes them: the kernel's memory in pages of 2 MiB where each address is its
+-- own, and behind that, for ring 3, up to five more pages.
 
 from Microkernel.Stub.Place use IsBig, IsNotBig, big, is_big
 from Microkernel.Stub.Entered use leb_false
-from Microkernel.Stub.Known use is_window
+from Microkernel.ByItself use Places, is_own, is_own_page, is_there, its_page
+from Microkernel.Stub.Known use is_frame
 from Microkernel.Stub.Tables use is_table
 from Ring3.Entries use nothing_there, shifted, upper_is
 from Ring3.Space use Space, number
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use X86.Base.Bits
 from X86.Base.Address use Contents, PAddr
 from X86.Init use eqNat, ◌#◌, ◌==◌
@@ -16,19 +17,26 @@ use X86.Machine.PageEntry
 from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-shift
 from X86.Machine.PageEntry.PageLevel use pd, pdpt, pml4, pt
 use X86.Std.BitVec
-from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Bool use eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from native.Nat use mod-eq_of_lt
-from X86.Proofs.Basics use by_cases
-from std.Option use Option, none, some, some_inj
-from std.Bool use Bool, cond, false, not, true, false≢true, ◌&&◌
+from X86.Proofs.Basics use and_left, and_right, by_cases
+from std.Option use Option, none, some
+from std.Bool use Bool, cond, false, not, true, false≢true, ◌&&◌, ◌||◌
 
 
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- What stays as it is in ring 3: all but the window, and the tables, where the processor may mark
--- what it used
-abbrev pub user_fixed : PAddr → Bool
-user_fixed a = not (is_window a) && not (is_table a)
+-- The pages that a process has, each once. They are not the kernel's.
+pub record Room : Type 0 where
+  pub places : Places
+  pub far : (k p : ℕ) → k < 5 → places k ≡ some p → (16 ≤ p) × (p < 64)
+  pub apart : (j k p : ℕ) → j < 5 → k < 5 → places j ≡ some p → places k ≡ some p → j ≡ k
+
+-- What stays as it is in ring 3: all but the process's pages, the frame for the next trap, and the tables, where the
+-- processor may mark what it used
+abbrev pub user_fixed : Room → PAddr → Bool
+user_fixed room a = not (is_frame a) && not (is_own room.places a) && not (is_table a)
 
 -- The stub's first page, with the processor's tables, is the only memory of the kernel that a program
 -- can learn of.
@@ -39,28 +47,24 @@ unfoldable pub spot : PageLevel → ℕ
 spot pml4 = 0x10_1000 / 4096
 spot pdpt = 0x10_2000 / 4096
 spot pd = 0x10_3000 / 4096
-spot _ = 0x10_4000 / 4096
+spot _ = 0x10_3000 / 4096
 
 unfoldable pub way : PageLevel → ℕ
-way pd = 64
 way _ = 0
 
--- Ring 3's pages, by number
-unfoldable pub ours : ℕ → Option ℕ
-ours i = cond (ltb i 48) (some (0x60_0000 / 4096 + i)) none
-
-pub ours_are : (i : ℕ) {p : ℕ} → ours i ≡ some p → (0x60_0000 / 4096 ≤ p) × (p ≤ 0x62_F000 / 4096)
-unfolding ours
-ours_are i {p} h = by_cases (ltb i 48)
-    (λ own.
-      let small : i < 48 = (ltb-eq-true_iff i 48).0 own in
-      let is : 0x60_0000 / 4096 + i ≡ p = some_inj.0 (sym (rw own refl) ∙ h) in
-      (omega is, omega (is, small)))
-    λ other. let never : none ≡ some p = sym (rw other refl) ∙ h in absurd cc
-
-pub ours_at : (k : ℕ) → k < 48 → ours k ≡ some (0x60_0000 / 4096 + k)
-unfolding ours
-ours_at k small = rw ((ltb-eq-true_iff k 48).1 small) refl
+-- Where ring 3's pages are in the last table
+pub the_place : (places : Places) (i : ℕ) {p : ℕ}
+    → its_page places i ≡ some p
+    → (k : ℕ) × (k < 5) × (i ≡ 64 + k) × (places k ≡ some p)
+the_place places i {p} h = go (leb 64 i && ltb i 69) refl h
+  where
+    go : (b : Bool) → (leb 64 i && ltb i 69) ≡ b → cond b (places (i - 64)) none ≡ some p
+        → (k : ℕ) × (k < 5) × (i ≡ 64 + k) × (places k ≡ some p)
+    go false _ h = absurd cc
+    go true is h =
+        let low = (leb-eq-true_iff 64 i).0 (and_left _ _ is) in
+        let high = (ltb-eq-true_iff i 69).0 (and_right (leb 64 i) _ is) in
+        (i - 64, omega (low, high), omega low, h)
 
 unfoldable pub kernel : PageLevel → ℕ → PageEntry
 kernel pd i = cond (is_big i) (Bits.ofNat 64 (i * 2 ^ 21 + 0xe3)) (0 # 64)
@@ -147,72 +151,66 @@ flat PageLevel.pd32 i home for_it there = absurd (false≢true (sym nothing_ther
 
 -- ## Which memory is which
 
-pub window_moves : (a : PAddr) → 0x60_0000 ≤ a → a < 0x80_0000 → user_fixed a ≡ false
-window_moves a low high =
-    rw ((leb-eq-true_iff 0x60_0000 a).1 low, (ltb-eq-true_iff a 0x80_0000).1 high) refl
+pub is_false : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+is_false false h = refl
+is_false true h = absurd (h refl)
 
-pub table_moves : (a : PAddr) → 0x10_1000 ≤ a → a < 0x10_5000 → user_fixed a ≡ false
-table_moves a low high =
-    rw (leb_false 0x60_0000 a omega, (leb-eq-true_iff 0x10_1000 a).1 low,
-        (ltb-eq-true_iff a 0x10_5000).1 high)
+-- The process's pages are above every processor's own memory.
+pub own_far : (room : Room) (page : ℕ) → is_own_page room.places page ≡ true → (16 ≤ page) × (page < 64)
+own_far room page own = elim (either _ (is_there (room.places 4) page) own) [
+  | inr h ↦ one 4 omega h
+  | inl own ↦ elim (either _ (is_there (room.places 3) page) own) [
+    | inr h ↦ one 3 omega h
+    | inl own ↦ elim (either _ (is_there (room.places 2) page) own) [
+      | inr h ↦ one 2 omega h
+      | inl own ↦ elim (either _ (is_there (room.places 1) page) own) [
+        | inr h ↦ one 1 omega h
+        | inl h ↦ one 0 omega h
+      ]
+    ]
+  ]
+]
+  where
+    either : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+    either true b h = inl refl
+    either false b h = inr h
+
+    one : (k : ℕ) → k < 5 → is_there (room.places k) page ≡ true → (16 ≤ page) × (page < 64)
+    one k small h = go (room.places k) refl h
+      where
+        go : (o : Option ℕ) → room.places k ≡ o → is_there o page ≡ true → (16 ≤ page) × (page < 64)
+        go none e h = absurd (false≢true h)
+        go (some it) e h =
+            subst (λ n. (16 ≤ n) × (n < 64)) ((eqb-eq-true_iff it page).0 h) (room.far k it small e)
+
+pub not_own : (room : Room) (a : PAddr) → a < 0x200_0000 → is_own room.places a ≡ false
+not_own room a low =
+    is_false _ λ own. let (above, _) = own_far room (a / 2 ^ 21) own in absurd (omega (low, above))
+
+pub kernel_stays : (room : Room) (a : PAddr) → a < 0x10_1000 → user_fixed room a ≡ true
+kernel_stays room a high =
+    rw (leb_false 0x60_0000 a omega, not_own room a omega, leb_false 0x10_1000 a high) refl
+
+no_ltb : (x y : ℕ) → y ≤ x → ltb x y ≡ false
+no_ltb x y l = is_false (ltb x y) λ e. omega ((ltb-eq-true_iff x y).0 e, l)
+
+pub no_and : (b : Bool) → (b && false) ≡ false
+no_and true = refl
+no_and false = refl
+
+pub after_tables : (room : Room) (a : PAddr) → 0x10_4000 ≤ a → a < 0x60_0000 → user_fixed room a ≡ true
+after_tables room a low high =
+    rw (leb_false 0x60_0000 a high, not_own room a omega, no_ltb a 0x10_4000 low, no_and (leb 0x10_1000 a)) refl
+
+-- The rest of the process's registers
+pub registers_stay : (room : Room) (a : PAddr) → 0x60_00b0 ≤ a → a < 0x80_0000 → user_fixed room a ≡ true
+registers_stay room a low high =
+    rw (no_ltb a 0x60_00b0 low, no_and (leb 0x60_0000 a), not_own room a omega, no_ltb a 0x10_4000 omega,
+        no_and (leb 0x10_1000 a))
       refl
 
-pub kernel_stays : (a : PAddr) → a < 0x10_1000 → user_fixed a ≡ true
-kernel_stays a high = rw (leb_false 0x60_0000 a omega, leb_false 0x10_1000 a high) refl
-
-pub after_tables : (a : PAddr) → 0x10_5000 ≤ a → a < 0x60_0000 → user_fixed a ≡ true
-after_tables a low high =
-    rw (leb_false 0x60_0000 a high, no_ltb a 0x10_5000 low, no_and (leb 0x10_1000 a)) refl
-  where
-    no_ltb : (x y : ℕ) → y ≤ x → ltb x y ≡ false
-    no_ltb x y l = go (ltb x y) refl
-      where
-        go : (b : Bool) → ltb x y ≡ b → b ≡ false
-        go false e = refl
-        go true e = absurd (omega ((ltb-eq-true_iff x y).0 e, l))
-
-    no_and : (b : Bool) → (b && false) ≡ false
-    no_and true = refl
-    no_and false = refl
-
-pub shared_stays : (a : PAddr) → is_shared a → user_fixed a ≡ true
-shared_stays a shared = kernel_stays a (omega shared)
-
-pub loose : {a : ℕ} (level : PageLevel) → user_fixed a ≡ true → a / 4096 ≡ spot level → ⊥
-unfolding spot
-loose {a} pml4 fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} pdpt fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} pd fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} pt fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} PageLevel.pml5 fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} PageLevel.paePdpt fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} PageLevel.pt32 fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-loose {a} PageLevel.pd32 fixed there = false≢true (sym (table_moves a omega omega) ∙ fixed)
-
-pub near : (level : PageLevel) → spot level < 2 ^ 40
-unfolding spot
-near pml4 = omega
-near pdpt = omega
-near pd = omega
-near pt = omega
-near PageLevel.pml5 = omega
-near PageLevel.paePdpt = omega
-near PageLevel.pt32 = omega
-near PageLevel.pd32 = omega
-
-below_ours : (level : PageLevel) → 0x60_0000 / 4096 ≤ spot level → ⊥
-unfolding spot
-below_ours pml4 h = omega h
-below_ours pdpt h = omega h
-below_ours pd h = omega h
-below_ours pt h = omega h
-below_ours PageLevel.pml5 h = omega h
-below_ours PageLevel.paePdpt h = omega h
-below_ours PageLevel.pt32 h = omega h
-below_ours PageLevel.pd32 h = omega h
-
-pub clear : (level : PageLevel) {i p : ℕ} → ours i ≡ some p → p ≡ spot level → ⊥
-clear level {i} there same = below_ours level (omega ((ours_are i there).0, same))
+pub shared_stays : (room : Room) (a : PAddr) → is_shared a → user_fixed room a ≡ true
+shared_stays room a shared = kernel_stays room a (omega shared)
 
 pub not_stub : (level : PageLevel) → spot level ≡ 0x10_0000 / 4096 → ⊥
 unfolding spot
@@ -225,28 +223,58 @@ not_stub PageLevel.paePdpt h = omega h
 not_stub PageLevel.pt32 h = omega h
 not_stub PageLevel.pd32 h = omega h
 
+pub loose : {a : ℕ} (level : PageLevel) → is_shared a → a / 4096 ≡ spot level → ⊥
+loose level fixed there = not_stub level (sym there ∙ fixed)
+
+pub near : (level : PageLevel) → spot level < 2 ^ 40
+unfolding spot
+near pml4 = omega
+near pdpt = omega
+near pd = omega
+near pt = omega
+near PageLevel.pml5 = omega
+near PageLevel.paePdpt = omega
+near PageLevel.pt32 = omega
+near PageLevel.pd32 = omega
+
+-- Every table is in the kernel's own memory.
+pub below_far : (level : PageLevel) → 16 ≤ spot level / 512 → ⊥
+unfolding spot
+below_far pml4 h = omega h
+below_far pdpt h = omega h
+below_far pd h = omega h
+below_far pt h = omega h
+below_far PageLevel.pml5 h = omega h
+below_far PageLevel.paePdpt h = omega h
+below_far PageLevel.pt32 h = omega h
+below_far PageLevel.pd32 h = omega h
+
+pub page_far : (room : Room) (i : ℕ) {p : ℕ} → its_page room.places i ≡ some p → (16 ≤ p) × (p < 64)
+page_far room i {p} h = let (k, small, _, there) = the_place room.places i h in room.far k p small there
+
 -- Popcorn's tables, with `image` in memory
-unfoldable pub window : Contents → Space
+unfoldable pub window : Room → Contents → Space
 unfolding number way
-window image = record {
+window room image = record {
   spot = spot;
   way = way;
-  frame = ours;
+  page = its_page room.places;
   kernel = kernel;
   guarded = guarded;
   home = λ la. la < 2 ^ 27;
   low = λ home. omega home;
   flat = flat;
-  elsewhere = λ home there. omega (home, there);
+  elsewhere = λ {la} {i} {p} home there mine.
+      let (k, _, at_, _) = the_place room.places i mine in omega (home, there, at_);
   fixed = is_shared;
   image = image;
-  safe = λ {a} {i} fixed there. let (low, high) = ours_are i there in omega (fixed, low);
-  loose = λ level fixed there. not_stub level (sym there ∙ fixed);
+  safe = λ {a} {i} fixed there. omega (fixed, (page_far room i there).0);
+  loose = loose;
   near = near;
-  frame_near = λ {i} there. omega (ours_are i there);
-  clear = clear;
+  page_near = λ {i} there. omega (page_far room i there);
+  clear = λ level {i} there. below_far level (page_far room i there).0;
 }
 
-pub root_spot : (image : Contents) → (window image).spot pml4 ≡ 0x10_1000 / 4096
+pub root_spot : (room : Room) (image : Contents) → (window room image).spot pml4 ≡ 0x10_1000 / 4096
 unfolding window spot
-root_spot image = refl
+root_spot room image = refl

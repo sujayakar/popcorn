@@ -1,0 +1,239 @@
+-- What user code may do with X86.Insn.Simd.SimdShuffle.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Stays.{World}
+use Ring3.OfMmxOperand
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
+use X86.Insn.Simd.SimdShuffle
+use X86.Arith.Lanes.{blockBits, mapLanes, zipLanes}
+use X86.Arith.Shuffle.{
+  Direction-shift, ShuffleOp-apply, VpermOp-apply, alignRight, blendLanes, bytesAt, chooseBlocks,
+  compressLanes, expandLanes, laneSign, packBlock, pickInBlocks, replicate, shuffleBytes,
+  shuffleGroups, unpackBlock,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up-bits, Size32Up-size, bits as Size-bits, eqSize}
+use X86.Base.Size.Size.{b32, b64, b8}
+use X86.Config.Choice.Choice.{compressStoresLanes, maskedMadeWhole, repeatedLoads, repeatedStores}
+use X86.Init.{
+  List, Nat, divNat, eqNat, id, modNat, mulNat, subNat, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌-◌,
+  ◌/◌, ◌==◌,
+}
+use X86.Insn.ReadWrite.{GprMem-read, readMem}
+use X86.Insn.Simd.MmxOperand.{OrMmx-run, loadForMmx, readMmx, writeMmx}
+use X86.Insn.Simd.VecMemory.{
+  activeLanes, checkMaskedAlignment, lanePieces, loadBroadcast, loadLanes, loadUnmasked, loadVec,
+  opmaskBase, storeChecked, storeLanes, storeVec, succeeds, touchEnds, touchMasked, touchUnder,
+}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-allLanesOf, Shape-faultSuppression, Shape-noFaultSuppression, inactiveLanes,
+  readPair, readSource, readVec, runAt, runOnLowHalf, writeBits, writeLanes, writeVec,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Sem.Interleave.{Prog-interleaveAll}
+use X86.Sem.Physical.Atomicity.{bytewise, ordinary}
+use X86.Sem.Sem.{Sem, anyUpTo, detach, lift, pure, shows, when, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{VReg}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.Empty
+use X86.Std.List
+use X86.Syntax.LaneSize.{
+  Lane-bits, Lane-size, Lane32Up-size, PackSize-narrow, PackSize-wide, ShuffleOp-lane,
+}
+use X86.Syntax.Operand.{Address, Length, Masking, MmxMem, OrMmx, Packed, VecDest, VecMem, VecSource}
+use X86.Syntax.Operand.Encoding.{evex, vex}
+use X86.Syntax.Operand.Half.{low}
+use X86.Syntax.Operand.VecDest.{mem, reg}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem, reg}
+use X86.Syntax.Simd.{SimdShuffle}
+use X86.Syntax.Simd.SimdShuffle.{
+  blend, blendv, pack, palignr, pshufb, shiftBytes, shuffle, shufp, unpck, valign, vblendm,
+  vbroadcast, vbroadcast32x2, vbroadcastBlock, vcompress, vexpand, vpbroadcastGpr, vperm, vperm2,
+  vpermil, vpmultishiftqb, vpshufbitqmb, vshuf,
+}
+use X86.Syntax.VecShape.{
+  Length-bits, MaskOperands-shape, Packed-operands, Shape, Shape-bits, Shifted-embed,
+  SignBlend-selector, SignBlend-sources, Unary-operands, Unmasked-operands, VecDest-shape,
+  VecDest-src, VecForm-shape, VecMem-source, VexLength-length,
+}
+
+module _ {world : World} where
+  pub readBroadcast_ok : {s : Shape} {x1 : VecSource} {p : Bits (Shape-bits s) → Type 0}
+      → ((x : Bits (Shape-bits s)) → p x)
+      → Safe world (SimdShuffle.readBroadcast s x1) p
+  unfolding SimdShuffle.readBroadcast
+  readBroadcast_ok {s = s} {x1 = (reg v)} h = search (OfMmxOperand.rules) depth 40 fits 6000
+  readBroadcast_ok {s = s} {x1 = (mem a)} h = search (OfMmxOperand.rules) depth 40 fits 6000
+  readBroadcast_ok {s = s} {x1 = (broadcast a)} h = search (OfMmxOperand.rules) depth 40 fits 6000
+
+  pub loadGroup_ok : {s : Shape} {m : Nat} {a : Address} {p : Bits m → Type 0}
+      → ((x : Bits m) → p x)
+      → Safe world (SimdShuffle.loadGroup s m a) p
+  unfolding SimdShuffle.loadGroup
+  loadGroup_ok h = search (OfMmxOperand.rules, readBroadcast_ok) depth 40 fits 6000
+
+  pub touchGroup_ok : {m : Nat} {a : Address} {x1 : Masking} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdShuffle.touchGroup m a x1) p
+  unfolding SimdShuffle.touchGroup
+  touchGroup_ok {m = m} {a = a} {x1 = Masking.none} h = search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok) depth 40 fits 6000
+  touchGroup_ok {m = m} {a = a} h = search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok) depth 40 fits 6000
+
+  pub readCopies_ok : {s : Shape} {m : Nat} {x1 : VecMem} {p : Bits (Shape-bits s) → Type 0}
+      → ((x : Bits (Shape-bits s)) → p x)
+      → Safe world (SimdShuffle.readCopies s m x1) p
+  unfolding SimdShuffle.readCopies
+  readCopies_ok {s = s} {m = m} {x1 = (reg v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok) depth 40 fits 6000
+  readCopies_ok {s = s} {m = m} {x1 = (mem a)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok) depth 40 fits 6000
+
+  pub broadcastGroup_ok : {s : Shape} {m : Nat} {dst : VReg} {src : VecMem} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdShuffle.broadcastGroup s m dst src) p
+  unfolding SimdShuffle.broadcastGroup
+  broadcastGroup_ok h = search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok) depth 40 fits 6000
+
+  pub firstLanes_ok : {s : Shape} {a : Address} {kind : AccessKind} {p : List Nat → Type 0}
+      → ((x : List Nat) → p x)
+      → Safe world (SimdShuffle.firstLanes s a kind) p
+  unfolding SimdShuffle.firstLanes
+  firstLanes_ok h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok)
+        depth 40 fits 6000
+
+  pub readCompressed_ok : {s : Shape} {x1 : VecMem} {x2 : Masking} {p : Bits (Shape-bits s) → Type 0}
+      → ((x : Bits (Shape-bits s)) → p x)
+      → Safe world (SimdShuffle.readCompressed s x1 x2) p
+  unfolding SimdShuffle.readCompressed
+  readCompressed_ok {s = s} {x1 = (reg v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok) depth 40 fits 6000
+  readCompressed_ok {s = s} {x1 = (mem a)} {x2 = Masking.none} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok) depth 40 fits 6000
+  readCompressed_ok {s = s} {x1 = (mem a)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok) depth 40 fits 6000
+
+  pub storeCompressed_ok : {n : Nat} {s : Shape} {dst : Address} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdShuffle.storeCompressed {n = n} s dst x) p
+  unfolding SimdShuffle.storeCompressed
+  storeCompressed_ok h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok) depth 40 fits 6000
+
+  pub storeFirstHalf_ok : {n : Nat} {s : Shape} {dst : Address} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdShuffle.storeFirstHalf {n = n} s dst x) p
+  unfolding SimdShuffle.storeFirstHalf
+  storeFirstHalf_ok h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok) depth 40 fits 6000
+
+  pub writeCompressed_ok : {n : Nat} {s : Shape} {x : Bits n} {x1 : VecDest} {x2 : Masking} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdShuffle.writeCompressed {n = n} s x x1 x2) p
+  unfolding SimdShuffle.writeCompressed
+  writeCompressed_ok {s = s} {x = x} {x1 = (reg _ dst _)} {x2 = masking} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok) depth 40 fits 6000
+  writeCompressed_ok {s = s} {x = x} {x1 = (mem _ dst _)} {x2 = Masking.none} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok) depth 40 fits 6000
+  writeCompressed_ok {s = s} {x = x} {x1 = (mem _ dst _)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok) depth 40 fits 6000
+
+  pub run_ok : {x1 : SimdShuffle} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdShuffle.run x1) p
+  unfolding SimdShuffle.run
+  run_ok {x1 = (pack sign size v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (unpck low lane (OrMmx.mmx dst (MmxMem.mem a)))} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (unpck low lane (OrMmx.vec (Packed.legacy dst (mem a))))} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (unpck half lane v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (shuffle op v control)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (shufp lane v control)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vshuf lane v control)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vperm2 _ dst left right control)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (pshufb v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vpermil lane v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vperm op lane v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vpmultishiftqb v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vpshufbitqmb v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (palignr v count)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (valign lane v count)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (shiftBytes direction v count)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (blend lane v control)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (blendv lane v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vblendm lane operands)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vbroadcast lane operands)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vpbroadcastGpr lane length masking dst src)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vbroadcast32x2 _ length masking dst src)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vbroadcastBlock lane block form dst src)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vcompress lane v)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+  run_ok {x1 = (vexpand lane length masking dst src)} h =
+      search (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok) depth 40 fits 6000
+
+  pub ruleset rules =
+      (OfMmxOperand.rules, readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok,
+        firstLanes_ok, readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok, run_ok)
+
+  pub ruleset own =
+      (readBroadcast_ok, loadGroup_ok, touchGroup_ok, readCopies_ok, broadcastGroup_ok, firstLanes_ok,
+        readCompressed_ok, storeCompressed_ok, storeFirstHalf_ok, writeCompressed_ok, run_ok)

@@ -1,12 +1,12 @@
 -- Whatever answer a process gets when it runs by itself, it is one that Rattle's process allows.
 
-from Alone.ByItself use Answers, Process as Own, Was, Were, is_own, is_shared, leads_to, writes
+from Alone.ByItself use
+    Answers, Process as Own, Was, Were, is_near, is_own, is_own_page, is_shared, is_user, leads_to, writes
 from Alone.Bytes use Mem, after_bytes, all_of, shown
-from Alone.Home use Home, is_near, region
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.turns.specs.Lemmas.Leading use gate_leads_nowhere, leads_home, leads_nowhere
-from Rattle.turns.specs.Lemmas.Settings use Setting, are_valid, is_beyond, is_placed, pages_in
-from Rattle.x86_processor.specs.Instruction use IsAllowed, IsGranted, ReadsGate, Registers
+from Rattle.turns.specs.Lemmas.Settings use Setting, are_valid, is_beyond, is_placed, is_within, pages_in, reach
+from Rattle.x86_processor.specs.Instruction use is_in_ring_0, IsAllowed, IsGranted, ReadsGate, Registers
 from Rattle.x86_processor.specs.Lemmas.User.Alone use
     Effect, HasRights, IsReading, action_is_granted, chose, faulted, fence_action, fenced, flushed,
     got_code, granted_has_right, granted_is_readable, granted_place, has_code_byte, loaded, nothing,
@@ -29,18 +29,18 @@ from X86.Base.Address use
     byteAfter
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
-from X86.Init use ◌∈◌
+from X86.Init use !◌, ◌∈◌
 from X86.Machine.Memory use Fence, RmwKind, StoreKind
 from X86.Machine.Prog use Prog
 from X86.Machine.Request use Req, Req-Ans
 from X86.Proofs.Basics use and_left, and_right
 from X86.Proofs.Bytes use Contents-get_write, Contents-holds_place, Loc-place_loc
 from X86.State.Regs use Regs
-from X86.State.Translation use Access, AccessKind, Translation
+from X86.State.Translation use Access, Access-isUser, AccessKind, Privilege, Translation
 use X86.Std.BitVec
-from native.Bool use leb-eq-true_iff, ltb-eq-true_iff
+from native.Bool use eqb-eq-true_iff
 from native.List use length
-from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, false, false≢true, true, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some
@@ -103,6 +103,7 @@ mod _ (setting : Setting) (start : Mem) where
         after.regs action
       × CanAct memory id action
       × Agrees after.memory after.written (landed memory action)
+      × (after.places ≡ setting.places)
 
 pub seen_when_empty : (memory : Buffered) (id : ThreadId)
     → memory.buffers id ≡ []
@@ -148,9 +149,6 @@ written_there bytes memory it =
     Contents-get_write (table_of memory) bytes it
     ∙ ap (λ old. byteAfter it old bytes) (reads_table memory it)
 
-both_tests : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
-both_tests first second = rw (first, second) refl
-
 right_is_present : {setting : Setting} (kind : AccessKind) (address : ℕ)
     → has_right (pages_in setting) kind address ≡ true
     → (pages_in setting).is_present address ≡ true
@@ -165,15 +163,24 @@ right_is_present _ _ never = absurd (false≢true never)
 ours_or_below : (address : ℕ) → (0x800_0000 ≤ address) ⊎ (address < 0x800_0000)
 ours_or_below address = omega
 
-own_is_near : ⦃home : Home⦄ → home.core < 4 → (it : PAddr) → is_own it ≡ true → it < 0x200_0000
-own_is_near small it own = grind_qf only (own, small)
+own_is_near : (setting : Setting) (it : PAddr) → is_own setting.places it ≡ true → it < reach setting.its
+own_is_near setting it own = omega only (is_within setting it own)
 
-may_load_near : ⦃home : Home⦄ → home.core < 4 → (it : PAddr) → (is_own it || is_shared it) ≡ true → it < 0x200_0000
-may_load_near small it may = grind only (may, small)
+may_load_near : (setting : Setting) (it : PAddr)
+    → (is_own setting.places it || is_shared ⦃home = setting.home⦄ it) ≡ true
+    → it < reach setting.its
+may_load_near setting it may =
+    by_test (is_own setting.places it) (own_is_near setting it) λ other.
+      let shared = or_right (is_own setting.places it) _ may other in
+      omega only ((eqb-eq-true_iff _ _).0 shared, setting.is_near)
+  where
+    or_right : (a b : Bool) → (a || b) ≡ true → a ≡ false → b ≡ true
+    or_right true _ _ never = absurd (false≢true (sym never))
+    or_right false _ may _ = may
 
 is_ours_near : {setting : Setting} (address : ℕ)
     → (pages_in setting).is_present address ≡ true
-    → place_of (pages_in setting) address < 0x200_0000
+    → place_of (pages_in setting) address < reach setting.its
     → 0x800_0000 ≤ address
 is_ours_near {setting} address present near = elim (ours_or_below address) [
   | inl is ↦ is
@@ -182,6 +189,12 @@ is_ours_near {setting} address present near = elim (ours_or_below address) [
         (is_beyond setting address (setting.is_there address (grind_qf only present)).0 below,
           near))
 ]
+
+by_user : (access : Access) → Access-isUser access ≡ true → is_user access ≡ true
+unfolding Access-isUser
+by_user (record { privilege = Privilege.user; .. }) _ = refl
+by_user (record { privilege = Privilege.implicit; .. }) never = absurd (cc only never)
+by_user (record { privilege = Privilege.supervisor _; .. }) never = absurd (cc only never)
 
 mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : ThreadId)
     (agrees : Agrees setting start own.memory own.written memory) where
@@ -336,7 +349,7 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
 
     is_reading : (kind : AccessKind) (loc : Loc)
         → IsGranted why.inside.attempt kind loc
-        → ((it : PAddr) → it ∈ loc → it < 0x200_0000)
+        → ((it : PAddr) → it ∈ loc → it < reach setting.its)
         → IsReading setting.chip
             (pages_in setting)
             loc
@@ -406,17 +419,24 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
   fence_writes_nothing (Fence.buffered _) = refl
   fence_writes_nothing _ = refl
 
+  abbrev Goes : (saved : Regs) (request : Req) → Req-Ans request → Own → Type 0
+  Goes saved request answer after =
+      (action : Action) × Effect setting.chip (pages_in setting) true saved request answer
+        after.regs action
+      × CanAct memory id action
+      × Agrees setting start after.memory after.written (landed memory action)
+
+  abbrev Matches : (request : Req) → Req-Ans request → Own → Type 0
+  Matches request answer after = Goes own.regs request answer after
+
   silently : {saved new_saved : Regs} {request : Req} {answer : Req-Ans request}
       → Effect setting.chip (pages_in setting) true saved request answer new_saved nothing
       → new_saved ≡ own.regs
-      → IsMatched setting start memory id saved request answer own
+      → Goes saved request answer own
   silently {saved} {request} {answer} effect same = (nothing,
       subst (λ it. Effect setting.chip (pages_in setting) true saved request answer it nothing) same
         effect,
       acts_on_nothing, same_agrees nothing refl)
-
-  abbrev Goes : (request : Req) → Req-Ans request → Own → Type 0
-  Goes request answer after = IsMatched setting start memory id own.regs request answer after
 
   abbrev Justified : (request : Req) → (Req-Ans request → Prog Regs) → Type 0
   Justified request next = IsJustified setting start own.regs request next
@@ -427,10 +447,10 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
   is_loaded_there address present = grind_qf only present
 
   is_near_when_own : (loc : Loc) (p : PAddr → Bool)
-      → ((it : PAddr) → p it ≡ true → it < 0x200_0000)
+      → ((it : PAddr) → p it ≡ true → it < reach setting.its)
       → all_of p loc ≡ true
       → (it : PAddr) → it ∈ loc
-      → it < 0x200_0000
+      → it < reach setting.its
   is_near_when_own (x ∷ loc) p near all _ ◌∈◌.head = near x (and_left (p x) _ all)
   is_near_when_own (x ∷ loc) p near all it (◌∈◌.tail listed) =
       is_near_when_own loc p near (and_right (p x) _ all) it listed
@@ -439,13 +459,13 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
   translated_home :
       (address : Bits 64) (access : Access) (next : Translation → Prog Regs) (it : PAddr)
       → Justified (Req.translate address access) next
-      → leads_to ⦃home = setting.home⦄ access (toNat address) ≡ some it
+      → leads_to ⦃home = setting.home⦄ setting.places access (toNat address) ≡ some it
       → (has_right (pages_in setting) access.kind (toNat address) ≡ true)
         × (it ≡ place_of (pages_in setting) (toNat address))
         × ¬ ReadsGate address access
         × (0x800_0000 ≤ toNat address)
   translated_home address access _ it why leads = elim why.allowed [
-    | inl (_, seen, (_, may)) ↦
+    | inl (asks, seen, (_, may)) ↦
         let right = granted_has_right why.fits access.kind (toNat address) may in
         let present =
           why.fits.to_read (toNat address)
@@ -454,7 +474,8 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
         let ours : 0x800_0000 ≤ toNat address = elim (ours_or_below (toNat address)) [
           | inl is ↦ is
           | inr below ↦
-              absurd (none-ne-some it (sym (leads_nowhere ⦃home = setting.home⦄ access _ there.0 below) ∙ leads))
+              absurd (none-ne-some it (sym (leads_nowhere ⦃home = setting.home⦄ setting.places access _
+                (by_user access (asks ∙ ap (λ role. ! (is_in_ring_0 role)) setting.is_process)) below) ∙ leads))
         ] in
         (right,
           same_some (
@@ -465,24 +486,27 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
   ]
     where
       no_gate : ¬ ReadsGate address access
-      no_gate reads = none-ne-some it (sym (gate_leads_nowhere ⦃home = setting.home⦄ address access reads) ∙ leads)
+      no_gate reads = none-ne-some it (sym (gate_leads_nowhere ⦃home = setting.home⦄ setting.places address access reads) ∙ leads)
 
   -- That is within the memory that there is.
   stays_near : (address : Bits 64) (access : Access)
       → has_right (pages_in setting) access.kind (toNat address) ≡ true
       → (it : PAddr) → it ≡ place_of (pages_in setting) (toNat address)
       → 0x800_0000 ≤ toNat address
-      → is_near setting.home it ≡ false
+      → is_near ⦃home = setting.home⦄ setting.places it ≡ false
       → ⊥
   stays_near address access right it same ours outside =
       let there = setting.is_there (toNat address) (
         is_loaded_there _
           (right_is_present {setting = setting} access.kind (toNat address) right)) in
-      let placed = is_placed setting (toNat address) ours there.1 in
-      false≢true (
-        sym outside
-        ∙ both_tests ((leb-eq-true_iff (region setting.home + 0x10_0000) it).1 (omega (there, placed, same, setting.is_near)))
-            ((ltb-eq-true_iff it (region setting.home + 0x80_0000)).1 (omega (there, placed, same, setting.is_near))))
+      let placed = is_placed setting (toNat address) ours in
+      let own : is_own_page setting.places (it / 2 ^ 21) ≡ true =
+        rw (setting.has_one, (eqb-eq-true_iff setting.its (it / 2 ^ 21)).1 (omega only (there, ours, placed, same))) refl in
+      false≢true (sym outside ∙ ap (_ ||◌) own ∙ or_true _)
+    where
+      or_true : (b : Bool) → (b || true) ≡ true
+      or_true true = refl
+      or_true false = refl
 
   reaches_code :
       {request : Req} {next : Req-Ans request → Prog Regs} (why : Justified request next)
@@ -499,7 +523,7 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
       (kind : StoreKind) (bytes : Bytes) (next : Unit → Prog Regs)
       (why : Justified (Req.store kind bytes) next)
       → IsGranted why.inside.attempt AccessKind.write (Bytes-loc bytes)
-      → Goes (Req.store kind bytes) tt (writes bytes own)
+      → Matches (Req.store kind bytes) tt (writes bytes own)
   stores_bytes kind bytes next why granted =
       let is_patch = has_patch why AccessKind.write bytes granted in
       (_, stored is_patch,
@@ -513,32 +537,41 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
               _ (stored is_patch) why.allowed).1
             address written))
 
-  pub answer_is_matched :
+  moved : {access : Access} {address : ℕ} {it : PAddr}
+      → own.places ≡ setting.places
+      → leads_to ⦃home = setting.home⦄ own.places access address ≡ some it
+      → leads_to ⦃home = setting.home⦄ setting.places access address ≡ some it
+  moved {access} {address} {it} same =
+      subst (λ places. leads_to ⦃home = setting.home⦄ places access address ≡ some it) same
+
+  is_matched :
       {request : Req} {answer : Req-Ans request} {after : Own} (next : Req-Ans request → Prog Regs)
+      → own.places ≡ setting.places
       → Answers ⦃home = setting.home⦄ start own request answer after
       → Justified request next
-      → Goes request answer after
-  answer_is_matched _ (Answers.any within) _ = silently (picked within) refl
-  answer_is_matched _ (Answers.choice {d}) _ = silently (chose λ _. setting.is_free d) refl
-  answer_is_matched next (Answers.translate {la} {acc} {a} leads) why =
-      let home = translated_home la acc next a why leads in
+      → Matches request answer after
+  is_matched _ same (Answers.any within) _ = silently (picked within) refl
+  is_matched _ same (Answers.choice {d}) _ = silently (chose λ _. setting.is_free d) refl
+  is_matched next same (Answers.translate {la} {acc} {a} leads) why =
+      let home = translated_home la acc next a why (moved {access = acc} {address = toNat la} same leads) in
       silently (translated (λ _. home.1) home.2) refl
-  answer_is_matched _ (Answers.faults _) _ = silently (faulted λ _. refl) refl
-  answer_is_matched next (Answers.nowhere_near {la} {acc} {a} leads outside) why =
-      let home = translated_home la acc next a why leads in
-      absurd (stays_near la acc home.0 a home.1 home.3 outside)
-  answer_is_matched _ (Answers.fetch {loc} {bytes} _ were) why =
+  is_matched _ same (Answers.faults _) _ = silently (faulted λ _. refl) refl
+  is_matched next same (Answers.nowhere_near {la} {acc} {a} leads outside) why =
+      let home = translated_home la acc next a why (moved {access = acc} {address = toNat la} same leads) in
+      absurd (stays_near la acc home.0 a home.1 home.3 (subst (λ places. is_near ⦃home = setting.home⦄ places a ≡ false) same outside))
+  is_matched _ same (Answers.fetch {loc} {bytes} _ were) why =
       silently
         (got_code λ contents holds.
           ap some (fetches_code loc bytes contents (reaches_code why loc why.allowed.0) were holds))
         refl
-  answer_is_matched _ (Answers.outdated {loc} {a} _ inside changed) why =
+  is_matched _ same (Answers.outdated {loc} {a} _ inside changed) why =
       let (address, placed, code) = reaches_code why loc why.allowed.0 a inside in
       absurd (never_wrote_code address code (subst⁻¹ (◌∈ Bytes-loc own.written) placed changed))
-  answer_is_matched _ (Answers.load {loc} there) why =
+  is_matched _ same (Answers.load {loc} there) why =
       let reading =
         is_reading why AccessKind.read loc why.allowed
-          (is_near_when_own loc _ (may_load_near ⦃home = setting.home⦄ setting.is_near) there) in
+          (is_near_when_own loc _ (may_load_near setting)
+            (subst (λ places. all_of (λ a. is_own places a || is_shared ⦃home = setting.home⦄ a) loc ≡ true) same there)) in
       let old = patch_for (pages_in setting) (Loc-place loc (shown own.memory loc)) in
       (Action.loads old, loaded reading.0,
         record {
@@ -547,18 +580,19 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
           is_drained = λ never. absurd never;
         },
         same_agrees (Action.loads old) refl)
-  answer_is_matched _ (Answers.store {kind = StoreKind.nonTemporal} _) why = absurd why.allowed
-  answer_is_matched next (Answers.store {kind = StoreKind.plain} {bytes} _) why =
+  is_matched _ same (Answers.store {kind = StoreKind.nonTemporal} _) why = absurd why.allowed
+  is_matched next same (Answers.store {kind = StoreKind.plain} {bytes} _) why =
       stores_bytes StoreKind.plain bytes next why why.allowed
-  answer_is_matched next (Answers.store {kind = StoreKind.string} {bytes} _) why =
+  is_matched next same (Answers.store {kind = StoreKind.string} {bytes} _) why =
       stores_bytes StoreKind.string bytes next why why.allowed
-  answer_is_matched _ (Answers.rmw {who = RmwKind.implicit} _) why = absurd why.allowed
-  answer_is_matched _ (Answers.rmw {who = RmwKind.lock} {loc} {f} own_there) why =
+  is_matched _ same (Answers.rmw {who = RmwKind.implicit} _) why = absurd why.allowed
+  is_matched _ same (Answers.rmw {who = RmwKind.lock} {loc} {f} own_there) why =
       let old = shown own.memory loc in
       let is_patch = value_has_patch why AccessKind.write loc (f old) why.allowed in
       let reading =
         is_reading why AccessKind.write loc why.allowed
-          (is_near_when_own loc _ (own_is_near ⦃home = setting.home⦄ setting.is_near) own_there) in
+          (is_near_when_own loc _ (own_is_near setting)
+            (subst (λ places. all_of (is_own places) loc ≡ true) same own_there)) in
       (_, updated reading.0 is_patch,
         record {
           finds = reading.1;
@@ -568,11 +602,28 @@ mod _ {setting : Setting} {start : Mem} {own : Own} {memory : Buffered} (id : Th
         agrees_after _ _ is_patch λ address written. why.fits.to_write address (
           value_is_granted (are_valid setting) why.fits why.inside AccessKind.write loc (f old) _
             is_patch why.allowed address written))
-  answer_is_matched _ (Answers.fence {f}) _ =
+  is_matched _ same (Answers.fence {f}) _ =
       (_, fenced, fence_can_act f, same_agrees (fence_action f) (fence_writes_nothing f))
-  answer_is_matched _ (Answers.persist {f}) _ =
+  is_matched _ same (Answers.persist {f}) _ =
       (nothing, persisted, acts_on_nothing, same_agrees nothing refl)
-  answer_is_matched _ Answers.changeTlb _ = silently flushed refl
-  answer_is_matched _ (Answers.readApic _) why = absurd why.allowed
-  answer_is_matched _ (Answers.platform _) why = absurd why.allowed
-  answer_is_matched _ (Answers.virt _) why = absurd why.allowed
+  is_matched _ same Answers.changeTlb _ = silently flushed refl
+  is_matched _ same (Answers.readApic _) why = absurd why.allowed
+  is_matched _ same (Answers.platform _) why = absurd why.allowed
+  is_matched _ same (Answers.virt _) why = absurd why.allowed
+
+  keeps_places : {request : Req} {answer : Req-Ans request} {after : Own}
+      → Answers ⦃home = setting.home⦄ start own request answer after
+      → after.places ≡ own.places
+  keeps_places (Answers.store _) = refl
+  keeps_places (Answers.rmw _) = refl
+  keeps_places _ = refl
+
+  pub answer_is_matched :
+      {request : Req} {answer : Req-Ans request} {after : Own} (next : Req-Ans request → Prog Regs)
+      → own.places ≡ setting.places
+      → Answers ⦃home = setting.home⦄ start own request answer after
+      → Justified request next
+      → IsMatched setting start memory id own.regs request answer after
+  answer_is_matched next same answers why =
+      let (action, effect, can, agrees_then) = is_matched next same answers why in
+      (action, effect, can, agrees_then, keeps_places answers ∙ same)

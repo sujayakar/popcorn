@@ -1,0 +1,411 @@
+-- What `fxrstor64` loads. The model leaves open into how many pieces it cuts each register, and in which order they
+-- are read. As memory stays the same meanwhile, that makes no difference.
+
+from Microkernel.Confined use is_mine
+from Microkernel.Stub.Evaluate use Mem, all_of, shown
+use Microkernel.Stub.Fields
+use Microkernel.Stub.Pushes
+from Microkernel.Stub.Pushes use Reordered, inserted
+use Microkernel.Stub.Reads
+from Microkernel.Stub.Reads use reads_bind, what
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Config.Choice
+from X86.Config.Config use CpuModel
+from X86.Init use eqNat, if◌then◌else◌, ◌#◌, ◌<<<◌, ◌==◌, ◌|||◌
+use X86.Machine.Request
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Proofs.Unfold
+use X86.Sem.Interleave
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity, Piece
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.List use ◌∈◌, range'
+from native.Bits use
+    eq_of_test_bit-eq, test_bit, test_bit-bit_or, test_bit-mod-two-pow, test_bit-mul-two-pow, bit_or-lt-two-pow,
+    two-pow-pos, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, zero-test_bit
+from native.Bool use leb, ltb
+from native.Nat use min-eq_left, mod-eq_of_lt
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers in memory
+
+digit : {w : ℕ} → Bits w → ℕ → Bool
+digit v i = test_bit (toNat v) i
+
+mod _ (m : Mem) where
+  -- The number that these bytes make up
+  abbrev pub worth : (a : PAddr) (n : ℕ) → ℕ
+  worth a zero = 0
+  worth a (suc n) = toNat (m a) + 256 * worth (suc a) n
+
+  worth_lt : (n : ℕ) (a : PAddr) → worth a n < 2 ^ (8 * n)
+  worth_lt zero a = omega
+  worth_lt (suc n) a =
+      let e : 2 ^ (8 * suc n) ≡ 256 * 2 ^ (8 * n) = pow_byte n in
+      omega (e, worth_lt n (suc a), X86.Std.BitVec.toNat_lt (m a))
+    where
+      pow_byte : (k : ℕ) → 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k)
+      pow_byte k =
+          let e : 8 * suc k ≡ suc (suc (suc (suc (suc (suc (suc (suc (8 * k)))))))) = omega in rw e omega
+
+  -- The bit `i` of what is at `a`
+  bit_of : (a : PAddr) (i : ℕ) → Bool
+  bit_of a i = test_bit (toNat (m (a + i / 8))) (i % 8)
+
+  digit_worth : (n : ℕ) (a : PAddr) (i : ℕ) → test_bit (worth a n) i ≡ (ltb i (8 * n) && bit_of a i)
+  unfolding bit_of
+  digit_worth zero a i = zero-test_bit i ∙ sym (none_there i)
+    where
+      none_there : (i : ℕ) → (ltb i (8 * 0) && bit_of a i) ≡ false
+      none_there i = grind_qf
+  digit_worth (suc n) a i = go (digit_worth n (suc a) (i - 8)) (ltb i 8) refl
+    where
+      b : ℕ
+      b = toNat (m a)
+
+      rest : ℕ
+      rest = worth (suc a) n
+
+      small : b < 2 ^ 8
+      small = X86.Std.BitVec.toNat_lt (m a)
+
+      other_way : b + 256 * rest ≡ rest * 2 ^ 8 + b
+      other_way = omega
+
+      go : test_bit rest (i - 8) ≡ (ltb (i - 8) (8 * n) && bit_of (suc a) (i - 8))
+          → (c : Bool) → ltb i 8 ≡ c → test_bit (b + 256 * rest) i ≡ (ltb i (8 * suc n) && bit_of a i)
+      go _ true e =
+          let l : i < 8 = grind_qf in
+          let q : a + i / 8 ≡ a = omega in
+          let r : i % 8 ≡ i = omega in
+          let within : ltb i (8 * suc n) ≡ true = grind_qf in
+          rw (other_way, q, r, within) (test_bit-mul-two-pow-add_of_lt 8 rest b i l)
+      go later false e =
+          let l : 8 ≤ i = grind_qf in
+          let q : suc a + (i - 8) / 8 ≡ a + i / 8 = omega in
+          let r : (i - 8) % 8 ≡ i % 8 = omega in
+          let same : ltb (i - 8) (8 * n) ≡ ltb i (8 * suc n) = grind_qf in
+          ap (λ x. test_bit x i) other_way ∙ test_bit-mul-two-pow-add_of_le 8 rest b i small l
+          ∙ later ∙ rw (same, q, r) refl
+
+  long : (n : ℕ) (a : PAddr) → X86.Std.List.length (range' a n) ≡ n
+  long zero a = refl
+  long (suc n) a = ap suc (long n (suc a))
+
+  pub worth_shown : (n : ℕ) (a : PAddr) → toNat (shown m (range' a n)) ≡ worth a n
+  unfolding Bits.ofBytes Bits.ofList
+  worth_shown n a =
+      X86.Std.BitVec.toNat_ofNat (8 * X86.Std.List.length (range' a n)) _
+      ∙ rw (long n a, folded n a) (mod-eq_of_lt (worth_lt n a))
+    where
+      folded : (n : ℕ) (a : PAddr)
+          → X86.Std.List.foldr (λ (x : Bits 8) (v : ℕ). toNat x + 2 ^ 8 * v) 0 (X86.Std.List.map m (range' a n)) ≡ worth a n
+      folded zero a = refl
+      folded (suc n) a = ap (λ v. toNat (m a) + 256 * v) (folded n (suc a))
+
+  -- ## A piece of a value, at its place in that
+
+  mod _ (w : ℕ) (a : PAddr) where
+    abbrev pub placed : Piece → Bits w
+    placed p = Bits.zext w (shown m p.loc) <<< (8 * p.offset)
+
+    pub inside : (o k i : ℕ) → Bool
+    inside o k i = leb (8 * o) i && ltb i (8 * (o + k))
+
+    digit_placed : (o k b : ℕ) → b ≡ a + o → 8 * (o + k) ≤ w
+        → (i : ℕ) → digit (placed (record { offset = o; loc = range' b k })) i ≡ (inside o k i && bit_of a i)
+    unfolding digit Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat inside bit_of
+    digit_placed o k b same small i =
+        ap (λ n. test_bit n i) number
+        ∙ test_bit-mod-two-pow w (worth b k % 2 ^ w * 2 ^ (8 * o)) i
+        ∙ ap (ltb i w &&◌)
+          (test_bit-mul-two-pow (8 * o) (worth b k % 2 ^ w) i
+            ∙ ap (leb (8 * o) i &&◌)
+              (test_bit-mod-two-pow w (worth b k) (i - 8 * o) ∙ ap (ltb (i - 8 * o) w &&◌) (digit_worth k b (i - 8 * o))))
+        ∙ go (leb (8 * o) i) refl
+      where
+        number : toNat (placed (record { offset = o; loc = range' b k })) ≡ worth b k % 2 ^ w * 2 ^ (8 * o) % 2 ^ w
+        number = rw (min-eq_left {n = 8 * o} {m = w} omega, worth_shown k b) refl
+
+        go : (c : Bool) → leb (8 * o) i ≡ c
+            → (ltb i w && (c && (ltb (i - 8 * o) w && (ltb (i - 8 * o) (8 * k) && bit_of b (i - 8 * o)))))
+            ≡ ((c && ltb i (8 * (o + k))) && bit_of a i)
+        go false e = nothing (ltb i w)
+          where
+            nothing : (c : Bool) → (c && false) ≡ false
+            nothing true = refl
+            nothing false = refl
+        go true e =
+            let l : 8 * o ≤ i = grind_qf in
+            let q : b + (i - 8 * o) / 8 ≡ a + i / 8 = omega in
+            let r : (i - 8 * o) % 8 ≡ i % 8 = omega in
+            rw (q, r) (sides l (test_bit (toNat (m (a + i / 8))) (i % 8)))
+          where
+            sides : 8 * o ≤ i → (c : Bool)
+                → (ltb i w && (ltb (i - 8 * o) w && (ltb (i - 8 * o) (8 * k) && c))) ≡ (ltb i (8 * (o + k)) && c)
+            sides l c = grind_qf (l, small)
+
+    -- ## Pieces put together
+
+    abbrev pub joined : List (Bits w) → Bits w
+    joined = X86.Std.List.foldl ◌|||◌ (0 # w)
+
+    any_digit : ℕ → List (Bits w) → Bool
+    any_digit i vs = X86.Std.List.any vs λ v. digit v i
+
+    digit_or : (u v : Bits w) (i : ℕ) → digit (u ||| v) i ≡ (digit u i || digit v i)
+    unfolding digit BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+    digit_or u v i =
+        ap (λ n. test_bit n i)
+          (mod-eq_of_lt (bit_or-lt-two-pow w (toNat u) (toNat v) (X86.Std.BitVec.toNat_lt u) (X86.Std.BitVec.toNat_lt v)))
+        ∙ test_bit-bit_or (toNat u) (toNat v) i
+
+    digit_fold : (vs : List (Bits w)) (u : Bits w) (i : ℕ)
+        → digit (X86.Std.List.foldl ◌|||◌ u vs) i ≡ (digit u i || any_digit i vs)
+    unfolding any_digit
+    digit_fold [] u i = no_more (digit u i)
+      where
+        no_more : (b : Bool) → b ≡ (b || false)
+        no_more true = refl
+        no_more false = refl
+    digit_fold (v ∷ vs) u i =
+        digit_fold vs (u ||| v) i ∙ ap (◌|| any_digit i vs) (digit_or u v i) ∙ regroup (digit u i) (digit v i) (any_digit i vs)
+      where
+        regroup : (a b c : Bool) → ((a || b) || c) ≡ (a || (b || c))
+        regroup true _ _ = refl
+        regroup false _ _ = refl
+
+    digit_joined : (vs : List (Bits w)) (i : ℕ) → digit (joined vs) i ≡ any_digit i vs
+    unfolding digit BitVec.toNat BitVec.ofNat
+    digit_joined vs i = digit_fold vs (0 # w) i ∙ ap (◌|| any_digit i vs) (ap (λ n. test_bit n i) nothing ∙ zero-test_bit i)
+      where
+        nothing : 0 % 2 ^ w ≡ 0
+        nothing = mod-eq_of_lt (two-pow-pos w)
+
+    -- Values with the same bits are the same.
+    same_digits : (u v : Bits w) → ((i : ℕ) → digit u i ≡ digit v i) → u ≡ v
+    unfolding digit
+    same_digits u v same = X86.Std.BitVec.ext _ _ (eq_of_test_bit-eq _ _ same)
+
+    -- The order doesn't matter.
+    any_there : {A : Type 0} (p : A → Bool) (xs : List A) (x : A) → x ∈ xs → p x ≡ true → X86.Std.List.any xs p ≡ true
+    any_there p (x ∷ xs) _ ◌∈◌.head h = ap (◌|| X86.Std.List.any xs p) h
+    any_there p (y ∷ xs) x (◌∈◌.tail there) h = ap (p y ||◌) (any_there p xs x there h) ∙ always (p y)
+      where
+        always : (b : Bool) → (b || true) ≡ true
+        always true = refl
+        always false = refl
+    any_there p [] x never h = elim never [ ]
+
+    any_of : {A : Type 0} (p : A → Bool) (xs : List A) → X86.Std.List.any xs p ≡ true → (x : A) × (x ∈ xs) × (p x ≡ true)
+    any_of {A = A} p [] never = absurd (false≢true never)
+    any_of {A = A} p (x ∷ xs) h = go (p x) refl h (any_of p xs)
+      where
+        go : (b : Bool) → p x ≡ b → (b || X86.Std.List.any xs p) ≡ true
+            → (X86.Std.List.any xs p ≡ true → (y : A) × (y ∈ xs) × (p y ≡ true))
+            → (y : A) × (y ∈ x ∷ xs) × (p y ≡ true)
+        go true e _ _ = (x, ◌∈◌.head, e)
+        go false e h rest = let (y, there, q) = rest h in (y, ◌∈◌.tail there, q)
+
+    any_same : {A : Type 0} (p : A → Bool) (xs ys : List A)
+        → ((x : A) → x ∈ xs → x ∈ ys) → ((x : A) → x ∈ ys → x ∈ xs)
+        → X86.Std.List.any xs p ≡ X86.Std.List.any ys p
+    any_same p xs ys to from_ = both _ _
+        (λ h. let (x, there, q) = any_of p xs h in any_there p ys x (to x there) q)
+        (λ h. let (x, there, q) = any_of p ys h in any_there p xs x (from_ x there) q)
+      where
+        both : (b c : Bool) → (b ≡ true → c ≡ true) → (c ≡ true → b ≡ true) → b ≡ c
+        both true c f g = sym (f refl)
+        both false true f g = g refl
+        both false false f g = refl
+
+    any_map : {A : Type 0} (p : Bits w → Bool) (f : A → Bits w) (xs : List A)
+        → X86.Std.List.any (X86.Std.List.map f xs) p ≡ X86.Std.List.any xs λ x. p (f x)
+    any_map p f [] = refl
+    any_map p f (x ∷ xs) = ap (p (f x) ||◌) (any_map p f xs)
+
+    -- The piece, or some pieces, have these bits of what is at `a`.
+    Makes : (o k : ℕ) → List Piece → Type 0
+    Makes o k ps = (i : ℕ) → digit (joined (X86.Std.List.map placed ps)) i ≡ (inside o k i && bit_of a i)
+
+    abbrev pub singles : (k : ℕ) → Loc → List Piece
+    singles = Fields.singles (λ _. false) m (0 # 8)
+
+    makes_one : (o k b : ℕ) → b ≡ a + o → 8 * (o + k) ≤ w → Makes o k [ record { offset = o; loc = range' b k } ]
+    unfolding Makes any_digit
+    makes_one o k b same small i =
+        digit_joined [ placed (record { offset = o; loc = range' b k }) ] i ∙ no_more _ ∙ digit_placed o k b same small i
+      where
+        no_more : (b : Bool) → (b || false) ≡ b
+        no_more true = refl
+        no_more false = refl
+
+    any_singles : (n o b : ℕ) → b ≡ a + o → 8 * (o + n) ≤ w
+        → (i : ℕ) → any_digit i (X86.Std.List.map placed (singles o (range' b n))) ≡ (inside o n i && bit_of a i)
+    unfolding any_digit inside
+    any_singles zero o b same small i = sym (empty (bit_of a i))
+      where
+        empty : (c : Bool) → (inside o 0 i && c) ≡ false
+        empty c = grind_qf
+    any_singles (suc n) o b same small i =
+        (λ j. digit_placed o 1 b same omega i j || any_singles n (suc o) (suc b) omega omega i j) ∙ together (bit_of a i)
+      where
+        together : (c : Bool) → ((inside o 1 i && c) || (inside (suc o) n i && c)) ≡ (inside o (suc n) i && c)
+        together c = grind_qf
+
+    makes_singles : (o n b : ℕ) → b ≡ a + o → 8 * (o + n) ≤ w → Makes o n (singles o (range' b n))
+    unfolding Makes
+    makes_singles o n b same small i =
+        digit_joined (X86.Std.List.map placed (singles o (range' b n))) i ∙ any_singles n o b same small i
+
+    makes_reordered : (o n : ℕ) (ps qs : List Piece) → Reordered (λ _. false) m ps qs → Makes o n ps → Makes o n qs
+    unfolding Makes any_digit
+    makes_reordered o n ps qs same makes i =
+        digit_joined (X86.Std.List.map placed qs) i
+        ∙ any_map (λ v. digit v i) placed qs
+        ∙ sym (any_same (λ p. digit (placed p) i) ps qs same.0 same.1)
+        ∙ sym (any_map (λ v. digit v i) placed ps)
+        ∙ sym (digit_joined (X86.Std.List.map placed ps) i) ∙ makes i
+
+-- ## Loads
+
+mod _ (m : Mem) where
+  abbrev pub Sees : {A : Type 0} (Q : A → Type 0) → Prog A → Type 0
+  Sees = Reads.Reads (what m)
+
+  abbrev Mine : List Piece → Type 0
+  Mine ps = (p : Piece) → p ∈ ps → all_of is_mine p.loc ≡ true
+
+  further : (p : PAddr → Bool) (a j : ℕ) → p (a + suc j) ≡ true → p (suc a + j) ≡ true
+  further p a j h = let e : a + suc j ≡ suc a + j = omega in subst (λ b. p b ≡ true) e h
+
+  mine_part : (n a : ℕ) → ((j : ℕ) → j < n → is_mine (a + j) ≡ true) → all_of is_mine (range' a n) ≡ true
+  mine_part zero a h = refl
+  mine_part (suc n) a h =
+      let e : a + 0 ≡ a = omega in
+      let first : is_mine a ≡ true = subst (λ b. is_mine b ≡ true) e (h 0 omega) in
+      rw first (mine_part n (suc a) λ j l. further is_mine a j (h (suc j) omega))
+
+  mine_singles : (n k a : ℕ) → ((j : ℕ) → j < n → is_mine (a + j) ≡ true) → Mine (singles m 8 0 k (range' a n))
+  mine_singles zero k a h p never = elim never [ ]
+  mine_singles (suc n) k a h _ ◌∈◌.head = mine_part 1 a λ j l. h j omega
+  mine_singles (suc n) k a h p (◌∈◌.tail there) =
+      mine_singles n (suc k) (suc a) (λ j l. further is_mine a j (h (suc j) omega)) p there
+
+  sees_upTo : (bound : ℕ) → Sees (λ _. Unit) (X86.Machine.Prog.anyUpTo bound)
+  unfolding X86.Machine.Prog.anyUpTo X86.Machine.Prog.request
+  sees_upTo bound = go (bound == 0)
+    where
+      go : (b : Bool) → Sees (λ _. Unit) (if b then Prog.ret 0 else X86.Machine.Prog.request (X86.Machine.Request.Req.any bound))
+      go true = tt
+      go false = λ i l. tt
+
+  sees_reorder : {A : Type 0} (passes : (later earlier : A) → Bool) (xs : List A)
+      → Sees (Reordered (λ _. false) m xs) (X86.Sem.Interleave.Prog-reorder passes xs)
+  unfolding X86.Sem.Interleave.Prog-reorder
+  sees_reorder passes [] = (λ x h. h, λ x h. h)
+  sees_reorder passes (x ∷ xs) =
+      reads_bind (what m) (Reordered (λ _. false) m xs) (Reordered (λ _. false) m (x ∷ xs)) _
+        (λ ys same.
+          reads_bind (what m) (λ _. Unit) (Reordered (λ _. false) m (x ∷ xs)) _
+            (λ n _. inserted (λ _. false) m n x xs ys same) _ (sees_upTo _))
+        (X86.Sem.Interleave.Prog-reorder passes xs) (sees_reorder passes xs)
+
+  mod _ (w a n : ℕ) (small : 8 * n ≤ w) (mine : (j : ℕ) → j < n → is_mine (a + j) ≡ true) where
+    abbrev Good_ : List Piece → Type 0
+    Good_ ps = Mine ps × Makes m w a 0 n ps
+
+    cuts : (cpu : CpuModel)
+        → Sees Good_ (Physical.split cpu Atomicity.bytewise false (record { offset = 0; loc = range' a n }))
+    unfolding X86.Proofs.Unfold.all
+    cuts cpu =
+        at_tearing (Physical.tearing cpu Atomicity.bytewise (X86.Std.List.headD (range' a n) 0) (X86.Std.List.length (range' a n)))
+      where
+        p : Piece
+        p = record { offset = 0; loc = range' a n }
+
+        cut_or_not : Bool → Prog (List Piece)
+        cut_or_not b = if b then Physical.arrange Atomicity.bytewise false (Physical.cut (λ _. true) p) else Prog.ret [ p ]
+
+        is_same : a ≡ a + 0
+        is_same = omega
+
+        alone : (q : Piece) → q ∈ [ p ] → all_of is_mine q.loc ≡ true
+        alone _ ◌∈◌.head = mine_part n a mine
+        alone q (◌∈◌.tail never) = elim never [ ]
+
+        at_choice : (b : Bool) → Sees Good_ (cut_or_not b)
+        at_choice true =
+            let ps = singles m w a 0 (range' a n) in
+            subst (λ ps. Sees Good_ (X86.Sem.Interleave.Prog-permute ps)) (sym (Fields.cut_all (λ _. false) m (0 # 8) p.loc 0))
+              (Reads.reads_weaker (what m) (Reordered (λ _. false) m ps) Good_
+                (λ qs same. (λ q there. mine_singles n 0 a mine q (same.1 q there),
+                  makes_reordered m w a 0 n ps qs same (makes_singles m w a 0 n a is_same omega)))
+                _ (sees_reorder (λ _ _. true) ps))
+        at_choice false = (alone, makes_one m w a 0 n a is_same omega)
+
+        at_tearing : (d : Option X86.Config.Choice.Choice)
+            → Sees Good_ (Prog.bind (elim d [ none ↦ Prog.ret false | some d ↦ X86.Machine.Prog.shows d ]) cut_or_not)
+        at_tearing none = at_choice false
+        at_tearing (some d) = at_choice
+
+    -- What is at `a`, as one number
+    abbrev pub got : Bits w
+    got = placed m w a (record { offset = 0; loc = range' a n })
+
+    is_got : (ps : List Piece) → Makes m w a 0 n ps → joined m w a (X86.Std.List.map (placed m w a) ps) ≡ got
+    unfolding Makes
+    is_got ps makes = same_digits m w a _ _ λ i. makes i ∙ sym (digit_placed m w a 0 n a omega (omega small) i)
+
+    pieces : (ps : List Piece) → Mine ps
+        → Sees (◌≡ X86.Std.List.map (placed m w a) ps) (X86.Machine.Prog.mapM (Physical.loadPiece w) ps)
+    unfolding X86.Proofs.Unfold.all
+    pieces [] all = refl
+    pieces (p ∷ ps) all =
+        (all p ◌∈◌.head, λ v e.
+          reads_bind (what m) (◌≡ X86.Std.List.map (placed m w a) ps) (◌≡ X86.Std.List.map (placed m w a) (p ∷ ps)) _
+            (λ vs q i. (Bits.zext w (e i) <<< (8 * p.offset)) ∷ q i) _
+            (pieces ps λ q there. all q (◌∈◌.tail there)))
+
+    pub loads : (cpu : CpuModel) → Sees (◌≡ got) (Physical.load cpu Atomicity.bytewise w (range' a n))
+    unfolding Physical.load Physical.loadPieces
+    loads cpu =
+        reads_bind (what m) Good_ (◌≡ got) _
+          (λ ps (all, makes).
+            reads_bind (what m) (◌≡ X86.Std.List.map (placed m w a) ps) (◌≡ got) _
+              (λ vs q. ap (joined m w a) q ∙ is_got ps makes) _ (pieces ps all))
+          _ (cuts cpu)
+
+    -- In one part
+    pub one_part : joined m w a [ got ] ≡ got
+    one_part = is_got [ record { offset = 0; loc = range' a n } ] (makes_one m w a 0 n a omega (omega small))
+
+    -- In two parts, one after the other
+    pub two_parts : (k : ℕ) → k ≤ n
+        → joined m w a [ placed m w a (record { offset = 0; loc = range' a k }),
+            placed m w a (record { offset = k; loc = range' (a + k) (n - k) }) ] ≡ got
+    unfolding any_digit inside
+    two_parts k less = same_digits m w a _ _ λ i.
+        digit_joined m w a [ placed m w a (record { offset = 0; loc = range' a k }),
+          placed m w a (record { offset = k; loc = range' (a + k) (n - k) }) ] i ∙ both i
+              ∙ sym (digit_placed m w a 0 n a omega (omega small) i)
+      where
+        cover : (i : ℕ) (c : Bool)
+            → ((inside m w a 0 k i && c) || ((inside m w a k (n - k) i && c) || false)) ≡ (inside m w a 0 n i && c)
+        cover i c = grind_qf (less, small)
+
+        both : (i : ℕ)
+            → any_digit m w a i [ placed m w a (record { offset = 0; loc = range' a k }),
+              placed m w a (record { offset = k; loc = range' (a + k) (n - k) }) ]
+            ≡ (inside m w a 0 n i && bit_of m a i)
+        both i =
+            (λ j. digit_placed m w a 0 k a omega omega i j || (digit_placed m w a k (n - k) (a + k) refl omega i j || false))
+            ∙ cover i (bit_of m a i)

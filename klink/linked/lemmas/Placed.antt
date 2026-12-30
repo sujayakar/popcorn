@@ -13,7 +13,7 @@ from Rattle.object.types use
     LocalsEnd, LocalsStart, symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.world.specs.Lemmas.Around use is_kernels
 from Rattle.world.specs.Lemmas.Begins use IsLaid
-from Alone.Stub use stack_of
+from Alone.Stub use stack_of, stack_size
 from Rattle.runtime.specs.Inputs use IsInputBounds
 from Rattle.runtime.specs.Object use IsSettings
 from Rattle.runtime_theory.specs.Built use settings_address
@@ -40,11 +40,11 @@ from RattleThreads.Start use no_pages
 from X86User.Linux.Execve.Loaded use ProcessImage
 from std.Bool use Bool, true, ◌||◌
 from std.List use List
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
 
--- The machine's memory has every byte of the program, between the boot stub and the stack.
+-- The machine's memory has every byte of the program, behind the regions of all the processors.
 -- What of memory the kernel's image has
 pub record Layout : Type 0 where
   pub image : Image
@@ -57,19 +57,19 @@ pub record HoldsProcess (process : ProcessImage) (ram : ℕ → ℕ) : Type 0 wh
   pub holds : {address n : ℕ} {rights : Rights} → HasByte process address rights n → ram address ≡ n
   pub is_inside : {address n : ℕ} {rights : Rights}
       → HasByte process address rights n
-      → (0x10_6000 ≤ address) × (address < 0x40_0000)
+      → (0x200_0000 ≤ address) × (address < 0x7ff_e000)
 
 abbrev pub no_bounds : Bounds
 no_bounds = record { start = 0; middle = 0; end = 0; argv = 0; envp = 0; after_envp = 0 }
 
--- The start code leaves the top 16 bytes of the stack alone. On Linux these would hold `argc`.
+-- On Linux, what `main` finds on its stack is above the program. Here it is 16 bytes that nobody uses.
 abbrev pub around_of :
     {process : ProcessImage} {ram : ℕ → ℕ} → HoldsProcess process ram → Surroundings process
 around_of {ram} held = record {
   ram = ram;
   has_bytes = held.are_bytes;
   holds = held.holds;
-  stack = range 0x5e_fff0 16;
+  stack = range 0x7ff_fff0 16;
   is_low = omega;
   vdso = no_pages;
   vdso_is_low = λ _ never. absurd (grind_qf only never);
@@ -124,7 +124,7 @@ mod _ (placed : Placed) where
   abbrev image_end : ℕ
   image_end = placed.program.base + placed.program.offset (Symbols.Marker LocalsEnd)
 
-  pub is_below : image_end ≤ 0x40_0000
+  pub is_below : image_end ≤ 0x7ff_e000
   is_below =
       let program = placed.program in
       let locals =
@@ -163,25 +163,42 @@ mod _ (placed : Placed) where
   abbrev pub linked : Linked
   linked = linked_of mapped_of
 
-  -- The stack goes up to the window that a process shares with the kernel's copies of its memory.
-  abbrev pub space : Space
-  space = record {
+  abbrev pub space_with : (stack : Range) → Space
+  space_with stack = record {
     start = end_of (slots_range mapped_of);
     table_size = placed.tables;
     stack_size = placed.stack_size;
-    stack = range 0x40_0000 (0x5e_fff0 - 0x40_0000);
+    stack = stack;
     on_stack = placed.ram;
     told = placed.ram;
   }
 
-  in_file : (address : ℕ)
+  -- The first processor's stack. The kernel has the 16 bytes at its top too, but doesn't use them.
+  abbrev pub space : Space
+  space = space_with (range 0x40_0000 0x1f_0000)
+
+  -- Rattle wants the first stack to be behind the program. There is a little room, which nobody uses. `Room.antt` has the use
+  -- of this.
+  abbrev pub spare : Space
+  spare = space_with (range 0x7ff_e000 0x1ff0)
+
+  pub in_file : (address : ℕ)
       → is_from_file mapped_of address ≡ true
-      → (0x10_6000 ≤ address) × (address < 0x40_0000)
+      → (0x200_0000 ≤ address) × (address < 0x7ff_e000)
   in_file address found =
       placed.held.is_inside (is_in_file mapped_of space (λ _. none) address found).has
 
   pub is_space : IsSpace mapped_of space
   is_space = record {
+    has_tables = (refl, refl, placed.has_page);
+    has_size = placed.has_size;
+    is_inside = omega;
+    is_apart = λ address inside. grind_qf only (inside, in_file address);
+    has_bytes = λ address _. placed.held.are_bytes address;
+  }
+
+  pub is_spare : IsSpace mapped_of spare
+  is_spare = record {
     has_tables = (refl, refl, placed.has_page);
     has_size = placed.has_size;
     is_inside = omega;
@@ -211,12 +228,13 @@ mod _ (placed : Placed) where
           let present = code_is_loaded mapped_of space symbol_for address found in
           let fixed = code_is_fixed mapped_of space symbol_for address found in
           (grind_qf only present, grind_qf only (present, fixed, in_file address));
-      -- The stacks of the other processors are above all of it.
+      -- The stacks of the other processors are between its own and the program.
       no_stacks = λ i later address inside. by_test (layout.is_loaded address)
           (λ loaded.
             let above : stack_of i.val ≤ address = grind only (inside, leb-eq-true_iff) in
-            let below : address < 0x5f_0000 = grind_qf only (loaded, in_file address) in
-            absurd (omega only (later, above, below)))
+            let below : address < stack_of i.val + stack_size = grind_qf only inside in
+            let elsewhere : (address < 0x5f_0000) ⊎ (0x200_0000 ≤ address) = grind_qf only (loaded, in_file address) in
+            absurd (omega only (later, i.isLt, above, below, elsewhere)))
           λ off. off;
     }
 
@@ -238,33 +256,33 @@ mod _ (placed : Placed) where
   bounds_at = (bounds_range mapped_of).start
 
   -- What `launched_ram` lays over the memory was there already.
-  as_it_was : (address : ℕ)
-      → with_bytes space.stack space.on_stack
+  as_it_was : (stack : Range) (address : ℕ)
+      → with_bytes stack space.on_stack
           (with_bytes
             (range (settings_range mapped_of).start 112)
             (told_bytes space)
             (bounded_ram mapped_of))
           address
         ≡ placed.ram address
-  as_it_was address =
+  as_it_was _ address =
       let is_byte : placed.ram address % 256 ≡ placed.ram address =
         omega only (placed.held.are_bytes address) in
       let zeros = with_zeros bounds_at placed.ram bounds_are_zeros address in
       grind_qf only (is_byte, zeros)
 
-  pub is_launched :
-      launched_ram linked space (bounded_ram mapped_of)
-      ≡ with_settings (settings_address linked) space placed.ram
-  is_launched = ap (with_settings (settings_address linked) space) (fun_ext as_it_was)
+  pub is_launched : (stack : Range)
+      → launched_ram linked (space_with stack) (bounded_ram mapped_of)
+        ≡ with_settings (settings_address linked) (space_with stack) placed.ram
+  is_launched stack = ap (with_settings (settings_address linked) (space_with stack)) (fun_ext (as_it_was stack))
 
-  pub is_prepared :
-      filled_in placed.program.base
-        (all_entries mapped_of)
-        (with_settings (settings_range mapped_of).start space placed.ram)
-      ≡ prepared_ram mapped_of space
-  is_prepared =
+  pub is_prepared : (stack : Range)
+      → filled_in placed.program.base
+          (all_entries mapped_of)
+          (with_settings (settings_range mapped_of).start (space_with stack) placed.ram)
+        ≡ prepared_ram mapped_of (space_with stack)
+  is_prepared stack =
       ap
         (λ ram.
           filled_in placed.program.base (all_entries mapped_of)
-            (with_settings (settings_range mapped_of).start space ram))
-        (sym (fun_ext as_it_was))
+            (with_settings (settings_range mapped_of).start (space_with stack) ram))
+        (sym (fun_ext (as_it_was stack)))

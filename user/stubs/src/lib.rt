@@ -46,9 +46,10 @@ const READ_PORT: i32 = 0x19;
 const WRITE_PORT: i32 = 0x1a;
 const SPLIT: i32 = 0x1b;
 const STOP: i32 = 0x1c;
-const LOAD: i32 = 0x1d;
+const PUT: i32 = 0x1d;
 const FILL: i32 = 0x1e;
 const POUR: i32 = 0x1f;
+const START: i32 = 0x21;
 
 /// These are no calls, so the kernel ends the process as one that has crashed.
 const CRASH: i32 = 0;
@@ -57,13 +58,13 @@ const REPORT: i32 = 1;
 /// What compiled code expects of its runtime. `core` calls `report` with a panic's message, and the `os` crate has the
 /// other calls. Threads and an allocator aren't here, so a program that may use either doesn't link.
 ///
-/// The process gets `pages` pages. They hold its variables, and the stack from there up to `top`.
-pub fn object(main: Declaration, pages: i32, top: i32, tables: u64, reserve: i32) -> Object
+/// The process's stack goes from its variables up to `top`.
+pub fn object(main: Declaration, top: i32, tables: u64, reserve: i32) -> Object
     requires { (4096 ≤ tables) × (tables ≤ 2 ^ 47) }
-    ensures { HasStubs main.symbol pages top reserve result.definitions }
+    ensures { HasStubs main.symbol top reserve result.definitions }
 {
     let definitions = vec![
-        routine(Runtime::Start, "_start", start(main.symbol(), pages, top, tables, reserve)),
+        routine(Runtime::Start, "_start", start(main.symbol(), top, tables, reserve)),
         routine(Runtime::Overflow, "_overflow", overflow()),
         routine(Runtime::Panic, "_panic", panic()),
         routine(Runtime::SystemCall(ItemId::root("receive")), "_receive", receive()),
@@ -76,7 +77,9 @@ pub fn object(main: Declaration, pages: i32, top: i32, tables: u64, reserve: i32
         routine(Runtime::SystemCall(ItemId::root("write_port")), "_write_port", plain(WRITE_PORT)),
         routine(Runtime::SystemCall(ItemId::root("split")), "_split", plain(SPLIT)),
         routine(Runtime::SystemCall(ItemId::root("stop")), "_stop", plain(STOP)),
-        routine(Runtime::SystemCall(ItemId::root("load")), "_load", plain(LOAD)),
+        routine(Runtime::SystemCall(ItemId::root("allocate")), "_allocate", plain(ALLOCATE)),
+        routine(Runtime::SystemCall(ItemId::root("put")), "_put", plain(PUT)),
+        routine(Runtime::SystemCall(ItemId::root("start")), "_start_child", plain(START)),
         routine(Runtime::SystemCall(ItemId::root("fill")), "_fill", plain(FILL)),
         routine(Runtime::SystemCall(ItemId::root("pour")), "_pour", plain(POUR)),
         routine(Runtime::SystemCall(ItemId::root("report")), "_report", plain(REPORT)),
@@ -114,19 +117,15 @@ fn input_bounds() -> Definition
     Definition::new(declaration, Contents::Zeroed(48, 8))
 }
 
-/// A process starts with no memory but its code. So this asks for the pages, and crashes if it can't have them. The pages
-/// come blank. What `main` returns is the process's exit status.
+/// The process's memory is blank behind its code. What `main` returns is the process's exit status.
 ///
 /// Compiled code keeps its stack's limit in `r15`, below which there are `reserve` bytes for code that doesn't check
 /// it. In `r14` it has the distance to its thread's copy of the thread locals, which is 0 since the one thread uses the
 /// original.
-fn start(main: Symbol, pages: i32, top: i32, tables: u64, reserve: i32) -> Code
-    ensures { Meets result (spec.StartCode main tables pages top reserve) }
+fn start(main: Symbol, top: i32, tables: u64, reserve: i32) -> Code
+    ensures { Meets result (spec.StartCode main tables top reserve) }
 {
     let mut asm = Assembler::new();
-    let failed = asm.new_label();
-    let to_failed = failed.label();
-    allocate_pages(&mut asm, pages, to_failed);
     find_stack(&mut asm, top);
     asm.emit(MovAbs(R12, 0)); // No thread asks for the default size of a stack.
     record_settings(&mut asm, tables);
@@ -134,27 +133,7 @@ fn start(main: Symbol, pages: i32, top: i32, tables: u64, reserve: i32) -> Code
     run_main(&mut asm, main, reserve);
     ask(&mut asm, EXIT);
     asm.emit(Ret);
-    asm.bind(failed);
-    ask(&mut asm, CRASH);
-    asm.emit(Ret);
     asm.finish_short()
-}
-
-/// Asks for the lowest page first.
-fn allocate_pages(asm: &mut Assembler, pages: i32, failed: Label)
-    requires { IsMade asm.old failed }
-    ensures appends { Appends asm.old asm.new (spec.AllocatesPages pages failed) }
-    ensures settles { SettlesWithin asm.old asm.new 256 }
-{
-    asm.emit(Mov(Rbp, Imm(0)));
-    let next = asm.label_here();
-    asm.emit(Mov(Rdi, Reg(Rbp)));
-    ask(asm, ALLOCATE);
-    asm.emit(Alu(Cmp, Rax, Imm(0)));
-    asm.jump(JumpIf(Condition::NotEqual), failed);
-    asm.emit(Alu(Add, Rbp, Imm(1)));
-    asm.emit(Alu(Cmp, Rbp, Imm(pages)));
-    asm.jump(JumpIf(Condition::NotEqual), next);
 }
 
 /// Leaves the stack's lowest address in `r13`.
@@ -253,6 +232,7 @@ fn receive() -> Code
     let done = asm.new_label();
     let to_done = done.label();
     asm.emit(Mov(R11, Reg(Rdx)));
+    asm.emit(Mov(Rdx, Imm(0))); // It waits for no child.
     ask(&mut asm, RECEIVE);
     asm.emit(Alu(Cmp, Rax, Imm(511)));
     asm.jump(JumpIf(Condition::Above), to_done);

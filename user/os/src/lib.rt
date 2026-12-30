@@ -5,11 +5,13 @@
 //! Each contract says which call was made, and what comes of the kernel's answer to it. No call is sure to return, as some
 //! wait for another process.
 //!
-//! `allocate` and `free` aren't here. The compiler has a program's memory all there from the start, so a page that comes or
-//! goes later has no owner in a contract yet.
+//! A program can allocate pages for a child, but not for itself. The compiler has a program's memory all there from the
+//! start, so a page that comes or goes later has no owner in a contract yet.
 
 #![targets("x86_64-linux")]
 #![never_panics]
+
+ghost { from Prim.Native.Nat use ◌<◌ };
 
 /// A place in the process's table of ends.
 #[derive(Clone, Copy)]
@@ -18,7 +20,7 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Its bit in an `Estate`
+    /// Its bit in a `Gift`
     #[total]
     pub fn bit(self) -> usize
         ensures { result ≡ specs.bit_of self }
@@ -40,7 +42,7 @@ pub struct Right {
 }
 
 impl Right {
-    /// Its bit in an `Estate`
+    /// Its bit in a `Gift`
     #[total]
     pub fn bit(self) -> usize
         ensures { result ≡ specs.right_bit self }
@@ -78,23 +80,28 @@ pub enum Arrival {
     Ringing { at: Right },
 }
 
-/// What a program may give a process that it makes.
+/// What a child may use or give away.
 #[derive(Clone, Copy)]
-pub struct Estate {
-    /// The bits of its handles, which it has at the same places. Whoever gives a handle no longer has it.
+pub struct Budget {
+    /// Of 2 MiB each
+    pub pages: usize,
+    /// How many channels and processes it may make
+    pub slots: usize,
+}
+
+/// What a program gives to a child, by their bits. The child gets all that at the same places, unless it has something there.
+#[derive(Clone, Copy)]
+pub struct Gift {
+    /// Whoever gives a handle no longer has it.
     pub handles: usize,
-    /// How many pages the child may have,
-    pub page_budget: usize,
-    /// and how many channels and processes it may make.
-    pub slot_budget: usize,
-    /// The bits of its rights, which it has at the same places. They come back when it has ended.
+    /// These come back when the child has ended.
     pub rights: usize,
 }
 
 /// A message's four words.
 type Letter = [u8; 32];
 
-/// As many bytes as one of the machine's pages, and at the start of one, which is how `load` and `fill` want them.
+/// As many bytes as one of the compiler's pages. None of the machine's ends within it, which is how `put` and `fill` want them.
 #[derive(Clone, Copy)]
 #[repr(align(4096))]
 pub struct Page {
@@ -173,21 +180,39 @@ pub fn connect() -> Result<(Handle, Handle), Refusal>
     Ok((Handle { place: number % 16 }, Handle { place: number / 16 }))
 }
 
-/// Makes this the page at that place of the code that the next child is to run.
-pub fn load(place: usize, page: &Page) -> Result<(), Refusal>
-    always io { specs.Own (specs.Loads place page.now.bytes io.old) io.log }
-    ensures io { (it : specs.Loads place page.now.bytes io.old io.new) × (result ≡ specs.done it.call) }
+/// Makes a process. It has no memory yet, and stands still until `start`.
+pub fn spawn(budget: Budget) -> Result<Child, Refusal>
+    always io { specs.Own (specs.Spawns budget io.old) io.log }
+    ensures io { (it : specs.Spawns budget io.old io.new) × (result ≡ specs.spawned it.call) }
+    ensures few { elim result [ Ok child ↦ child.place < 2 ^ 63 | Err _ ↦ ⊤ ] }
 {
-    settled(give_page(place, &page.bytes))
+    let number = check(make_child(budget.pages, budget.slots))?;
+    Ok(Child { place: number })
 }
 
-/// Makes a process that runs what has been loaded.
-pub fn spawn(estate: Estate) -> Result<Child, Refusal>
-    always io { specs.Own (specs.Spawns estate io.old) io.log }
-    ensures io { (it : specs.Spawns estate io.old io.new) × (result ≡ specs.spawned it.call) }
+/// Gives a child that stands still a blank page of 2 MiB, at that place of its memory. The child's budget pays for it.
+pub fn allocate(child: Child, place: usize) -> Result<(), Refusal>
+    requires { child.place < 2 ^ 63 }
+    always io { specs.Own (specs.Allocates child place io.old) io.log }
+    ensures io { (it : specs.Allocates child place io.old io.new) × (result ≡ specs.done it.call) }
 {
-    let number = check(start(estate.handles, estate.rights, estate.page_budget, estate.slot_budget))?;
-    Ok(Child { place: number })
+    settled(give_memory(child.place + 1, place))
+}
+
+/// Copies a page to a child that stands still, to this address there.
+pub fn put(child: Child, address: usize, page: &Page) -> Result<(), Refusal>
+    always io { specs.Own (specs.Puts child address page.now.bytes io.old) io.log }
+    ensures io { (it : specs.Puts child address page.now.bytes io.old io.new) × (result ≡ specs.done it.call) }
+{
+    settled(give_page(child.place, address, &page.bytes))
+}
+
+/// Has a child run that stood still. From now on it is on its own, with this.
+pub fn start(child: Child, gift: Gift) -> Result<(), Refusal>
+    always io { specs.Own (specs.Starts child gift io.old) io.log }
+    ensures io { (it : specs.Starts child gift io.old io.new) × (result ≡ specs.done it.call) }
+{
+    settled(let_run(child.place, gift.handles, gift.rights))
 }
 
 /// Waits until the child has ended.
@@ -360,29 +385,56 @@ fn open_channel() -> isize
     unsafe { raw_connect() }
 }
 
-fn give_page(place: usize, page: &[u8; 4096]) -> isize
+fn make_child(pages: usize, slots: usize) -> isize
     panics_only_if { ⊥ }
-    spec { λ run. limited_to (λ _ _ _. specs.calls_only specs.load_name) this-clauses run }
-    always io { specs.Own (specs.Adds (specs.sending_page specs.load_name [ place ] page.now []) io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.calls_only specs.spawn_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.spawn_name [ pages, slots ]) io.old) io.log }
     ensures io {
-        (it : specs.Adds (specs.sending_page specs.load_name [ place ] page.now []) io.old io.new)
+        (it : specs.Adds (specs.asking specs.spawn_name [ pages, slots ]) io.old io.new)
         × (result ≡ it.call.result)
     }
 {
-    unsafe { raw_load(place, &raw const *page as *const u8) }
+    unsafe { raw_spawn(pages, slots) }
 }
 
-/// It gives no pages away, as they are the compiler's.
-fn start(handles: usize, rights: usize, pages: usize, slots: usize) -> isize
+/// 0 would be the program itself.
+fn give_memory(who: usize, place: usize) -> isize
+    requires { 0 < who }
     panics_only_if { ⊥ }
-    spec { λ run. limited_to (λ _ _ _ _ _. specs.calls_only specs.spawn_name) this-clauses run }
-    always io { specs.Own (specs.Adds (specs.asking specs.spawn_name [ handles, 0, rights, pages, slots ]) io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.calls_only specs.allocate_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.allocate_name [ who, place ]) io.old) io.log }
     ensures io {
-        (it : specs.Adds (specs.asking specs.spawn_name [ handles, 0, rights, pages, slots ]) io.old io.new)
+        (it : specs.Adds (specs.asking specs.allocate_name [ who, place ]) io.old io.new)
         × (result ≡ it.call.result)
     }
 {
-    unsafe { raw_spawn(handles, 0, rights, pages, slots) }
+    unsafe { raw_allocate(who, place) }
+}
+
+fn give_page(child: usize, address: usize, page: &[u8; 4096]) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.calls_only specs.put_name) this-clauses run }
+    always io {
+        specs.Own (specs.Adds (specs.sending_page specs.put_name [ child, address ] page.now [ 4096 ]) io.old) io.log
+    }
+    ensures io {
+        (it : specs.Adds (specs.sending_page specs.put_name [ child, address ] page.now [ 4096 ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_put(child, address, &raw const *page as *const u8, 4096) }
+}
+
+fn let_run(child: usize, handles: usize, rights: usize) -> isize
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.calls_only specs.start_name) this-clauses run }
+    always io { specs.Own (specs.Adds (specs.asking specs.start_name [ child, 0, handles, rights ]) io.old) io.log }
+    ensures io {
+        (it : specs.Adds (specs.asking specs.start_name [ child, 0, handles, rights ]) io.old io.new)
+        × (result ≡ it.call.result)
+    }
+{
+    unsafe { raw_start(child, 0, handles, rights) }
 }
 
 fn await_end(child: usize) -> isize
@@ -481,11 +533,17 @@ unsafe fn raw_close(handle: usize) -> isize;
 #[system_call = "connect"]
 unsafe fn raw_connect() -> isize;
 
-#[system_call = "load"]
-unsafe fn raw_load(place: usize, page: *const u8) -> isize;
-
 #[system_call = "spawn"]
-unsafe fn raw_spawn(handles: usize, given: usize, rights: usize, pages: usize, slots: usize) -> isize;
+unsafe fn raw_spawn(pages: usize, slots: usize) -> isize;
+
+#[system_call = "allocate"]
+unsafe fn raw_allocate(who: usize, place: usize) -> isize;
+
+#[system_call = "put"]
+unsafe fn raw_put(child: usize, address: usize, page: *const u8, count: usize) -> isize;
+
+#[system_call = "start"]
+unsafe fn raw_start(child: usize, watched: usize, handles: usize, rights: usize) -> isize;
 
 #[system_call = "wait"]
 unsafe fn raw_wait(child: usize) -> isize;

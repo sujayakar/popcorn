@@ -1,0 +1,94 @@
+-- Accesses in pieces, as vector instructions make them: each piece lies in the program's pages.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Linear
+use Ring3.Stays.{Each, World, bind_ok}
+use Ring3.Storing
+use Ring3.Storing.{Lands}
+use Ring3.Trees
+use X86.Base.Address.{Loc}
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{Bool, List, Nat}
+use X86.Machine.Memory.{StoreKind}
+use X86.Sem.Interleave.{Prog-interleaveAll, Prog-shuffle}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, Piece}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem}
+use X86.Std.List
+use X86.Syntax.Operand.{Masking, Writemask}
+
+module _ {w : World} where
+  pub loadPieces_ok : {n : Nat} {ps : List Piece} {p : Bits n → Type 0}
+      → Each (Lands w.own) ps
+      → ((v : Bits n) → p v)
+      → Safe w (Sem.lift (Physical.loadPieces n ps)) p
+  loadPieces_ok {n} {ps} mine h =
+      Acts.lift_ok (Linear.loadPieces_ok n ps (Trees.each_by ps (λ x. Linear.reads x.loc) mine) h)
+
+  pub storePieces_ok :
+      {n : Nat} {kind : StoreKind} {v : Bits n} {ps : List Piece} {p : Unit → Type 0}
+      → Each (Lands w.own) ps
+      → p tt
+      → Safe w (Sem.lift (Physical.storePieces kind v ps)) p
+  storePieces_ok mine h = Acts.lift_ok (Storing.storePieces_ok _ _ _ mine h)
+
+  pub unordered_ok :
+      {cpu : CpuModel} {atomicity : Atomicity} {isStore : Bool} {d : Choice} {ps : List Piece}
+      {p : List Piece → Type 0}
+      → Each (Lands w.own) ps
+      → ((qs : List Piece) → Each (Lands w.own) qs → p qs)
+      → Safe w (Sem.lift (Physical.unordered cpu atomicity isStore d ps)) p
+  unfolding Physical.unordered
+  unordered_ok {ps} mine h = Acts.lift_ok (bind_ok _ (
+        Trees.mapM_ok {Q = Each (Lands w.own)} ps
+          (λ piece q lands then_. Storing.split_ok _ _ _ piece lands then_) mine
+          λ parts all. Trees.shuffle_ok _ _ (Trees.flattened parts all) h))
+
+  pub shuffle_ok : {α : Type 0} {d : Choice} {xs : List α} {p : List α → Type 0}
+      → ((ys : List α) → p ys)
+      → Safe w (Sem.lift (Prog-shuffle d xs)) p
+  shuffle_ok {xs} h = Acts.lift_ok (
+      Trees.shuffle_ok {P = λ _. Unit {0}} _ xs (Trees.every xs λ _. tt) λ ys _. h ys)
+
+  pub mapM_pieces : {α : Type 0} {f : α → Sem Piece} {xs : List α} {p : List Piece → Type 0}
+      → ((x : α) → Safe w (f x) (Lands w.own))
+      → ((ps : List Piece) → Each (Lands w.own) ps → p ps)
+      → Safe w (Sem.mapM f xs) p
+  mapM_pieces {xs} each h =
+      Acts.mapM_ok {P = λ _. Unit {0}} {Q = Lands w.own} xs
+        (λ x q _ then_. Acts.weaken then_ (each x)) (Trees.every xs λ _. tt) h
+
+  -- One place, as the source of many lanes.
+  pub copies_ok : {α : Type 0} {offset : α → Nat} {loc : Loc} {xs : List α}
+      → Each w.own loc
+      → Each (Lands w.own) (List.map (λ i. record { offset = offset i; loc = loc }) xs)
+  copies_ok mine = Trees.every_mapped λ _. mine
+
+  -- The same computation many times over, in any order.
+  pub repeated_ok :
+      {α β γ : Type 0} {m : Sem α} {xs : List β} {f : List α → Sem γ} {p : γ → Type 0}
+      → Safe w m (λ _. Unit {0})
+      → ((ys : List α) → Safe w (f ys) p)
+      → Safe w
+          (Sem.◌>>=◌ (Sem.detach m)
+            λ once. Sem.◌>>=◌ (Sem.lift (Prog-interleaveAll (List.map (λ _. once) xs))) f)
+          p
+  repeated_ok {xs} each h = Acts.then_ok (
+      Acts.detach_ok each λ t fine. Acts.then_ok (Acts.lift_ok (
+          Trees.interleaveAll_ok _ (Trees.every_mapped {xs = xs} λ _. fine) λ ys _. h ys)))
+
+  -- A memory operand is accessed whole, or by the lanes that a mask leaves.
+  pub masking_ok :
+      {α : Type 0} {m : Masking} {x : Sem α} {f g : Writemask → Sem α} {p : α → Type 0}
+      → Safe w x p
+      → ((k : Writemask) → Safe w (f k) p)
+      → ((k : Writemask) → Safe w (g k) p)
+      → Safe w (elim m [ Masking.none ↦ x | Masking.merge k ↦ f k | Masking.zero k ↦ g k ]) p
+  masking_ok {m = Masking.none} whole _ _ = whole
+  masking_ok {m = Masking.merge k} _ merged _ = merged k
+  masking_ok {m = Masking.zero k} _ _ zeroed = zeroed k
+
+  pub ruleset pieces = (masking_ok, repeated_ok, loadPieces_ok, storePieces_ok, unordered_ok, shuffle_ok, mapM_pieces, copies_ok)

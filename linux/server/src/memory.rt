@@ -1,0 +1,185 @@
+//! What a program has in its memory, and how the server gets at that.
+//!
+//! The kernel copies between the server and a program that stands still. It gives memory in pages of 2 MiB, and the server
+//! deals it out to the program in pages of 4 KiB.
+
+use crate::errors::{EFAULT, ENAMETOOLONG, ENOMEM, Stop, fail};
+use os::{Child, FRAME, FRAMES, PAGE, PLACES, SCRATCH, START};
+
+/// The end of what a program can have.
+pub const END: u64 = (START + PLACES * PAGE) as u64;
+
+/// Which of its places have a page.
+#[derive(Clone, Copy)]
+pub struct Map {
+    bits: [u64; PLACES / 64],
+}
+
+impl Map {
+    pub fn new() -> Map {
+        Map { bits: [0; PLACES / 64] }
+    }
+
+    pub fn has(&self, place: usize) -> bool {
+        place < PLACES && (self.bits[place / 64] >> (place % 64)) & 1 == 1
+    }
+
+    fn add(&mut self, place: usize) {
+        self.bits[place / 64] |= 1 << (place % 64);
+    }
+
+    fn remove(&mut self, place: usize) {
+        self.bits[place / 64] &= !(1 << (place % 64));
+    }
+
+    pub fn is_empty(&self, from: usize, to: usize) -> bool {
+        (from..to).all(|place: usize| !self.has(place))
+    }
+
+    /// So many empty places in a row, as high as there are below `top`, but not below `bottom`.
+    pub fn find(&self, count: usize, bottom: usize, top: usize) -> Option<usize> {
+        let mut place = top;
+        let mut free = 0;
+        while place > bottom {
+            place -= 1;
+            if self.has(place) {
+                free = 0;
+            } else {
+                free += 1;
+                if free == count {
+                    return Some(place);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A program's memory: the process that has it, and the server's list of what is there.
+pub struct Memory {
+    pub child: Child,
+    pub map: Map,
+    /// Which of the kernel's pages it has.
+    frames: [bool; FRAMES],
+    /// Places that aren't blank, though they may be free again.
+    used: Map,
+}
+
+pub fn place_of(address: u64) -> Result<usize, Stop> {
+    if address < START as u64 || address >= END {
+        return fail(EFAULT);
+    }
+    Ok((address as usize - START) / PAGE)
+}
+
+pub fn address_of(place: usize) -> u64 {
+    (START + PAGE * place) as u64
+}
+
+impl Memory {
+    pub fn new(child: Child) -> Memory {
+        Memory { child, map: Map::new(), frames: [false; FRAMES], used: Map::new() }
+    }
+
+    /// Whether the program has all of this.
+    fn check(&self, address: u64, count: usize) -> Result<(), Stop> {
+        if count > 0 {
+            let last = place_of(address.saturating_add(count as u64 - 1))?;
+            for place in place_of(address)?..last + 1 {
+                if !self.map.has(place) {
+                    return fail(EFAULT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the program's memory from this address on.
+    pub fn read(&self, from: u64, into: &mut [u8]) -> Result<(), Stop> {
+        self.check(from, into.len())?;
+        if self.child.read(from, into) { Ok(()) } else { fail(EFAULT) }
+    }
+
+    pub fn write(&mut self, to: u64, from: &[u8]) -> Result<(), Stop> {
+        self.check(to, from.len())?;
+        if self.child.write(to, from) { Ok(()) } else { fail(EFAULT) }
+    }
+
+    pub fn read_word(&self, from: u64) -> Result<u64, Stop> {
+        let mut bytes = [0; 8];
+        self.read(from, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Reads up to a zero, which isn't counted.
+    pub fn read_text(&self, from: u64, into: &mut [u8]) -> Result<usize, Stop> {
+        let mut done = 0;
+        while done < into.len() {
+            let address = from.wrapping_add(done as u64);
+            let count = (PAGE - address as usize % PAGE).min(into.len() - done).min(256);
+            self.read(address, &mut into[done..done + count])?;
+            for i in done..done + count {
+                if into[i] == 0 {
+                    return Ok(i);
+                }
+            }
+            done += count;
+        }
+        fail(ENAMETOOLONG)
+    }
+
+    /// Adds a blank page.
+    pub fn add_blank(&mut self, place: usize) -> Result<(), Stop> {
+        if place >= PLACES {
+            return fail(ENOMEM);
+        }
+        let frame = place * PAGE / FRAME;
+        if !self.frames[frame] {
+            if !self.child.allocate(frame) {
+                return fail(ENOMEM);
+            }
+            self.frames[frame] = true;
+        }
+        if self.used.has(place) {
+            self.child.write(address_of(place), &[0; PAGE]);
+        }
+        self.used.add(place);
+        self.map.add(place);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, place: usize) {
+        if self.map.has(place) {
+            self.map.remove(place);
+        }
+    }
+
+    /// Moves that page to a place that has a blank one, or none yet.
+    pub fn relocate(&mut self, from: usize, to: usize) -> Result<(), Stop> {
+        let mut page = [0; PAGE];
+        self.read(address_of(from), &mut page)?;
+        self.remove(from);
+        self.add_blank(to)?;
+        self.write(address_of(to), &page)
+    }
+
+    /// Gives `other`, which is new, a copy of each page. `scratch` is for what is on its way.
+    pub fn copy_to(&self, scratch: &mut [u8; SCRATCH], other: &mut Memory) -> Result<(), Stop> {
+        let mut place = 0;
+        while place < PLACES {
+            let first = place;
+            while place < PLACES && self.map.has(place) && (place - first) * PAGE < SCRATCH {
+                other.add_blank(place)?;
+                place += 1;
+            }
+            if place == first {
+                place += 1;
+                continue;
+            }
+            let bytes = &mut scratch[..(place - first) * PAGE];
+            self.read(address_of(first), bytes)?;
+            other.write(address_of(first), bytes)?;
+        }
+        Ok(())
+    }
+}

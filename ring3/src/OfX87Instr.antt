@@ -1,0 +1,397 @@
+-- What user code may do with X86.Insn.X87.X87Instr.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Stays.{World}
+use Ring3.OfX87Arithmetic
+use Ring3.OfX87Environment
+use Ring3.OfX87LoadStore
+use Ring3.OfX87Wait
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
+use Ring3.OfX87Stack
+use X86.Init.{none, some, Option}
+use X86.Sem.Sem.{Sem}
+use X86.Insn.X87.X87Instr
+use X86.Arith.Extended
+use X86.Arith.Extended.{X87Value, X87Value-isInfinite, X87Value-isZero, indefinite}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{ExactResult, FloatValue}
+use X86.Arith.Scalar.{Cond-holds}
+use X86.Arith.Series
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up-bits}
+use X86.Base.Table
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{
+  dataPointerLost, denormalLoadStops, fcomiClearsC1, fcomiKeepsFlags, unsetCodesFree,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Option, [], false, id, none, some, true, !◌, if◌then◌else◌, ◌#◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{effectiveAddress, locateMem, readMem, writeGpr}
+use X86.Insn.X87.Arithmetic.{
+  FpremOp-remainder, Trigonometric-run, X87Op-run, adjustTop, approximatedTwo, changeSign,
+  compareTop, computeInto, execF2xm1, execFxam, execFyl2xp1, roundToWhole, setCodes,
+}
+use X86.Insn.X87.Environment.{execFninit, restoreX87, saveX87}
+use X86.Insn.X87.LoadStore.{
+  StMem-loaded, StMem-value, StMem-writeTop, X87Constant-value, writeConverted,
+}
+use X86.Insn.X87.Stack.{
+  Pop-run, beforePush, chosenPrecision, computeOne, copySt, freeSt, fullPrecision, moveTop,
+  operandStops, popSt, pushSt, readSt, setC1, setX87, setX87Status, stoppable, storeStops,
+  undefineAllCodes, undefineC3C0, undefineC3C2C0, valueSt, withOwnExceptions, writeSt, x87,
+}
+use X86.Insn.X87.Wait.{x87Wait}
+use X86.Sem.Access.{store}
+use X86.Sem.Registers.{setFlags}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBits, cpu, pure, quirk, regs, startRegs, unlessShownIf, when, whenShown, whenShownIf,
+  ◌>>=◌, ◌>>◌,
+}
+use X86.State.Mxcsr.{FloatException, RoundMode}
+use X86.State.Regs
+use X86.State.Regs.{Gpr}
+use X86.State.Segment.{Selector-toBits}
+use X86.State.Translation.{AccessKind}
+use X86.State.X87
+use X86.State.X87.{X87Control-ofBits, X87Control-toBits, st0, st1}
+use X86.Std.BitVec
+use X86.Syntax.Operand.{Address, Cond}
+use X86.Syntax.Operand.Cond.{
+  above, aboveOrEqual, below, belowOrEqual, equal, notEqual, parityEven, parityOdd,
+}
+use X86.Syntax.Simd.CompareKind.{quiet, signaling}
+use X86.Syntax.X87Instr.{X87Cond, X87Format, X87Instr, X87Numeric}
+use X86.Syntax.X87Instr.StMem.{mem, reg}
+use X86.Syntax.X87Instr.X87Cond.{
+  below, belowOrEqual, equal, notBelow, notBelowOrEqual, notEqual, notUnordered, unordered,
+}
+use X86.Syntax.X87Instr.X87Instr.{
+  fdisi, feni, fldcw, fldenv, fnclex, fninit, fnsave, fnstcw, fnstenv, fnstsw, frstor, fsetpm,
+  fwait, numeric,
+}
+use X86.Syntax.X87Instr.X87Numeric.{
+  arithSt0, arithSti, f2xm1, fabs, fchs, fcmov, fcom, fcomi, fcompp, fdecstp, ffree, fincstp,
+  fisttp, fld, fldConst, fnop, fpatan, fprem, frndint, fscale, fsqrt, fst, fstp, fstpnce, ftst,
+  fucom, fxam, fxch, fxtract, fyl2x, fyl2xp1, trigonometric,
+}
+
+module _ {world : World} where
+  -- What an instruction does with two registers, if both are there.
+  pub both_ok : {A : Type 0} {a b : Option A} {u : Sem Unit} {f : A → A → Sem Unit}
+      {p : Unit → Type 0}
+      → Safe world u p
+      → ((x y : A) → Safe world (f x y) p)
+      → Safe world
+          (elim a as (λ _. Option A → Sem Unit) [
+            | none ↦ λ _. u
+            | some x ↦ λ b'. elim b' as (λ _. Sem Unit) [ none ↦ u | some y ↦ f x y ]
+          ] b)
+          p
+  both_ok {a = none} h _ = h
+  both_ok {a = some x} {b = none} h _ = h
+  both_ok {a = some x} {b = some y} _ h = h x y
+
+  pub clearOtherFlags_ok : {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.clearOtherFlags) p
+  unfolding X87Instr.clearOtherFlags
+  clearOtherFlags_ok h = search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok) depth 40 fits 6000
+
+  pub pushLoaded_ok : {x : Bits 80} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.pushLoaded x) p
+  unfolding X87Instr.pushLoaded
+  pushLoaded_ok h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok)
+        depth 40 fits 6000
+
+  pub popTwice_ok : {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.popTwice) p
+  unfolding X87Instr.popTwice
+  popTwice_ok h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok) depth 40 fits 6000
+
+  pub X87Numeric-exec_ok : {x1 : X87Numeric} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.X87Numeric-exec x1) p
+  unfolding X87Instr.X87Numeric-exec
+  X87Numeric-exec_ok {x1 = (fld src)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fldConst c)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fst dst)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fstp dst)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fstpnce i)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fisttp size a)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fxch i)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fcmov cond i)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (arithSt0 op src)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (arithSti op dst after)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fcom src after)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fucom src after)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fcompp kind)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fcomi kind src after)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = ftst} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fxam} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (fprem op)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fscale} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fabs} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fchs} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fsqrt} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = frndint} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fxtract} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (trigonometric op)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fpatan} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = f2xm1} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fyl2x} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fyl2xp1} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = (ffree i after)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fincstp} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fdecstp} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+  X87Numeric-exec_ok {x1 = fnop} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok) depth 40 fits 6000
+
+  pub X87Numeric-clearCodes_ok : {x1 : X87Numeric} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.X87Numeric-clearCodes x1) p
+  unfolding X87Instr.X87Numeric-clearCodes
+  X87Numeric-clearCodes_ok {x1 = (fcmov _ _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok) depth 40 fits 6000
+  X87Numeric-clearCodes_ok {x1 = fnop} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok) depth 40 fits 6000
+  X87Numeric-clearCodes_ok {x1 = (fcomi _ _ _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok) depth 40 fits 6000
+  X87Numeric-clearCodes_ok {x1 = (fprem _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok) depth 40 fits 6000
+  X87Numeric-clearCodes_ok {x1 = (trigonometric _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok) depth 40 fits 6000
+  X87Numeric-clearCodes_ok h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok) depth 40 fits 6000
+
+  pub mayUndefine_ok : {codes : Sem Unit} {p : Unit → Type 0}
+      → ((q : Unit → Type 0) → q tt → Safe world codes q)
+      → p tt
+      → Safe world (X87Instr.mayUndefine codes) p
+  unfolding X87Instr.mayUndefine
+  mayUndefine_ok h0 h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok) depth 40 fits 6000
+
+  pub X87Numeric-undefineCodes_ok : {x1 : X87Numeric} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.X87Numeric-undefineCodes x1) p
+  unfolding X87Instr.X87Numeric-undefineCodes
+  X87Numeric-undefineCodes_ok {x1 = (fcom _ _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = (fucom _ _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = (fcompp _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = (fcomi _ _ _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = ftst} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = fxam} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = (fprem _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = (trigonometric _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = (ffree _ _)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok {x1 = fnop} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+  X87Numeric-undefineCodes_ok h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok) depth 40 fits 6000
+
+  pub recordData_ok : {x1 : Option Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.recordData x1) p
+  unfolding X87Instr.recordData
+  recordData_ok {x1 = (some a)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok) depth 40 fits 6000
+  recordData_ok {x1 = none} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok) depth 40 fits 6000
+
+  pub recordInstruction_ok : {opcode : Bits 11} {«data» : Option Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.recordInstruction opcode «data») p
+  unfolding X87Instr.recordInstruction
+  recordInstruction_ok {«data» = «data»} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok) depth 40 fits 6000
+
+  pub exec_ok : {x1 : X87Instr} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.exec x1) p
+  unfolding X87Instr.exec
+  exec_ok {x1 = (numeric opcode i)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fldcw src)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fnstcw dst)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fnstsw (some dst))} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fnstsw none)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fldenv layout src)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fnstenv layout dst)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (frstor layout src)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = (fnsave layout dst)} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = fninit} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = fnclex} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = fwait} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = feni} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = fdisi} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+  exec_ok {x1 = fsetpm} h =
+      search (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok) depth 40 fits 6000
+
+  pub run_ok : {i : X87Instr} {p : Unit → Type 0}
+      → p tt
+      → Safe world (X87Instr.run i) p
+  unfolding X87Instr.run
+  run_ok h = search
+      (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok, exec_ok) depth 40 fits 6000
+
+  pub ruleset rules =
+      (OfX87Arithmetic.rules,OfX87LoadStore.own,OfX87Environment.own,OfX87Wait.own, both_ok, clearOtherFlags_ok,
+        pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok, mayUndefine_ok,
+          X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok, exec_ok, run_ok)
+
+  pub ruleset own =
+      (both_ok, clearOtherFlags_ok, pushLoaded_ok, popTwice_ok, X87Numeric-exec_ok, X87Numeric-clearCodes_ok,
+        mayUndefine_ok, X87Numeric-undefineCodes_ok, recordData_ok, recordInstruction_ok, exec_ok, run_ok)

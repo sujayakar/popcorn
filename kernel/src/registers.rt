@@ -3,15 +3,14 @@
 //! It asks with `ud2`, an instruction that always traps. `rax` has the call's number, and rdi, rsi, rdx, r10, r8 and r9
 //! have what else it says. The answer is a number in `rax`. A message that it receives is in the last four of those.
 
-use crate::image::{R8, R9, R10, RAX, RDI, RDX, REGISTERS, RIP, RSI, RSP, START, TOP, VECTOR};
+use crate::image::{
+    MXCSR, R8, R9, R10, RAX, RDI, RDX, RIP, RSI, RSP, START, TOP, VECTOR, X87, put_word, word_in,
+};
+use os::session::REGISTERS;
 use system::asking::{Answer, Ask, BYTES};
-use system::passing::PLACES;
-use system::process::{Budget, Ending, Estate};
+use system::process::{Budget, Ending, Gift};
 
 ghost { from native.List use take };
-
-/// Where the pages of its memory start, one after another.
-const PAGES: u64 = 0x802_0000;
 
 /// The trap of an undefined instruction.
 const CALL: u64 = 6;
@@ -21,39 +20,41 @@ const TIMER: u64 = 32;
 
 #[derive(Clone, Copy)]
 pub struct Registers {
-    /// As its image has them.
-    pub words: [u64; REGISTERS],
+    /// As the boot stub has them.
+    pub bytes: [u8; REGISTERS],
 }
 
 impl Registers {
-    /// It starts at the first byte of its code. It has no stack but its own memory.
+    /// It starts at the first byte of its memory, and its stack is at the end of its first page.
     pub fn starting() -> Registers
-        ensures { specs.seen result ≡ specs.starting }
+        ensures { result.bytes ≡ specs.first_bytes }
     {
-        let mut it = Registers { words: [0; REGISTERS] };
-        it.set(RSP, TOP);
-        it.set(RIP, START);
+        let mut it = Registers { bytes: [0; REGISTERS] };
+        it.set(MXCSR, 0x1f80);
+        it.set(X87, 0x37f);
+        it.set(RSP, TOP as u64);
+        it.set(RIP, START as u64);
         it.set(VECTOR, TIMER);
         it
     }
 
     pub fn word(&self, at: usize) -> u64
-        requires { at < 22 }
-        ensures { result ≡ specs.words_of self.now.words at }
+        requires { at < 128 }
+        ensures { result ≡ specs.seen self.now at }
     {
-        self.words[at]
+        word_in(&self.bytes, at)
     }
 
     fn set(&mut self, at: usize, value: u64)
-        requires { at < 22 }
+        requires { at < 128 }
         ensures { specs.HasSet at value self.old self.new }
     {
-        self.words[at] = value;
+        put_word(&mut self.bytes, at, value);
     }
 
     /// It has trapped, for a call or a fault, and can't go on until the kernel has dealt with that.
     pub fn has_stopped(&self) -> bool
-        ensures { result ≡ not (specs.is_running (specs.words_of self.now.words)) }
+        ensures { result ≡ not (specs.is_running (specs.seen self.now)) }
     {
         self.word(VECTOR) != TIMER
     }
@@ -69,29 +70,23 @@ impl Registers {
         match self.word(RAX) {
             0x10 => {
                 let words = [self.word(RDX), self.word(R10), self.word(R8), self.word(R9)];
-                let passed = match self.word(RSI) {
-                    0 => None,
-                    more => Some((more - 1) as usize),
-                };
+                let passed = or_none(self.word(RSI));
                 Ask::Send { handle: self.word(RDI) as usize, words, passed }
             }
             0x11 => {
                 let handles = (self.word(RDI) % 0x1_0000) as u16;
                 let rights = (self.word(RSI) % 0x1_0000) as u16;
-                Ask::Receive { handles, rights }
+                let children = (self.word(RDX) % 0x1_0000) as u16;
+                Ask::Receive { handles, rights, children }
             }
             0x12 => Ask::Close { handle: self.word(RDI) as usize },
             0x13 => Ask::Connect,
             0x14 => {
-                let handles = (self.word(RDI) % 0x1_0000) as u16;
-                let pages = (self.word(RSI) % 0x1_0000) as u16;
-                let rights = (self.word(RDX) % 0x1_0000) as u16;
-                let budget = Budget { pages: self.word(R10) as usize, slots: self.word(R8) as usize };
-                Ask::Spawn { estate: Estate { pages, handles, rights, budget } }
+                Ask::Spawn { budget: Budget { pages: self.word(RDI) as usize, slots: self.word(RSI) as usize } }
             }
             0x15 => Ask::Wait { child: self.word(RDI) as usize },
-            0x16 => Ask::Allocate { place: self.word(RDI) as usize },
-            0x17 => Ask::Free { place: self.word(RDI) as usize },
+            0x16 => Ask::Allocate { child: or_none(self.word(RDI)), place: self.word(RSI) as usize },
+            0x17 => Ask::Free { child: or_none(self.word(RDI)), place: self.word(RSI) as usize },
             0x18 => Ask::Exit { status: (self.word(RDI) % 0x100) as u8 },
             0x19 => {
                 let count = at_most(4, self.word(RDX));
@@ -104,15 +99,35 @@ impl Registers {
             }
             0x1b => Ask::Split { right: self.word(RDI) as usize, size: self.word(RSI) as usize },
             0x1c => Ask::Stop { child: self.word(RDI) as usize },
-            0x1d => Ask::Load { place: self.word(RDI) as usize, from: page_at(self.word(RSI)) },
-            0x1e => {
-                let place = page_at(self.word(RDX));
-                Ask::Fill { right: self.word(RDI) as usize, offset: self.word(RSI) as usize, place }
+            0x1d => Ask::Put {
+                child: self.word(RDI) as usize,
+                its: self.word(RSI) as usize,
+                mine: self.word(RDX) as usize,
+                count: self.word(R10) as usize,
+            },
+            0x1e => Ask::Fill {
+                right: self.word(RDI) as usize,
+                offset: self.word(RSI) as usize,
+                at: self.word(RDX) as usize,
+            },
+            0x1f => Ask::Pour {
+                right: self.word(RDI) as usize,
+                at: self.word(RSI) as usize,
+                count: at_most(512, self.word(RDX)),
+            },
+            0x20 => Ask::Get {
+                child: self.word(RDI) as usize,
+                its: self.word(RSI) as usize,
+                mine: self.word(RDX) as usize,
+                count: self.word(R10) as usize,
+            },
+            0x21 => {
+                let handles = (self.word(RDX) % 0x1_0000) as u16;
+                let rights = (self.word(R10) % 0x1_0000) as u16;
+                let gift = Gift { handles, rights };
+                Ask::Start { child: self.word(RDI) as usize, watched: self.word(RSI) != 0, gift }
             }
-            0x1f => {
-                let (place, count) = (page_at(self.word(RSI)), at_most(512, self.word(RDX)));
-                Ask::Pour { right: self.word(RDI) as usize, place, count }
-            }
+            0x22 => Ask::Pause { child: self.word(RDI) as usize },
             _ => Ask::Crash,
         }
     }
@@ -145,6 +160,7 @@ fn number_of(answer: Answer) -> u64
         Answer::Received { handle, passed, .. } => (handle as u64).wrapping_mul(32).wrapping_add(or_nothing(passed)),
         Answer::HungUp { handle } => u64::MAX - 511 - handle as u64 % 512,
         Answer::Rang { right } => u64::MAX - 1023 - right as u64 % 512,
+        Answer::Stood { child } => u64::MAX - 1535 - child as u64 % 512,
         Answer::Opened { sender, receiver } => (sender as u64).wrapping_add((receiver as u64).wrapping_mul(16)),
         Answer::Spawned { child } => child as u64,
         Answer::Ended { ending: Ending::Exited { status } } => status as u64,
@@ -152,6 +168,16 @@ fn number_of(answer: Answer) -> u64
         Answer::Ended { ending: Ending::Stopped } => 257,
         Answer::Heard { count, bytes } => first_four(&bytes, count),
         Answer::Placed { right } => right as u64,
+    }
+}
+
+/// A place that a call may have none of: 0 is none.
+fn or_none(word: u64) -> Option<usize>
+    ensures { result ≡ specs.number_or_none word }
+{
+    match word {
+        0 => None,
+        more => Some((more - 1) as usize),
     }
 }
 
@@ -178,16 +204,9 @@ fn first_four(bytes: &[u8; BYTES], count: usize) -> u64
 /// Byte `i` of the first `count`.
 fn byte_or_zero(bytes: &[u8; BYTES], count: usize, i: usize) -> u8
     requires { i < 4 }
-    ensures { result ≡ specs.words_of (take count bytes.now) i }
+    ensures { result ≡ specs.number_at (take count bytes.now) i }
 {
     if i < count { bytes[i] } else { 0 }
-}
-
-/// Which page of a process's memory starts at this address. If none does, that is a place where there never is one.
-fn page_at(address: u64) -> usize
-    ensures { result ≡ specs.page_at address }
-{
-    if address >= PAGES && address % 4096 == 0 { ((address - PAGES) / 4096) as usize } else { PLACES }
 }
 
 fn at_most(limit: u64, count: u64) -> usize

@@ -1,23 +1,24 @@
 -- The table has calls of the signatures that crates suppose.
 
 from KernelCalls.Rows use
-    image_size, in_name, in_row, in_signature, is_a_byte, is_nothing, out_name, out_row, out_signature, port_calls,
-    run_footprint, run_name, run_row, run_signature
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+    adds, in_name, in_row, in_signature, is_a_byte, is_nothing, out_name, out_row, out_signature, port_calls, run_name,
+    run_row, run_signature, run_sizes, updates_all
+from Prim.Native.Nat use suc, zero, ℕ
 from native.Bool use eqb
-from RattleDenotation.Platform use Exchange
+from RattleDenotation.Platform use Buffer, Exchange, Footprint
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Target use Target
 from RattleLanguage.Value use Pointer
 from RattleSpecs.SystemCalls use
-    Argument, HasCallAs, IsAnswer, MayLend, footprint_of, is_defined, operands_of, parameter_of, takes_u32,
-    updates_struct, updating_none, updating_struct, with_u32
+    Argument, HasCallAs, IsAnswer, MayLend, add_arguments, footprint_of, is_defined, no_buffer, operands_of,
+    parameter_of, takes_u32, updates_struct, updating_none, updating_struct, with_u32
 from RattleSep.Operations.Reports {0} use report_signature
 from RattleStatements.Linking.Bare {0} use bare_calls, reports_silently
 from std.Bool use false, true
-from std.List use List, [], map, ◌∷◌
-from std.Option use some
-from std.Path use ap, refl, subst⁻¹, ◌≡◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use map as map_option, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- ## Arguments that are numbers
 
@@ -50,36 +51,84 @@ two_u32 [ first, second ] same =
     let b = is_u32 second (cc only same) in (a.0, b.0, λ i. [ a.1 i, b.1 i ])
 two_u32 (_ ∷ _ ∷ _ ∷ _) never = absurd (cc only never)
 
--- One image, or a null pointer
-data IsImage : List Argument → Type 0 where
-  there : (start : Pointer) → IsImage [ updating_struct start image_size ]
-  missing : IsImage [ updating_none image_size ]
+-- ## Buffers that may be missing
 
-is_image : (it : Argument) → parameter_of it ≡ updates_struct image_size → IsImage [ it ]
-is_image it same =
-    elim it as (λ it. parameter_of it ≡ updates_struct image_size → IsImage [ it ]) [
-      | updating_struct start size ↦ λ same.
-          subst⁻¹ (λ size. IsImage [ updating_struct start size ]) (cc only same) (there start)
-      | updating_none size ↦ λ same.
-          subst⁻¹ (λ size. IsImage [ updating_none size ]) (cc only same) missing
+abbrev IsUpdated : (size : ℕ) → Argument → Type 0
+IsUpdated size it =
+    ((start : Pointer) × (it ≡ updating_struct start size)) ⊎ (it ≡ updating_none size)
+
+is_updated : (size : ℕ) (it : Argument) → parameter_of it ≡ updates_struct size → IsUpdated size it
+is_updated size it same =
+    elim it as (λ it. parameter_of it ≡ updates_struct size → IsUpdated size it) [
+      | updating_struct start _ ↦ λ same. inl (start, ap (updating_struct start) (cc only same))
+      | updating_none _ ↦ λ same. inr (ap updating_none (cc only same))
       | _ ↦ λ never. absurd (cc only never)
     ]
       same
 
-an_image : (arguments : List Argument)
-    → map parameter_of arguments ≡ [ updates_struct image_size ]
-    → IsImage arguments
-an_image [] never = absurd (cc only never)
-an_image [ first ] same = is_image first (cc only same)
-an_image (_ ∷ _ ∷ _) never = absurd (cc only never)
+-- What Rattle adds at the end, this adds at the start.
+abbrev after : Footprint → Footprint → Footprint
+after before it = record {
+  arguments = before.arguments ++ it.arguments;
+  sent = before.sent ++ it.sent;
+  filled = before.filled ++ it.filled;
+}
 
-is_there : (start : Pointer) → 0 < start.address → eqb start.address 0 ≡ false
-is_there start above = grind only above
+abbrev Shown : Target → List ℕ → List Argument → Type 0
+Shown target sizes arguments =
+    (it : Footprint) × (updates_all sizes (operands_of target arguments) ≡ some it)
+    × ((before : Footprint) → add_arguments arguments before ≡ after before it)
 
-run_shows : (target : Target) {arguments : List Argument} → IsImage arguments → MayLend arguments
-    → run_footprint (operands_of target arguments) ≡ some (footprint_of arguments)
-run_shows target (there start) (above, _) = rw (is_there start above.1) refl
-run_shows target missing _ = refl
+-- One more
+mod _ (target : Target) (size : ℕ) (sizes : List ℕ) (rest : List Argument)
+    (others : MayLend rest → Shown target sizes rest) where
+  shows_one : (start : Pointer)
+      → MayLend (updating_struct start size ∷ rest)
+      → Shown target (size ∷ sizes) (updating_struct start size ∷ rest)
+  shows_one start lends =
+      let (it, shown, adds_up) = others lends.1 in
+      let buffer : Buffer = record { start = start; size = size } in
+      let above : eqb start.address 0 ≡ false = let above = lends.0.1 in grind only above in
+      (record { arguments = 1 ∷ it.arguments; sent = buffer ∷ it.sent; filled = buffer ∷ it.filled },
+        ap (map_option (adds buffer)) shown ∙ rw above refl,
+        λ before.
+          let a = append_assoc before.arguments [ 1 ] it.arguments in
+          let s = append_assoc before.sent [ buffer ] it.sent in
+          let f = append_assoc before.filled [ buffer ] it.filled in
+          adds_up _ ∙ λ i. record { arguments = a i; sent = s i; filled = f i })
+
+  shows_none : MayLend rest → Shown target (size ∷ sizes) (updating_none size ∷ rest)
+  shows_none lends =
+      let (it, shown, adds_up) = others lends in
+      (record it { arguments = 0 ∷ it.arguments },
+        ap (map_option (adds (record { start = no_buffer; size = size }))) shown,
+        λ before.
+          let a = append_assoc before.arguments [ 0 ] it.arguments in
+          adds_up _ ∙ λ i. record {
+            arguments = a i;
+            sent = before.sent ++ it.sent;
+            filled = before.filled ++ it.filled;
+          })
+
+shows_all : (target : Target) (sizes : List ℕ) (arguments : List Argument)
+    → map parameter_of arguments ≡ map updates_struct sizes
+    → MayLend arguments
+    → Shown target sizes arguments
+shows_all _ [] [] _ _ = (record { arguments = []; sent = []; filled = [] }, refl,
+  λ before.
+    let a = sym (append-nil before.arguments) in
+    let s = sym (append-nil before.sent) in
+    let f = sym (append-nil before.filled) in
+    λ i. record { arguments = a i; sent = s i; filled = f i })
+shows_all _ [] (_ ∷ _) never _ = absurd (cc only never)
+shows_all _ (_ ∷ _) [] never _ = absurd (cc only never)
+shows_all target (size ∷ sizes) (first ∷ rest) same lends =
+    let others : MayLend rest → Shown target sizes rest = shows_all target sizes rest (cc only same) in
+    let Goal = λ (first : Argument). MayLend (first ∷ rest) → Shown target (size ∷ sizes) (first ∷ rest) in
+    elim (is_updated size first (cc only same)) [
+      | inl (start, is) ↦ subst⁻¹ Goal is (shows_one target size sizes rest others start) lends
+      | inr is ↦ subst⁻¹ Goal is (shows_none target size sizes rest others) lends
+    ]
 
 -- ## The rows
 
@@ -147,7 +196,9 @@ mod _ (target : Target) where
     listed = refl;
     kind = refl;
     loads = λ _ _. (refl, refl);
-    has_footprint = λ arguments same lends _ _ _. run_shows target (an_image arguments same) lends;
+    has_footprint = λ arguments same lends _ _ _.
+        let shown = shows_all target run_sizes arguments same lends in
+        shown.1 ∙ ap some (sym (shown.2 (record { arguments = []; sent = []; filled = [] })));
     accepts = λ _ _. refl;
     stops = refl;
     answers = λ _ call. runs_quietly call call.result;

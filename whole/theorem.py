@@ -259,7 +259,7 @@ def text(theorems, mirs, code, called, game):
         is_init = it == "init"
         numbered_in = "Keeper" if game in KEPT else "OneServer"
         number = '"PopcornUser.Game.init_one"' if is_init else f'"PopcornGames.{numbered_in}.{it}_one"'
-        its_pages = f'("PopcornModel.Programs.paged" {init_code})' if is_init else f'("PopcornWhole.Disk.in_pages" {written[it]})'
+        the_words = init_code if is_init else f'("PopcornWhole.Disk.in_words" {written[it]})'
         its_words = init_code if is_init else written[it]
         # The console is the same in all games, and the driver's init knows of no other program.
         if it == "console":
@@ -273,7 +273,7 @@ def text(theorems, mirs, code, called, game):
         theorem(
             f"{it}_plays",
             [*rattle_is_verified, *built("ulink"), *run_of("ulink", it, written[it])],
-            f'"PopcornWhole.Shows.PlaysAs" ({rules} {programs}) {number} {its_pages}',
+            f'"PopcornWhole.Shows.PlaysAs" ({rules} {programs}) {number} {the_words}',
             f'"PopcornWhole.Shows.{by} {its_limits} {its_code} {its_main} {claim}'
             f" ({_theorem(theorems[it])} {{0}}) {refl(BOOL, FALSE)} {computed} {its_words} {is_program}"
             f' ("Popcorn.{it}_is_right" Wrote rattle {written[it]} ulinks_sizes ulink wrote_ulink {it} wrote_{it}'
@@ -301,6 +301,7 @@ def text(theorems, mirs, code, called, game):
         ],
         f'"Cores.Screen.ShowsOnly" {the_init} {supposed} {says} image',
         f'"PopcornWhole.Shows.{by} {init_code} {" ".join(written[it] for it in others)} image'
+        f' {" ".join(_named(f"{it}_is_program") for it in others)}'
         f" {' '.join(plays)}"
         ' ("Popcorn.image_is_correct" Wrote rattle image klinks_sizes klink wrote_klink kernel wrote_kernel'
         " ran_klink_on_kernel)",

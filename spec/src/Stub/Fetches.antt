@@ -1,0 +1,261 @@
+-- Parts of an instruction that only read: what they return, whatever order their loads run in.
+
+from Microkernel.Confined use is_mine
+from Microkernel.Stub.Evaluate use Mem, shown
+use Microkernel.Stub.Offers
+from Microkernel.Stub.Offers use Finds-it
+use Microkernel.Stub.Pulls
+from Microkernel.Stub.Pulls use Sees
+use Microkernel.Stub.Reads
+from Microkernel.Stub.Reads use Each, reads_attempt, reads_bind, reads_each, reads_pair, reads_weaker, what
+from Microkernel.Stub.Saving use area, here, kernel, located
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Config.Choice use Choice
+from X86.Init use if◌then◌else◌, ◌#◌, ◌<<<◌, ◌==◌, ◌|||◌, eqNat
+use X86.Insn.Xsave.Area
+from X86.Insn.Xsave.Area use loadPart, valueParts
+use X86.Insn.ReadWrite
+from X86.Base.Address use Loc
+use X86.Machine.Request
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Proofs.Unfold
+use X86.Sem.Access
+use X86.Sem.Interleave
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, pure, void, ◌>>=◌, ◌>>◌
+from X86.State.Translation use AccessKind
+from X86.State.Regs use Regs
+from X86.Std.Nat use beq
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.List use range'
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (env : Env) (r : Regs) (m : Mem) where
+  -- The part returns something of which `Q` holds, and leaves the registers as they are.
+  abbrev pub Gets : {A : Type 0} → Sem A → (A → Type 0) → Type 0
+  Gets s Q = Sees m (λ x. (x.1 ≡ r) × Q x.0) (s env r)
+
+  pub gets_bind : {A B : Type 0} (s : Sem A) (k : A → Sem B) (P : A → Type 0) (Q : B → Type 0)
+      → Gets s P
+      → ((x : A) → P x → Gets (k x) Q)
+      → Gets (◌>>=◌ s k) Q
+  unfolding ◌>>=◌
+  gets_bind s k P Q h more =
+      reads_bind (what m) (λ x. (x.1 ≡ r) × P x.0) (λ x. (x.1 ≡ r) × Q x.0) (λ x. k x.0 env x.1)
+        (λ x q. subst (λ s. Sees m (λ x. (x.1 ≡ r) × Q x.0) (k x.0 env s)) (sym q.0) (more x.0 q.1)) (s env r) h
+
+  pub gets_found : {A : Type 0} (s : Sem A) (x : A) → Finds-it env r s x → Gets s (◌≡ x)
+  gets_found s x h =
+      reads_weaker (what m) (◌≡ (x, r)) (λ y. (y.1 ≡ r) × (y.0 ≡ x)) (λ y e. (ap (λ y. y.1) e, ap (λ y. y.0) e)) (s env r)
+        (Offers.to_reads (◌≡ (x, r)) (what m) (s env r) h)
+
+  pub gets_weaker : {A : Type 0} (s : Sem A) (P Q : A → Type 0) → ((x : A) → P x → Q x) → Gets s P → Gets s Q
+  gets_weaker s P Q w h =
+      reads_weaker (what m) (λ x. (x.1 ≡ r) × P x.0) (λ x. (x.1 ≡ r) × Q x.0) (λ x p. (p.0, w x.0 p.1)) (s env r) h
+
+  gets_lift : {A : Type 0} (p : Prog A) (Q : A → Type 0) → Sees m Q p → Gets (Sem.lift p) Q
+  unfolding Sem.lift
+  gets_lift p Q h = reads_bind (what m) Q (λ x. (x.1 ≡ r) × Q x.0) (λ x. Prog.ret (x, r)) (λ x q. (refl, q)) p h
+
+  -- ## Side by side
+
+  -- What is left of a part when its registers are dropped
+  bare : {A : Type 0} → Sem A → Prog A
+  bare s = Prog.bind (s env r) λ x. Prog.ret x.0
+
+  bare_sees : {A : Type 0} (s : Sem A) (Q : A → Type 0) → Gets s Q → Sees m Q (bare s)
+  unfolding bare
+  bare_sees s Q h = reads_bind (what m) (λ x. (x.1 ≡ r) × Q x.0) Q (λ x. Prog.ret x.0) (λ x q. q.1) (s env r) h
+
+  detached : {A : Type 0} (ss : List (Sem A))
+      → Sem.mapM Sem.detach ss env r ≡ Prog.ret (X86.Std.List.map bare ss, r)
+  unfolding Sem.mapM Sem.detach ◌>>=◌ Sem.pure Prog.bind bare
+  detached [] = refl
+  detached (s ∷ ss) =
+      ap (λ (p : Prog (List (Prog _) × Regs)). Prog.bind p λ x. Prog.ret (bare s ∷ x.0, x.1)) (detached ss)
+
+  abbrev pub EachGets : {W A : Type 0} (P : W → A → Type 0) → List W → List (Sem A) → Type 0
+  EachGets P [] [] = Unit
+  EachGets P (w ∷ ws) (s ∷ ss) = Gets s (P w) × EachGets P ws ss
+  EachGets _ _ _ = ⊥
+
+  all_bare : {W A : Type 0} (P : W → A → Type 0) (ws : List W) (ss : List (Sem A)) → EachGets P ws ss
+      → Reads.EachGives (what m) P ws (X86.Std.List.map bare ss)
+  all_bare P [] [] h = tt
+  all_bare P (w ∷ ws) (s ∷ ss) (h, more) = (bare_sees s (P w) h, all_bare P ws ss more)
+  all_bare P [] (_ ∷ _) never = absurd never
+  all_bare P (_ ∷ _) [] never = absurd never
+
+  pub gets_all : {W A : Type 0} (P : W → A → Type 0) (ws : List W) (ss : List (Sem A))
+      → EachGets P ws ss
+      → Gets (Sem.parAll ss) (Each P ws)
+  unfolding Sem.parAll Sem.parAllUnder ◌>>=◌ Prog.bind Sem.lift
+  gets_all P ws ss h =
+      subst (λ p. Sees m (λ x. (x.1 ≡ r) × Each P ws x.0)
+          (Prog.bind p λ x. Sem.lift (X86.Sem.Interleave.Prog-parAll Choice.accessesReorder x.0) env x.1))
+        (sym (detached ss))
+        (gets_lift _ (Each P ws) (reads_each (what m) P Choice.accessesReorder ws _ (all_bare P ws ss h)))
+
+  pub gets_attempt : {A : Type 0} (s : Sem A) (Q : A → Type 0) → Gets s Q → Gets (Sem.attempt s) (Reads.Fine (what m) Q)
+  unfolding Sem.attempt Sem.detach ◌>>=◌ Prog.bind bare
+  gets_attempt s Q h = gets_lift _ (Reads.Fine (what m) Q) (reads_attempt (what m) Q _ (bare_sees s Q h))
+
+  pub gets_pair : {A B : Type 0} (s : Sem A) (t : Sem B) (P : A → Type 0) (Q : B → Type 0)
+      → Gets s P
+      → Gets t Q
+      → Gets (Sem.par s t) (λ x. P x.0 × Q x.1)
+  unfolding Sem.par Sem.parUnder Sem.detach ◌>>=◌ Prog.bind Sem.lift bare
+  gets_pair s t P Q h h' =
+      gets_lift _ (λ x. P x.0 × Q x.1) (reads_pair (what m) P Q Choice.accessesReorder _ _ (bare_sees s P h) (bare_sees t Q h'))
+
+-- ## Loads from the area
+
+mod _ (env : Env) (a b : Bool) (r0 : Regs) (m : Mem) where
+  abbrev r : Regs
+  r = kernel a b r0
+
+  abbrev pub G : {A : Type 0} → Sem A → (A → Type 0) → Type 0
+  G = Gets env r m
+
+  -- The `n` bytes at `o` of the area
+  abbrev pub at_ : (o n : ℕ) → Bits 512
+  at_ o n = Pulls.placed m 512 (area + o) (record { offset = 0; loc = range' (area + o) n })
+
+  area_mine : (o n : ℕ) → o + n ≤ 416 → (j : ℕ) → j < n → is_mine (area + o + j) ≡ true
+  area_mine o n small j l = grind_qf
+
+  -- Where a fault may be reported
+  abbrev elsewhere : (o n : ℕ) → Sem Unit
+  elsewhere o n = Sem.maybe do
+    void (X86.Insn.ReadWrite.locateRun here (o + (← Sem.anyUpTo (n - 1))) 1 AccessKind.read)
+
+  abbrev placing : (o n : ℕ) → Sem Loc
+  placing o n = Sem.beforeFault (X86.Insn.Xsave.Area.locateField here o n AccessKind.read) (elsewhere o n)
+
+  loads_part : (o n : ℕ) → 0 < n → n ≤ 16 → o + n ≤ 416 → G (loadPart here o n) (◌≡ at_ o n)
+  unfolding loadPart X86.Sem.Access.loadAs Sem.cpu
+  loads_part o n some few small =
+      gets_bind env r m (placing o n) (λ loc. X86.Sem.Access.loadAs Atomicity.bytewise 512 loc) (◌≡ range' (area + o) n) (◌≡ at_ o n)
+        (gets_found env r m (placing o n) (range' (area + o) n)
+          (Offers.it_onFault env r (X86.Insn.Xsave.Area.locateField here o n AccessKind.read)
+              (λ e. ◌>>◌ (elsewhere o n) (Sem.raise e)) (range' (area + o) n)
+            (located env a b r0 false o n some small)))
+        λ loc e. subst (λ loc. G (X86.Sem.Access.loadAs Atomicity.bytewise 512 loc) (◌≡ at_ o n)) (sym e)
+          (gets_bind env r m Sem.cpu (λ c. Sem.lift (Physical.load c Atomicity.bytewise 512 (range' (area + o) n))) (λ _. Unit) (◌≡ at_ o n)
+            (refl, tt)
+            λ c _. gets_lift env r m (Physical.load c Atomicity.bytewise 512 (range' (area + o) n)) (◌≡ at_ o n)
+              (Pulls.loads m 512 (area + o) n omega (area_mine o n small) c))
+
+  -- ## A value, in one load or two
+
+  abbrev parts : (n k : ℕ) → List (ℕ × ℕ)
+  parts n k = if k == 0 then [ (0, n) ] else [ (0, k), (k, n - k) ]
+
+  at_most : (bound : ℕ) → bound < 64 → Sees m (λ k. k ≤ bound) (X86.Machine.Prog.anyUpTo bound)
+  unfolding X86.Machine.Prog.anyUpTo X86.Machine.Prog.request
+  at_most bound small = go (bound == 0)
+    where
+      go : (b : Bool)
+          → Sees m (λ k. k ≤ bound) (if b then Prog.ret 0 else X86.Machine.Prog.request (X86.Machine.Request.Req.any bound))
+      go true = omega
+      go false = λ i l. l grind_qf
+
+  cuts_value : (n : ℕ) → 0 < n → n ≤ 16 → G (valueParts n) (λ ps. (k : ℕ) × (k < n) × ps ≡ parts n k)
+  unfolding valueParts X86.Proofs.Unfold.all
+  cuts_value n some few true =
+      gets_bind env r m (Sem.anyUpTo (n - 1)) (λ k. pure (parts n k)) (λ k. k ≤ n - 1) (λ ps. (k : ℕ) × (k < n) × ps ≡ parts n k)
+        (gets_lift env r m (X86.Machine.Prog.anyUpTo (n - 1)) (λ k. k ≤ n - 1) (at_most (n - 1) omega))
+        λ k l. (refl, (k, omega, refl))
+  cuts_value n some few false = go (beq n 10) refl
+    where
+      go : (c : Bool) → beq n 10 ≡ c
+          → Reads.Reads (what m) (λ (x : List (ℕ × ℕ) × Regs). (x.1 ≡ r) × ((k : ℕ) × (k < n) × x.0 ≡ parts n k))
+              (Prog.ret (parts n (if c then 8 else 0), r))
+      go true e = (refl, (8, (let e : n ≡ 10 = grind_qf in omega), refl))
+      go false e = (refl, (0, some, refl))
+
+  -- Bytes `o` to `o + n`, as one value
+  abbrev pub piece_at : (o : ℕ) → ℕ × ℕ → Sem (Bits 512)
+  piece_at o p = ◌>>=◌ (loadPart here (o + p.0) p.1) λ v. pure (v <<< (8 * p.0))
+
+  abbrev pub in_pieces : (o : ℕ) → List (ℕ × ℕ) → Sem (List (Bits 512))
+  in_pieces o ps = Sem.parAll (X86.Std.List.map (piece_at o) ps)
+
+  abbrev pub joined : List (Bits 512) → Bits 512
+  joined = X86.Std.List.foldl ◌|||◌ (0 # 512)
+
+  no_shift : (x : Bits 512) → x <<< (8 * 0) ≡ x
+  unfolding BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+  no_shift x = X86.Std.BitVec.ext _ _ (let l = X86.Std.BitVec.toNat_lt x in omega l)
+
+  loads_piece : (o n k l : ℕ) → 0 < l → k + l ≤ n → n ≤ 16 → o + n ≤ 416
+      → G (piece_at o (k, l)) (◌≡ Pulls.placed m 512 (area + o) (record { offset = k; loc = range' (area + o + k) l }))
+  unfolding pure
+  loads_piece o n k l some within few small =
+      gets_bind env r m (loadPart here (o + k) l) (λ v. pure (v <<< (8 * k))) (◌≡ at_ (o + k) l)
+        (◌≡ Pulls.placed m 512 (area + o) (record { offset = k; loc = range' (area + o + k) l }))
+        (loads_part (o + k) l some omega omega)
+        λ v e. (refl, ap (◌<<< (8 * k)) (e ∙ no_shift _) ∙ λ i. Bits.zext 512 (shown m (range' (further i) l)) <<< (8 * k))
+    where
+      further : area + (o + k) ≡ area + o + k
+      further = omega
+
+  loads_parts : (o n k : ℕ) → k < n → n ≤ 16 → o + n ≤ 416
+      → G (in_pieces o (parts n k)) (λ vs. joined vs ≡ at_ o n)
+  loads_parts o n k less few small = go k less (k == 0) refl
+    where
+      piece : ℕ → ℕ → Bits 512
+      piece k l = Pulls.placed m 512 (area + o) (record { offset = k; loc = range' (area + o + k) l })
+
+      Same : Bits 512 → Bits 512 → Type 0
+      Same w v = v ≡ w
+
+      none_past : area + o + 0 ≡ area + o
+      none_past = omega
+
+      first : (l : ℕ) → piece 0 l ≡ Pulls.placed m 512 (area + o) (record { offset = 0; loc = range' (area + o) l })
+      first l i = Pulls.placed m 512 (area + o) (record { offset = 0; loc = range' (none_past i) l })
+
+      one : (vs : List (Bits 512)) → Each Same [ piece 0 n ] vs → joined vs ≡ at_ o n
+      one [] never = absurd never
+      one (v ∷ []) (e, _) = ap (λ v. joined [ v ]) (e ∙ first n) ∙ Pulls.one_part m 512 (area + o) n omega (area_mine o n small)
+      one (_ ∷ _ ∷ _) (_, never) = absurd never
+
+      both : (k : ℕ) → k < n → (vs : List (Bits 512)) → Each Same [ piece 0 k, piece k (n - k) ] vs → joined vs ≡ at_ o n
+      both k less [] never = absurd never
+      both k less (v ∷ []) (_, never) = absurd never
+      both k less (v ∷ w ∷ []) (e, (e', _)) =
+          (λ i. joined [ (e ∙ first k) i, e' i ])
+          ∙ Pulls.two_parts m 512 (area + o) n omega (area_mine o n small) k omega
+      both k less (_ ∷ _ ∷ _ ∷ _) (_, (_, never)) = absurd never
+
+      go : (k : ℕ) → k < n → (c : Bool) → (k == 0) ≡ c
+          → G (in_pieces o (if c then [ (0, n) ] else [ (0, k), (k, n - k) ])) (λ vs. joined vs ≡ at_ o n)
+      go k less true e =
+          gets_weaker env r m (in_pieces o [ (0, n) ]) (Each Same [ piece 0 n ]) (λ vs. joined vs ≡ at_ o n) one
+            (gets_all env r m Same [ piece 0 n ] (X86.Std.List.map (piece_at o) [ (0, n) ]) (loads_piece o n 0 n omega omega few small, tt))
+      go k less false e =
+          gets_weaker env r m (in_pieces o [ (0, k), (k, n - k) ]) (Each Same [ piece 0 k, piece k (n - k) ])
+            (λ vs. joined vs ≡ at_ o n) (both k less)
+            (gets_all env r m Same [ piece 0 k, piece k (n - k) ] (X86.Std.List.map (piece_at o) [ (0, k), (k, n - k) ])
+              (loads_piece o n 0 k grind_qf omega few small, (loads_piece o n k (n - k) omega omega few small, tt)))
+
+  pub loads_value : (o n : ℕ) → 0 < n → n ≤ 16 → o + n ≤ 416
+      → {B : Type 0} (last : Bits 512 → Sem B) (Q : B → Type 0)
+      → G (last (at_ o n)) Q
+      → G (◌>>=◌ (valueParts n) λ ps. ◌>>=◌ (in_pieces o ps) λ vs. last (joined vs)) Q
+  loads_value o n some few small last Q more =
+      gets_bind env r m (valueParts n) (λ ps. ◌>>=◌ (in_pieces o ps) λ vs. last (joined vs))
+        (λ ps. (k : ℕ) × (k < n) × ps ≡ parts n k) Q (cuts_value n some few)
+        λ ps (k, less, e).
+          subst (λ ps. G (◌>>=◌ (in_pieces o ps) λ vs. last (joined vs)) Q) (sym e)
+            (gets_bind env r m (in_pieces o (parts n k)) (λ vs. last (joined vs)) (λ vs. joined vs ≡ at_ o n) Q
+              (loads_parts o n k less few small) λ vs e. subst (λ v. G (last v) Q) (sym e) more)

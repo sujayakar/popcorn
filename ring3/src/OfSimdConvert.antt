@@ -1,0 +1,319 @@
+-- What user code may do with X86.Insn.Simd.SimdConvert.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Stays.{World}
+use Ring3.OfFloatEnv
+use Ring3.OfMmxOperand
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
+use X86.Insn.Simd.SimdConvert
+use X86.Arith.Convert.{
+  Conversion-apply, Conversion-count, Conversion-reporting, Format16-toSingle, convertFloat,
+  toBfloat16Lanes,
+}
+use X86.Arith.FloatArith.{Rounding-neverFaulting}
+use X86.Arith.Fp8.{Format8-biased, Format8-nearest, Format8-toHalf}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{FloatResult-without}
+use X86.Arith.Lanes.{mapLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, Size32Up-embed, Size32Up-size, bits as Size-bits}
+use X86.Base.Size.Size.{b16, b32, b8}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.ChipResult.ChipResult.{
+  bf8SparesInfinity, biasSkipsDenormal, biasesAdjacent, hf8SparesInfinity,
+}
+use X86.Config.Choice.Choice.{halfStoreFaultsFirst, vcvt2ps2phxNeverFaults, vcvt2ps2phxReadsAll}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  List, Nat, Option, [], addNat, divNat, id, mulNat, some, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌,
+  ◌+++◌, ◌/◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{GprMem-read, locateMem}
+use X86.Insn.Simd.FloatEnv.{computeFrom, computeLanes, computeLanesOn, follows}
+use X86.Insn.Simd.MmxOperand.{MmxMem-read, loadForMmx, writeMmx}
+use X86.Insn.Simd.VecMemory.{
+  activeAmong, activeLanes, lanePieces, maskedAccess, opmaskBase, probeEnds, storeVec, touchMasked,
+  withoutAlignmentCheck,
+}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-allLanesOf, Shape-faultSuppression, Shape-noFaultSuppression, readScalar,
+  readSource, readVec, writeLanes, writeScalar, writeVec,
+}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Progress.{commitProgress}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.Sem.{Sem, anyBool, pure, quirk, shows, void, when, ◌>>=◌, ◌>>◌}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, RoundMode}
+use X86.State.Regs.{Gpr, VReg}
+use X86.State.Translation.AccessKind.{write}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Sign}
+use X86.Syntax.LaneSize.{
+  Conversion-source, Conversion-target, IeeePrecision-precision, Precision-lane, SsePrecision-ieee,
+  SsePrecision-precision,
+}
+use X86.Syntax.Operand.{
+  Address, Encoding, FloatSource, GprMem, Length, Merged, Rounding, ScalarSource, Unary, VecDest,
+  VecForm, VecSource,
+}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.Rounding.{mxcsr, sae, static}
+use X86.Syntax.Operand.VecDest.{mem, reg}
+use X86.Syntax.Simd.{Conversion, Elements, Format8, IeeePrecision, SimdConvert, TooLarge}
+use X86.Syntax.Simd.Conversion.{float, fromInt, toInt, toSaturated}
+use X86.Syntax.Simd.Format8.{bf8, hf8}
+use X86.Syntax.Simd.Precision.{half, single}
+use X86.Syntax.Simd.SimdConvert.{
+  biasedToFp8, fromGpr, fromGprStatic, fromMmx, halfPairToFp8, halfToFp8, loadSingles, packed,
+  scalar, toGpr, toGprSaturated, toMmx, vcvt2ps2phx, vcvthf82ph, vcvtne2ps2bf16, vcvtneps2bf16,
+  vcvtph2ps, vcvtps2ph, vcvtps2phSae,
+}
+use X86.Syntax.VecShape.{
+  FloatScalar-rounding, FloatScalar-source, FloatSource-rounding, FloatSource-source, Merged-dst,
+  Merged-encoding, Merged-left, Merged-src, Operands, Packed-operands, Packed-rounding,
+  Scalar-operands, Scalar-rounding, ScalarSource-rounding, ScalarSource-shape, ScalarSource-source,
+  Shape, Shape-bits, Shape-lanes, Shape-whole, Unary-operands, Unary-rounding, VecDest-shape,
+  VecDest-src, VecMem-source, VexLength-length,
+}
+
+module _ {world : World} where
+  pub Conversion-lanes_ok : {n m : Nat} {k : Conversion} {rounding : Rounding} {lanes : List Nat} {x : Bits n}
+      {rest : Bits m} {p : Bits m → Type 0}
+      → ((x : Bits m) → p x)
+      → Safe world (SimdConvert.Conversion-lanes {n = n} {m = m} k rounding lanes x rest) p
+  unfolding SimdConvert.Conversion-lanes
+  Conversion-lanes_ok h = search (OfFloatEnv.rules,OfMmxOperand.own) depth 40 fits 6000
+
+  pub Conversion-lanesFrom_ok : {n m : Nat} {k : Conversion} {rounding : Rounding} {lanes : List Nat}
+      {read : VecSource → Sem (Bits n)} {src : VecSource} {rest : Bits m} {p : Bits m → Type 0}
+      → ((a0 : VecSource) (q : Bits n → Type 0) → ((x : Bits n) → q x) → Safe world (read a0) q)
+      → ((x : Bits m) → p x)
+      → Safe world (SimdConvert.Conversion-lanesFrom {n = n} {m = m} k rounding lanes read src rest) p
+  unfolding SimdConvert.Conversion-lanesFrom
+  Conversion-lanesFrom_ok h0 h = search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok) depth 40 fits 6000
+
+  pub Unary-convert_ok : {operands : Unary FloatSource} {k : Conversion} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.Unary-convert operands k) p
+  unfolding SimdConvert.Unary-convert
+  Unary-convert_ok h = search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok) depth 40 fits 6000
+
+  pub convertInteger_ok : {sz : Size} {k : Conversion} {encoding : Encoding} {rounding : Rounding} {dst left : VReg}
+      {src : GprMem} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.convertInteger sz k encoding rounding dst left src) p
+  unfolding SimdConvert.convertInteger
+  convertInteger_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok) depth
+        40 fits 6000
+
+  pub Merged-convert_ok : {sz : Size} {k : Conversion} {v : Merged Unit GprMem} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.Merged-convert sz k v) p
+  unfolding SimdConvert.Merged-convert
+  Merged-convert_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok) depth 40 fits 6000
+
+  pub convertToGpr_ok : {k : Conversion} {dst : Gpr} {src : ScalarSource} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.convertToGpr k dst src) p
+  unfolding SimdConvert.convertToGpr
+  convertToGpr_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok) depth 40 fits 6000
+
+  pub halfAccess_ok : {α : Type 0} {m : Sem α} {p : α → Type 0}
+      → ((q : α → Type 0) → ((x : α) → q x) → Safe world m q)
+      → ((x : α) → p x)
+      → Safe world (SimdConvert.halfAccess {α = α} m) p
+  unfolding SimdConvert.halfAccess
+  halfAccess_ok h0 h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok) depth 40 fits 6000
+
+  pub execVcvtph2ps_ok : {v : Operands} {rounding : Rounding} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.execVcvtph2ps v rounding) p
+  unfolding SimdConvert.execVcvtph2ps
+  execVcvtph2ps_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok) depth 40 fits 6000
+
+  pub VecDest-probe_ok : {s : Shape} {n : Nat} {x1 : VecDest} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.VecDest-probe s n x1) p
+  unfolding SimdConvert.VecDest-probe
+  VecDest-probe_ok {s = s} {n = n} {x1 = (reg _ _ _)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok) depth 40 fits 6000
+  VecDest-probe_ok {s = s} {n = n} {x1 = (mem (VecForm.evex _ (some _)) dst _)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok) depth 40 fits 6000
+  VecDest-probe_ok {s = s} {n = n} {x1 = (mem _ dst _)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok) depth 40 fits 6000
+
+  pub execVcvtps2ph_ok : {v : VecDest} {rounding : Rounding} {mode : Option RoundMode} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.execVcvtps2ph v rounding mode) p
+  unfolding SimdConvert.execVcvtps2ph
+  execVcvtps2ph_ok {v = (VecDest.reg form dst src)} {rounding = rounding} {mode = mode} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok) depth
+          40 fits 6000
+  execVcvtps2ph_ok {v = (VecDest.mem form dst src)} {rounding = rounding} {mode = mode} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok) depth
+          40 fits 6000
+
+  pub execVcvt2ps2phx_ok : {v : Operands} {rounding : Rounding} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.execVcvt2ps2phx v rounding) p
+  unfolding SimdConvert.execVcvt2ps2phx
+  execVcvt2ps2phx_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok) depth 40 fits 6000
+
+  pub Operands-narrowToBytes_ok : {v : Operands} {f : Nat → Bits 16 → Bits 8} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.Operands-narrowToBytes v f) p
+  unfolding SimdConvert.Operands-narrowToBytes
+  Operands-narrowToBytes_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok) depth 40 fits 6000
+
+  pub TooLarge-forInput_ok : {tooLarge : TooLarge} {format : Format8} {p : (Bits 16 → TooLarge) → Type 0}
+      → ((x : Bits 16 → TooLarge) → p x)
+      → Safe world (SimdConvert.TooLarge-forInput tooLarge format) p
+  unfolding SimdConvert.TooLarge-forInput
+  TooLarge-forInput_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok) depth 40 fits 6000
+
+  pub convertBiased_ok : {format : Format8} {rule : Bits 16 → TooLarge} {v : Operands} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.convertBiased format rule v) p
+  unfolding SimdConvert.convertBiased
+  convertBiased_ok h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok) depth 40 fits 6000
+
+  pub run_ok : {x1 : SimdConvert} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdConvert.run x1) p
+  unfolding SimdConvert.run
+  run_ok {x1 = (packed k v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (scalar src dst operands)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (fromGpr sign size p v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (fromGprStatic sign size p mode dst left src)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (toGpr fraction p sign size dst src)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (toGprSaturated p sign size dst src)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (fromMmx p dst src)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (toMmx fraction p dst src)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvtph2ps v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvtps2ph v mode)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvtps2phSae masking dst src mode)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvtneps2bf16 operands)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvtne2ps2bf16 v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvt2ps2phx v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (halfToFp8 format tooLarge v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (halfPairToFp8 format tooLarge v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (biasedToFp8 format tooLarge v)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (vcvthf82ph operands)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+  run_ok {x1 = (loadSingles format elements length dst src)} h =
+      search (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok)
+            depth 40 fits 6000
+
+  pub ruleset rules =
+      (OfFloatEnv.rules,OfMmxOperand.own, Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok,
+        convertInteger_ok, Merged-convert_ok, convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok,
+          execVcvtps2ph_ok, execVcvt2ps2phx_ok, Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok,
+            run_ok)
+
+  pub ruleset own =
+      (Conversion-lanes_ok, Conversion-lanesFrom_ok, Unary-convert_ok, convertInteger_ok, Merged-convert_ok,
+        convertToGpr_ok, halfAccess_ok, execVcvtph2ps_ok, VecDest-probe_ok, execVcvtps2ph_ok, execVcvt2ps2phx_ok,
+          Operands-narrowToBytes_ok, TooLarge-forInput_ok, convertBiased_ok, run_ok)

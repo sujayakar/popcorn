@@ -1,0 +1,176 @@
+-- **A program of ours never changes how its processor treats floating point**, but for the flags that say what has
+-- happened. So what the kernel keeps of that is always as good as at first.
+
+from Alone.Bytes use Mem
+from Alone.Vectors use part
+from PopcornModel.X86 use byte_from, starting
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use ◌#◌
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatException, FloatExceptions-toBits, Mxcsr, RoundMode
+use X86.Std.BitVec
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The kernel keeps these registers from word 64 on.
+abbrev pub vectors_from : (words : ℕ → ℕ) → Mem
+vectors_from words a = byte_from words (512 + a) # 8
+
+abbrev loaded_from : Mem → Mxcsr
+loaded_from area = Mxcsr.ofBits (Bits.zext 32 (part area 24 2))
+
+-- They are in the lower half of word 67.
+abbrev pub floats_in : (word : ℕ) → Mxcsr
+floats_in word = Mxcsr.ofBits ((word % 2 ^ 16) # 32)
+
+-- Nothing is different but for the flags.
+abbrev pub IsDefault : Mxcsr → Type 0
+IsDefault it = record it { raised = Table.const false } ≡ Mxcsr.initial
+
+abbrev is_nearest : RoundMode → Bool
+is_nearest RoundMode.nearest = true
+is_nearest _ = false
+
+abbrev is_default : Mxcsr → Bool
+is_default it =
+    Table.get it.masked FloatException.invalid
+    && Table.get it.masked FloatException.denormal
+    && Table.get it.masked FloatException.zeroDivide
+    && Table.get it.masked FloatException.overflow
+    && Table.get it.masked FloatException.underflow
+    && Table.get it.masked FloatException.inexact
+    && is_nearest it.mode
+    && not it.denormalsAreZero
+    && not it.flushToZero
+    && not it.allowsMisaligned
+
+all_masked : (it : Mxcsr)
+    → ((e : FloatException) → Table.get it.masked e ≡ true)
+    → it.masked ≡ Table.const true
+unfolding Table.get Table.const
+all_masked it each = Table.ext _ _ each
+
+pub shows_default : (it : Mxcsr) → is_default it ≡ true → IsDefault it
+unfolding Mxcsr.initial
+shows_default it is = λ i. record {
+  raised = Table.const false;
+  masked = all_masked it one_by_one i;
+  mode = nearest_only it.mode (grind_qf only is) i;
+  denormalsAreZero = is_off it.denormalsAreZero (grind_qf only is) i;
+  flushToZero = is_off it.flushToZero (grind_qf only is) i;
+  allowsMisaligned = is_off it.allowsMisaligned (grind_qf only is) i;
+}
+  where
+    is_off : (b : Bool) → not b ≡ true → b ≡ false
+    is_off true never = absurd (false≢true never)
+    is_off false _ = refl
+
+    nearest_only : (mode : RoundMode) → is_nearest mode ≡ true → mode ≡ RoundMode.nearest
+    nearest_only RoundMode.nearest _ = refl
+    nearest_only _ never = absurd (false≢true never)
+
+    one_by_one : (e : FloatException) → Table.get it.masked e ≡ true
+    one_by_one FloatException.invalid = grind_qf only is
+    one_by_one FloatException.denormal = grind_qf only is
+    one_by_one FloatException.zeroDivide = grind_qf only is
+    one_by_one FloatException.overflow = grind_qf only is
+    one_by_one FloatException.underflow = grind_qf only is
+    one_by_one FloatException.inexact = grind_qf only is
+
+-- ## The flags make no difference
+
+abbrev below : (count : ℕ) (test : ℕ → Bool) → Bool
+below zero _ = true
+below (suc count) test = test count && below count test
+
+is_below : (count : ℕ) (test : ℕ → Bool) → below count test ≡ true → (n : ℕ) → n < count → test n ≡ true
+is_below zero _ _ _ never = absurd (omega never)
+is_below (suc count) test all n small = elim (one_of n count small) [
+  | inl same ↦ subst (λ at. test at ≡ true) (omega same) (first_of _ _ all)
+  | inr less ↦ is_below count test (second_of _ _ all) n less
+]
+  where
+    one_of : (n count : ℕ) → n < suc count → (count ≡ n) ⊎ (n < count)
+    one_of _ _ small = omega small
+
+    first_of : (a b : Bool) → (a && b) ≡ true → a ≡ true
+    first_of true _ _ = refl
+    first_of false _ never = never
+
+    second_of : (a b : Bool) → (a && b) ≡ true → b ≡ true
+    second_of true _ is = is
+    second_of false _ never = absurd (false≢true never)
+
+-- The default, with these flags
+abbrev with_flags : Bits 6 → Bits 32
+with_flags flags =
+    Bits.splice
+      (Bits.splice (Bits.splice (Bits.ofFlags 32 [ (6, false), (15, false), (17, false) ]) 0 flags) 7
+        (FloatExceptions-toBits (Table.const true)))
+      13 (X86.State.Mxcsr.RoundMode-toBits RoundMode.nearest)
+
+abbrev flagged : (flags : ℕ) → Mxcsr
+flagged flags = Mxcsr.ofBits ((toNat (with_flags (flags # 6)) % 2 ^ 16) # 32)
+
+abbrev still_default : (flags : ℕ) → Bool
+still_default flags = is_default (flagged flags)
+
+all_default : below 64 still_default ≡ true
+unfolding X86.Proofs.Unfold.all
+all_default = refl
+
+lower_half : (area : Mem) (a : ℕ) → toNat (part area a 2) ≡ toNat (part area a 4) % 2 ^ 16
+unfolding Bits.ofBytes Bits.ofList BitVec.toNat BitVec.ofNat
+lower_half area a = omega (size a, size (suc a), size (suc (suc a)), size (suc (suc (suc a))))
+  where
+    size : (at : ℕ) → toNat (area at) < 256
+    size at = BitVec.toNat_lt (area at)
+
+number_again : {width : ℕ} (bits : Bits width) → Bits.zext 32 bits ≡ toNat bits # 32
+unfolding Bits.zext BitVec.setWidth
+number_again bits = refl
+
+as_flags : (raised : Table FloatException Bool)
+    → Mxcsr.toBits (record Mxcsr.initial { raised = raised }) ≡ with_flags (FloatExceptions-toBits raised)
+unfolding Mxcsr.toBits Mxcsr.initial
+as_flags _ = refl
+
+of_number : (flags : Bits 6) → toNat flags # 6 ≡ flags
+unfolding BitVec.toNat BitVec.ofNat
+of_number flags = BitVec.ext _ _ (omega (BitVec.toNat_lt flags))
+
+lower_word : (words : ℕ → ℕ) → toNat (part (vectors_from words) 24 2) ≡ words 67 % 2 ^ 16
+unfolding Bits.ofBytes Bits.ofList BitVec.toNat BitVec.ofNat
+lower_word words = omega
+
+pub are_loaded : (words : ℕ → ℕ) → loaded_from (vectors_from words) ≡ floats_in (words 67)
+are_loaded words =
+    ap Mxcsr.ofBits (number_again (part (vectors_from words) 24 2) ∙ ap (λ n. n # 32) (lower_word words))
+
+pub floats_survive : (words : ℕ → ℕ) (it : Mxcsr)
+    → IsDefault it
+    → part (vectors_from words) 24 4 ≡ Mxcsr.toBits it
+    → IsDefault (floats_in (words 67))
+floats_survive words it same stored =
+    let area = vectors_from words in
+    let flags = FloatExceptions-toBits it.raised in
+    let packed : Mxcsr.toBits it ≡ with_flags flags =
+      ap (λ (other : Mxcsr). Mxcsr.toBits (record other { raised = it.raised })) same ∙ as_flags it.raised in
+    let there : Bits.zext 32 (part area 24 2) ≡ (toNat (with_flags (toNat flags # 6)) % 2 ^ 16) # 32 =
+      number_again (part area 24 2)
+      ∙ ap (λ n. n # 32) (
+          lower_half area 24
+          ∙ ap (λ (bits : Bits 32). toNat bits % 2 ^ 16) (stored ∙ packed ∙ ap with_flags (sym (of_number flags)))) in
+    subst IsDefault (are_loaded words) (subst⁻¹ (λ bits. IsDefault (Mxcsr.ofBits bits)) there (
+      shows_default (flagged (toNat flags)) (is_below 64 still_default all_default (toNat flags) (BitVec.toNat_lt flags))))
+
+pub starts_default : IsDefault (floats_in (starting 67))
+unfolding Table.get Mxcsr.ofBits Mxcsr.FloatExceptions-ofBits Mxcsr.FloatException-positions Table.set Bits.bit
+    BitVec.getLsbD BitVec.toNat BitVec.◌>>>◌ BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth Mxcsr.RoundMode-ofBits
+starts_default = shows_default (floats_in (starting 67)) refl

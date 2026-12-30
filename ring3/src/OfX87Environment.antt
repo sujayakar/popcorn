@@ -1,0 +1,118 @@
+-- What user code may do with X86.Insn.X87.Environment.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Fields
+use Ring3.Fields.{Fits, Quiet}
+use Ring3.OfAccess
+use Ring3.OfArea
+use Ring3.OfVecOperand
+use Ring3.OfX87Stack
+use Ring3.Stays.{Each, World}
+use Ring3.Trees
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{List, Nat, refl, ◌++◌}
+use X86.Insn.X87.Environment
+use X86.Insn.Xsave.Fields.{XsaveField}
+use X86.Sem.Sem
+use X86.Std.List
+use X86.State.X87.{X87}
+use X86.Syntax.Operand.{Address}
+use X86.Syntax.X87Instr.{X87Layout}
+use X86.Insn.Xsave.Fields as Model
+use X86.Insn.X87.Stack
+use X86.Base.Table.{Table}
+use X86.State.Translation.{AccessKind}
+
+module _ {world : World} where
+  field_fits : {layout : X87Layout} {i : Nat} {get : X87 → Bits 32} {set : Bits 32 → X87 → X87}
+      → Fits {world = world} (Environment.X87Layout-field layout i get set)
+  unfolding Environment.X87Layout-field
+  field_fits = Fields.x87_fits
+
+  half_fits : {layout : X87Layout} {i : Nat} {get : X87 → Bits 16} {set : Bits 32 → X87 → X87}
+      → Fits {world = world} (Environment.X87Layout-half layout i get set)
+  unfolding Environment.X87Layout-half Environment.X87Layout-field Fits
+  half_fits = Fields.x87_fits
+
+  words_fit : {layout : X87Layout} → Each (Fits {world = world}) (Environment.X87Layout-words layout)
+  unfolding Environment.X87Layout-words
+  words_fit = Trees.cons half_fits (Trees.cons half_fits (Trees.cons half_fits Trees.nil))
+
+  pointers_fit : {layout : X87Layout} {c : CpuModel}
+      → Each (Fits {world = world}) (Environment.X87Layout-pointers layout c)
+  unfolding Environment.X87Layout-pointers
+  pointers_fit = Trees.cons field_fits (Trees.cons field_fits (Trees.cons field_fits (
+          Trees.cons half_fits Trees.nil)))
+
+  old_fit : {layout : X87Layout} {ds : Bits 16}
+      → Each (Fits {world = world}) (Environment.X87Layout-pointers8086 layout ds)
+  unfolding Environment.X87Layout-pointers8086
+  old_fit = Trees.cons half_fits (Trees.cons field_fits (Trees.cons half_fits (
+          Trees.cons field_fits Trees.nil)))
+
+  pointerFields_ok : {layout : X87Layout} {p : List XsaveField → Type 0}
+      → ((cs : List XsaveField) → Each (Fits {world = world}) cs → p cs)
+      → Safe world (Environment.pointerFields layout) p
+  unfolding Environment.pointerFields
+  pointerFields_ok h = search (h, pointers_fit, old_fit, OfX87Stack.rules) depth 40 fits 6000
+
+  -- The registers of the stack, as they lie after the environment.
+  unfoldable stack : X87Layout → Nat → XsaveField
+  stack layout i = record (Model.XsaveField-stack i) {
+    offset = Environment.X87Layout-bytes layout i;
+    bytes = 10;
+  }
+
+  stack_fits : {layout : X87Layout} {i : Nat} → Fits {world = world} (stack layout i)
+  unfolding stack Model.XsaveField-stack Fits
+  stack_fits = Fields.x87_fits
+
+  all_fit : {layout : X87Layout} {registers : Nat} {cs : List XsaveField}
+      → Each (Fits {world = world}) cs
+      → Each (Fits {world = world}) (Environment.X87Layout-words layout ++ cs
+          ++ List.map (stack layout) (List.range registers))
+  unfolding Environment.X87Layout-words
+  all_fit {layout} {registers} {cs} fit = Trees.joined (Environment.X87Layout-words layout) words_fit (
+      Trees.joined cs fit (Trees.every_mapped {A = Nat} {xs = List.range registers} λ i.
+          stack_fits {layout = layout} {i = i}))
+
+  x87Fields_ok :
+      {layout : X87Layout} {registers : Nat} {a : Address} {kind : AccessKind}
+      {p : List XsaveField → Type 0}
+      → ((cs : List XsaveField) → Each (Fits {world = world}) cs → p cs)
+      → Safe world (Environment.x87Fields layout registers a kind) p
+  unfolding Environment.x87Fields stack
+  x87Fields_ok h = search (h, pointerFields_ok, all_fit, OfArea.rules) depth 40 fits 6000
+
+  touchX87_ok : {layout : X87Layout} {registers : Nat} {a : Address} {kind : AccessKind}
+      {p : Unit → Type 0}
+      → p tt
+      → Safe world (Environment.touchX87 layout registers a kind) p
+  unfolding Environment.touchX87
+  touchX87_ok h = search OfArea.rules depth 40 fits 6000
+
+  pub saveX87_ok : {layout : X87Layout} {registers : Nat} {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Environment.saveX87 layout registers a) p
+  unfolding Environment.saveX87
+  saveX87_ok h = Acts.then_ok (x87Fields_ok λ cs _. Acts.then_ok (touchX87_ok (
+          Acts.then_ok (Acts.regs_ok λ r _. Acts.then_ok (
+              Fields.fieldWrites_ok λ ws fine. Fields.writeArea_ok fine h)))))
+
+  pub restoreX87_ok : {layout : X87Layout} {registers : Nat} {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Environment.restoreX87 layout registers a) p
+  unfolding Environment.restoreX87 Stack.x87
+  restoreX87_ok h = Acts.then_ok (x87Fields_ok λ cs fit. Acts.onFault_ok
+        (Fields.restoreFields_ok (touchX87_ok tt) (Fields.loaded cs fit) h)
+        λ e. Acts.then_ok (Acts.then_ok (Acts.then_ok (Acts.regs_ok λ r _. Acts.pure_ok (
+                Acts.persist_same (λ _ _. refl) Acts.raise_ok)))))
+
+  pub execFninit_ok : {p : Unit → Type 0} → p tt → Safe world Environment.execFninit p
+  unfolding Environment.execFninit
+  execFninit_ok h = search OfX87Stack.rules depth 40 fits 6000
+
+  pub ruleset rules = (OfX87Stack.rules, saveX87_ok, restoreX87_ok, execFninit_ok)
+
+  pub ruleset own = (saveX87_ok, restoreX87_ok, execFninit_ok)

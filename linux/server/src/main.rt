@@ -1,0 +1,392 @@
+//! A Linux box in one process. Each Linux program in it is a child that this one supervises: when a program makes a
+//! system call, that traps, and the kernel stops the program until this server has dealt with it. All that the programs
+//! share is here: files, pipes, the terminal, and who is whose parent. `../../README.md` has the design.
+//!
+//! Nothing here is proved.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod calls;
+mod console;
+mod errors;
+mod files;
+mod memory;
+mod names;
+mod opens;
+mod pipes;
+mod programs;
+mod signals;
+mod tasks;
+
+use console::Console;
+use core::array::from_fn;
+use errors::{EINTR, Stop};
+use files::Files;
+use names::Text;
+use opens::Opens;
+use programs::Texts;
+use signals::{Effect, RESTARTS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, Signals};
+use os::{Registers, SCRATCH};
+use tasks::*;
+
+pub struct Server {
+    slots: [Slot; TASKS],
+    files: Files,
+    opens: Opens,
+    console: Console,
+    /// For a program's memory, on its way to another one.
+    scratch: &'static mut [u8; SCRATCH],
+    /// For the arguments of the program that is started just now.
+    texts: Texts,
+    last_pid: u32,
+    clock: Clock,
+}
+
+struct Clock {
+    start: u64,
+    /// When that was, in seconds since 1970
+    time: u64,
+    ticks_per_millisecond: u64,
+}
+
+impl Clock {
+    /// Since the machine was started
+    fn milliseconds(&self) -> u64 {
+        os::ticks().wrapping_sub(self.start) / self.ticks_per_millisecond
+    }
+
+    fn nanoseconds(&self) -> u64 {
+        // In two parts, so that nothing overflows
+        let ticks = os::ticks().wrapping_sub(self.start);
+        let rate = self.ticks_per_millisecond;
+        ticks / rate * 1_000_000 + ticks % rate * 1_000_000 / rate
+    }
+
+    fn seconds(&self) -> u64 {
+        self.time + self.milliseconds() / 1000
+    }
+}
+
+fn main() -> u8 {
+    let boot = os::boot();
+    let clock =
+        Clock { start: os::ticks(), time: boot.time, ticks_per_millisecond: boot.ticks_per_millisecond.max(1) };
+    let Some((blocks, scratch)) = os::open() else { return 1 };
+    let mut server = Server {
+        slots: from_fn(|_: usize| Slot { task: None, registers: None }),
+        files: Files::new(boot.archive, blocks, boot.time),
+        opens: Opens::new(),
+        console: Console::start(),
+        scratch,
+        texts: Texts::new(),
+        last_pid: 0,
+        clock,
+    };
+    if server.start_first().is_err() {
+        server.console.write(b"/init can't be started\n");
+        return 1;
+    }
+    let mut next_poll = 0;
+    loop {
+        let now = server.clock.milliseconds();
+        if now >= next_poll {
+            next_poll = now + 1;
+            if let Some(signal) = server.console.poll() {
+                server.raise_in_group(server.console.group, signal);
+            }
+        }
+        let mut is_idle = true;
+        let mut running = 0;
+        for i in 0..TASKS {
+            is_idle &= !server.visit(i);
+            running |= server.running(i);
+        }
+        // Whoever waits for a time needs the server to look at the clock.
+        if is_idle && !server.has_deadline() {
+            os::wait(running);
+            next_poll = 0;
+        }
+        if let Some(task) = &server.slots[0].task {
+            if task.has_ended() {
+                return (task.status >> 8) as u8;
+            }
+        }
+    }
+}
+
+impl Server {
+    /// The first program is `/init`, with the terminal as its input and output.
+    fn start_first(&mut self) -> Result<(), Stop> {
+        self.texts.push(b"/init")?;
+        self.texts.arguments = 1;
+        self.texts.push(b"PATH=/bin")?;
+        self.texts.push(b"HOME=/")?;
+        self.texts.push(b"TERM=linux")?;
+        let (node, script) = self.find_program(files::ROOT, b"/init")?;
+        self.name_script(&Text::of(b"/init")?, script)?;
+        let started = programs::start(&self.files, node, &self.texts)?;
+        let open = self.opens.add_console()?;
+        let mut files = [None; FILES];
+        for number in 0..3 {
+            files[number] = Some(Descriptor { open, closes_on_exec: false });
+        }
+        self.opens.share(open);
+        self.opens.share(open);
+        self.last_pid = 1;
+        self.slots[0].task = Some(Task {
+            pid: 1,
+            parent: 0,
+            group: 1,
+            session: 1,
+            memory: Some(started.memory),
+            heap: started.heap,
+            heap_end: started.heap,
+            files,
+            folder: files::ROOT,
+            mask: 0o22,
+            signals: Signals::new(),
+            call_sites: [0; SITES],
+            is_calling: false,
+            done: 0,
+            deadline: None,
+            status: 0,
+        });
+        self.set_start(0, started.entry, started.stack);
+        self.resume(0);
+        Ok(())
+    }
+
+    /// As Linux has them when a program starts
+    fn set_start(&mut self, i: usize, entry: u64, stack: u64) {
+        let mut words = [0; 128];
+        words[RIP] = entry;
+        words[RSP] = stack;
+        words[HAS_VECTORS] = 1;
+        words[X87] = 0x37f;
+        words[ROUNDING] = 0x1f80;
+        self.slots[i].registers = Some(words);
+    }
+
+    fn resume(&mut self, i: usize) {
+        let slot = &mut self.slots[i];
+        let Some(memory) = slot.task.as_mut().and_then(|task| task.memory.as_mut()) else { return };
+        if let Some(mut words) = slot.registers.take() {
+            words[VECTOR] = TIMER;
+            memory.child.set_registers(&words);
+            memory.child.start();
+        }
+    }
+
+    /// Its bit, if the program is running.
+    fn running(&self, i: usize) -> u64 {
+        let slot = &self.slots[i];
+        match &slot.task {
+            Some(Task { memory: Some(memory), .. }) if slot.registers.is_none() => memory.child.bit(),
+            _ => 0,
+        }
+    }
+
+    fn has_deadline(&self) -> bool {
+        self.slots.iter().any(|it| it.task.as_ref().is_some_and(|it| it.deadline.is_some() && !it.has_ended()))
+    }
+
+    /// Does what there is to do for this program, if it has stopped. Says whether that was anything.
+    fn visit(&mut self, i: usize) -> bool {
+        if self.slots[i].registers.is_none() {
+            if !self.catch(i) {
+                return false;
+            }
+            self.look_why(i);
+        }
+        if self.slots[i].task.as_ref().is_some_and(|it| it.is_calling) {
+            match self.call(i) {
+                Ok(value) => self.answer(i, value),
+                Err(Stop::Error(error)) => self.answer(i, (error as u64).wrapping_neg()),
+                Err(Stop::Wait) => {
+                    let Some(task) = &self.slots[i].task else { return false };
+                    if !task.signals.has_one() {
+                        return false;
+                    }
+                    self.interrupt(i);
+                }
+                Err(Stop::Moved) => {
+                    if let Some(task) = &mut self.slots[i].task {
+                        task.is_calling = false;
+                    }
+                }
+            }
+        }
+        self.deliver(i);
+        self.resume(i);
+        true
+    }
+
+    /// Takes the program's registers, if it has stopped.
+    fn catch(&mut self, i: usize) -> bool {
+        let slot = &mut self.slots[i];
+        let Some(task) = &mut slot.task else { return false };
+        let Some(memory) = &mut task.memory else { return false };
+        if task.signals.has_one() {
+            memory.child.pause();
+        }
+        slot.registers = memory.child.registers();
+        slot.registers.is_some()
+    }
+
+    /// `syscall` is off, so it traps as an undefined instruction does.
+    fn look_why(&mut self, i: usize) {
+        let slot = &mut self.slots[i];
+        let (Some(task), Some(words)) = (&mut slot.task, &slot.registers) else { return };
+        let Some(memory) = &mut task.memory else { return };
+        let signal = match words[VECTOR] {
+            0 | 16 | 19 => SIGFPE,
+            3 => SIGTRAP,
+            6 => {
+                let site = &mut task.call_sites[words[RIP] as usize % SITES];
+                let mut code = [0; 2];
+                if *site == words[RIP]
+                    || (memory.read(words[RIP], &mut code).is_ok() && code == [0x0f, 0x05])
+                {
+                    *site = words[RIP];
+                    task.is_calling = true;
+                    task.done = 0;
+                    task.deadline = None;
+                    return;
+                }
+                SIGILL
+            }
+            0..32 => SIGSEGV,
+            _ => return, // It was stopped.
+        };
+        task.signals.force(signal);
+    }
+
+    /// The program goes on after its call, with this result.
+    fn answer(&mut self, i: usize, value: u64) {
+        let slot = &mut self.slots[i];
+        if let Some(task) = &mut slot.task {
+            task.is_calling = false;
+        }
+        if let Some(words) = &mut slot.registers {
+            words[RAX] = value;
+            words[RIP] = words[RIP].wrapping_add(2);
+            words[RCX] = words[RIP];
+            words[R11] = words[FLAGS];
+        }
+    }
+
+    /// A signal has come while the program waits. After a handler that asks for it, the program makes its call again.
+    fn interrupt(&mut self, i: usize) {
+        let Some(task) = &mut self.slots[i].task else { return };
+        let next = (task.signals.waiting & !task.signals.blocked).trailing_zeros() as usize;
+        let restarts = task.signals.actions[next].flags & RESTARTS != 0 && task.signals.before.is_none();
+        if restarts && task.done == 0 && task.deadline.is_none() {
+            task.is_calling = false;
+        } else if task.done > 0 {
+            let done = task.done as u64;
+            self.answer(i, done);
+        } else {
+            self.answer(i, (EINTR as u64).wrapping_neg());
+        }
+    }
+
+    /// Has the program see its signals before it goes on.
+    fn deliver(&mut self, i: usize) {
+        loop {
+            let slot = &mut self.slots[i];
+            let Some(task) = &mut slot.task else { return };
+            let Some(memory) = &mut task.memory else { return };
+            let Some((signal, effect, before)) = task.signals.next() else { return };
+            match effect {
+                Effect::Nothing => {}
+                Effect::Ends => {
+                    self.end(i, signal);
+                    return;
+                }
+                Effect::Calls(action) => {
+                    let Some(words) = &mut slot.registers else { return };
+                    if signals_frame(words, memory, signal, &action, before).is_err() {
+                        self.end(i, SIGSEGV);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn raise(&mut self, pid: u32, signal: u32) {
+        for slot in &mut self.slots {
+            if let Some(task) = &mut slot.task {
+                if task.pid == pid && !task.has_ended() {
+                    task.signals.raise(signal);
+                }
+            }
+        }
+    }
+
+    fn raise_in_group(&mut self, group: u32, signal: u32) {
+        for slot in &mut self.slots {
+            if let Some(task) = &mut slot.task {
+                if task.group == group && !task.has_ended() {
+                    task.signals.raise(signal);
+                }
+            }
+        }
+    }
+}
+
+/// How many bytes below its stack a program may use without saying so
+const RED_ZONE: u64 = 128;
+
+const FRAME_LENGTH: usize = 1 + WORDS + 16;
+
+/// Puts the registers on the program's stack, and has it go on in its handler. That returns to `restorer`, which makes
+/// the call `rt_sigreturn`. The layout isn't Linux's, so a handler can't look at the registers.
+fn signals_frame(
+    words: &mut Registers, memory: &mut memory::Memory, signal: u32, action: &signals::Action,
+    before: u64,
+) -> Result<(), Stop> {
+    let mut frame = [0; 8 * FRAME_LENGTH];
+    frame[..8].copy_from_slice(&before.to_le_bytes());
+    for i in 0..WORDS {
+        frame[8 + 8 * i..16 + 8 * i].copy_from_slice(&words[i].to_le_bytes());
+    }
+    // `siginfo` follows, with nothing but the signal in it.
+    let info = 8 * (1 + WORDS);
+    frame[info] = signal as u8;
+    let start = (words[RSP].wrapping_sub(RED_ZONE + frame.len() as u64)) & !15;
+    memory.write(start, &frame)?;
+    memory.write(start - 8, &action.restorer.to_le_bytes())?;
+    words[RSP] = start - 8;
+    words[RIP] = action.handler;
+    words[RDI] = signal as u64;
+    words[RSI] = start + info as u64;
+    words[RDX] = start;
+    words[RAX] = 0;
+    words[FLAGS] = 0;
+    Ok(())
+}
+
+/// Undoes that. The result is what to block from now on.
+fn undo_frame(words: &mut Registers, memory: &mut memory::Memory) -> Result<u64, Stop> {
+    let mut frame = [0; 8 * (1 + WORDS)];
+    memory.read(words[RSP], &mut frame)?;
+    let word = |i: usize| {
+        let at = 8 * i;
+        u64::from_le_bytes([
+            frame[at],
+            frame[at + 1],
+            frame[at + 2],
+            frame[at + 3],
+            frame[at + 4],
+            frame[at + 5],
+            frame[at + 6],
+            frame[at + 7],
+        ])
+    };
+    for i in 0..WORDS {
+        words[i] = word(1 + i);
+    }
+    Ok(word(0))
+}

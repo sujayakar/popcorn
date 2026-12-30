@@ -1,0 +1,131 @@
+-- Memory is as `main` wants it, with a stack that is anywhere outside the program.
+--
+-- Rattle shows this of a stack that ends where the 16 bytes behind the program start. So here that is shown of a stack in
+-- the room that there is, which is too small for `main`, and then it holds of the real one.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linked.specs.Lemmas.Placed use Placed, in_file, is_spare, linked, mapped_of, space, spare
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use is_present, locals_range
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use which_passes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use build_of, image_is_present, is_laid_out, locals_bounds, writable_is_present
+from Rattle.runtime_theory.specs.Lemmas.Prepare use main_region, main_stack
+from Rattle.runtime_theory.specs.Lemmas.Regions use Stack
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use RattleBehavior.Behavior
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Processor use Processor, Routine
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use Block, Memory
+from RattleThreads.Build use Build, Region
+from RattleThreads.Kernel use Kernel
+from RattleThreads.Loaded use IsLoaded
+from native.List use get_elem?, get_elem?-eq-get_or
+from std.Bool use false, true
+from std.Logic use inl
+from std.Option use Option, some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- What `main` has. The byte behind it is the kernel's too, but not `main`'s.
+abbrev pub region_of : Placed → Region
+region_of placed = record (main_region (linked placed) (space placed)) { stack = range 0x40_0000 (0x5e_fff0 - 0x40_0000) }
+
+abbrev pub stack_of : (reserve : ℕ) → Placed → Stack
+stack_of reserve placed = record (main_stack (linked placed) reserve (space placed)) { top = 0x5e_fff0 }
+
+mod _ (placed : Placed) (symbol_for : Routine → Option Symbol) {processor : Processor} (kernel : Kernel processor)
+    (source : Behavior.Source) {statics : Memory} {tables : processor.Tables} {prepared final : ℕ → ℕ}
+    (was : IsLoaded (build_of (mapped_of placed) (spare placed) symbol_for kernel source)
+      (main_region (linked placed) (spare placed)) statics tables prepared) where
+  abbrev build : Build processor
+  build = build_of (mapped_of placed) (space placed) symbol_for kernel source
+
+  -- No static is in the room or on the stack.
+  static_is_in_file : (block : Block) (address : ℕ) (id : ℕ)
+      → get_elem? statics id ≡ some block
+      → has_byte address block ≡ true
+      → (0x200_0000 ≤ address) × (in_range (spare placed).stack address ≡ false)
+  static_is_in_file block address id found has = by_test (in_range (spare placed).stack address)
+      (λ inside.
+        let none_there = (was.main_has_region address (grind_qf only inside)).1 in
+        absurd (grind_qf only (none_there, there_is_one)))
+      λ outside.
+        (grind_qf only (outside, (was.statics_are_loaded id block address found has).1,
+            writable_is_present (mapped_of placed) address, in_file placed address), outside)
+    where
+      there_is_one : any (has_byte address) statics ≡ true
+      there_is_one = any_at (has_byte address) statics id block found has
+
+  no_static : (address : ℕ) → address < 0x200_0000 → any (has_byte address) statics ≡ false
+  no_static address low = by_test (any (has_byte address) statics)
+      (λ is.
+        let (block, inside, has) = which_passes (has_byte address) statics is in
+        absurd (omega only (low, (static_is_in_file block address inside.index
+          (get_elem?-eq-get_or statics block inside.is_index ∙ ap some (inside.is_at block)) has).0)))
+      λ off. off
+
+  local_is_in_file : (address : ℕ)
+      → in_range (locals_range (mapped_of placed)) address ≡ true
+      → (0x200_0000 ≤ address) × (address < 0x7ff_e000)
+  local_is_in_file address inside = in_file placed address (grind_qf only inside)
+
+  is_no_stack : (address : ℕ) → 0x200_0000 ≤ address → in_range (space placed).stack address ≡ false
+  is_no_stack address high = grind_qf only high
+
+  pub in_its_place : reserved_stack source.program + 16 ≤ 0x5e_fff0 - 0x40_0000
+      → AreBytes final
+      → ((address : ℕ) → in_range (space placed).stack address ≡ false → final address ≡ prepared address)
+      → IsLoaded build (region_of placed) statics tables final
+  in_its_place fits are_bytes same = record {
+    has_bytes = are_bytes;
+    has_image = λ address n found.
+        let present = image_is_present (mapped_of placed) (space placed) symbol_for address (ap is_some found) in
+        same address (grind_qf only (present, in_file placed address)) ∙ was.has_image address n found;
+    has_cache = λ address inside.
+        let present =
+            (is_laid_out (mapped_of placed) (spare placed) symbol_for kernel source (is_spare placed)).cache_is_loaded
+              address inside in
+        same address (grind_qf only (present, writable_is_present (mapped_of placed) address, in_file placed address))
+        ∙ was.has_cache address inside;
+    has_statics = was.has_statics;
+    statics_agree = λ id block address found has.
+        rw (same address (is_no_stack address (static_is_in_file block address id found has).0))
+          (was.statics_agree id block address found has);
+    statics_are_loaded = λ id block address found has.
+        let (cached, loaded) = was.statics_are_loaded id block address found has in
+        (cached, grind_qf only (loaded, (static_is_in_file block address id found has).1));
+    is_region =
+        let bounds = locals_bounds (mapped_of placed) in
+        let start = local_is_in_file (locals_range (mapped_of placed)).start (grind_qf only bounds.0) in
+        record {
+          has_stack = omega;
+          has_room = omega only fits;
+          has_locals = was.is_region.has_locals;
+          has_first_local = was.is_region.has_first_local;
+          are_apart = inl (omega only start);
+        };
+    main_has_region = λ address inside.
+        by_test (in_range (locals_range (mapped_of placed)) address)
+          (λ is_local.
+            let (loaded, nothing) = was.main_has_region address (grind_qf only is_local) in
+            (grind_qf only (loaded, local_is_in_file address is_local), nothing))
+          λ not_local.
+            let on : (0x40_0000 ≤ address) × (address < 0x5f_0000) = grind_qf only (inside, not_local) in
+            let not_present : is_present (mapped_of placed) address ≡ false = grind_qf only (on, in_file placed address) in
+            let laid_out = is_laid_out (mapped_of placed) (spare placed) symbol_for kernel source (is_spare placed) in
+            (grind_qf only on,
+              grind_qf only (no_static address (omega only on), not_present, on,
+                image_is_present (mapped_of placed) (space placed) symbol_for address,
+                laid_out.cache_is_loaded address, writable_is_present (mapped_of placed) address));
+    slots_are_empty = λ address inside.
+        let (empty, nothing) = was.slots_are_empty address inside in
+        let laid_out = is_laid_out (mapped_of placed) (spare placed) symbol_for kernel source (is_spare placed) in
+        let loaded = laid_out.slots_are_loaded address inside in
+        let high : 0x200_0000 ≤ address = grind_qf only (loaded, in_file placed address, writable_is_present (mapped_of placed) address) in
+        (same address (is_no_stack address high) ∙ empty, grind_qf only (nothing, high));
+    main_locals_are_zero = λ address inside.
+        same address (is_no_stack address (local_is_in_file address inside).0) ∙ was.main_locals_are_zero address inside;
+  }

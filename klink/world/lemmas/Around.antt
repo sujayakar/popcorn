@@ -5,6 +5,8 @@ use X86.Base.Bits
 use X86.Base.Table
 use X86.Config.Config
 use X86.Machine.Mmu
+from Alone.Stub use is_entry
+from std.Logic use ◌⊎◌
 from Rattle.x86_processor.specs.Lemmas.User.Thread use pages_of
 from Rattle.world.specs.Lemmas.Setups use is_mode, setup_of, chip
 from X86.Base.Table use Table
@@ -48,12 +50,12 @@ from Alone.Stub use in_door, is_door, Terms, is_constant, region_of
 
 -- ## Whose memory it is
 
--- The kernel's image, and a stack for each processor. The rest of a processor's 8 MiB is its own copy of the boot stub,
+-- The kernel's image, and a stack for each processor. No whole page of a process fits into a stack. The rest of a
+-- processor's 8 MiB is its own copy of the boot stub,
 -- and what it has of a process.
 abbrev pub is_kernels : PAddr → Bool
 is_kernels a =
-    leb 0x10_6000 a && ltb a 0x200_0000
-    && (ltb a 0x40_0000 || (leb 0x40_0000 (a % 0x80_0000) && ltb (a % 0x80_0000) 0x5f_0000))
+    ltb a 0x800_0000 && ((leb 0x40_0000 (a % 0x80_0000) && ltb (a % 0x80_0000) 0x5f_0000) || leb 0x200_0000 a)
 
 -- The stubs' code and tables, and what each has counted
 abbrev pub is_fixed : PAddr → Bool
@@ -98,6 +100,20 @@ steady_is_fixed k a there = go (is_door a) refl
 
 pub constant_is_fixed : (k : Fin 4) (a : PAddr) → is_constant (region_of k.val) a ≡ true → is_fixed a ≡ true
 constant_is_fixed k a there = steady_is_fixed k a (constant_is_steady (region_of k.val) a there)
+
+-- The stub's code and all of its tables
+abbrev pub is_stubs : (region : ℕ) → PAddr → Bool
+is_stubs region a = is_constant region a || is_entry region a
+
+pub constant_is_stubs : (region : ℕ) (a : PAddr) → is_constant region a ≡ true → is_stubs region a ≡ true
+constant_is_stubs region a there = rw there refl
+
+pub tables_are_steady : (region : ℕ) (a : PAddr) → is_stubs region a ≡ true → is_steady region a ≡ true
+tables_are_steady region a there = grind_qf only there
+
+pub tables_are_fixed : (k : Fin 4) (a : PAddr)
+    → is_stubs (region_of k.val) a ≡ true → is_fixed a ≡ true
+tables_are_fixed k a there = steady_is_fixed k a (tables_are_steady (region_of k.val) a there)
 
 shows : (contents : Contents) (event : MemEvent) → IsShown contents event → Shows contents event
 shows contents (MemEvent.fetch _ _) _ = tt
@@ -196,15 +212,31 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
         → HasAll old
         → HasAll new
     keeps_all old new same (own, others) =
-        ((rules k).stays_ready (λ a there. same a (constant_is_fixed k a there)) own,
-          λ j here. (rules j).stays_ready (λ a there. same a (constant_is_fixed j a there)) (others j here))
+        ((rules k).stays_ready (λ a there. same a (tables_are_fixed k a there)) own,
+          λ j here. (rules j).stays_ready (λ a there. same a (tables_are_fixed j a there)) (others j here))
 
     stays_put : (address : ℕ) → place_of (pages_in setup) address ≡ address
     stays_put address = omega
 
     in_range_too : (address : ℕ) → is_kernels address ≡ true
-        → (0x10_0000 ≤ address) × (address < 0x200_0000) × (address / 0x20_0000 % 4 < 3)
-    in_range_too address inside = grind_qf only inside
+        → (0x10_0000 ≤ address) × (address < 0x800_0000) × ((address / 0x20_0000 % 4 < 3) ⊎ (0x200_0000 ≤ address))
+    in_range_too address inside =
+        let above : 0x10_6000 ≤ address = grind_qf only inside in
+        let below : address < 0x800_0000 = grind_qf only inside in
+        (omega above, below, by_cases (leb 0x200_0000 address)
+          (λ is. inr ((leb-eq-true_iff 0x200_0000 address).0 is))
+          λ off.
+            let low : (address < 0x40_0000) ⊎ (address % 0x80_0000 < 0x5f_0000) = grind_qf only (inside, off) in
+            inl (omega low))
+
+    -- What it reads ahead is near its code.
+    is_near : {address : Bits 64} {access : Access} → MayTranslate setup address access → toNat address / 0x20_0000 % 0x200 < 0x40
+    unfolding readsBreakpointGate inBreakpointGate idtBase
+    is_near {address} {access} (inl (_, _, right)) =
+        let (_, below, _) = in_range_too (toNat address) (it.stays_inside access.kind (toNat address) right) in omega below
+    is_near {address} (inr reads) =
+        let there : toNat address / 16 ≡ 0xffff_fe00_0000_0000 / 16 + 3 = eq_of_beq _ _ (and_right _ _ reads.0) in
+        omega there
 
     translates :
         {seen : Contents} {mmu after : Mmu} {ahead : Option ReadAhead} {apic : Apic}
@@ -255,8 +287,8 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
           let (reads, calm) = (rules k).walks (it.is_set k) calm tables.0 fill (shows _ _ shown) in
           (only_read event reads, calm);
       marks_nothing = λ tables calm marked _. (rules k).never_marks (it.is_set k) calm tables.0 marked;
-      reads_ahead = λ {event = event} tables calm step _ shown.
-          let (reads, calm) = (rules k).reads_ahead (it.is_set k) calm tables.0 step (shows _ _ shown) in
+      reads_ahead = λ {event = event} tables calm step may shown.
+          let (reads, calm) = (rules k).reads_ahead (it.is_set k) calm tables.0 step (is_near may) (shows _ _ shown) in
           (only_read event reads, calm);
       evicts = λ calm evicted. (rules k).evicts (it.is_set k) calm evicted;
       MayArrive = λ signal. signal ≡ ApicSignal.timer;

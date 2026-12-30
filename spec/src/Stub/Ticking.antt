@@ -1,6 +1,7 @@
 -- While a process runs, its turn goes on until an exception or an interrupt ends it, and the timer's interrupt
 -- comes ever closer. So every turn ends.
 
+from Alone.Registers use vectors
 from X86.Init use eqBits
 from X86.Init use eqFin
 from X86.Init use eqOption
@@ -8,8 +9,12 @@ from Alone.Machine use
     Forgets, IsBeyond, IsFair, Stretch, closed, ends_turn, in_a_process, only_one, quiet,
     the_processor, timers, without_delay
 from Alone.Reach use Stays
-from Microkernel.Confined use only_mine
-from Microkernel.Stub.Asks use process_confined
+from Microkernel.Stub.Asks use process_confined, with_pages
+from Microkernel.Stub.Accompanies use mine_own
+from Microkernel.Stub.Fresh use puts
+from Microkernel.Stub.Leads use Leading
+from Microkernel.Stub.Places use any, exactly, is_place_byte
+from Alone.ByItself use is_own
 from Microkernel.Stub.Counting use
     IsAsked, IsSent, admits_asked, admits_count, admits_sent, counts, deliverable, left_of, promises
 from Microkernel.Stub.Entered use Entered, calling
@@ -19,18 +24,19 @@ from Microkernel.Stub.Keeps use Unchanged
 from Microkernel.Stub.Known use busy, image, trip_fixed
 use Microkernel.Stub.Laps
 from Microkernel.Stub.Laps use
-    from_there, its_starts, never_mine, own_misses, trapping_user, unchanged, user_plain, writes_own
+    from_there, its_starts, no_entries, own_misses, trapping_user, unchanged, user_plain, writes_own
 use Microkernel.Stub.Lifts
 from Microkernel.Stub.Lifts use Carries, IsKept, IsUnderWay, in_the_middle, me, turns
-from Microkernel.Stub.Paging use user_fixed, window
-from Microkernel.Stub.Pasts use Past, forgets
+from Microkernel.Stub.Paging use Room, is_shared, shared_stays, user_fixed, window
+from Microkernel.Stub.Pasts use Entries, Past, PutEntry, blurred, blurs, may_of
+from Microkernel.Stub.Remembers use Each
 use Microkernel.Stub.Roams
 from Microkernel.Stub.Roams use
     Expected, Onwards, Roams, Sees, in_delivery, interrupts, its_tables, midway, never_starts, roams,
     stays_in
 from Microkernel.Stub.Setting use Setting, now_of, ready, vector
 from Microkernel.Stub.Shelves use shown
-from Microkernel.Stub.Sight use Pinned
+from Microkernel.Stub.Sight use Pinned, Sight
 from Microkernel.Stub.Stages use Runs
 from Microkernel.Stub.Steady use is_timer
 from Microkernel.Stub.Tables use HasTables
@@ -98,8 +104,8 @@ heard : ProcessorEvent → Apic → Apic
 heard (ProcessorEvent.receive m) a = Apic-receive a m
 heard _ a = a
 
-mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (image : Contents) {given : Kept}
-    (starts : Starts (window image) given) where
+mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (room : Room) (image : Contents) {given : Kept}
+    (starts : Starts (window room image) given) where
   answers_hear : {c c' : Processor} {q : Req} {a : Req-Ans q} {e : ProcessorEvent}
       → Processor-Answer p cpu isRam c q a e c'
       → Allowed (world starts) q
@@ -128,14 +134,14 @@ mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (image : Contents)
   -- Within a turn, only a message changes the interrupt controller.
   hears : {t : Setting} {c : Processor} {e : ProcessorEvent} {c' : Processor}
       → Processor-Step x86Isa p cpu isRam c e c'
-      → Roams image starts t c
+      → {may : _} → Roams room image starts may t c
       → Expected e
       → stays_in e ≡ true
       → c'.apic ≡ heard e c.apic
   unfolding Processor.enter Ring3.Running.Goes Ring3.Stays.Stays heard
   hears (Processor-Step.start _) now expected stays = refl
   hears (Processor-Step.answer asking answer) now expected stays =
-      answers_hear answer (subst (Ring3.Running.Goes (its_tables image starts)) asking now.goes).0
+      answers_hear answer (subst (Ring3.Running.Goes (its_tables room image starts)) asking now.goes).0
   hears (Processor-Step.answerEarly _ _ _) now expected stays = refl
   hears (Processor-Step.commit _) now expected stays = refl
   hears (Processor-Step.stop _) now expected stays = refl
@@ -151,7 +157,7 @@ mod _ {p : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} (image : Contents)
   hears (Processor-Step.evict _) now expected stays = refl
   hears (Processor-Step.prefetch _ _) now expected stays = refl
   hears {c} (Processor-Step.lease {e} used) now expected stays =
-      absurd (no_lease (its_tables image starts) c now.regs e used)
+      absurd (no_lease (its_tables room image starts) c now.regs e used)
 
 -- Only the timer's message does.
 hears_timer : (e : ProcessorEvent) (a : Apic)
@@ -246,80 +252,88 @@ the_tick = (first 0, is_timer)
 
 mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.isRam cfg))
     (Held : PAddr → Type 0) (pinned : (a : PAddr) → Pinned a → Held a)
-    (held : (a : PAddr) → Held a → trip_fixed a ≡ true)
+    (room : Room) (held : (a : PAddr) → Held a → (trip_fixed a ≡ true) × (is_own room.places a ≡ false))
     -- The registers and memory as the kernel calls `enter`
     (r : Regs) (m : Mem) (code : image m ≡ m) (marked : busy m ≡ m) (here : calling r ≡ r)
+    (leading : Leading (exactly m) room)
     (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000)
-    (tiles : r.system.xcr0.tiledata ≡ false) (msrs : Bits.bit r.system.userMsrCtl 0 ≡ false)
+    (msrs : Bits.bit r.system.userMsrCtl 0 ≡ false)
     (sysenter : Selector-isNull r.system.sysenter.cs ≡ true)
-    (no_ldt : toNat r.system.ldtr.table.limit < 7) {x0 : Regs} {m0 : Mem}
+    (no_ldt : toNat r.system.ldtr.table.limit < 7) (vec : r.system.xcr0 ≡ vectors) {x0 : Regs} {m0 : Mem}
     (entered : Entered r m x0 m0) where
-  abbrev its : Starts (window (shown m0)) (kept x0)
+  abbrev its : Starts (window room (shown m0)) (kept x0)
   its =
-      its_starts cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
+      its_starts cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter no_ldt vec
         x0 m0 entered
 
   -- The process runs, and no handler has begun.
   pub record InTurn (d : Processor) (now : Mem) : Type 0 where
     pub no_handler : in_delivery d.status ≡ false
-    pub same : Unchanged user_fixed m0 now
+    pub same : Unchanged (user_fixed room) m0 now
     pub bsp : Bool
-    pub roams : Roams (shown m0) its (ready bsp false) d
+    pub roams : Roams room (shown m0) its (exactly m) (ready bsp false) d
 
   abbrev pub Stays_so : Bool → Past → Processor → Mem → Type 0
-  Stays_so _ _ d now = InTurn d now
+  Stays_so _ past d now = (past.entries ≡ Entries.shut m) × InTurn d now
 
   abbrev pub Unless_ended : Bool → Past → Processor → Mem → Type 0
-  Unless_ended _ _ d now = in_delivery d.status ≡ false → InTurn d now
+  Unless_ended _ past d now = (past.entries ≡ Entries.shut m) × (in_delivery d.status ≡ false → InTurn d now)
 
   traps_from : (x : Regs) → Holds (world its) x → Traps-from x
   traps_from =
-      from_there cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
+      from_there cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter no_ldt vec
         x0 m0 entered
 
   steps : {empty : Bool} {past : Past} {d d' : Processor} {e : ProcessorEvent} (seen : Contents)
-      → HasTables seen
+      → HasTables any seen
+      → past.entries ≡ Entries.shut m
       → InTurn d (mem_of seen)
       → Processor-Step x86Isa cfg.profile (cfg.cpu (first 0)) (Config.isRam cfg) d e d'
       → Sees me seen e
+      → Sight (may_of past.entries) e
       → Expected e
       → Carries Held pinned cfg (λ _. Unless_ended) empty past d d' (mem_of seen) e
   unfolding Table.get Table.ofFn
-  steps {empty} {past} {d} {d'} {e} seen has turn step sees expected =
+  steps {empty} {past} {d} {d'} {e} seen has is turn step sees look expected =
       let (marks, harmless, onwards) =
-        roams me seen has (shown m0) its
-          (user_plain cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
-            no_ldt x0 m0 entered)
-          is_kept step turn.roams sees expected in
+        roams me seen leading (shown m0) its
+          (user_plain cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter
+            no_ldt vec x0 m0 entered)
+          is_kept step turn.roams sees (subst (λ entries. Sight (may_of entries) e) is look) expected in
       let (aside, own) =
-        writes_own cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter no_ldt
+        writes_own cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter no_ldt vec
           seen has step entered e harmless marks in
       record {
         aside = inl aside;
         marks = marks;
         spares = λ a h.
-            own_misses (window (shown m0)) (stored e) own a (never_mine (shown m0) a (held a h));
+            own_misses (window room (shown m0)) (stored e) own a
+              λ mine. false≢true (sym (held a h).1 ∙ mine_own room (shown m0) a mine);
         traps = λ x _.
-            trapping_user cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
-              no_ldt d.regs (traps_from d.regs turn.roams.regs);
+            trapping_user cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter
+              no_ldt vec d.regs (traps_from d.regs turn.roams.regs);
         empty' = false;
         still_empty = λ h. absurd (false≢true h);
-        past' = Past.unknown;
-        follows = forgets;
-        next = go onwards (
-            unchanged cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
-              no_ldt seen has step m0 (stored e) own turn.same);
+        past' = blurred past;
+        follows =
+            blurs (subst (λ entries. Each (PutEntry entries) (stored e)) (sym is)
+              (puts is_place_byte (λ _ place. place) (Entries.shut m) e
+                (no_entries cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter no_ldt vec
+                  seen has step m0 (stored e) own)));
+        next = (is, go onwards (
+            unchanged cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter
+              no_ldt vec seen has step m0 (stored e) own turn.same));
       }
     where
       is_there : image m0 ≡ m0
-      is_there = let (_, _, _, _, _, code) = entered in code
+      is_there = let (_, (_, _, _, _, _, code)) = entered in code
 
-      is_kept : (a : PAddr) → user_fixed a ≡ true → Table.get seen a ≡ Table.get (shown m0) a
-      is_kept a fixed = turn.same a fixed ∙ sym (ap (λ m. m a) is_there)
+      is_kept : (a : PAddr) → is_shared a → Table.get seen a ≡ Table.get (shown m0) a
+      is_kept a shared = turn.same a (shared_stays room a shared) ∙ sym (ap (λ m. m a) is_there)
 
       go : {bsp : Bool} {e : ProcessorEvent} {now : Mem}
-          → Onwards (shown m0) its (ready bsp false) (cfg.cpu (first 0)) d' e
-          → Unchanged user_fixed m0 now
+          → Onwards room (shown m0) its (exactly m) (ready bsp false) (cfg.cpu (first 0)) d' e
+          → Unchanged (user_fixed room) m0 now
           → in_delivery d'.status ≡ false
           → InTurn d' now
       go (Onwards.stays _ still) same no_handler = record {
@@ -333,16 +347,16 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       go (Onwards.timed _ left) same no_handler =
           absurd (false≢true (sym no_handler ∙ ap in_delivery left.begins))
 
-  goes_on : IsKept Held pinned only_mine cfg Stays_so λ _. Unless_ended
+  goes_on : IsKept Held pinned (with_pages room) cfg Stays_so λ _. Unless_ended
   goes_on = record {
-    steps = λ seen has turn step sees expected _. steps seen has turn step sees expected;
-    confined = λ turn e d' step.
-        process_confined (shown m0) its
-          (user_plain cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
-            no_ldt x0 m0 entered)
+    steps = λ seen has (is, turn) step sees look expected _. steps seen has is turn step sees look expected;
+    confined = λ (_, turn) e d' step.
+        process_confined room (shown m0) its
+          (user_plain cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter
+            no_ldt vec x0 m0 entered)
           turn.roams step;
-    tuned = λ turn. (ready turn.bsp false, turn.roams.silent,
-        λ a silent no_handler. record {
+    tuned = λ (is, turn). (ready turn.bsp false, turn.roams.silent,
+        λ a silent. (is, λ no_handler. record {
           no_handler = no_handler;
           same = turn.same;
           bsp = turn.bsp;
@@ -353,7 +367,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
             silent = silent;
             settled = turn.roams.settled;
           };
-        });
+        }));
   }
 
   abbrev pub IsOn : X86Machine 1 → Type 0
@@ -472,7 +486,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
   as_before {s} {t} way same stay never never_counts =
       let still = ap (λ c. c.apic) same in
       record {
-        no_handler = ap (λ c. in_delivery c.status) same ∙ way.processor.no_handler;
+        no_handler = ap (λ c. in_delivery c.status) same ∙ way.processor.1.no_handler;
         keeps = λ asked. ap (λ a. a.irr) still ∙ asked;
         nears = λ near. elim near [
           | inl asked ↦ inl (ap (λ a. a.irr) still ∙ asked)
@@ -515,12 +529,12 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
               (record t { processors = Table.set s.processors (first 0) c })
               (Label.processor (first 0) e)
       by step served on =
-          let turn : InTurn (the_processor s) (mem_of way.seen) = way.processor in
+          let turn : InTurn (the_processor s) (mem_of way.seen) = way.processor.1 in
           let expected = expects served way.messages in
           let inside : stays_in e ≡ true = within e on in
           let there : c ≡ Table.get (Table.set s.processors (first 0) c) (first 0) =
             sym (get_set_same s.processors (first 0) c) in
-          let hears_it = hears (shown m0) its step turn.roams expected inside in
+          let hears_it = hears room (shown m0) its step turn.roams expected inside in
           let waits : Table.get (Table.set s.processors (first 0) c) (first 0) ≡ c = sym there in
           let a = (the_processor s).apic in
           let now : (Table.get (Table.set s.processors (first 0) c) (first 0)).apic ≡ heard e a =
@@ -552,7 +566,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
                 ap (λ c. in_delivery c.status) waits
                 ∙ midway step
                     (λ x used.
-                      no_lease (its_tables (shown m0) its) (the_processor s) turn.roams.regs x used)
+                      no_lease (its_tables room (shown m0) its) (the_processor s) turn.roams.regs x used)
                     inside turn.no_handler;
             keeps = still_asked;
             nears = λ near. elim near [
@@ -583,7 +597,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       c = the_processor s
 
       turn : InTurn c (mem_of way.seen)
-      turn = way.processor
+      turn = way.processor.1
 
       time : ℕ
       time = Table.get s.platform.time (first 0)
@@ -663,16 +677,16 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
         emptied = still.emptied;
         past = still.past;
         remembers = still.remembers;
-        processor = still.processor (moved step way on).no_handler;
+        processor = (still.processor.0, still.processor.1 (moved step way on).no_handler);
         messages = still.messages;
         no_shootdowns = still.no_shootdowns;
       }
 
   in_ring_3 : {s : X86Machine 1} → IsOn s → in_a_process s
   in_ring_3 {s} way =
-      let turn : InTurn (the_processor s) (mem_of way.seen) = way.processor in
-      trapping_user cfg runs ram Held pinned held r m code marked here low tiles msrs sysenter
-        no_ldt (the_processor s).regs (traps_from (the_processor s).regs turn.roams.regs)
+      let turn : InTurn (the_processor s) (mem_of way.seen) = way.processor.1 in
+      trapping_user cfg runs ram Held pinned room held r m code marked here leading low msrs sysenter
+        no_ldt vec (the_processor s).regs (traps_from (the_processor s).regs turn.roams.regs)
 
   -- The processor may take the timer's interrupt now, and nothing before that.
   must_take : {s : X86Machine 1}
@@ -688,7 +702,7 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
       c = the_processor s
 
       turn : InTurn (the_processor s) (mem_of way.seen)
-      turn = way.processor
+      turn = way.processor.1
 
       from_ : Traps-from c.regs
       from_ = traps_from c.regs turn.roams.regs
@@ -702,14 +716,14 @@ mod _ (cfg : Config 1) (runs : Runs (cfg.cpu (first 0))) (ram : HasRam (Config.i
               interrupts (ready turn.bsp false) (without_delay c).regs c.apic
                 (ap (λ r. r.virt) (sym from_.is_set)) (plain_users c.regs from_) turn.roams.silent
                 (λ page is.
-                  never_starts (its_tables (shown m0) its) c.status page turn.roams.goes
+                  never_starts (its_tables room (shown m0) its) c.status page turn.roams.goes
                     (subst (λ e. Status-accepts c.status e ≡ true) is may))
                 accepted in
             subst (λ other. Accepted-rank timers ≤ Accepted-rank other) (sym is) omega)
 
       go : (status : Status)
           → c.status ≡ status
-          → Ring3.Running.Goes (its_tables (shown m0) its) status
+          → Ring3.Running.Goes (its_tables room (shown m0) its) status
           → Processor-MostUrgent (without_delay c) timers ⊎ IsBeyond s
       go Status.ready is _ =
           inl (urgent (ap (λ status. Status-accepts status timers) is ∙ ready_accepts))

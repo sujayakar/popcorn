@@ -1,0 +1,501 @@
+-- What user code may do with X86.Insn.Simd.VecMemory.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Stays.{World}
+use Ring3.OfProgress
+use Ring3.Pieces
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
+use Ring3.Settled
+use Ring3.Stays.{Holds, kept}
+use X86.State.Regs.{Regs}
+use std.Path.{subst, sym, ◌≡◌}
+use X86.Insn.Simd.VecMemory
+use X86.Arith.Lanes.{setLanes}
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size16Up, bits as Size-bits, bytes as Size-bytes, eqSize, eqSize16Up}
+use X86.Base.Size.Size.{b8}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  accessesReorder, firstLaneBeforeAlignment, laterFaultFirst, loadsReorder, maskedAlignmentChecked,
+  maskedFaultAnywhere, maskedMadeWhole, maskedRangeFirst, maskedStoreProbesEnds, maskedTriedWhole,
+  maskedWholeAligned, partOrderFree, partialStoreOnFault, repeatedLoads, storesReorder,
+  unselectedLaneTranslated, upperHalfApart, wideStoreHalvesApart, wrapFree,
+}
+use X86.Config.Quirk.Quirk.{lanesWrap, maskedOperandAlignment, opmaskLanesApart}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqNat, false, inl, inr, modNat, mulNat, none, subNat,
+  true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌|||◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, checkAlignedWrap, effectiveAddress, linearPart, linearStart, locateMem,
+  locateWrapping, overhang, readWide, writeWide,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Memory.StoreKind.{plain}
+use X86.Sem.Access.{checksAlignment, linearAddress, load, locatePages}
+use X86.Sem.Breakpoint.{rangeHits, watchRange}
+use X86.Sem.Fault.{alignmentFault}
+use X86.Sem.Interleave.{Prog-shuffle}
+use X86.Sem.Order.{loadInTurn}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, Piece}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, anyOf, attempt, cpu, lift, maybe, modifyRegs, parUnder, pure, quirk, raise, regs,
+  shows, showsIf, unlessShown, unlessShownIf, usuallyIf, void, when, whenShown, whenShownIf, ◌>>=◌,
+  ◌>>◌,
+}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs.{KReg, Seg, eqKReg}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.List
+use X86.Std.Sum
+use X86.Syntax.Operand.{AddrOrigin, Address, Masking}
+use X86.Syntax.VecShape.{Shape, Shape-lanes, Writemask-reg}
+
+module _ {world : World} where
+  still : {r : Regs} → Holds world r → Holds world (record r { system.cr0.am = false })
+  unfolding Holds
+  still {r} holds = subst (λ am. kept (record r { system.cr0.am = am }) ≡ world.given) (Settled.checks_off {world = world} r holds) holds
+
+  -- There are no such checks to begin with.
+  pub withoutAlignmentCheck_ok : {α : Type 0} {m : Sem α} {p : α → Type 0}
+      → Safe world m p
+      → Safe world (VecMemory.withoutAlignmentCheck m) p
+  unfolding VecMemory.withoutAlignmentCheck
+  withoutAlignmentCheck_ok safe = Acts.then_ok (
+      Acts.regs_ok λ before holds. Acts.then_ok (
+        Acts.modify_ok (λ _. still) (Acts.then_ok (
+          Acts.weaken
+            (λ x good. Acts.then_ok (
+              Acts.modify_ok
+                (λ r now. subst (λ am. Holds world (record r { system.cr0.am = am }))
+                    (sym (Settled.checks_off {world = world} before holds)) (still now))
+                (Acts.pure_ok good)))
+            safe))))
+
+  pub readMask_ok : {k : KReg} {p : Bits 64 → Type 0}
+      → ((x : Bits 64) → p x)
+      → Safe world (VecMemory.readMask k) p
+  unfolding VecMemory.readMask
+  readMask_ok h = search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok) depth 40 fits 6000
+
+  pub writeMask_ok : {k : KReg} {x : Bits 64} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.writeMask k x) p
+  unfolding VecMemory.writeMask
+  writeMask_ok h = search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok) depth 40 fits 6000
+
+  pub activeAmong_ok : {lanes : List Nat} {x1 : Masking} {p : List Nat → Type 0}
+      → ((x : List Nat) → p x)
+      → Safe world (VecMemory.activeAmong lanes x1) p
+  unfolding VecMemory.activeAmong
+  activeAmong_ok {lanes = lanes} {x1 = Masking.none} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok) depth 40 fits 6000
+  activeAmong_ok {lanes = lanes} {x1 = (Masking.merge k)} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok) depth 40 fits 6000
+  activeAmong_ok {lanes = lanes} {x1 = (Masking.zero k)} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok) depth 40 fits 6000
+
+  pub activeLanes_ok : {s : Shape} {p : List Nat → Type 0}
+      → ((x : List Nat) → p x)
+      → Safe world (VecMemory.activeLanes s) p
+  unfolding VecMemory.activeLanes
+  activeLanes_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok)
+        depth 40 fits 6000
+
+  pub activeWithin_ok : {s : Shape} {n : Nat} {p : List Nat → Type 0}
+      → ((x : List Nat) → p x)
+      → Safe world (VecMemory.activeWithin s n) p
+  activeWithin_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok) depth 40 fits 6000
+
+  pub locateLane_ok : {lane : Size} {seg : Seg} {offset : Bits 64} {kind : AccessKind} {p : Loc → Type 0}
+      → ((x : Loc) → Each world.own x → p x)
+      → Safe world (VecMemory.locateLane lane seg offset kind) p
+  unfolding VecMemory.locateLane
+  locateLane_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok) depth 40 fits 6000
+
+  pub unwrapped_ok : {a : Address} {p : Address → Type 0}
+      → ((x : Address) → p x)
+      → Safe world (VecMemory.unwrapped a) p
+  unfolding VecMemory.unwrapped
+  unwrapped_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok) depth 40 fits 6000
+
+  pub laneBase_ok : {apart : Sem Bool} {a : Address} {p : Address → Type 0}
+      → ((q : Bool → Type 0) → ((x : Bool) → q x) → Safe world apart q)
+      → ((x : Address) → p x)
+      → Safe world (VecMemory.laneBase apart a) p
+  unfolding VecMemory.laneBase
+  laneBase_ok h0 h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok) depth 40 fits 6000
+
+  pub opmaskBase_ok : {a : Address} {p : Address → Type 0}
+      → ((x : Address) → p x)
+      → Safe world (VecMemory.opmaskBase a) p
+  unfolding VecMemory.opmaskBase
+  opmaskBase_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok) depth 40 fits 6000
+
+  pub laneWraps_ok : {a : Address} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (VecMemory.laneWraps a) p
+  unfolding VecMemory.laneWraps
+  laneWraps_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok) depth 40 fits 6000
+
+  pub lanePiece_ok : {lane : Size} {a : Address} {kind : AccessKind} {i : Nat} {p : Piece → Type 0}
+      → ((x : Piece) → Lands world.own x → p x)
+      → Safe world (VecMemory.lanePiece lane a kind i) p
+  unfolding VecMemory.lanePiece
+  lanePiece_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok) depth
+          40 fits 6000
+
+  pub probeAnyByte_ok : {lane : Size} {a : Address} {kind : AccessKind} {lanes : List Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.probeAnyByte lane a kind lanes) p
+  unfolding VecMemory.probeAnyByte
+  probeAnyByte_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok) depth 40 fits 6000
+
+  pub lanePieces_ok : {lane : Size} {a : Address} {kind : AccessKind} {lanes : List Nat} {p : List Piece → Type 0}
+      → ((x : List Piece) → Each (Lands world.own) x → p x)
+      → Safe world (VecMemory.lanePieces lane a kind lanes) p
+  unfolding VecMemory.lanePieces
+  lanePieces_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok) depth 40 fits 6000
+
+  pub checkLaneRange_ok : {lane : Size} {a : Address} {kind : AccessKind} {lanes : List Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.checkLaneRange lane a kind lanes) p
+  unfolding VecMemory.checkLaneRange
+  checkLaneRange_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok) depth 40 fits 6000
+
+  pub probeEnds_ok : {lane : Size} {a : Address} {lanes : List Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.probeEnds lane a lanes) p
+  unfolding VecMemory.probeEnds
+  probeEnds_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok) depth 40 fits 6000
+
+  pub loadChecked_ok : {n : Nat} {lane : Size} {a : Address} {lanes : List Nat} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecMemory.loadChecked n lane a lanes) p
+  unfolding VecMemory.loadChecked
+  loadChecked_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok) depth 40 fits 6000
+
+  pub loadLanes_ok : {n : Nat} {lane : Size} {a : Address} {lanes : List Nat} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecMemory.loadLanes n lane a lanes) p
+  unfolding VecMemory.loadLanes
+  loadLanes_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok) depth 40 fits
+            6000
+
+  pub storeChecked_ok : {n : Nat} {kind : StoreKind} {lane : Size} {a : Address} {x : Bits n} {lanes : List Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.storeChecked {n = n} kind lane a x lanes) p
+  unfolding VecMemory.storeChecked
+  storeChecked_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok)
+            depth 40 fits 6000
+
+  pub storeLanes_ok : {n : Nat} {lane : Size} {a : Address} {lanes : List Nat} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.storeLanes {n = n} lane a lanes x) p
+  unfolding VecMemory.storeLanes
+  storeLanes_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok) depth 40 fits 6000
+
+  pub checkHalves_ok : {n : Nat} {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.checkHalves n a) p
+  checkHalves_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok) depth 40 fits 6000
+
+  pub inHalves_ok : {n : Nat} {kind : AccessKind} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (VecMemory.inHalves n kind) p
+  unfolding VecMemory.inHalves
+  inHalves_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok) depth 40 fits 6000
+
+  pub loadUnmasked_ok : {atomicity : Atomicity} {n : Nat} {a : Address} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecMemory.loadUnmasked atomicity n a) p
+  unfolding VecMemory.loadUnmasked
+  loadUnmasked_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok) depth 40 fits 6000
+
+  pub storeUnmasked_ok : {n : Nat} {atomicity : Atomicity} {kind : StoreKind} {a : Address} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.storeUnmasked {n = n} atomicity kind a x) p
+  unfolding VecMemory.storeUnmasked
+  storeUnmasked_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok) depth 40 fits 6000
+
+  pub succeeds_ok : {α : Type 0} {m : Sem α} {p : Bool → Type 0}
+      → ((q : α → Type 0) → ((x : α) → q x) → Safe world m q)
+      → ((x : Bool) → p x)
+      → Safe world (VecMemory.succeeds {α = α} m) p
+  unfolding VecMemory.succeeds
+  succeeds_ok h0 h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok) depth 40
+              fits 6000
+
+  pub tryWhole_ok : {watched : Sem Bool} {n : Nat} {a : Address} {kind : AccessKind} {p : Bool → Type 0}
+      → ((q : Bool → Type 0) → ((x : Bool) → q x) → Safe world watched q)
+      → ((x : Bool) → p x)
+      → Safe world (VecMemory.tryWhole watched n a kind) p
+  unfolding VecMemory.tryWhole
+  tryWhole_ok h0 h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok) depth 40 fits 6000
+
+  pub touchEnds_ok : {n : Nat} {a : Address} {kind : AccessKind} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.touchEnds n a kind) p
+  unfolding VecMemory.touchEnds
+  touchEnds_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok) depth 40 fits 6000
+
+  pub touchUnder_ok : {tried : Choice} {n : Nat} {a : Address} {kind : AccessKind} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.touchUnder tried n a kind) p
+  unfolding VecMemory.touchUnder
+  touchUnder_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok) depth 40 fits 6000
+
+  pub touchMasked_ok : {n : Nat} {a : Address} {kind : AccessKind} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.touchMasked n a kind) p
+  unfolding VecMemory.touchMasked
+  touchMasked_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok) depth 40 fits 6000
+
+  pub checkElementRange_ok : {lane : Size} {a : Address} {x1 : Masking} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.checkElementRange lane a x1) p
+  unfolding VecMemory.checkElementRange
+  checkElementRange_ok {lane = lane} {a = a} {x1 = Masking.none} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok) depth 40 fits 6000
+  checkElementRange_ok {lane = lane} {a = a} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok) depth 40 fits 6000
+
+  pub loadBroadcast_ok : {n : Nat} {lane : Size} {a : Address} {masking : Masking} {x1 : List Nat} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecMemory.loadBroadcast n lane a masking x1) p
+  unfolding VecMemory.loadBroadcast
+  loadBroadcast_ok {n = n} {lane = lane} {a = a} {masking = masking} {x1 = []} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok) depth 40
+                fits 6000
+  loadBroadcast_ok {n = n} {lane = lane} {a = a} {masking = masking} {x1 = (i ∷ rest)} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok) depth 40
+                fits 6000
+
+  pub checkMaskedAlignment_ok : {n : Nat} {lane : Size} {a : Address} {kind : AccessKind} {lanes : List Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.checkMaskedAlignment n lane a kind lanes) p
+  unfolding VecMemory.checkMaskedAlignment
+  checkMaskedAlignment_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok) depth 40 fits 6000
+
+  pub maskedAccess_ok : {s : Shape} {n : Nat} {a : Address} {kind : AccessKind} {p : List Nat → Type 0}
+      → ((x : List Nat) → p x)
+      → Safe world (VecMemory.maskedAccess s n a kind) p
+  unfolding VecMemory.maskedAccess
+  maskedAccess_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok) depth 40 fits 6000
+
+  pub triedUnder_ok : {n : Nat} {a : Address} {x1 : Atomicity} {p : Choice → Type 0}
+      → ((x : Choice) → p x)
+      → Safe world (VecMemory.triedUnder n a x1) p
+  unfolding VecMemory.triedUnder
+  triedUnder_ok {n = n} {a = a} {x1 = Atomicity.alignedMove} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok) depth 40 fits 6000
+  triedUnder_ok {n = n} {a = a} h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok) depth 40 fits 6000
+
+  pub loadVec_ok : {s : Shape} {atomicity : Atomicity} {n : Nat} {a : Address} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecMemory.loadVec s atomicity n a) p
+  unfolding VecMemory.loadVec
+  loadVec_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok, triedUnder_ok) depth 40 fits 6000
+
+  pub halvesFound_ok : {tried : Choice} {n : Nat} {a : Address} {p : Bool → Type 0}
+      → ((x : Bool) → p x)
+      → Safe world (VecMemory.halvesFound tried n a) p
+  unfolding VecMemory.halvesFound
+  halvesFound_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok, triedUnder_ok, loadVec_ok) depth 40 fits
+                  6000
+
+  pub storeHalf_ok : {n : Nat} {s : Shape} {a : Address} {x : Bits n} {i : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.storeHalf {n = n} s a x i) p
+  unfolding VecMemory.storeHalf
+  storeHalf_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok, triedUnder_ok, loadVec_ok, halvesFound_ok)
+                  depth 40 fits 6000
+
+  pub storeActive_ok : {n : Nat} {lane : Size} {a : Address} {lanes : List Nat} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.storeActive {n = n} lane a lanes x) p
+  unfolding VecMemory.storeActive
+  storeActive_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok, triedUnder_ok, loadVec_ok, halvesFound_ok,
+                  storeHalf_ok) depth 40 fits 6000
+
+  pub storeVec_ok : {n : Nat} {s : Shape} {atomicity : Atomicity} {a : Address} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecMemory.storeVec {n = n} s atomicity a x) p
+  unfolding VecMemory.storeVec
+  storeVec_ok h =
+      search (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok, triedUnder_ok, loadVec_ok, halvesFound_ok,
+                  storeHalf_ok, storeActive_ok) depth 40 fits 6000
+
+  pub ruleset rules =
+      (OfProgress.rules,Pieces.pieces, withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok,
+        activeLanes_ok, activeWithin_ok, locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok,
+          lanePiece_ok, probeAnyByte_ok, lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok,
+            storeChecked_ok, storeLanes_ok, checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok,
+              succeeds_ok, tryWhole_ok, touchEnds_ok, touchUnder_ok, touchMasked_ok, checkElementRange_ok,
+                loadBroadcast_ok, checkMaskedAlignment_ok, maskedAccess_ok, triedUnder_ok, loadVec_ok, halvesFound_ok,
+                  storeHalf_ok, storeActive_ok, storeVec_ok)
+
+  pub ruleset own =
+      (withoutAlignmentCheck_ok, readMask_ok, writeMask_ok, activeAmong_ok, activeLanes_ok, activeWithin_ok,
+        locateLane_ok, unwrapped_ok, laneBase_ok, opmaskBase_ok, laneWraps_ok, lanePiece_ok, probeAnyByte_ok,
+          lanePieces_ok, checkLaneRange_ok, probeEnds_ok, loadChecked_ok, loadLanes_ok, storeChecked_ok, storeLanes_ok,
+            checkHalves_ok, inHalves_ok, loadUnmasked_ok, storeUnmasked_ok, succeeds_ok, tryWhole_ok, touchEnds_ok,
+              touchUnder_ok, touchMasked_ok, checkElementRange_ok, loadBroadcast_ok, checkMaskedAlignment_ok,
+                maskedAccess_ok, triedUnder_ok, loadVec_ok, halvesFound_ok, storeHalf_ok, storeActive_ok, storeVec_ok)

@@ -1,12 +1,13 @@
 -- The processors that run popcorn's processes, as the compiler's theorem asks for them.
 
-from Alone.ByItself use standard
+from Alone.ByItself use Places, standard
 from Alone.Home use Home
 from Alone.Registers use vectors
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Follows use Follows
 from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip, x86_follows
 from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.turns.specs.Lemmas.Floats use IsDefault
 from Rattle.turns.specs.Lemmas.Settings use Cores, Setting
 from Rattle.x86_processor.specs.Instruction use Host, Registers, Role, has_byte, is_kernel_entry
 from Rattle.x86_processor.specs.Kernel use BareMode
@@ -15,16 +16,13 @@ from RattleLanguage.Options use is_some
 from RattleThreads.Kernel use Service
 from RattleThreads.Machine use Host as Executable, code_bytes
 from X86.Base.Bits use toNat
-use X86.Base.Table
 from X86.Config.Choice use Choice
 from X86.Config.Config use Config, CpuModel-has
 use X86.Config.Feature
 from X86.Config.Feature use Feature
 from X86.Config.Profile use Policy-admits, all, allows
-from X86.Init use ◌#◌
 from X86.State.Mode use Regs-runsPlainly
 use X86.State.Mxcsr
-from X86.State.Mxcsr use FloatException
 from X86.State.Regs use HiddenRegs-initial, Regs
 use X86.State.Virt
 from X86.Std.Fin use Fin
@@ -47,20 +45,12 @@ pub allows_all : (it : Choice) → allows all it ≡ true
 unfolding Policy-admits all
 allows_all _ = refl
 
-default_masks : (Mxcsr.ofBits (0x1f80 # 32)).masked ≡ Table.const true
-unfolding X86.Proofs.Unfold.all
-default_masks = Table.ext _ _ (elim [
-  | FloatException.invalid ↦ refl
-  | FloatException.denormal ↦ refl
-  | FloatException.zeroDivide ↦ refl
-  | FloatException.overflow ↦ refl
-  | FloatException.underflow ↦ refl
-  | FloatException.inexact ↦ refl
-])
-
-default_floats : record (Mxcsr.ofBits (0x1f80 # 32)) { raised = Table.const false } ≡ Mxcsr.initial
-unfolding X86.Proofs.Unfold.all
-default_floats = λ i. record Mxcsr.initial { masked = default_masks i }
+-- Where the kernel has put the one page of a process
+pub record Placed : Type 0 where
+  pub places : Places
+  pub its : ℕ
+  pub has_one : places 0 ≡ some its
+  pub has_no_more : (places 1 ≡ none) × (places 2 ≡ none) × (places 3 ≡ none) × (places 4 ≡ none)
 
 mod _ {cores : ℕ} (machine : Config (suc cores)) (its_cores : Cores machine) where
   -- As the kernel leaves them to a process
@@ -117,14 +107,17 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (its_cores : Cores machine) w
     enables_avx = refl;
   })
 
-  sets_up : (home : Home) (r : Regs) → r.flags.df ≡ false → BareMode true config (standard ⦃home = home⦄ r)
+  sets_up : (home : Home) (r : Regs)
+      → r.flags.df ≡ false
+      → IsDefault r.mxcsr
+      → BareMode true config (standard ⦃home = home⦄ true r)
   unfolding X86.Proofs.Unfold.all HiddenRegs-initial Mxcsr.initial Virt.initial
-  sets_up _ r forward = record {
+  sets_up _ r forward floats = record {
     level = refl;
     is_64_bit = (refl, refl, refl, refl);
     copies_forward = forward;
     has_floats = (refl, refl, refl);
-    has_default_floats = default_floats;
+    has_default_floats = floats;
     has_vectors = (refl, refl);
     has_no_traps = (refl, refl);
     no_breakpoints = refl;
@@ -132,21 +125,26 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (its_cores : Cores machine) w
     no_extensions = refl;
   }
 
-  -- What the kernel sets before each turn is what compiled code expects.
-  pub is_set_up : (home : Home) (r : Regs) → standard ⦃home = home⦄ r ≡ r → r.flags.df ≡ false → BareMode true config r
-  is_set_up home r is_standard forward = subst (BareMode true config) is_standard (sets_up home r forward)
+  -- What the kernel sets before each turn is what compiled code expects. That uses no vector registers.
+  pub is_set_up : (home : Home) (r : Regs)
+      → standard ⦃home = home⦄ true r ≡ r
+      → r.flags.df ≡ false
+      → IsDefault r.mxcsr
+      → BareMode true config r
+  is_set_up home r is_standard forward floats =
+      subst (BareMode true config) is_standard (sets_up home r forward floats)
 
-  is_plain : (home : Home) (r : Regs) → Regs-runsPlainly (standard ⦃home = home⦄ r) ≡ true
+  is_plain : (home : Home) (r : Regs) → Regs-runsPlainly (standard ⦃home = home⦄ true r) ≡ true
   unfolding X86.Proofs.Unfold.all HiddenRegs-initial Virt.initial
   is_plain _ r = refl
 
-  pub runs_plainly : (home : Home) (r : Regs) → standard ⦃home = home⦄ r ≡ r → Regs-runsPlainly r ≡ true
+  pub runs_plainly : (home : Home) (r : Regs) → standard ⦃home = home⦄ true r ≡ r → Regs-runsPlainly r ≡ true
   runs_plainly home r is_standard = subst (λ it. Regs-runsPlainly it ≡ true) is_standard (is_plain home r)
 
   -- A program that fits into a process, and asks for its services by `ud2`.
   pub record Fits {abi : Abi} (host : Executable (x86 chip abi)) : Type 0 where
     pub is_there :
-        (address : ℕ) → host.is_loaded address ≡ true → 0x400_0000 ≤ address × address < 0x803_0000
+        (address : ℕ) → host.is_loaded address ≡ true → 0x400_0000 ≤ address × address < 0x820_0000
     pub writable_is_ours :
         (address : ℕ) → host.is_loaded_writable address ≡ true → 0x800_0000 ≤ address
     pub code_is_ours :
@@ -163,14 +161,18 @@ mod _ {cores : ℕ} (machine : Config (suc cores)) (its_cores : Cores machine) w
 
   abbrev pub setting_on : {abi : Abi} {host : Executable (x86 chip abi)}
       → Fits host
-      → (core : Fin (suc cores)) → Setting
-  setting_on {abi} {host} fits core = record {
+      → (core : Fin (suc cores)) → Placed → Setting
+  setting_on {abi} {host} fits core placed = record {
     chip = chip;
     is_process = refl;
     is_free = allows_all;
     core = core;
     home = its_cores.home_on core;
     is_near = its_cores.are_four core;
+    places = placed.places;
+    its = placed.its;
+    has_one = placed.has_one;
+    has_no_more = placed.has_no_more;
     abi = abi;
     host = host;
     is_there = fits.is_there;

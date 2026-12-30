@@ -1,0 +1,577 @@
+-- `fxrstor64` as a whole: the registers get what the area holds.
+
+use Microkernel.Stub.Fetches
+use Microkernel.Stub.Pulls
+use Microkernel.Stub.Reads
+from Microkernel.Stub.Reads use reads_bind, what
+from Microkernel.Stub.Evaluate use Mem, is_low, is_ordinary, none_of, overlay
+from Microkernel.Stub.Saving use area, here, kernel
+use Microkernel.Stub.Whole
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Init use !◌, ◌#◌, ◌&&&◌, ~~~◌, ◌!=◌, ◌==◌, eqBits, eqNat, if◌then◌else◌
+use X86.Insn.Xsave.Area
+from X86.Insn.Xsave.Area use XsaveField-load
+use X86.Insn.Xsave.Fields
+use X86.Insn.Xsave.Fields as Fields
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use la57
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Config.Choice use restoreKeepsPointers
+use X86.Sem.Fault
+from X86.Config.Choice use accessesReorder, mxcsrCheckFree
+from X86.Msr.XsaveOffsets use mxcsrStart
+from X86.Insn.Xsave.StateInstr use touchLegacy
+from X86.State.Translation use Access, AccessKind, Privilege
+from X86.Base.Address use Bytes, PAddr
+from X86.Machine.Request use Req
+from X86.Syntax.Operand use Address
+use Microkernel.Stub.Among
+from Microkernel.Stub.Checks use Fixed, Writes, anywhere, within
+from Microkernel.Stub.Good use Ends, Goes
+use Microkernel.Stub.Offers
+from X86.Base.Size use Size32Up
+use X86.Insn.Xsave.StateInstr
+from X86.Syntax.System use StateInstr
+use X86.Insn.ReadWrite
+from X86.Insn.Xsave.Fields use XsaveField
+use X86.Proofs.Unfold
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌
+use X86.State.Mxcsr
+use std.Option
+from std.Option use Option, none, some
+from X86.State.Regs use XrstorInfo
+from X86.State.Mxcsr use Mxcsr
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Std.Sum
+from X86.Base.Table use Table
+use X86.State.X87
+from X86.State.X87 use X87, X87Control-ofBits, X87Status-ofBits
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Std.List use range'
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from X86.Base.Prelude use ◌<ᵇ◌, ◌≤ᵇ◌, compareNat
+from X86.State.Interrupt use Exception
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the registers get
+
+abbrev pub Update : Type 0
+Update = Regs → Regs
+
+-- How much a processor keeps of the address of the last x87 instruction, or of its data
+pub data Width : Type 0 where
+  whole all_64 low_48 low_57 : Width
+
+pub record Widths : Type 0 where
+  pub code : Width
+  pub data_ : Width
+
+unfoldable pub cut : Width → Bits 512 → Bits 64
+cut Width.whole x = Bits.zext 64 x
+cut Width.all_64 x = Bits.sext 64 (Bits.zext 64 x)
+cut Width.low_48 x = Bits.sext 64 (Bits.zext 48 x)
+cut Width.low_57 x = Bits.sext 64 (Bits.zext 57 x)
+
+mod _ (m : Mem) where
+  -- The `n` bytes at `o` of the area
+  abbrev pub at_ : (o n : ℕ) → Bits 512
+  at_ o n = Pulls.placed m 512 (area + o) (record { offset = 0; loc = range' (area + o) n })
+
+  unfoldable pub words : Update
+  words r =
+      let x = Bits.zext 40 (at_ 0 6) in
+      record r {
+        x87 = record (X87.withShortTags r.x87 (Bits.lane x 8 4)) {
+          control = X87Control-ofBits (Bits.lane x 16 0);
+          status = X87Status-ofBits (Bits.lane x 16 1);
+        };
+      }
+
+  unfoldable pub opcode : Update
+  opcode r = record r { x87.lastOpcode = Bits.zext 11 (at_ 6 2) }
+
+  unfoldable pub code_address : Width → Update
+  code_address w r = record r { x87.lastIp = cut w (at_ 8 8); x87.lastCs = 0 # 16 }
+
+  unfoldable pub data_address : Width → Update
+  data_address w r = record r { x87.lastData = cut w (at_ 16 8); x87.lastDs = 0 # 16 }
+
+  unfoldable pub stack : ℕ → Update
+  stack i r = record r {
+    x87.reg = Table.set r.x87.reg (X87.physical r.x87 (record { depth = Bits.ofNat 3 i })) (Bits.zext 80 (at_ (32 + 16 * i) 16));
+  }
+
+  unfoldable pub vector : ℕ → Update
+  vector i r = record r {
+    vec = Table.set r.vec (Bits.ofNat 5 (0 + i))
+      (Bits.splice (Table.get r.vec (Bits.ofNat 5 (0 + i))) 0 (Bits.zext 128 (at_ (160 + i * 16) 16)));
+  }
+
+  unfoldable pub mxcsr : Update
+  mxcsr r = record r { mxcsr = Mxcsr.ofBits (Bits.zext 32 (at_ 24 4)) }
+
+  -- MXCSR gets none of the bits that would be refused.
+  abbrev pub Tame : CpuModel → Type 0
+  Tame cpu = (Bits.zext 32 (at_ 24 4) &&& ~~~ X86.Insn.Xsave.Fields.CpuModel-mxcsrMask cpu != 0 # 32) ≡ false
+
+  -- All of these, but for the two addresses
+  abbrev pub others : List Update
+  others = X86.Std.List.map stack (X86.Std.List.range 8) ++ X86.Std.List.map vector (X86.Std.List.range 16) ++ [ mxcsr ]
+
+  abbrev pub updates : Widths → List Update
+  updates w = words ∷ opcode ∷ code_address w.code ∷ data_address w.data_ ∷ others
+
+data Want : Type 0 where
+  exactly : Update → Want
+  code data_ : Want
+
+abbrev wants : Mem → List Want
+wants m =
+    Want.exactly (words m) ∷ Want.exactly (opcode m) ∷ Want.code ∷ Want.data_ ∷ X86.Std.List.map Want.exactly (others m)
+
+mod _ (env : Env) (a b : Bool) (r0 : Regs) (m : Mem) where
+  abbrev r : Regs
+  r = kernel a b r0
+
+  abbrev G : {A : Type 0} → Sem A → (A → Type 0) → Type 0
+  G = Fetches.Gets env r m
+
+  -- What a field may make of the registers
+  Is : Want → Update → Type 0
+  Is (Want.exactly f) g = g ≡ f
+  Is Want.code g = (w : Width) × g ≡ code_address m w
+  Is Want.data_ g = (w : Width) × g ≡ data_address m w
+
+  abbrev size : XsaveField → ℕ
+  size c = if c.offset == 24 && c.bytes == 8 then 4 else c.bytes
+
+  abbrev loadable : XsaveField → Bool
+  loadable c = 0 <ᵇ size c && size c ≤ᵇ 16 && c.offset + size c ≤ᵇ 416
+
+  abbrev AllFine : List XsaveField → List Want → Type 0
+  AllFine [] [] = Unit
+  AllFine (c ∷ cs) (w ∷ ws) = ((loadable c ≡ true) × G (c.parse (at_ m c.offset (size c))) (Is w)) × AllFine cs ws
+  AllFine _ _ = ⊥
+
+  loads_field : (c : XsaveField) (Q : Update → Type 0)
+      → 0 < size c
+      → size c ≤ 16
+      → c.offset + size c ≤ 416
+      → G (c.parse (at_ m c.offset (size c))) Q
+      → G (XsaveField-load here c) Q
+  unfolding XsaveField-load X86.Msr.XsaveOffsets.mxcsrStart
+  loads_field c Q any_ few small h =
+      Fetches.loads_value env a b r0 m c.offset (size c) any_ few small c.parse Q h
+
+  -- ## Before the registers get anything
+
+  loads_early : (early : ℕ → Bool) (cs : List XsaveField) (ws : List Want) → AllFine cs ws
+      → G (Sem.forM (λ c. Sem.when (early c.offset) (Sem.void (XsaveField-load here c))) cs) (λ _. Unit)
+  unfolding Sem.forM Sem.pure Sem.when Sem.void
+  loads_early early [] [] h = (refl, tt)
+  loads_early early (c ∷ cs) (w ∷ ws) ((fits, h), more) =
+      Fetches.gets_bind env r m (Sem.when (early c.offset) (Sem.void (XsaveField-load here c)))
+        (λ _. Sem.forM (λ c. Sem.when (early c.offset) (Sem.void (XsaveField-load here c))) cs) (λ _. Unit) (λ _. Unit)
+        (go (early c.offset)) λ _ _. loads_early early cs ws more
+    where
+      go : (b : Bool) → G (Sem.when b (Sem.void (XsaveField-load here c))) (λ _. Unit)
+      go true = Fetches.gets_bind env r m (XsaveField-load here c) (λ _. Sem.pure tt) (Is w) (λ _. Unit)
+          (loads_field c (Is w) grind grind grind h) λ _ _. (refl, tt)
+      go false = (refl, tt)
+  loads_early early [] (_ ∷ _) never = absurd never
+  loads_early early (_ ∷ _) [] never = absurd never
+
+  touched : Offers.Finds-it env r (touchLegacy here AccessKind.read) tt
+  unfolding X86.Proofs.Unfold.all
+  touched = Offers.offers (tt, r) (touchLegacy here AccessKind.read env r) refl
+
+  tags_seen : Offers.Finds-it env r (Sem.maybe (Sem.void (X86.Insn.ReadWrite.locatePart here 4 4 AccessKind.read))) tt
+  unfolding X86.Proofs.Unfold.all
+  tags_seen = Offers.offers (tt, r) (Sem.maybe (Sem.void (X86.Insn.ReadWrite.locatePart here 4 4 AccessKind.read)) env r) refl
+
+  abbrev early : Bool → ℕ → Bool
+  early upwards k = k == mxcsrStart || (upwards && k <ᵇ mxcsrStart)
+
+  abbrev checks : List XsaveField → Bool → Sem Unit
+  checks cs upwards =
+      Sem.unlessShown mxcsrCheckFree
+        (Sem.forM (λ c. Sem.when (early upwards c.offset) (Sem.void (XsaveField-load here c))) cs)
+
+  abbrev probe : List XsaveField → Sem Unit
+  probe cs = do
+    touchLegacy here AccessKind.read
+    Sem.maybe (Sem.void (X86.Insn.ReadWrite.locatePart here 4 4 AccessKind.read))
+    upwards ← Sem.showsIf accessesReorder (← Sem.quirk Quirk.areaProbedUpwards)
+    checks cs upwards
+
+  quirk_is : G (Sem.quirk Quirk.areaProbedUpwards) (λ _. Unit)
+  unfolding X86.Proofs.Unfold.all
+  quirk_is = (refl, tt)
+
+  any_order : (b : Bool) → G (Sem.showsIf accessesReorder b) (λ _. Unit)
+  unfolding X86.Proofs.Unfold.all
+  any_order true = λ _. (refl, tt)
+  any_order false = (refl, tt)
+
+  checked : (cs : List XsaveField) (ws : List Want) → AllFine cs ws
+      → (upwards : Bool) → G (checks cs upwards) (λ _. Unit)
+  unfolding Sem.unlessShown Sem.shows Sem.when Sem.pure Sem.lift Prog.bind X86.Machine.Prog.shows X86.Machine.Prog.request
+  checked cs ws all upwards =
+      Fetches.gets_bind env r m (Sem.shows mxcsrCheckFree)
+        (λ b. Sem.when (! b) (Sem.forM (λ c. Sem.when (early upwards c.offset) (Sem.void (XsaveField-load here c))) cs))
+        (λ _. Unit) (λ _. Unit) any λ b _. go b
+    where
+      any : G (Sem.shows mxcsrCheckFree) (λ _. Unit)
+      any = λ _. (refl, tt)
+
+      go : (b : Bool)
+          → G (Sem.when (! b) (Sem.forM (λ c. Sem.when (early upwards c.offset) (Sem.void (XsaveField-load here c))) cs)) (λ _. Unit)
+      go true = (refl, tt)
+      go false = loads_early (early upwards) cs ws all
+
+  probes : (cs : List XsaveField) (ws : List Want) → AllFine cs ws → G (probe cs) (λ _. Unit)
+  probes cs ws all =
+      Fetches.gets_bind env r m (touchLegacy here AccessKind.read) _ (◌≡ tt) (λ _. Unit)
+          (Fetches.gets_found env r m (touchLegacy here AccessKind.read) tt touched)
+        λ _ _. Fetches.gets_bind env r m (Sem.maybe (Sem.void (X86.Insn.ReadWrite.locatePart here 4 4 AccessKind.read))) _
+          (◌≡ tt) (λ _. Unit)
+              (Fetches.gets_found env r m
+                (Sem.maybe (Sem.void (X86.Insn.ReadWrite.locatePart here 4 4 AccessKind.read))) tt tags_seen)
+          λ _ _. Fetches.gets_bind env r m (Sem.quirk Quirk.areaProbedUpwards) _ (λ _. Unit) (λ _. Unit) quirk_is
+            λ b _. Fetches.gets_bind env r m (Sem.showsIf accessesReorder b) (checks cs) (λ _. Unit) (λ _. Unit) (any_order b)
+              λ upwards _. checked cs ws all upwards
+
+  abbrev Fine : Want → Exception ⊎ Update → Type 0
+  Fine w = Reads.Fine (what m) (Is w)
+
+  loads_fields : (cs : List XsaveField) (ws : List Want) → AllFine cs ws
+      → Fetches.EachGets env r m Fine ws
+          (X86.Std.List.map (λ s. Sem.attempt s.1) (X86.Insn.Xsave.Area.loadedFrom here cs))
+  unfolding X86.Insn.Xsave.Area.loadedFrom
+  loads_fields [] [] h = tt
+  loads_fields (c ∷ cs) (w ∷ ws) ((fits, h), more) =
+      (Fetches.gets_attempt env r m (XsaveField-load here c) (Is w)
+          (loads_field c (Is w) grind grind grind h),
+        loads_fields cs ws more)
+  loads_fields [] (_ ∷ _) never = absurd never
+  loads_fields (_ ∷ _) [] never = absurd never
+
+  -- The address of an instruction or of its data, of which the processor may keep less
+  mod _ (set : Bits 64 → Update) (x : Bits 512) where
+    abbrev keeping : ℕ → Sem Update
+    keeping n =
+        ◌>>=◌ (Sem.showsIf restoreKeepsPointers (Bits.sext 64 (Bits.zext n x) != Bits.zext 64 x)) λ all_.
+          Sem.pure λ r. set (if all_ then Bits.zext 64 x else Bits.sext 64 (Bits.zext n x)) r
+
+    abbrev Kept : Update → Type 0
+    Kept g = (w : Width) × g ≡ λ r. set (cut w x) r
+
+    keeps : (n : ℕ) (w : Width) → cut w x ≡ Bits.sext 64 (Bits.zext n x) → G (keeping n) Kept
+    unfolding X86.Proofs.Unfold.all cut
+    keeps n w e = go (Bits.sext 64 (Bits.zext n x) != Bits.zext 64 x)
+      where
+        done : (all_ : Bool) → Kept (λ r. set (if all_ then Bits.zext 64 x else Bits.sext 64 (Bits.zext n x)) r)
+        done true = (Width.whole, refl)
+        done false = (w, λ i r. set (sym e i) r)
+
+        go : (b : Bool)
+            → G (◌>>=◌ (Sem.showsIf restoreKeepsPointers b) λ all_.
+                Sem.pure λ r. set (if all_ then Bits.zext 64 x else Bits.sext 64 (Bits.zext n x)) r) Kept
+        go true = λ b. (refl, done b)
+        go false = (refl, done false)
+
+    -- With 48 bits or 57
+    keeps_some : (wide : Bool) → G (keeping (if wide then 57 else 48)) Kept
+    unfolding cut
+    keeps_some true = keeps 57 Width.low_57 refl
+    keeps_some false = keeps 48 Width.low_48 refl
+
+    keeps_all : G (keeping 64) Kept
+    unfolding cut
+    keeps_all = keeps 64 Width.all_64 refl
+
+  tamed_ : Tame m env.cpu → G (Fields.parseMxcsr (Bits.zext 32 (at_ m 24 4))) (Is (Want.exactly (mxcsr m)))
+  unfolding X86.Proofs.Unfold.all Is mxcsr
+  tamed_ tame = go (Bits.zext 32 (at_ m 24 4) &&& ~~~ X86.Insn.Xsave.Fields.CpuModel-mxcsrMask env.cpu != 0 # 32) tame
+    where
+      go : (b : Bool) → b ≡ false
+          → G (◌>>◌ (X86.Sem.Fault.gpIf b) (Sem.pure λ (r : Regs). record r { mxcsr = Mxcsr.ofBits (Bits.zext 32 (at_ m 24 4)) }))
+              (Is (Want.exactly (mxcsr m)))
+      go true never = absurd (false≢true (sym never))
+      go false _ = (refl, refl)
+
+  data_kept : Tame m env.cpu
+      → G ((◌>>=◌ Fields.XsaveField-dataPointerBits
+        (keeping (λ p r. record r { x87.lastData = p; x87.lastDs = 0 # 16 }) (at_ m 16 8)))) (Is Want.data_)
+  unfolding X86.Proofs.Unfold.all Is data_address
+  data_kept _ = go (CpuModel-hasQuirk env.cpu Quirk.dataPointerKeptWhole)
+    where
+      set : Bits 64 → Update
+      set p r = record r { x87.lastData = p; x87.lastDs = 0 # 16 }
+
+      go : (b : Bool) → G (◌>>=◌ (if b then Sem.pure 64 else Fields.XsaveField-addressBits) (keeping set (at_ m 16 8))) (Is Want.data_)
+      go true = keeps_all set (at_ m 16 8)
+      go false = λ b. keeps_some set (at_ m 16 8) (CpuModel-has env.cpu la57 || b)
+
+  they_fit : Tame m env.cpu → AllFine (Whole.fields env.cpu) (wants m)
+  unfolding X86.Proofs.Unfold.all Whole.fields Is words opcode stack vector mxcsr code_address data_address
+  they_fit tame =
+      let has : Bool = CpuModel-has env.cpu la57 in
+      let set_code : Bits 64 → Update = λ p r. record r { x87.lastIp = p; x87.lastCs = 0 # 16 } in
+      let set_data : Bits 64 → Update = λ p r. record r { x87.lastData = p; x87.lastDs = 0 # 16 } in
+      ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, λ b. keeps_some set_code (at_ m 8 8) (has || b)),
+        ((refl, data_kept tame),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, (refl, refl)),
+        ((refl, tamed_ tame),
+        tt)))))))))))))))))))))))))))))
+
+  -- ## The registers get it all
+
+  sorted : (ws : List Want) (xs : List (Exception ⊎ Update)) → Reads.Each Fine ws xs
+      → (fs : List Update) × (X86.Std.List.filterMap X86.Std.Sum.getRight? xs ≡ fs)
+        × (X86.Std.List.filterMap X86.Std.Sum.getLeft? xs ≡ []) × Reads.Each Is ws fs
+  sorted [] [] h = ([], refl, refl, tt)
+  sorted (w ∷ ws) (inr f ∷ xs) (h, more) =
+      let (fs, right_, left_, all) = sorted ws xs more in (f ∷ fs, ap (f ∷◌) right_, left_, (h, all))
+  sorted (w ∷ ws) (inl _ ∷ xs) (never, _) = absurd never
+  sorted [] (_ ∷ _) never = absurd never
+  sorted (_ ∷ _) [] never = absurd never
+
+  same_updates : (us fs : List Update) → Reads.Each Is (X86.Std.List.map Want.exactly us) fs → fs ≡ us
+  unfolding Is
+  same_updates [] [] h = refl
+  same_updates (u ∷ us) (f ∷ fs) (e, more) = λ i. e i ∷ same_updates us fs more i
+  same_updates [] (_ ∷ _) never = absurd never
+  same_updates (_ ∷ _) [] never = absurd never
+
+  they_are : (fs : List Update) → Reads.Each Is (wants m) fs → (w : Widths) × fs ≡ updates m w
+  unfolding Is
+  they_are (f1 ∷ f2 ∷ f3 ∷ f4 ∷ fs) (e1, (e2, ((w, e3), ((w', e4), more)))) =
+      (record { code = w; data_ = w' }, λ i. e1 i ∷ e2 i ∷ e3 i ∷ e4 i ∷ same_updates (others m) fs more i)
+  they_are [] never = absurd never
+  they_are (_ ∷ []) (_, never) = absurd never
+  they_are (_ ∷ _ ∷ []) (_, (_, never)) = absurd never
+  they_are (_ ∷ _ ∷ _ ∷ []) (_, (_, (_, never))) = absurd never
+
+all_done : (env : Env) (fs : List Update) (r : Regs)
+    → Sem.forM Sem.modifyRegs fs env r ≡ Prog.ret (tt, X86.Std.List.foldl (λ r f. f r) r fs)
+unfolding Sem.forM Sem.pure Sem.modifyRegs ◌>>=◌ Prog.bind
+all_done env [] r = refl
+all_done env (f ∷ fs) r = all_done env fs (f r)
+
+-- What the instruction makes of the registers
+abbrev pub made : Mem → Widths → Regs → Regs
+made m w r = X86.Std.List.foldl (λ r f. f r) r (updates m w)
+
+unfoldable pub x87_of : Mem → Widths → Regs → X87
+x87_of m w r = (made m w r).x87
+
+unfoldable pub mxcsr_of : Mem → Mxcsr
+mxcsr_of m = Mxcsr.ofBits (Bits.zext 32 (at_ m 24 4))
+
+unfoldable pub vec_of : Mem → Widths → Regs → Table (Bits 5) (Bits 512)
+vec_of m w r = (made m w r).vec
+
+abbrev pub restored : Mem → Widths → Regs → Regs
+restored m w r = record r { x87 = x87_of m w r; mxcsr = mxcsr_of m; vec = vec_of m w r }
+
+-- What it loads depends on no other registers.
+pub like : (m : Mem) (w : Widths) (r r' : Regs) → r.x87 ≡ r'.x87 → r.vec ≡ r'.vec
+    → (x87_of m w r ≡ x87_of m w r') × (vec_of m w r ≡ vec_of m w r')
+unfolding x87_of vec_of words opcode code_address data_address stack vector mxcsr
+like m w r r' e e' =
+    (λ i. x87_of m w (record r' { x87 = e i; vec = e' i }), λ i. vec_of m w (record r' { x87 = e i; vec = e' i }))
+
+mod _ (env : Env) (a b : Bool) (r0 : Regs) (m : Mem) (tame : Tame m env.cpu) where
+  abbrev k : Regs
+  k = kernel a b r0
+
+  abbrev S : {A : Type 0} → (A → Type 0) → Prog A → Type 0
+  S = Pulls.Sees m
+
+  abbrev cs : List XsaveField
+  cs = Whole.fields env.cpu
+
+  abbrev Out : Unit {0} × Regs → Type 0
+  Out x = (w : Widths) × x ≡ (tt, restored m w k)
+
+  -- Once the area is read
+  abbrev sources : List (XsaveField × Sem Update)
+  sources = X86.Insn.Xsave.Area.loadedFrom here cs
+
+  abbrev reading : Sem (Unit {0} × List (Exception ⊎ Update))
+  reading = Sem.par (probe env a b r0 m cs) (Sem.parAll (X86.Std.List.map (λ s. Sem.attempt s.1) sources))
+
+  reads_all_of_it : Fetches.Gets env k m reading (λ x. Unit × Reads.Each (Fine env a b r0 m) (wants m) x.1)
+  reads_all_of_it =
+      let all = they_fit env a b r0 m tame in
+      Fetches.gets_pair env k m (probe env a b r0 m cs) (Sem.parAll (X86.Std.List.map (λ s. Sem.attempt s.1) sources))
+        (λ _. Unit) (Reads.Each (Fine env a b r0 m) (wants m))
+        (probes env a b r0 m cs (wants m) all)
+        (Fetches.gets_all env k m (Fine env a b r0 m) (wants m) _ (loads_fields env a b r0 m cs (wants m) all))
+
+  -- The registers with the area's contents, before the last step
+  abbrev Filled : Unit {0} × Regs → Type 0
+  Filled x = (w : Widths) × x ≡ (tt, made m w k)
+
+  fills : S Filled (X86.Insn.Xsave.Area.restoreFields false (probe env a b r0 m cs) sources env k)
+  unfolding X86.Insn.Xsave.Area.restoreFields ◌>>=◌
+  fills =
+      reads_bind (what m) (λ x. (x.1 ≡ k) × (Unit × Reads.Each (Fine env a b r0 m) (wants m) x.0.1)) Filled _
+        (λ x (same, (_, all)).
+          let (fs, right_, left_, are) = sorted env a b r0 m (wants m) x.0.1 all in
+          let (w, e) = they_are env a b r0 m fs are in
+          rw (left_, right_, same)
+            (subst (S Filled) (sym (all_done env fs k)) (w, λ i. (tt, X86.Std.List.foldl (λ r f. f r) k (e i)))))
+        (reading env k) reads_all_of_it
+
+  -- What a later `fxsave` may leave out stays the same.
+  same_info : (i : Option XrstorInfo) → Option.map (λ last. last) i ≡ i
+  same_info none = refl
+  same_info (some i) = refl
+
+  kept : (w : Widths) → record (made m w k) {
+        hidden.xrstorInfo =
+          Option.map (X86.Insn.Xsave.StateInstr.XrstorInfo-afterFxrstor (made m w k)) (made m w k).hidden.xrstorInfo;
+      } ≡ restored m w k
+  unfolding X86.Insn.Xsave.StateInstr.XrstorInfo-afterFxrstor x87_of mxcsr_of vec_of words opcode code_address
+      data_address stack vector mxcsr
+  kept w = λ i. record (restored m w k) { hidden.xrstorInfo = same_info k.hidden.xrstorInfo i }
+
+  pub restores : S Out (StateInstr.run (StateInstr.fxrstor Size32Up.b64 here) env k)
+  unfolding StateInstr.run X86.Insn.Xsave.StateInstr.execFxrstor ◌>>=◌ ◌>>◌ Sem.modifyRegs
+  restores =
+      reads_bind (what m) (◌≡ (cs, k)) Out _
+        (λ x e. rw e (
+          reads_bind (what m) Filled Out _ (λ x (w, e). rw e (w, λ i. (tt, kept w i))) _ fills))
+        _ (Offers.to_reads (◌≡ (cs, k)) (what m) _ (Whole.legacy env a b r0))
+
+-- ## What stands for the instruction
+
+abbrev pub access : Access
+access = record { kind = AccessKind.read; privilege = Privilege.supervisor false; width = Size32Up.b64 }
+
+nothing_there : (is_ordinary access && is_low (0 # 64)) ≡ false
+unfolding X86.Proofs.Unfold.all
+nothing_there = refl
+
+abbrev pub at_once : Mem → Widths → Size32Up → Address → Regs → Prog (Unit {0} × Regs)
+at_once m w p a r =
+    Prog.ask (Req.translate (if Whole.is_here p a && Whole.is_kernel r then 0x600200 # 64 else 0 # 64) access) λ _.
+      Prog.ret (tt, restored m w r)
+
+abbrev pub any_widths : Widths
+any_widths = record { code = Width.whole; data_ = Width.whole }
+
+-- No store is allowed, so memory stays the same.
+abbrev pub all_of_it : PAddr → Bool
+all_of_it _ = true
+
+mod _ (calm plain : Regs → Regs) (env : Env) (m0 : Mem) where
+  abbrev goes : {A : Type 0} (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) → Prog A → Type 0
+  goes = Goes calm plain all_of_it
+
+  abbrev pub Still : Mem → Type 0
+  Still m = m ≡ m0
+
+  pub stays : (m : Mem) (bytes : Bytes) → none_of all_of_it bytes ≡ true → Still m → Still (overlay bytes m)
+  stays m [] h same = same
+  stays m (_ ∷ _) h same = absurd (false≢true h)
+
+  abbrev pub A : {A : Type 0} (s : Sem A) (t : Widths → Sem A) → Type 1
+  A = Among.Among calm plain all_of_it Widths any_widths env Still stays
+
+  -- In the instruction cycle
+  abbrev pub loads_at_once : Writes → Widths → StateInstr → Fixed
+  loads_at_once w c i = elim i [
+    | StateInstr.fxrstor p a ↦ at_once m0 c p a
+    | i ↦ w.state i
+  ]
+
+  mod _ (tame : Tame m0 env.cpu) where
+    at_once_all : (p : Size32Up) (a : Address) (r : Regs)
+        → Among.Leads-to calm plain all_of_it Widths any_widths env Still stays
+            (StateInstr.run (StateInstr.fxrstor p a) env r) (λ w. at_once m0 w p a r)
+    at_once_all p a' r E K rs m same h = go (Whole.is_here p a') (Whole.is_kernel r) refl refl h
+      where
+        One : Unit {0} × Regs → Ends
+        One x r m = (w : Widths) × K w x r m
+
+        right : (a b : Bool) (r0 : Regs)
+            → ((w : Widths) → K w (tt, restored m0 w (kernel a b r0)) rs m)
+            → goes E One rs m (StateInstr.run (StateInstr.fxrstor Size32Up.b64 here) env (kernel a b r0))
+        right a b r0 h =
+            Reads.reads_goes (what m) calm plain all_of_it E One rs m (λ _. refl)
+              (λ x. (w : Widths) × x ≡ (tt, restored m w (kernel a b r0)))
+              (λ x (w, e). (w, subst (λ x. K w x rs m) (sym (e ∙ λ i. (tt, restored (same i) w (kernel a b r0)))) (h w)))
+              _ (restores env a b r0 m (subst (λ m. Tame m env.cpu) (sym same) tame))
+
+        go : (here_ kernel_ : Bool) → Whole.is_here p a' ≡ here_ → Whole.is_kernel r ≡ kernel_
+            → ((w : Widths) → goes E (K w) rs m (
+                Prog.ask (Req.translate (if here_ && kernel_ then 0x600200 # 64 else 0 # 64) access) λ _.
+                  Prog.ret (tt, restored m0 w r)))
+            → goes E One rs m (StateInstr.run (StateInstr.fxrstor p a') env r)
+        go true true e e' h =
+            let there = Whole.here_is p a' e in
+            let k = Whole.kernel_is r e' in
+            subst (λ (x : Size32Up × Address × Regs). goes E One rs m (StateInstr.run (StateInstr.fxrstor x.0 x.1) env x.2))
+              (λ i. (sym there.0 i, sym there.1 i, sym k.2 i))
+              (right k.0 k.1 r λ w. subst (λ r. K w (tt, restored m0 w r) rs m) k.2 (h w).1)
+        go false _ e e' h = absurd (false≢true (sym nothing_there ∙ (h any_widths).0))
+        go true false e e' h = absurd (false≢true (sym nothing_there ∙ (h any_widths).0))
+
+    pub loads_among : (w : Writes)
+        → ((p : Size32Up) (a : Address)
+            → w.state (StateInstr.fxrstor p a) ≡ within env (StateInstr.run (StateInstr.fxrstor p a)))
+        → (i : StateInstr)
+        → A (anywhere (w.state i)) (λ c. anywhere (loads_at_once w c i))
+    loads_among w own (StateInstr.fxrstor p a) = record {
+      anywhere = λ r E K rs m same h.
+        subst (λ f. goes E (λ x r m. (c : Widths) × K c x r m) rs m (f r)) (sym (own p a))
+          (at_once_all p a r E K rs m same h);
+    }
+    loads_among w own (StateInstr.fxsave _ _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own (StateInstr.xsave _ _ _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own (StateInstr.xrstor _ _ _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own StateInstr.xgetbv = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own StateInstr.xsetbv = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own StateInstr.emms = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own (StateInstr.ldmxcsr _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own (StateInstr.stmxcsr _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own (StateInstr.vldmxcsr _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own (StateInstr.vstmxcsr _) = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own StateInstr.vzeroall = Among.among_same calm plain all_of_it Widths any_widths env Still stays
+    loads_among w own StateInstr.vzeroupper = Among.among_same calm plain all_of_it Widths any_widths env Still stays

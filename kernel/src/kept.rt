@@ -3,17 +3,19 @@
 //! Each of these is one step of the model. Whoever does one has the process to itself, and also the one thing that
 //! the step is about, if there is such a thing.
 
+use crate::image::locate;
 use crate::registers::Registers;
 use core::marker::Model;
+use os::pages::{FRAMES, PAGE};
+use os::session::{MEMORY, REGISTERS};
 use system::asking::{Answer, Ask};
 use system::channel::Channel;
-use system::passing::{PLACES, Received, Sent};
-use system::process::{Budget, Ending, Estate, Process};
+use system::passing::{Received, Sent};
+use system::process::{Budget, Ending, Gift, Guard, Process};
 use system::rights::{Device, Range};
 use system::table::Table;
 
-ghost { from PopcornModel.Tables use is_empty_at, look };
-ghost { from Rattle.ledger.specs.Held use Held, first_held, kept_of };
+ghost { from Rattle.ledger.specs.Held use Held, kept_of };
 ghost { from Rattle.system.specs.Process use Process };
 
 /// The first process has the serial line, the first IDE disk and the network card, with the lines that two of these
@@ -26,53 +28,54 @@ const DEVICES: [Device; 5] = [
     Device::Line(5),
 ];
 
-/// How many bytes a page has.
-pub const PAGE: usize = 4096;
-
-/// And how many words.
-pub const WORDS: usize = 512;
-
-/// How many pages of code a process has.
-pub const CODE: usize = 32;
+/// So many bytes go from a port to a process's memory at once.
+pub const BLOCK: usize = 4096;
 
 #[derive(Drop)]
 pub struct Page {
     /// Where it goes once it is free.
     pub frame: usize,
-    pub bytes: [u8; PAGE],
-    ghost fits: { frame < 288 },
+    pub bytes: &'static mut [u8; PAGE],
+    ghost fits: { frame < 46 },
 }
 
 /// Nobody else can reach a process's pages, so they need no lock.
-pub type Pages<const N: usize> = Table<&'static mut Page, N>;
+pub type Pages = Table<&'static mut Page, MEMORY>;
 
 #[derive(Drop)]
 pub struct Kept {
     pub process: Process,
     pub registers: Registers,
-    pub code: Pages<CODE>,
-    pub memory: Pages<PLACES>,
-    /// The code of the next process that it makes.
-    pub loaded: Pages<CODE>,
+    pub memory: Pages,
 }
 
 impl Model for Kept {
     ghost Value = { Held };
-    ghost Kept = { λ process registers code memory loaded. specs.held process registers code memory loaded };
+    ghost Kept = { λ process registers memory. specs.held process registers memory };
 }
 
 impl Kept {
-    /// The first process, before its first turn.
-    pub fn init(code: Pages<CODE>) -> Kept
-        ensures { result ≡ first_held (specs.bytes_in code) }
+    /// The first process, before its first turn. Its first page has its code.
+    pub fn init(memory: Pages) -> Kept
+        ensures { result ≡ record specs.first { memory = specs.bytes_in memory } }
     {
         Kept {
-            process: Process::first(Budget { pages: 256, slots: 63 }, &DEVICES),
+            process: Process::first(Budget { pages: FRAMES - 1, slots: 63 }, &DEVICES),
             registers: Registers::starting(),
-            code,
-            memory: Table::new(),
-            loaded: Table::new(),
+            memory,
         }
+    }
+
+    /// Whether its maker may look at it and change it.
+    pub fn stands_still(&self) -> bool
+        ensures { result ≡ specs.stands_still (kept_of self.now) }
+    {
+        self.process.is_running()
+            && match self.process.guard() {
+                Guard::Free => false,
+                Guard::Watched => self.registers.has_stopped(),
+                Guard::Held => true,
+            }
     }
 
     /// One that has to wait gets no answer yet, and asks again on its next turn.
@@ -82,6 +85,13 @@ impl Kept {
         if let Some(answer) = answer {
             self.registers.answer(answer);
         }
+    }
+
+    /// It has done what it was asked for, or may not.
+    pub fn answer(&mut self, is_done: bool)
+        ensures { kept_of self.new ≡ specs.answered is_done (kept_of self.old) }
+    {
+        self.reply(Some(if is_done { Answer::Done } else { Answer::Refused }));
     }
 
     pub fn send(&mut self, channel: &mut Channel, words: [u64; 4], passed: Option<usize>)
@@ -148,23 +158,18 @@ impl Kept {
         channel.is_open()
     }
 
-    /// Makes a process at this place, which runs the code that this one has loaded. Those pages and the ones that it
-    /// gets go from one to the other.
-    pub fn spawn(&mut self, estate: Estate, at: usize) -> Option<Kept>
+    /// Makes a process at this place. It has no memory yet, and stands still.
+    pub fn spawn(&mut self, budget: Budget, at: usize) -> Option<Kept>
         requires { specs.is_ready (Held.process self.old) }
         requires { at < 64 }
         ensures {
-            (kept_of self.new, specs.on_some kept_of result)
-            ≡ specs.spawned (kept_of self.old) estate at
+            (kept_of self.new, specs.on_some kept_of result) ≡ specs.spawned (kept_of self.old) budget at
         }
     {
-        match self.process.spawn(estate, at as u32) {
+        match self.process.spawn(budget, at as u32) {
             Some((child, process)) => {
-                let memory = self.memory.give(estate.pages);
-                let loaded = self.loaded.blank();
-                let code = self.loaded.take_all();
                 self.reply(Some(Answer::Spawned { child }));
-                Some(Kept { process, registers: Registers::starting(), code, memory, loaded })
+                Some(Kept { process, registers: Registers::starting(), memory: self.memory.blank() })
             }
             None => {
                 self.reply(Some(Answer::Refused));
@@ -190,85 +195,124 @@ impl Kept {
     /// Gets this page at this place, blank, whatever another process may have left there. If it may not, that is the
     /// result.
     pub fn allocate(&mut self, place: usize, page: &'static mut Page) -> Option<&'static mut Page>
-        ensures { kept_of self.new ≡ specs.allocated_at (kept_of self.old) place }
+        ensures {
+            specs.HasBecome (not (specs.is_some result)) (specs.with_page place (kept_of self.old)) self.old self.new
+        }
     {
-        page.bytes = [0; PAGE];
         if !self.process.may_have_page() {
-            self.reply(Some(Answer::Refused));
             return Some(page);
         }
-        if let Some(page) = self.memory.put(place, page) {
-            self.reply(Some(Answer::Refused));
-            return Some(page);
+        page.bytes.fill(0);
+        let unused = self.memory.put(place, page);
+        if unused.is_none() {
+            self.process.pay_page();
         }
-        self.process.pay_page();
-        self.reply(Some(Answer::Done));
-        None
+        unused
     }
 
     /// Gives up the page at this place, if there is one.
     pub fn free(&mut self, place: usize) -> Option<&'static mut Page>
         requires { specs.has_room_for_pages (Held.process self.old) 1 }
-        ensures { kept_of self.new ≡ specs.freed_at (kept_of self.old) place }
+        ensures {
+            specs.HasBecome (specs.is_some result) (specs.without_page place (kept_of self.old)) self.old self.new
+        }
     {
         let page = self.memory.take(place);
-        match page {
-            Some(_) => {
-                self.process.regain_page();
-                self.reply(Some(Answer::Done));
-            }
-            None => self.reply(Some(Answer::Refused)),
+        if page.is_some() {
+            self.process.regain_page();
         }
         page
     }
 
-    /// Copies the page at `from` of its memory over the one that it has loaded at this place. If it hasn't loaded any there,
-    /// nothing happens.
-    pub fn load_again(&mut self, place: usize, from: usize) -> bool
-        ensures { specs.HasLoaded result self.old place from self.new }
+    /// So many bytes of its memory from this address on.
+    pub fn bytes_at(&self, address: usize, count: usize) -> Option<&[u8]>
+        ensures { specs.behind result ≡ specs.bytes_at (kept_of self.now) address count }
     {
-        let Some(source) = self.memory.get(from) else {
-            self.reply(Some(Answer::Refused));
-            return true;
-        };
-        let Some(page) = self.loaded.get_mut(place) else { return false };
-        page.bytes.copy_from_slice(&source.bytes);
-        self.reply(Some(Answer::Done));
-        true
+        let (place, start) = locate(address, count);
+        let page = self.memory.get(place)?;
+        Some(&page.bytes[start..start + count])
     }
 
-    /// The same, where it hasn't loaded any: it gets this page for that. If it may not, that is the result.
-    pub fn load_new(&mut self, place: usize, from: usize, page: &'static mut Page) -> Option<&'static mut Page>
-        requires { look place (Held.loaded self.old) ≡ None }
-        ensures { kept_of self.new ≡ specs.loaded_at (kept_of self.old) place from }
+    fn bytes_at_mut(&mut self, address: usize, count: usize) -> Option<&mut [u8]>
+        ensures {
+            specs.IsRoom self.old (specs.in_memory (specs.place_of address count) (specs.start_of address)) count
+                result self.new
+        }
     {
-        let Some(source) = self.memory.get(from) else {
-            self.reply(Some(Answer::Refused));
-            return Some(page);
-        };
-        page.bytes.copy_from_slice(&source.bytes);
-        if !self.process.may_have_page() {
-            self.reply(Some(Answer::Refused));
-            return Some(page);
-        }
-        if let Some(page) = self.loaded.put(place, page) {
-            self.reply(Some(Answer::Refused));
-            return Some(page);
-        }
-        self.process.pay_page();
-        self.reply(Some(Answer::Done));
-        None
+        let (place, start) = locate(address, count);
+        let page = self.memory.get_mut(place)?;
+        Some(&mut page.bytes[start..start + count])
     }
 
-    /// Puts these bytes, which a port has said, into this page of its memory.
-    pub fn fill(&mut self, place: usize, bytes: &[u8; PAGE])
-        requires { specs.HasPage self.old place }
-        ensures { kept_of self.new ≡ specs.filled_with (kept_of self.old) place bytes.now }
+    /// The same as its maker sees it, with the registers at the first addresses.
+    fn seen_at(&self, address: usize, count: usize) -> Option<&[u8]>
+        ensures { specs.behind result ≡ specs.seen_at (kept_of self.now) address count }
     {
-        if let Some(page) = self.memory.get_mut(place) {
-            page.bytes.copy_from_slice(bytes);
+        if address >= REGISTERS || count > REGISTERS - address {
+            return self.bytes_at(address, count);
         }
+        Some(&self.registers.bytes[address..address + count])
+    }
+
+    fn seen_at_mut(&mut self, address: usize, count: usize) -> Option<&mut [u8]>
+        ensures { specs.IsRoom self.old (specs.spot_of address count) count result self.new }
+    {
+        if address >= REGISTERS || count > REGISTERS - address {
+            return self.bytes_at_mut(address, count);
+        }
+        Some(&mut self.registers.bytes[address..address + count])
+    }
+
+    /// Has that child go on, which stands still.
+    pub fn start(&mut self, child: usize, other: &mut Kept, watched: bool, gift: Gift)
+        requires { specs.is_ready (Held.process self.old) }
+        requires { other.old.process.is_running ≡ true }
+        ensures {
+            (kept_of self.new, Some (kept_of other.new))
+            ≡ specs.started (kept_of self.old) child (kept_of other.old) watched gift
+        }
+    {
+        self.process.start(child, &mut other.process, watched, gift);
         self.reply(Some(Answer::Done));
+    }
+
+    /// Copies so many bytes to a child that stands still.
+    pub fn put(&mut self, other: &mut Kept, its: usize, mine: usize, count: usize)
+        ensures {
+            (kept_of self.new, Some (kept_of other.new))
+            ≡ specs.put (kept_of self.old) (kept_of other.old) its mine count
+        }
+    {
+        let mut is_done = false;
+        if let Some(from) = self.bytes_at(mine, count) && let Some(to) = other.seen_at_mut(its, count) {
+            to.copy_from_slice(from);
+            is_done = true;
+        }
+        self.answer(is_done);
+    }
+
+    /// And from one.
+    pub fn get(&mut self, other: &Kept, its: usize, mine: usize, count: usize)
+        ensures { kept_of self.new ≡ specs.got (kept_of self.old) (kept_of other.now) its mine count }
+    {
+        let mut is_done = false;
+        if let Some(from) = other.seen_at(its, count) && let Some(to) = self.bytes_at_mut(mine, count) {
+            to.copy_from_slice(from);
+            is_done = true;
+        }
+        self.answer(is_done);
+    }
+
+    /// Puts these bytes, which a port has said, into its memory.
+    pub fn fill(&mut self, at: usize, bytes: &[u8; BLOCK])
+        ensures { kept_of self.new ≡ specs.filled_with (kept_of self.old) at bytes.now }
+    {
+        let mut is_done = false;
+        if let Some(room) = self.bytes_at_mut(at, BLOCK) {
+            room.copy_from_slice(bytes);
+            is_done = true;
+        }
+        self.answer(is_done);
     }
 
     /// Makes two rights of one.
@@ -284,13 +328,12 @@ impl Kept {
     }
 
     /// The process is over, and these are the pages that it had.
-    pub fn end(&mut self, ending: Ending) -> (Pages<CODE>, Pages<PLACES>, Pages<CODE>)
+    pub fn end(&mut self, ending: Ending) -> Pages
         requires { specs.is_ready (Held.process self.old) }
         requires { specs.has_room_for_pages (Held.process self.old) (specs.pages_held self.old) }
         ensures { kept_of self.new ≡ specs.exited ending (kept_of self.old) }
     {
-        let count = self.code.count() + (self.memory.count() + self.loaded.count());
-        self.process.end(count, ending);
-        (self.code.take_all(), self.memory.take_all(), self.loaded.take_all())
+        self.process.end(self.memory.count(), ending);
+        self.memory.take_all()
     }
 }

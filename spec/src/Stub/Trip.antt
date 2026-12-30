@@ -1,12 +1,16 @@
 -- Into ring 3 and back: whatever the process does, a trap brings the processor back to where the
 -- kernel called `enter`, with the registers that it has to keep.
 
+from X86.Proofs.Basics use by_cases
 from Alone.Stub use in_door
+from Alone.Vectors use Stored
 from Microkernel.ByItself use is_lost
 from Microkernel.Stub.Ended use Brought, Ended, later
 from Microkernel.Stub.Arrives use fixed
-from Microkernel.Stub.Entered use Entered, framed
+from Microkernel.Stub.Entered use leb_false, Entered, framed
 from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Found use vectors_at
+from Microkernel.Stub.Leads use ltb_no
 from Microkernel.Stub.Good use Ends, Good, goes_map, plus
 from Microkernel.Stub.Fits use Fits, fits_again
 from Microkernel.Stub.Handled use Quietly, Returned, quietly_map
@@ -18,20 +22,21 @@ from Microkernel.Stub.Leaves use Left, how_many, leaves, leaves_in_time
 from std.Logic use inl, inr
 from Microkernel.Stub.Known use placed_code, image
 from Microkernel.Stub.Pieces use After, after_map
-from Microkernel.Stub.Paging use after_tables, kernel_stays, user_fixed, window_moves
+from Microkernel.Stub.Paging use Room, after_tables, kernel_stays, registers_stay, user_fixed
 use Microkernel.Stub.Stages
 from Microkernel.Stub.Stages use Holds-code
 from Microkernel.Stub.Evaluate use all_of
-from X86.Base.Address use Loc
+from X86.Base.Address use Loc, PAddr
 from X86.Proofs.Basics use and_left, and_right
-from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
-from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from native.Bool use leb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use [], ◌∷◌, map
 from Microkernel.Stub.Stages use Runs
 from Microkernel.Stub.States use calm, plain
 from Microkernel.Stub.Trapped use Caught, Traps-from, has_code, may_fault
 from Ring3.Stays use kept
-from Microkernel.Stub.Words use bytes_of, read_plain, same_width, shift_none, word_back
+from Microkernel.Stub.Places use bytes_of, word_back
+from Microkernel.Stub.Words use read_plain, same_width, shift_none
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
@@ -89,86 +94,121 @@ comes_from r m y h = record {
 
 -- ## Memory outside the window and the tables
 
-pub code_kept : Holds-code user_fixed
-code_kept a _ h = elim (placed_code 0x10_0020 a h) [
-  | inl (_, below) ↦ kernel_stays a (omega below)
-  | inr (inl (above, below)) ↦ after_tables a above (omega below)
-  | inr (inr door) ↦ let (above, below) = in_door a door in grind only (above, below)
-]
+-- What stays as it is through ring 3 and the handler of the trap
+abbrev pub trip_stays : Room → PAddr → Bool
+trip_stays room a = fixed a && user_fixed room a
 
-pub narrower : (m m' : Mem) → Unchanged fixed m m' → Unchanged user_fixed m m'
-narrower m m' u a h = u a (
-    go (leb 0x630000 a) (ltb a 0x80_0000) (leb-eq-true_iff 0x630000 a).0
-      ((ltb-eq-true_iff a 0x80_0000).0) h)
-  where
-    go : (b c : Bool)
-        → (b ≡ true → 0x630000 ≤ a)
-        → (c ≡ true → a < 0x80_0000)
-        → user_fixed a ≡ true
-        → not (b && c) ≡ true
-    go true true low high here =
-        absurd (false≢true (sym (window_moves a (omega (low refl)) (high refl)) ∙ here))
-    go true false low high here = refl
-    go false c low high here = refl
+-- Below the window that is what stays as it is in ring 3.
+low_stays : (room : Room) (a : PAddr) → a < 0x60_0000 → user_fixed room a ≡ true → trip_stays room a ≡ true
+low_stays room a low stays = rw (stays, leb_false 0x60_0000 a low, leb_false 0x60_0200 a omega) refl
 
-bytes_same : (m m' : Mem)
-    → Unchanged user_fixed m m'
-    → (loc : Loc) → all_of user_fixed loc ≡ true
+mod _ (room : Room) where
+  code_kept : Holds-code (trip_stays room)
+  code_kept a _ h = elim (placed_code 0x10_0020 a h) [
+    | inl (_, below) ↦ low_stays room a (omega below) (kernel_stays room a (omega below))
+    | inr (inl (above, below)) ↦ low_stays room a (omega below) (after_tables room a above (omega below))
+    | inr (inr door) ↦
+        let (above, below) = in_door a door in
+        low_stays room a (omega below) (by_cases (ltb a 0x10_1000)
+          (λ yes. kernel_stays room a ((ltb-eq-true_iff a 0x10_1000).0 yes))
+          λ no. after_tables room a (grind only (no, above, below)) (omega below))
+  ]
+
+bytes_same : (fixed : PAddr → Bool) (m m' : Mem)
+    → Unchanged fixed m m'
+    → (loc : Loc) → all_of fixed loc ≡ true
     → map m' loc ≡ map m loc
-bytes_same m m' u [] h = refl
-bytes_same m m' u (a ∷ loc) h = λ i.
-    u a (and_left (user_fixed a) _ h) i ∷ bytes_same m m' u loc (and_right (user_fixed a) _ h) i
+bytes_same fixed m m' u [] h = refl
+bytes_same fixed m m' u (a ∷ loc) h = λ i.
+    u a (and_left (fixed a) _ h) i ∷ bytes_same fixed m m' u loc (and_right (fixed a) _ h) i
 
 abbrev slot_of : ℕ → Loc
 slot_of n = let p = 0x5fffc0 + 8 * n in [ p, p + 1, p + 2, p + 3, p + 4, p + 5, p + 6, p + 7 ]
 
-word_same : (m m' : Mem)
-    → Unchanged user_fixed m m'
-    → (n : ℕ) → all_of user_fixed (slot_of n) ≡ true
-    → word n m' ≡ word n m
-word_same m m' u n h =
-    ap (λ bytes. Bits.zext 64 (0 # 64 ||| (Bits.zext 64 (Bits.ofBytes 64 bytes) <<< (8 * 0))))
-      (bytes_same m m' u (slot_of n) h)
+slot_stays : (room : Room) (n : ℕ) → n < 8 → all_of (trip_stays room) (slot_of n) ≡ true
+slot_stays room n small =
+    let p = 0x5fffc0 + 8 * n in
+    let at = λ (a : PAddr) (low : p ≤ a) (high : a < p + 8). low_stays room a omega (after_tables room a omega omega) in
+    rw (at p omega omega, at (p + 1) omega omega, at (p + 2) omega omega, at (p + 3) omega omega,
+        at (p + 4) omega omega, at (p + 5) omega omega, at (p + 6) omega omega, at (p + 7) omega omega)
+      refl
 
-returned_back : (m m' : Mem) (x : Regs) → Unchanged user_fixed m m' → Returned m' x → Returned m x
-returned_back m m' x u h = record {
-  rip = h.rip ∙ ap landing (word_same m m' u 0 refl);
-  rsp = h.rsp ∙ word_same m m' u 1 refl;
-  rbx = h.rbx ∙ word_same m m' u 2 refl;
-  rbp = h.rbp ∙ word_same m m' u 3 refl;
-  r12 = h.r12 ∙ word_same m m' u 4 refl;
-  r13 = h.r13 ∙ word_same m m' u 5 refl;
-  r14 = h.r14 ∙ word_same m m' u 6 refl;
-  r15 = h.r15 ∙ word_same m m' u 7 refl;
+word_same : (room : Room) (m m' : Mem)
+    → Unchanged (trip_stays room) m m'
+    → (n : ℕ) → n < 8
+    → word n m' ≡ word n m
+word_same room m m' u n small =
+    ap (λ bytes. Bits.zext 64 (0 # 64 ||| (Bits.zext 64 (Bits.ofBytes 64 bytes) <<< (8 * 0))))
+      (bytes_same (trip_stays room) m m' u (slot_of n) (slot_stays room n small))
+
+returned_back : (room : Room) (m m' : Mem) (x : Regs) → Unchanged (trip_stays room) m m' → Returned m' x → Returned m x
+returned_back room m m' x u h = record {
+  rip = h.rip ∙ ap landing (word_same room m m' u 0 omega);
+  rsp = h.rsp ∙ word_same room m m' u 1 omega;
+  rbx = h.rbx ∙ word_same room m m' u 2 omega;
+  rbp = h.rbp ∙ word_same room m m' u 3 omega;
+  r12 = h.r12 ∙ word_same room m m' u 4 omega;
+  r13 = h.r13 ∙ word_same room m m' u 5 omega;
+  r14 = h.r14 ∙ word_same room m m' u 6 omega;
+  r15 = h.r15 ∙ word_same room m m' u 7 omega;
 }
 
-mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem)
+rest_stays : (room : Room) (a : PAddr) → 0x60_03a0 ≤ a → a < 0x80_0000 → trip_stays room a ≡ true
+rest_stays room a low high =
+    rw (registers_stay room a omega high, ltb_no a 0x60_00b0 omega, ltb_no a 0x60_03a0 low) (none (leb 0x60_0000 a) (leb 0x60_0200 a))
+  where
+    none : (b c : Bool) → (not (b && false) && not (c && false) && true) ≡ true
+    none true true = refl
+    none true false = refl
+    none false true = refl
+    none false false = refl
+
+-- The area is as it was before the trap, so what is kept of it is what there was when the process began.
+vectors_since : (room : Room) (cpu : CpuModel) (m m' m'' : Mem) (x : Regs) → Unchanged (trip_stays room) m m'
+    → Stored cpu (vectors_at m') x (vectors_at m'') → Stored cpu (vectors_at m) x (vectors_at m'')
+vectors_since room cpu m m' m'' x u stored = record {
+  it = stored.it;
+  seen = stored.seen;
+  control = stored.control;
+  status = stored.status;
+  tags = stored.tags;
+  opcode = stored.opcode;
+  code_address = stored.code_address;
+  data_address = stored.data_address;
+  mxcsr = stored.mxcsr;
+  mask = stored.mask;
+  stack = stored.stack;
+  vectors = stored.vectors;
+  rest = λ n small. stored.rest n small ∙ u (0x60_0200 + (416 + n)) (rest_stays room (0x60_0200 + (416 + n)) omega omega);
+}
+
+mod _ (room : Room) (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem)
     (low : toNat (landing (Table.get r.gpr Gpr.rcx)) < 0x1_0000_0000) (x0 : Regs) (m0 : Mem)
     (entered : Entered r m x0 m0) where
   -- Back where `enter` was called, with memory outside the window and the tables as `enter` left it, and in
   -- the window what the process left when it ran alone
   abbrev pub Back : Ends
-  Back y m'' = Comes r y × Fits r y × Unchanged user_fixed m0 m'' × Brought c x0 m0 m''
+  Back y m'' = Comes r y × Fits r y × Unchanged (trip_stays room) m0 m'' × Brought room c x0 m0 m''
 
   where_ : m0 ≡ framed r m
-  where_ = let (_, _, _, _, mm, _) = entered in mm
+  where_ = let (_, (_, _, _, _, mm, _)) = entered in mm
 
   stays : image m0 ≡ m0
-  stays = let (_, _, _, _, _, code) = entered in code
+  stays = let (_, (_, _, _, _, _, code)) = entered in code
 
   mod _ (x : Regs) (m' : Mem) (from_ : Traps-from x) (same : kept x ≡ kept x0)
-      (u : Unchanged user_fixed m0 m') where
+      (u : Unchanged (trip_stays room) m0 m') where
     code' : image m' ≡ m'
-    code' = Stages.keeps_image user_fixed code_kept m0 m' u stays
+    code' = Stages.keeps_image (trip_stays room) (code_kept room) m0 m' u stays
 
     low' : toNat (landing (word 0 m')) < 0x1_0000_0000
     unfolding Bits.lane X86.Base.Address.Loc-place
     low' =
         subst (λ v. toNat (landing v) < 0x1_0000_0000)
-          (sym (word_same m0 m' u 0 refl ∙ ap (word 0) where_ ∙ kept_word r m 0 Gpr.rcx refl)) low
+          (sym (word_same room m0 m' u 0 omega ∙ ap (word 0) where_ ∙ kept_word r m 0 Gpr.rcx refl)) low
 
     back_ : {may : Bool} {vector : ℕ} {lost : Bool}
-        → (may ≡ false → Ended c x0 m0 vector lost x m')
+        → (may ≡ false → Ended room c x0 m0 vector lost x m')
         → (n : ℕ) (y : Regs) (m'' : Mem)
         → After c runs (Quietly c runs (Left c runs x m' from_ code' low' may vector lost)) n y m''
         → After c runs (Quietly c runs Back) n y m''
@@ -177,40 +217,41 @@ mod _ (c : CpuModel) (runs : Runs c) (r : Regs) (m : Mem)
           {Q = Quietly c runs Back}
           (quietly_map c runs λ z mz l.
             (comes_from r m z
-                (subst (λ k. Returned k z) where_ (returned_back m0 m' z u l.reloaded)),
+                (subst (λ k. Returned k z) where_ (returned_back room m0 m' z u l.reloaded)),
               fits_again r m x0 m0 entered x z from_.is_set same l.registers,
-              Stages.changes user_fixed m0 m' mz u (narrower m' mz l.memory),
+              λ a h. l.memory a (and_left (fixed a) _ h) ∙ u a h,
               record {
                 vector = vector;
                 lost = lost;
                 regs = x;
                 ended = later (ended l.sure) mz l.memory;
                 found = l.found;
+                vectors = vectors_since room c m0 m' mz x u l.vectors;
               }))
           n y m'' h
 
     -- A fault in ring 3
     pub comes_back : (e : Exception)
-        → (may_fault e ≡ false → Ended c x0 m0 (toNat (Exception-vector e)) (is_lost e) x m')
+        → (may_fault e ≡ false → Ended room c x0 m0 (toNat (Exception-vector e)) (is_lost e) x m')
         → Good calm plain fixed
             (Caught (may_fault e) x m')
-            (After c runs (Quietly c runs Back) (plus (how_many (has_code e)) 16))
+            (After c runs (Quietly c runs Back) (plus (how_many (has_code e)) 18))
             x m'
             (x86Isa c x (EntryPoint.exception e))
     comes_back e ended =
         goes_map calm plain fixed _ _ _ _ (λ _ _ _ h. h)
-          (λ y _ m'' (n, h). (n, back_ ended (plus (how_many (has_code e)) 16) y m'' h))
+          (λ y _ m'' (n, h). (n, back_ ended (plus (how_many (has_code e)) 18) y m'' h))
           (x86Isa c x (EntryPoint.exception e)) x m' (leaves c runs x m' from_ code' low' e)
 
     -- The timer
     pub comes_back_in_time : (stopped : Option Stop)
-        → Ended c x0 m0 32 false x m'
-        → Good calm plain fixed (Caught false x m') (After c runs (Quietly c runs Back) 19) x m' (
+        → Ended room c x0 m0 32 false x m'
+        → Good calm plain fixed (Caught false x m') (After c runs (Quietly c runs Back) 21) x m' (
             x86Isa c x
               (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped))
     comes_back_in_time stopped ended =
         goes_map calm plain fixed _ _ _ _ (λ _ _ _ h. h)
-          (λ y _ m'' (n, h). (n, back_ (λ _. ended) 19 y m'' h))
+          (λ y _ m'' (n, h). (n, back_ (λ _. ended) 21 y m'' h))
           (x86Isa c x
             (EntryPoint.accepted (Accepted.deliver (Interrupt.external (32 # 8))) stopped))
           x m' (leaves_in_time c runs x m' from_ code' low' stopped)

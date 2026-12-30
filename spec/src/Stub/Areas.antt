@@ -1,0 +1,341 @@
+-- The bytes that the handler has stored are the process's x87 and SSE registers.
+
+from Alone.Vectors use IsSeenAs, Stored, part
+from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Whole use Chosen, byte, fields, fields_fit, shown, spell
+from Microkernel.Stub.Spelled use all_apart, apart_sides, far_from, fits_in, in_left, in_right, is_mapped, is_sound, sizes
+use X86.Insn.Xsave.Fields
+from X86.Insn.Xsave.Fields use XsaveComponent, XsaveField
+from X86.Msr.XsaveOffsets use XsaveFormat
+from X86.Base.Size use Size32Up
+from X86.State.Mode use Mode
+use X86.State.Mxcsr
+use X86.Base.Table
+from X86.Init use eqBits, ◌#◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Prim.Native.Nat
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+from X86.Init use ◌+++◌
+from X86.State.Regs use Regs, VReg
+use X86.State.X87
+from X86.State.X87 use X87, X87Control-toBits
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.List use range', ◌∈◌
+use X86.Proofs.Unfold
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Nat use
+    add-mul-mod_self_left, div-add-mod, div-div-eq-div-mul, mod-eq_of_lt, mod-lt, mod-mod, mod-one, mul_assoc,
+        min-eq_left, min-eq_right, div-le_self, div-one, div-eq_of_lt, zero-mod, add-zero, zero-add, pow-add
+from std.List use List, [], foldr, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, false, true, ◌&&◌
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from X86.Init use if◌then◌else◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes and the word that they make
+
+first_byte : (x b : ℕ) → 0 < b → x % (256 * b) ≡ x % 256 + 256 * (x / 256 % b)
+first_byte x b pos =
+    let r = x / 256 % b in
+    let q = x / 256 / b in
+    let low = x % 256 + 256 * r in
+    let below : low < 256 * b = omega (mod-lt (x / 256) pos) in
+    let whole : x ≡ low + 256 * b * q = omega (div-add-mod (x / 256) b, mul_assoc 256 b q) in
+    ap (λ y. y % (256 * b)) whole ∙ add-mul-mod_self_left low (256 * b) q ∙ mod-eq_of_lt below
+
+-- The bytes of `v` from byte `s` on make what follows its first `s` bytes.
+number_of : (v : ℕ) (g : ℕ → Bits 8) (off s n : ℕ)
+    → ((j : ℕ) → j < n → toNat (g (off + j)) ≡ v / 2 ^ (8 * (s + j)) % 256)
+    → foldr (λ (x : Bits 8) v. toNat x + 2 ^ 8 * v) 0 (X86.Std.List.map g (range' off n)) ≡ v / 2 ^ (8 * s) % 2 ^ (8 * n)
+number_of v g off s zero h = sym (mod-one (v / 2 ^ (8 * s)))
+number_of v g off s (suc n) h =
+    let x = v / 2 ^ (8 * s) in
+    let head : toNat (g off) ≡ x % 256 =
+      subst (λ o. toNat (g o) ≡ v / 2 ^ (8 * (s + 0)) % 256) omega (h 0 omega)
+      ∙ ap (λ k. v / 2 ^ (8 * k) % 256) omega in
+    let next : v / 2 ^ (8 * suc s) ≡ x / 256 =
+      ap (λ k. v / 2 ^ k) omega ∙ ap (λ y. v / y) (pow-add 2 (8 * s) 8) ∙ sym (div-div-eq-div-mul v (2 ^ (8 * s)) 256) in
+    let rest : foldr (λ (x : Bits 8) v. toNat x + 2 ^ 8 * v) 0 (X86.Std.List.map g (range' (suc off) n)) ≡ x / 256 % 2 ^ (8 * n) =
+      number_of v g (suc off) (suc s) n
+        (λ j l.
+          subst (λ o. toNat (g o) ≡ v / 2 ^ (8 * (s + suc j)) % 256) omega (h (suc j) omega)
+          ∙ ap (λ k. v / 2 ^ (8 * k) % 256) omega)
+      ∙ ap (λ y. y % 2 ^ (8 * n)) next in
+    let size : 2 ^ (8 * suc n) ≡ 256 * 2 ^ (8 * n) = ap (λ k. 2 ^ k) omega ∙ pow-add 2 8 (8 * n) in
+    ap (λ y. y + 256 * foldr (λ (x : Bits 8) v. toNat x + 2 ^ 8 * v) 0 (X86.Std.List.map g (range' (suc off) n))) head
+    ∙ ap (λ y. x % 256 + 256 * y) rest
+    ∙ sym (first_byte x (2 ^ (8 * n)) (two-pow-pos (8 * n)))
+    ∙ ap (λ y. x % y) (sym size)
+
+size : (off n : ℕ) → X86.Std.List.length (range' off n) ≡ n
+size off zero = refl
+size off (suc n) = ap suc (size (suc off) n)
+
+short_or_long : (a k : ℕ) → (a ≤ k) ⊎ (k ≤ a)
+short_or_long a k = go (leb a k) refl
+  where
+    go : (b : Bool) → leb a k ≡ b → (a ≤ k) ⊎ (k ≤ a)
+    go true e = inl grind_qf
+    go false e = inr grind_qf
+
+lane_number : {k : ℕ} (w : Bits k) (i : ℕ) → toNat (Bits.lane w 8 i) ≡ toNat w / 2 ^ (8 * i) % 256
+unfolding X86.Proofs.Unfold.all
+lane_number {k} w i =
+    let v = toNat w in
+    let small : v < 2 ^ k = X86.Std.BitVec.toNat_lt w in
+    elim (short_or_long (8 * i) k) [
+      | inl short ↦
+          ap (λ n. v / 2 ^ n % 2 ^ k % 256) (min-eq_left short)
+          ∙ ap (λ y. y % 256) (mod-eq_of_lt (omega (div-le_self v (2 ^ (8 * i)), small)))
+      | inr long ↦
+          let big = two-pow-le-two-pow k (8 * i) long in
+          ap (λ n. v / 2 ^ n % 2 ^ k % 256) (min-eq_right long)
+          ∙ ap (λ y. y % 2 ^ k % 256) (div-eq_of_lt small)
+          ∙ ap (λ y. y % 256) (zero-mod (2 ^ k))
+          ∙ sym (ap (λ y. y % 256) (div-eq_of_lt (omega (small, big))))
+    ]
+
+-- That says the same of the bytes of a word.
+part_of : {k : ℕ} (w : Bits k) (area : Mem) (off s n : ℕ)
+    → ((j : ℕ) → j < n → area (off + j) ≡ Bits.lane w 8 (s + j))
+    → toNat (part area off n) ≡ toNat w / 2 ^ (8 * s) % 2 ^ (8 * n)
+unfolding X86.Proofs.Unfold.all
+part_of w area off s n h =
+    let whole = number_of (toNat w) area off s n λ j l. ap toNat (h j l) ∙ lane_number w (s + j) in
+    ap (λ k. foldr (λ (x : Bits 8) v. toNat x + 2 ^ 8 * v) 0 (X86.Std.List.map area (range' off n)) % 2 ^ (8 * k))
+      (size off n)
+    ∙ ap (λ y. y % 2 ^ (8 * n)) whole
+    ∙ mod-mod (toNat w / 2 ^ (8 * s)) (2 ^ (8 * n))
+
+-- ## Fields
+
+sound_of : (cs : List XsaveField) → fits_in cs ≡ true → (c : XsaveField) → c ∈ cs → is_sound c ≡ true
+sound_of [] h c never = elim never [ ]
+sound_of (_ ∷ cs) h c ◌∈◌.head = grind_qf
+sound_of (_ ∷ cs) h c (◌∈◌.tail there) = sound_of cs grind_qf c there
+
+spelled_at : (cs : List XsaveField) (r : Regs) (rest : ℕ → Bits 8) → fits_in cs ≡ true
+    → (c : XsaveField) → c ∈ cs → (j : ℕ) → j < c.used
+    → spell cs r rest (c.offset + j) ≡ Bits.lane (c.get r) 8 j
+unfolding spell
+spelled_at [] r rest h c never j l = elim never [ ]
+spelled_at (_ ∷ cs) r rest h c ◌∈◌.head j l =
+    let one : leb c.offset (c.offset + j) ≡ true = grind_qf in
+    let two : ltb (c.offset + j) (c.offset + c.used) ≡ true = grind_qf in
+    let which : (leb c.offset (c.offset + j) && ltb (c.offset + j) (c.offset + c.used)) ≡ true = grind_qf in
+    let back : c.offset + j - c.offset ≡ j = omega in
+    ap (λ b. if b then Bits.lane (c.get r) 8 (c.offset + j - c.offset) else spell cs r rest (c.offset + j)) which
+    ∙ ap (Bits.lane (c.get r) 8) back
+spelled_at (d ∷ cs) r rest h c (◌∈◌.tail there) j l =
+    let far : all_apart d cs ≡ true = grind_qf in
+    let still : fits_in cs ≡ true = grind_qf in
+    let sound : is_sound c ≡ true = sound_of cs still c there in
+    let mine : is_sound d ≡ true = grind_qf in
+    let which : (leb d.offset (c.offset + j) && ltb (c.offset + j) (d.offset + d.used)) ≡ false =
+      elim (apart_sides d c (far_from d cs c far there)) [
+        | inl a ↦ go_off (ltb (c.offset + j) (d.offset + d.used)) refl (omega ((sizes d mine).0, a))
+        | inr a ↦ go_low (leb d.offset (c.offset + j)) refl (omega ((sizes c sound).0, a, l))
+      ] in
+    ap (λ b. if b then Bits.lane (d.get r) 8 (c.offset + j - d.offset) else spell cs r rest (c.offset + j)) which
+    ∙ spelled_at cs r rest still c there j l
+  where
+    go_off : (b : Bool) → ltb (c.offset + j) (d.offset + d.used) ≡ b → d.offset + d.used ≤ c.offset + j
+        → (leb d.offset (c.offset + j) && ltb (c.offset + j) (d.offset + d.used)) ≡ false
+    go_off true e a = absurd (omega ((ltb-eq-true_iff _ _).0 e, a))
+    go_off false e a = grind_qf
+
+    go_low : (b : Bool) → leb d.offset (c.offset + j) ≡ b → c.offset + j < d.offset
+        → (leb d.offset (c.offset + j) && ltb (c.offset + j) (d.offset + d.used)) ≡ false
+    go_low true e a = absurd (omega ((leb-eq-true_iff _ _).0 e, a))
+    go_low false e a = grind_qf
+
+-- ## Numbers
+
+one_value : {k : ℕ} (v : Bits k) (n : ℕ) → k ≤ 512 → k ≤ 8 * n
+    → toNat (Bits.zext 512 v) / 2 ^ (8 * 0) % 2 ^ (8 * n) ≡ toNat v
+unfolding X86.Proofs.Unfold.all
+one_value {k} v n fits short =
+    let small = X86.Std.BitVec.toNat_lt v in
+    let big = two-pow-le-two-pow k 512 fits in
+    let wide = two-pow-le-two-pow k (8 * n) short in
+    let one : toNat v % 2 ^ 512 ≡ toNat v = mod-eq_of_lt (omega (small, big)) in
+    ap (λ y. y / 1 % 2 ^ (8 * n)) one ∙ ap (λ y. y % 2 ^ (8 * n)) (div-one (toNat v)) ∙ mod-eq_of_lt (omega (small, wide))
+
+three : (a : Bits 8) (b c : Bits 16) → Bits 512
+three a b c = Bits.zext 512 (a +++ b +++ c)
+
+three_low : (a : Bits 8) (b c : Bits 16) → toNat (three a b c) / 2 ^ (8 * 0) % 2 ^ (8 * 2) ≡ toNat c
+unfolding X86.Proofs.Unfold.all three
+three_low a b c = omega (X86.Std.BitVec.toNat_lt a, X86.Std.BitVec.toNat_lt b, X86.Std.BitVec.toNat_lt c)
+
+three_middle : (a : Bits 8) (b c : Bits 16) → toNat (three a b c) / 2 ^ (8 * 2) % 2 ^ (8 * 2) ≡ toNat b
+unfolding X86.Proofs.Unfold.all three
+three_middle a b c = omega (X86.Std.BitVec.toNat_lt a, X86.Std.BitVec.toNat_lt b, X86.Std.BitVec.toNat_lt c)
+
+three_high : (a : Bits 8) (b c : Bits 16) → toNat (three a b c) / 2 ^ (8 * 4) % 2 ^ (8 * 1) ≡ toNat a
+unfolding X86.Proofs.Unfold.all three
+three_high a b c = omega (X86.Std.BitVec.toNat_lt a, X86.Std.BitVec.toNat_lt b, X86.Std.BitVec.toNat_lt c)
+
+two_low : (a b : Bits 32) → toNat (Bits.zext 512 (a +++ b)) / 2 ^ (8 * 0) % 2 ^ (8 * 4) ≡ toNat b
+unfolding X86.Proofs.Unfold.all
+two_low a b = omega (X86.Std.BitVec.toNat_lt a, X86.Std.BitVec.toNat_lt b)
+
+two_high : (a b : Bits 32) → toNat (Bits.zext 512 (a +++ b)) / 2 ^ (8 * 4) % 2 ^ (8 * 4) ≡ toNat a
+unfolding X86.Proofs.Unfold.all
+two_high a b = omega (X86.Std.BitVec.toNat_lt a, X86.Std.BitVec.toNat_lt b)
+
+wider : (a : Bits 11) → toNat a ≡ toNat (Bits.zext 16 a)
+unfolding X86.Proofs.Unfold.all
+wider a = omega (X86.Std.BitVec.toNat_lt a)
+
+-- ## The area
+
+in_range : (s k n : ℕ) → n < k → s + n ∈ range' s k
+in_range s zero n l = absurd omega
+in_range s (suc k) zero l = subst (λ x. x ∈ range' s (suc k)) (sym (add-zero s)) ◌∈◌.head
+in_range s (suc k) (suc n) l = subst (λ x. x ∈ range' s (suc k)) omega (◌∈◌.tail (in_range (suc s) k n omega))
+
+mod _ (c : Chosen) (cpu : CpuModel) (r : Regs) (before area : Mem)
+    (stored : (j : ℕ) → j < 416 → area j ≡ byte c cpu r j)
+    (left : (n : ℕ) → n < 96 → area (416 + n) ≡ before (416 + n)) where
+  it : X87
+  it = (shown c.hidden c.cut r).x87
+
+  field : XsaveField → Type 0
+  field f = f ∈ fields cpu
+
+  -- `n` bytes from byte `s` on of a field
+  tells : (f : XsaveField) → field f → (s n : ℕ) → s + n ≤ f.used → f.offset + f.used ≤ 416
+      → toNat (part area (f.offset + s) n)
+        ≡ toNat (f.get (shown c.hidden c.cut r)) / 2 ^ (8 * s) % 2 ^ (8 * n)
+  unfolding byte field
+  tells f there s n inside low =
+      part_of (f.get (shown c.hidden c.cut r)) area (f.offset + s) s n λ j l.
+        stored (f.offset + s + j) omega
+        ∙ ap (byte c cpu r) omega
+        ∙ spelled_at (fields cpu) (shown c.hidden c.cut r) c.rest (fields_fit cpu) f there (s + j) omega
+
+  is_seen : IsSeenAs r.x87 it
+  unfolding it shown X86.Msr.Masks.high32 X86.Msr.Masks.everyBit X86.Proofs.Unfold.all
+  is_seen = go c.hidden c.cut
+    where
+      go : (hidden cut : Bool) → IsSeenAs r.x87 (shown hidden cut r).x87
+      go true _ = IsSeenAs.forgotten
+      go false true = IsSeenAs.cut
+      go false false = IsSeenAs.whole
+
+  view : Fields.XsaveView
+  view = record { cpu = cpu; mode = Mode.long64; pointers = Size32Up.b64; format = XsaveFormat.standard }
+
+  of_x87 : XsaveField → XsaveField
+  of_x87 f = record f { offset = Fields.XsaveComponent-start view XsaveComponent.x87 + f.offset }
+
+  of_sse : XsaveField → XsaveField
+  of_sse f = record f { offset = Fields.XsaveComponent-start view XsaveComponent.sse + f.offset }
+
+  vector : ℕ → XsaveField
+  unfolding VReg
+  vector n =
+      Fields.XsaveField-plain (160 + n * 16) 16
+        (λ r. Bits.slice (Table.get r.vec (Bits.ofNat 5 (0 + n))) 0 128)
+        λ x r. record r { vec = Table.set r.vec (Bits.ofNat 5 (0 + n)) (Bits.splice (Table.get r.vec (Bits.ofNat 5 (0 + n))) 0 x) }
+
+  -- The fields, by name
+  pub record Has : Type 0 where
+    words : field Fields.XsaveField-x87Words
+    opcode : field (Fields.XsaveField-ofX87 6 2 2 (λ x. x.lastOpcode) λ x f. record f { lastOpcode = x })
+    code : field (Fields.XsaveField-pointer view 8 Fields.XsaveField-addressBits (λ x. x.lastIp) (λ x. x.lastCs)
+      λ p s f. record f { lastIp = p; lastCs = s })
+    data_ : field (Fields.XsaveField-pointer view 16 Fields.XsaveField-dataPointerBits (λ x. x.lastData) (λ x. x.lastDs)
+      λ p s f. record f { lastData = p; lastDs = s })
+    stack : (n : ℕ) → n < 8 → field (of_x87 (Fields.XsaveField-stack n))
+    vectors : (n : ℕ) → n < 16 → field (of_sse (vector n))
+    mxcsr : field (Fields.XsaveField-mxcsr cpu)
+
+  stacks : List XsaveField
+  stacks = X86.Std.List.map Fields.XsaveField-stack (range' 0 8)
+
+  map_x87 : List XsaveField
+  map_x87 = Fields.XsaveComponent-fields view XsaveComponent.x87
+
+  map_sse : List XsaveField
+  map_sse = Fields.XsaveComponent-fields view XsaveComponent.sse
+
+  has : Has
+  unfolding X86.Proofs.Unfold.all fields field view vector stacks map_x87 map_sse of_x87 of_sse VReg
+  has = record {
+    words = ◌∈◌.head;
+    opcode = ◌∈◌.tail ◌∈◌.head;
+    code = ◌∈◌.tail (◌∈◌.tail ◌∈◌.head);
+    data_ = ◌∈◌.tail (◌∈◌.tail (◌∈◌.tail ◌∈◌.head));
+    stack = λ n l.
+      in_left map_x87 _ _ (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail
+        (is_mapped of_x87 stacks _
+            (is_mapped Fields.XsaveField-stack (range' 0 8) n
+              (subst (λ i. i ∈ range' 0 8) (zero-add n) (in_range 0 8 n l))))))));
+    vectors = λ n l.
+      in_right map_x87 _ _ (in_left map_sse _ _
+        (is_mapped of_sse (X86.Std.List.map vector (range' 0 16)) _
+            (is_mapped vector (range' 0 16) n (subst (λ i. i ∈ range' 0 16) (zero-add n) (in_range 0 16 n l)))));
+    mxcsr =
+        in_right (map_x87 ++ map_sse) _ _ ◌∈◌.head;
+  }
+
+  value : {k : ℕ} (v : Bits k) (off n : ℕ) (word : Bits (8 * X86.Std.List.length (range' off n)))
+      → toNat word ≡ toNat (Bits.zext 512 v) / 2 ^ (8 * 0) % 2 ^ (8 * n) → k ≤ 512 → k ≤ 8 * n
+      → toNat word ≡ toNat v
+  value v off n word e fits short = e ∙ one_value v n fits short
+
+  same_mxcsr : (shown c.hidden c.cut r).mxcsr ≡ r.mxcsr
+  unfolding shown
+  same_mxcsr = refl
+
+  same_vectors : (shown c.hidden c.cut r).vec ≡ r.vec
+  unfolding shown
+  same_vectors = refl
+
+  pub is_stored : Stored cpu before r area
+  unfolding X86.Proofs.Unfold.all it three view vector of_x87 of_sse VReg
+  is_stored = record {
+    it = it;
+    seen = is_seen;
+    control =
+        BitVec.ext _ _
+          (tells _ has.words 0 2 omega omega
+            ∙ three_low (X87.shortTags it) (X87.statusWord it) (X87Control-toBits it.control));
+    status =
+        BitVec.ext _ _
+          (tells _ has.words 2 2 omega omega
+            ∙ three_middle (X87.shortTags it) (X87.statusWord it) (X87Control-toBits it.control));
+    tags =
+        BitVec.ext _ _
+          (tells _ has.words 4 1 omega omega
+            ∙ three_high (X87.shortTags it) (X87.statusWord it) (X87Control-toBits it.control));
+    opcode = BitVec.ext _ _ (tells _ has.opcode 0 2 omega omega ∙ one_value it.lastOpcode 2 omega omega ∙ wider it.lastOpcode);
+    code_address = BitVec.ext _ _ (tells _ has.code 0 8 omega omega ∙ one_value it.lastIp 8 omega omega);
+    data_address = BitVec.ext _ _ (tells _ has.data_ 0 8 omega omega ∙ one_value it.lastData 8 omega omega);
+    mxcsr =
+        BitVec.ext _ _
+          (tells _ has.mxcsr 0 4 omega omega ∙ two_low (Fields.CpuModel-mxcsrMask cpu) (Mxcsr.toBits (shown c.hidden c.cut r).mxcsr)
+            ∙ ap (λ m. toNat (Mxcsr.toBits m)) same_mxcsr);
+    mask =
+        BitVec.ext _ _
+          (tells _ has.mxcsr 4 4 omega omega ∙ two_high (Fields.CpuModel-mxcsrMask cpu) (Mxcsr.toBits (shown c.hidden c.cut r).mxcsr));
+    stack = λ n l.
+      BitVec.ext _ _
+        (ap (λ o. toNat (part area o 10)) omega
+          ∙ tells _ (has.stack n l) 0 10 omega omega
+          ∙ one_value (X87.st it (record { depth = n # 3 })) 10 omega omega);
+    vectors = λ n l.
+      BitVec.ext _ _
+        (ap (λ o. toNat (part area o 16)) omega
+          ∙ tells _ (has.vectors n l) 0 16 omega omega
+          ∙ one_value (Bits.slice (Table.get (shown c.hidden c.cut r).vec ((0 + n) # 5)) 0 128) 16 omega omega
+          ∙ ap (λ k. toNat (Bits.slice (Table.get (shown c.hidden c.cut r).vec (k # 5)) 0 128)) (zero-add n)
+          ∙ ap (λ v. toNat (Bits.slice (Table.get v (n # 5)) 0 128)) same_vectors);
+    rest = left;
+  }

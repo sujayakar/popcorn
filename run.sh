@@ -37,10 +37,10 @@ card=()
 if [[ $game = net ]]; then
     card=(-netdev user,id=network,hostfwd=udp:127.0.0.1:4444-:4444
         -device ne2k_isa,iobase=0x300,irq=5,netdev=network,mac=52:54:00:12:34:56)
-    echo "Until time is up, this asks the machine: echo 21 | nc -u -w1 127.0.0.1 4444"
+    echo "This asks the machine: echo 21 | nc -u -w1 127.0.0.1 4444"
 fi
 status=0
-qemu-system-x86_64 -cpu max,+x2apic -smp 4 -m 128M -display none -serial stdio -no-reboot \
+qemu-system-x86_64 -cpu max,+x2apic -smp 4 -m 256M -display none -serial stdio -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -drive "if=ide,format=raw,file=$scratch/disk.img" -kernel "bazel-bin/$file" "${card[@]}" "$@" || status=$?
 
@@ -54,7 +54,6 @@ case $(( status / 2 )) in
     0) echo "Init has exited with status 0." ;;
     1) echo "Init has aborted. You win!" ;;
     2) echo "Init has crashed." ;;
-    3) echo "Time is up, and init still runs." ;;
     *) echo "The kernel has ended with status $(( status / 2 ))." ;;
 esac
 exit $(( status / 2 ))

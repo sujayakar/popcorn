@@ -1,18 +1,18 @@
-//! The image of a process, as ring 3 has it: its code, its memory, and its registers.
+//! What a process has while it runs: its registers, and its pages.
 //!
-//! `../../boot/boot.S` has the other side of this.
+//! `../../boot/boot.S` has the other side of this. The pages are the process's own, so nothing is copied but the registers.
 
-use crate::kept::{Kept, PAGE, Pages};
-use core::array::from_fn;
+use crate::kept::{Kept, Page};
 use core::cell::Seen;
 use ledger::Part;
-use os::session::{IMAGE, Session};
+use os::pages::PAGE;
+use os::session::{MEMORY, Session};
 
-ghost { from Rattle.ledger.specs.Held use kept_of, nothing, slot };
+ghost { from Rattle.ledger.specs.Held use nothing, slot };
+ghost { from PopcornModel.X86 use Image };
+ghost { from Prim.Native.Nat use ℕ };
 
-/// The registers, in the order in which they are in memory.
-pub const REGISTERS: usize = 22;
-
+// The registers, by the words in which they are.
 pub const R10: usize = 5;
 pub const R9: usize = 6;
 pub const R8: usize = 7;
@@ -25,17 +25,15 @@ pub const VECTOR: usize = 15;
 pub const RIP: usize = 17;
 pub const RSP: usize = 20;
 
-/// Where a process has its code. It starts there.
-pub const START: u64 = 0x800_0000;
+/// How the processor starts the x87 and SSE registers: their control words, by the words that these are in.
+pub const X87: usize = 64;
+pub const MXCSR: usize = 67;
 
-/// Where its memory ends, which comes right after the code.
-pub const TOP: u64 = 0x803_0000;
+/// Where a process has its first page. It starts there.
+pub const START: usize = 0x800_0000;
 
-/// Where its memory starts in an image, in words. The code is at the start.
-const MEMORY: usize = 16384;
-
-/// And its registers
-const FRAME: usize = 24576;
+/// Where that page ends.
+pub const TOP: usize = START + PAGE;
 
 impl Kept {
     /// Runs the process until it traps, or its time is up. That is a turn of its own.
@@ -48,51 +46,28 @@ impl Kept {
         ensures { session.new.id ≡ session.old.id }
     {
         let old = Seen::of(self);
-        let mut image = self.image();
-        let before = Seen::of(&image);
-        session.run(&mut image);
-        self.take(&image);
-        commit_run(part, &old, self, &before, &image);
-    }
-
-    fn image(&self) -> [u8; IMAGE]
-        ensures is_image { specs.image_in result ≡ specs.image_held self.now }
-    {
-        let mut image = [0; IMAGE];
-        lay_out(&self.code, &mut image, 0);
-        lay_out(&self.memory, &mut image, MEMORY);
-        for i in 0..REGISTERS {
-            put_word(&mut image, FRAME + i, self.registers.word(i));
-        }
-        image
-    }
-
-    /// The process goes on from here. What it wrote where it has no page is lost.
-    fn take(&mut self, image: &[u8; IMAGE])
-        ensures { kept_of self.new ≡ specs.after_run (kept_of self.old) (specs.image_in image.now) }
-    {
-        for place in 0..self.memory.places() {
-            if let Some(page) = self.memory.get_mut(place) {
-                let start = 8 * MEMORY + PAGE * place;
-                page.bytes.copy_from_slice(&image[start..start + PAGE]);
-            }
-        }
-        self.registers.words = words_from(image, FRAME);
+        let [a, b, c, d, e] = self.memory.all_mut();
+        let pages = [bytes_of(a), bytes_of(b), bytes_of(c), bytes_of(d), bytes_of(e)];
+        session.run(&mut self.registers.bytes, pages);
+        commit_run(part, &old, self);
     }
 }
 
-/// Copies the pages to where they are in the image, one after another from this word on. Where there is no page, the image
-/// stays as it is.
-fn lay_out<const N: usize>(pages: &Pages<N>, image: &mut [u8; IMAGE], first: usize)
-    requires { first + 512 * N ≤ 24598 }
-    ensures { specs.AreLaidOut N first (specs.bytes_in pages.now) image.old image.new }
+fn bytes_of<'a>(page: Option<&'a mut &'static mut Page>) -> Option<&'a mut [u8; PAGE]>
+    ensures { specs.AreItsBytes page result }
 {
-    for place in 0..N {
-        if let Some(page) = pages.get(place) {
-            let at = 8 * first + PAGE * place;
-            image[at..at + PAGE].copy_from_slice(&page.bytes);
-        }
-    }
+    let Some(page) = page else { return None };
+    Some(page.bytes)
+}
+
+/// Where this address is in a process's memory: the place of its page, and how far into that. If so many bytes from there on
+/// aren't all in one page, the place is one that no process has.
+pub fn locate(address: usize, count: usize) -> (usize, usize)
+    ensures { result ≡ (specs.place_of address count, specs.start_of address) }
+{
+    let from = address.saturating_sub(START);
+    let (place, start) = (from / PAGE, from % PAGE);
+    if START <= address && count <= PAGE - start { (place, start) } else { (MEMORY, start) }
 }
 
 /// Eight bytes make a word, the lowest first.
@@ -110,19 +85,6 @@ pub fn put_word(bytes: &mut [u8], i: usize, word: u64)
     bytes[at + 5] = ((word >> 40) % 0x100) as u8;
     bytes[at + 6] = ((word >> 48) % 0x100) as u8;
     bytes[at + 7] = ((word >> 56) % 0x100) as u8;
-}
-
-fn words_from<const N: usize>(image: &[u8; IMAGE], start: usize) -> [u64; N]
-    requires { start + N ≤ 24598 }
-    ensures { result ≡ specs.listed N (λ i. specs.word_in image.now (start + i)) }
-{
-    from_fn(|i: usize| -> u64
-        requires { i < N }
-        requires { start.now + N ≤ 24598 }
-        ensures { result ≡ specs.word_in image.now (start.now + i) }
-    {
-        word_in(image, start + i)
-    })
 }
 
 /// The word that eight of the bytes make.
@@ -143,11 +105,11 @@ pub fn word_in(bytes: &[u8], i: usize) -> u64
     ])
 }
 
-fn commit_run(part: &mut Part, old: &Seen<Kept>, now: &Kept, before: &Seen<[u8; IMAGE]>, after: &[u8; IMAGE])
+fn commit_run(part: &mut Part, old: &Seen<Kept>, now: &Kept)
     ghost at: { ℕ }
     requires is_mine { part.old ≡ slot at (Some old.now.1) }
-    requires was_made { specs.WasMade this-call.ends (specs.image_in before.now.1) (specs.image_in after.now) }
-    requires takes { specs.TakesRun old.now.1 (specs.image_in before.now.1) (specs.image_in after.now) now.now }
+    requires was_made { specs.WasMade this-call.ends (specs.image_held old.now.1) (specs.image_held now.now) }
+    requires takes { specs.TakesRun old.now.1 now.now }
     ensures { part.new ≡ slot at (Some now.now) }
 {
     part.commit(&mut Part::nothing());

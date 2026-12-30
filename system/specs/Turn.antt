@@ -4,22 +4,25 @@
 
 pub from PopcornModel.Machine use Machine, cpu, is_chosen, move_of
 use PopcornModel.System as Model
-from PopcornModel.System use Answer, Glance, Use, at_handle, at_right, if_there, is_up, line_in, port_in, rewrite
-from PopcornModel.Tables use Table, contents, first_in, is_empty_at, listed, look, pick, set
-from Prim.Native.Nat use ℕ, ◌+◌
-from Rattle.system.specs.Asking use Ask, estate_from, to_ending
+from PopcornModel.System use
+    Answer, Body, Glance, Spot, Use, at_child, at_handle, at_right, if_there, in_memory, is_up, line_in, port_in,
+    rewrite
+from PopcornModel.Tables use Table, contents, first_in, is_empty_at, listed, look, set
+from Prim.Native.Nat use ℕ
+from Rattle.system.specs.Asking use Ask, Gift, to_ending
 use Rattle.system.specs.Channel as Channel
 from Rattle.system.specs.Channel use Waiting
 use Rattle.system.specs.Process as Process
 from Rattle.system.specs.Process use Process
+from Rattle.system.specs.Table use cleared
 from Rattle.system.types use
     channel-End as End, channel-Side as Side, passing-Received as Received, passing-Sent as Sent,
-    process-Budget as Budget, process-Ending as Ending
+    process-Budget as Budget, process-Ending as Ending, process-Guard as Guard
 from native.Bool use eqb, leb
 from native.List use length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-from std.Option use Option, none, some
+from std.Option use Option, map as map_option, none, some
 
 -- Nobody has an end of a closed channel, so its line is free.
 abbrev pub if_open : Waiting → Option Waiting
@@ -50,14 +53,20 @@ mod _ (machine : Machine) where
     pub process : Process
     pub registers : machine.Registers
     -- Its pages are its own, so they need no lock.
-    pub code : Table machine.Page
     pub memory : Table machine.Page
-    -- The code for the next process that it makes
-    pub loaded : Table machine.Page
 
   -- How many pages it has
   abbrev pub pages_in : Kept → ℕ
-  pages_in it = length (contents it.code) + (length (contents it.memory) + length (contents it.loaded))
+  pages_in it = length (contents it.memory)
+
+  abbrev pub is_held : Guard → machine.Registers → Bool
+  is_held Guard.Free _ = false
+  is_held Guard.Watched registers = machine.has_stopped registers
+  is_held Guard.Held _ = true
+
+  -- Whether only its maker can have it go on.
+  abbrev pub stands_still : Kept → Bool
+  stands_still it = it.process.is_running && is_held it.process.guard it.registers
 
   pub data Beside : Type 0 where
     nobody : Beside
@@ -78,6 +87,16 @@ mod _ (machine : Machine) where
   -- It gets this answer, and that is all.
   abbrev pub says : Answer (List ℕ) → Kept → Kept
   says it me = on_with (some it) me.process me
+
+  -- It has done what it asked for, and is like this then. If it can't be done, nothing happens.
+  abbrev pub done_here : Kept → Option Kept → Kept
+  done_here me none = says Answer.refused me
+  done_here _ (some me) = says Answer.done me
+
+  -- The same of a child, which is there in any case.
+  abbrev pub done_there : (me child : Kept) → Option Kept → Kept × Option Kept
+  done_there me child none = (says Answer.refused me, some child)
+  done_there me _ (some child) = (says Answer.done me, some child)
 
   -- A core that turns out to need nothing beside the process may not hold anything.
   abbrev pub alone : Kept → Beside → After
@@ -142,23 +161,34 @@ mod _ (machine : Machine) where
 
   -- ## Processes
 
-  -- The pages that the child gets go from one slot to the other, and so does all that has been loaded.
-  abbrev pub spawned_with : Kept → (pages : ℕ) → Option (ℕ × Process) × Process → Kept × Option Kept
-  spawned_with me _ (none, after) = (on_with (some Answer.refused) after me, none)
-  spawned_with me pages (some (child, made), after) =
-      (record me {
-          process = after;
-          registers = machine.resume me.registers (Answer.spawned child);
-          memory = pick (λ place. not (is_chosen pages place)) me.memory;
-          loaded = pick (λ _. false) me.loaded;
-        },
-        some (record {
-          process = made;
-          registers = machine.at_start;
-          code = me.loaded;
-          memory = pick (is_chosen pages) me.memory;
-          loaded = pick (λ _. false) me.loaded;
-        }))
+  -- What it does with a child that it has.
+  abbrev pub on_child : Kept → Beside → Option ℕ → (Kept → Kept × Option Kept) → After
+  on_child me beside none _ = refused me beside
+  on_child _ beside (some at) does = on_slot at does beside
+
+  -- What it does to one that has to stand still for that.
+  abbrev pub if_still : Kept → (Kept → Kept × Option Kept) → Kept → Kept × Option Kept
+  if_still me does child = cond (stands_still child) (does child) (says Answer.refused me, some child)
+
+  abbrev pub spawned_with : Kept → Option (ℕ × Process) × Process → Kept × Option Kept
+  spawned_with me (none, after) = (on_with (some Answer.refused) after me, none)
+  spawned_with me (some (child, made), after) =
+      (on_with (some (Answer.spawned child)) after me,
+        some (record { process = made; registers = machine.at_start; memory = cleared me.memory }))
+
+  abbrev pub started : Kept → (place : ℕ) → (is_watched : Bool) → Gift → Kept → Kept × Option Kept
+  started me place is_watched gift child =
+      let after = Process.started me.process place is_watched gift child.process in
+      (on_with (some Answer.done) after.0 me, some (record child { process = after.1 }))
+
+  abbrev pub paused : Kept → Kept → Kept × Option Kept
+  paused me child = (says Answer.done me, some (record child { process = Process.held child.process }))
+
+  -- Its maker looks at one after another.
+  abbrev pub looked_at : Kept → (place : ℕ) → Kept → Kept × Option Kept
+  looked_at me place child =
+      (cond (stands_still child || not child.process.is_running) (says (Answer.stood place) me) me,
+        some child)
 
   -- If the child is over, `me` takes back what it had.
   abbrev pub taken_back : Reply → Kept → (child : ℕ) → Kept → Kept × Option Kept
@@ -168,18 +198,14 @@ mod _ (machine : Machine) where
       by_budget none = (me, some it)
       by_budget (some budget) = (on_with reply (Process.with_back me.process child budget) me, none)
 
-  abbrev pub wait_for : Kept → Beside → (child : ℕ) → Option ℕ → After
-  wait_for me beside _ none = refused me beside
-  wait_for me beside child (some at) =
-      on_slot at (λ it. taken_back (some (Answer.ended (to_ending it.process.ending))) me child it) beside
+  abbrev pub waited : Kept → (child : ℕ) → Kept → Kept × Option Kept
+  waited me child it = taken_back (some (Answer.ended (to_ending it.process.ending))) me child it
 
   abbrev pub exited : Ending → Kept → Kept
   exited ending me = record {
     process = Process.ended me.process (pages_in me) ending;
     registers = me.registers;
-    code = pick (λ _. false) me.code;
-    memory = pick (λ _. false) me.memory;
-    loaded = pick (λ _. false) me.loaded;
+    memory = cleared me.memory;
   }
 
   -- Stops a child, which has to wait while the kernel still closes an end that the child has closed. If the child has
@@ -193,53 +219,51 @@ mod _ (machine : Machine) where
   abbrev pub stopped : Kept → Kept → Kept × Option Kept
   stopped me it = halted me (says Answer.done me) it (says Answer.done me, some it)
 
-  abbrev pub stop_at : Kept → Beside → Option ℕ → After
-  stop_at me beside none = refused me beside
-  stop_at me beside (some at) = on_slot at (stopped me) beside
+  -- ## Memory
 
-  -- ## Pages
+  abbrev pub body_of : Kept → Body (cpu machine)
+  body_of it = record { registers = it.registers; memory = it.memory }
 
-  abbrev pub allocated : Kept → (place : ℕ) → Kept
-  allocated me place = record me {
-    process = Process.with_less_pages me.process 1;
-    registers = machine.resume me.registers Answer.done;
-    memory = set place (some machine.blank) me.memory;
-  }
+  -- That with these bytes there, if there are any, and if it has such a page.
+  abbrev pub written : Kept → Spot → Option (List ℕ) → Option Kept
+  written it spot bytes =
+      map_option
+        (λ (body : Body (cpu machine)). record it { registers = body.registers; memory = body.memory })
+        (Model.written_in (cpu machine) (body_of it) spot bytes)
+
+  -- So many bytes of its memory.
+  abbrev pub bytes_in : Kept → (place start count : ℕ) → Option (List ℕ)
+  bytes_in it place start count = Model.read_from (cpu machine) start count (look place it.memory)
 
   abbrev pub may_allocate : Kept → (place : ℕ) → Bool
-  may_allocate me place = leb 1 me.process.budget.pages && is_empty_at place me.memory
+  may_allocate it place = leb 1 it.process.budget.pages && is_empty_at place it.memory
 
-  abbrev pub freed : Kept → (place : ℕ) → Kept
-  freed me place = record me {
-    process = Process.with_more_pages me.process 1;
-    registers = machine.resume me.registers Answer.done;
-    memory = set place none me.memory;
-  }
+  abbrev pub with_page : (place : ℕ) → Kept → Option Kept
+  with_page place it =
+      cond (may_allocate it place)
+        (some (record it {
+          process = Process.with_less_pages it.process 1;
+          memory = set place (some machine.blank) it.memory;
+        }))
+        none
 
-  abbrev pub free_at : Kept → Beside → (place : ℕ) → Option machine.Page → After
-  free_at me beside _ none = refused me beside
-  free_at me beside place (some _) = alone (freed me place) beside
+  abbrev pub without : (place : ℕ) → Kept → Option machine.Page → Option Kept
+  without _ _ none = none
+  without place it (some _) =
+      some (record it {
+        process = Process.with_more_pages it.process 1;
+        memory = set place none it.memory;
+      })
 
-  -- What it loads goes to a page that is there, or to a new one.
-  abbrev pub with_page : Kept → (place : ℕ) → machine.Page → Kept
-  with_page me place it = record me {
-    registers = machine.resume me.registers Answer.done;
-    loaded = set place (some it) me.loaded;
-  }
+  abbrev pub without_page : (place : ℕ) → Kept → Option Kept
+  without_page place it = without place it (look place it.memory)
 
-  abbrev pub may_load : Kept → (place : ℕ) → Bool
-  may_load me place = leb 1 me.process.budget.pages && is_empty_at place me.loaded
-
-  abbrev pub loaded_into : Kept → (place : ℕ) → machine.Page → Option machine.Page → Kept
-  loaded_into me place it none =
-      cond (may_load me place)
-        (record (with_page me place it) { process = Process.with_less_pages me.process 1 })
-        (says Answer.refused me)
-  loaded_into me place it (some _) = with_page me place it
-
-  abbrev pub loaded_from : Kept → (place : ℕ) → Option machine.Page → Kept
-  loaded_from me _ none = says Answer.refused me
-  loaded_from me place (some it) = loaded_into me place it (look place me.loaded)
+  -- It does that to itself, or to a child.
+  abbrev pub on_either : Kept → Beside → (child : Option ℕ) → (Kept → Option Kept) → After
+  on_either me beside none changed = alone (done_here me (changed me)) beside
+  on_either me beside (some child) changed =
+      on_child me beside (look child me.process.children)
+        (if_still me λ it. done_there me it (changed it))
 
   -- ## Rights
 
@@ -247,17 +271,6 @@ mod _ (machine : Machine) where
   abbrev pub at_port : {A : Type 0} → Kept → Beside → Answer (List ℕ) → Option A → After
   at_port me beside _ none = refused me beside
   at_port me beside it (some _) = alone (says it me) beside
-
-  -- What the port has said is in this page now.
-  abbrev pub filled : Kept → (place : ℕ) → (bytes : List ℕ) → Kept
-  filled me place bytes = record me {
-    registers = machine.resume me.registers Answer.done;
-    memory = set place (some (machine.page_of bytes)) me.memory;
-  }
-
-  abbrev pub fill_at : Kept → Beside → (place : ℕ) → (bytes : List ℕ) → Option ℕ → After
-  fill_at me beside _ _ none = refused me beside
-  fill_at me beside place bytes (some _) = alone (filled me place bytes) beside
 
   abbrev pub split_with : Kept → Option ℕ × Process → Kept
   split_with me (none, after) = on_with (some Answer.refused) after me
@@ -271,11 +284,14 @@ mod _ (machine : Machine) where
   listen_to me beside _ _ none = refused me beside
   listen_to me beside right byte (some number) = alone (listened me right byte number) beside
 
-  abbrev pub receive_any : Kept → Beside → (byte handles rights : ℕ) → Glance → After
-  receive_any me beside _ handles _ (at_handle place) =
+  abbrev pub receive_any : Kept → Beside → (byte handles rights children : ℕ) → Glance → After
+  receive_any me beside _ handles _ _ (at_handle place) =
       cond (is_chosen handles place) (receive_from me beside place (look place me.process.handles)) (alone me beside)
-  receive_any me beside byte _ rights (at_right place) =
+  receive_any me beside byte _ rights _ (at_right place) =
       cond (is_chosen rights place) (listen_to me beside place byte (line_in (look place me.process.rights))) (alone me beside)
+  receive_any me beside _ _ _ children (at_child place) =
+      cond (is_chosen children place) (on_child me beside (look place me.process.children) (looked_at me place))
+        (alone me beside)
 
   -- ## Turns
 
@@ -288,28 +304,44 @@ mod _ (machine : Machine) where
     }) beside
   asked _ _ me beside (Ask.send handle words passed) =
       send_to me beside words passed (look handle me.process.handles)
-  asked bytes glance me beside (Ask.receive handles rights) = receive_any me beside (bytes 0) handles rights glance
+  asked bytes glance me beside (Ask.receive handles rights children) =
+      receive_any me beside (bytes 0) handles rights children glance
   asked _ _ me beside (Ask.close handle) =
       alone (closed_at me (Process.with_closing me.process handle)) beside
   asked _ _ me beside Ask.connect = on_free_line (connected me) beside
-  asked _ _ me beside (Ask.spawn gift) =
-      on_free_slot (λ at. spawned_with me gift.pages (Process.spawned me.process (estate_from gift) at)) beside
-  asked _ _ me beside (Ask.load place from) = alone (loaded_from me place (look from me.memory)) beside
-  asked _ _ me beside (Ask.wait child) = wait_for me beside child (look child me.process.children)
-  asked _ _ me beside (Ask.stop child) = stop_at me beside (look child me.process.children)
-  asked _ _ me beside (Ask.allocate place) =
-      cond (may_allocate me place) (alone (allocated me place) beside) (refused me beside)
-  asked _ _ me beside (Ask.free place) = free_at me beside place (look place me.memory)
+  asked _ _ me beside (Ask.spawn pages slots) =
+      on_free_slot
+        (λ at. spawned_with me (Process.spawned me.process (record { pages = pages; slots = slots }) at)) beside
+  asked _ _ me beside (Ask.release child is_watched gift) =
+      on_child me beside (look child me.process.children) (if_still me (started me child is_watched gift))
+  asked _ _ me beside (Ask.pause child) = on_child me beside (look child me.process.children) (paused me)
+  asked _ _ me beside (Ask.put_bytes child its place start count) =
+      on_child me beside (look child me.process.children)
+        (if_still me λ it. done_there me it (written it its (bytes_in me place start count)))
+  asked _ _ me beside (Ask.get_bytes child its place start count) =
+      on_child me beside (look child me.process.children)
+        (if_still me λ it.
+          (done_here me
+              (written me (in_memory place start) (Model.seen_in (cpu machine) (body_of it) its count)),
+            some it))
+  asked _ _ me beside (Ask.wait child) = on_child me beside (look child me.process.children) (waited me child)
+  asked _ _ me beside (Ask.stop child) = on_child me beside (look child me.process.children) (stopped me)
+  asked _ _ me beside (Ask.allocate child place) = on_either me beside child (with_page place)
+  asked _ _ me beside (Ask.free child place) = on_either me beside child (without_page place)
   asked _ _ me beside (Ask.exit status) = alone (exited (Ending.Exited status) me) beside
   asked bytes _ me beside (Ask.read_port right offset count) =
       at_port me beside (Answer.heard (listed count bytes)) (port_in (look right me.process.rights) offset)
   asked _ _ me beside (Ask.write_port right offset _) =
       at_port me beside Answer.done (port_in (look right me.process.rights) offset)
-  asked bytes _ me beside (Ask.fill right offset place) =
-      fill_at me beside place (listed machine.page_size bytes)
-        (if_there (look place me.memory) (port_in (look right me.process.rights) offset))
-  asked _ _ me beside (Ask.pour right place count) =
-      at_port me beside Answer.done (Model.poured (cpu machine) count (look place me.memory) (look right me.process.rights))
+  asked bytes _ me beside (Ask.fill right offset place start) =
+      alone
+        (done_here me
+          (written me (in_memory place start)
+            (if_there (port_in (look right me.process.rights) offset) (some (listed machine.block bytes)))))
+        beside
+  asked _ _ me beside (Ask.pour right place start count) =
+      at_port me beside Answer.done
+        (Model.poured (cpu machine) start count (look place me.memory) (look right me.process.rights))
   asked _ _ me beside (Ask.split right size) =
       alone (split_with me (Process.with_split me.process right size)) beside
   asked _ _ me beside Ask.crash = alone (exited Ending.Crashed me) beside
@@ -328,7 +360,10 @@ mod _ (machine : Machine) where
   abbrev pub turned_after : machine.Choice → Kept → Beside → (closing : List End) → After
   turned_after _ me beside (end ∷ _) = on_line end.channel (closed_one me) beside
   turned_after choice me beside [] =
-      cond me.process.is_running (asked (machine.hears choice) (machine.looks choice) me beside (machine.next choice me.registers me.code me.memory))
+      cond me.process.is_running
+        (cond (stands_still me) (alone me beside)
+          (asked (machine.hears choice) (machine.looks choice) me beside
+            (machine.next choice me.registers me.memory)))
         (looked_back me beside (first_in me.process.children))
 
   abbrev pub turned : machine.Choice → Kept → Beside → After
@@ -341,7 +376,7 @@ mod _ (machine : Machine) where
       used_after : (closing : List End) → List Use
       used_after (_ ∷ _) = []
       used_after [] =
-          cond me.process.is_running
+          cond (me.process.is_running && not (stands_still me))
             (Model.uses_of (cpu machine) (machine.hears choice) (machine.looks choice) me.process.rights me.memory
-              (move_of machine (machine.next choice me.registers me.code me.memory)))
+              (move_of machine (machine.next choice me.registers me.memory)))
             []

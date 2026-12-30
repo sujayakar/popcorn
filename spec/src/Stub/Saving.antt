@@ -1,0 +1,180 @@
+-- `fxsave64`: the registers of the program, and the bytes at which each comes to memory.
+
+from Microkernel.Stub.Offers use Offers, offers_bind
+from Prim.Native.Nat use suc, zero, ℕ, min, ◌%◌, ◌/◌, ◌-◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Nat use add-zero, zero-add
+from X86.Base.Address use Loc
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Size use Size16Up, Size32Up
+from X86.Config.Choice use Choice
+from X86.Init use if◌then◌else◌, ◌#◌
+use X86.Insn.ReadWrite
+use X86.Insn.Xsave.Area
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Sem.Physical
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use Env
+from X86.State.Regs use Regs, Seg
+from X86.State.Segment use CodeSize, SegmentKind, ring0
+from X86.State.Translation use Access, AccessKind, Privilege
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+from X86.Std.List use range'
+from X86.Syntax.Operand use AddrOrigin, Address
+from Microkernel.Stub.Evaluate use is_ordinary
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where the area is
+abbrev pub area : ℕ
+area = 0x60_0200
+
+abbrev pub here : Address
+here = record { seg = Seg.ds; origin = AddrOrigin.regs none none; disp = 0x600200 # 64; addressSize = Size16Up.b64 }
+
+-- The kernel, as far as the instruction looks at it
+abbrev pub kernel : (readable conforming : Bool) → Regs → Regs
+kernel readable conforming r = record r {
+  cr0.pe = true;
+  cr0.am = false;
+  cr3.lamU57 = false;
+  cr3.lamU48 = false;
+  cr4.osfxsr = true;
+  cr4.lamSup = false;
+  cr4.lass = false;
+  cr4.la57 = false;
+  efer.lma = true;
+  efer.ffxsr = false;
+  efer.uaie = false;
+  cs.kind = SegmentKind.codeSegment CodeSize.code64 readable conforming;
+  systemFlags.vm = false;
+  cpl = ring0;
+}
+
+-- To store, or to load
+abbrev pub to_do : (stores : Bool) → AccessKind
+to_do true = AccessKind.write
+to_do false = AccessKind.read
+
+either_way : (P : Bool → Type 0) → P true → P false → (b : Bool) → P b
+either_way P yes_ no_ true = yes_
+either_way P yes_ no_ false = no_
+
+mod _ (env : Env) (a b : Bool) (r0 : Regs) where
+  abbrev pub r : Regs
+  r = kernel a b r0
+
+  -- An address of the kernel's is one as it is.
+  in_range : (a n : ℕ) → a < 0x200_0000 → n < 0x1000 → X86.Sem.Segmentation.checked r Seg.ds (a # 64) n ≡ Prog.ret (a # 64)
+  unfolding X86.Proofs.Unfold.all
+  in_range a n small small' =
+      let e : a % 18446744073709551616 / 140737488355328 % 18446744073709551616 ≡ 0 = omega in
+      let e' : (a % 18446744073709551616 + (n - 1) % 18446744073709551616) % 18446744073709551616 / 140737488355328 %
+          18446744073709551616 ≡ 0 = omega in
+      rw (e, e') refl
+
+  linear : (stores : Bool) (o n : ℕ) → 0 < n → o + n ≤ 416
+      → X86.Insn.ReadWrite.linearPart here o n (to_do stores) env r ≡ Prog.ret ((area + o) # 64, r)
+  unfolding X86.Proofs.Unfold.all
+  linear stores o n some small =
+      let e : (0 + (0x60_0200 + o % 18446744073709551616) % 18446744073709551616) % 18446744073709551616 %
+          18446744073709551616 ≡ 0x60_0200 + o = omega in
+      either_way (λ stores. X86.Insn.ReadWrite.linearPart here o n (to_do stores) env r ≡ Prog.ret ((area + o) # 64, r))
+        (rw e (rw (in_range (0x60_0200 + o) n omega omega) refl)) (rw e (rw (in_range (0x60_0200 + o) n omega omega) refl)) stores
+
+  -- In one cache line, or in two
+  abbrev acc : Bool → Access
+  acc stores = record { kind = to_do stores; privilege = Privilege.supervisor r.systemFlags.ac; width = Size32Up.b64 }
+
+  ranges : (a m k : ℕ) → range' a m ++ range' (a + m) k ≡ range' a (m + k)
+  ranges a zero k = λ i. range' (add-zero a i) (sym (zero-add k) i)
+  ranges a (suc m) k =
+      let e : a + suc m ≡ suc a + m = omega in
+      let e' : suc m + k ≡ suc (m + k) = omega in
+      rw (e, e') (ap (a ∷◌) (ranges (suc a) m k))
+
+  in_page : (stores : Bool) (a n : ℕ) → 0x60_0000 ≤ a → a < 0x60_1000
+      → Offers (◌≡ range' a n) (X86.Sem.Physical.locateInPage (a # 64) n (acc stores))
+  unfolding X86.Proofs.Unfold.all
+  in_page stores a n high low =
+      let e : a % 18446744073709551616 % 18446744073709551616 % 18446744073709551616 ≡ a = omega in
+      (rw e (let p : a / 4096 ≡ 0x60_0000 / 4096 = omega in
+          rw p (either_way (λ stores. (is_ordinary (acc stores) && true) ≡ true) refl refl stores)), ap (λ a. range' a n) e)
+
+  in_lines : (stores : Bool) (a n : ℕ) → 0x60_0000 ≤ a → a + n < 0x60_1000
+      → Offers (◌≡ range' a n) (X86.Sem.Physical.locateLines (a # 64) n (acc stores))
+  unfolding X86.Proofs.Unfold.all
+  in_lines stores a n high low = go (Nat.ble n first) refl
+    where
+      first : ℕ
+      first = 64 - toNat (a # 64) % 64
+
+      nearer : first ≤ 64
+      nearer = omega
+
+      next : BitVec.add (a # 64) (Bits.ofNat 64 first) ≡ (a + first) # 64
+      next = BitVec.ext _ _ omega
+
+      rest_of_it : Prog Loc
+      rest_of_it = X86.Sem.Physical.locateInPage (BitVec.add (a # 64) (Bits.ofNat 64 first)) (n - first) (acc stores)
+
+      then_rest : Loc → Prog Loc
+      then_rest head = Prog.bind rest_of_it λ rest. Prog.ret (head ++ rest)
+
+      apart : Prog Loc
+      apart = Prog.bind (X86.Sem.Physical.locateInPage (a # 64) first (acc stores)) then_rest
+
+      whole : first < n → first + (n - first) ≡ n
+      whole h = omega
+
+      both_lines : first < n → Offers (◌≡ range' a n) apart
+      both_lines h =
+          offers_bind (◌≡ range' a first) (◌≡ range' a n) then_rest
+            (λ head e.
+              offers_bind (◌≡ range' (a + first) (n - first)) (◌≡ range' a n) (λ rest. Prog.ret (head ++ rest))
+                (λ rest e'. (λ i. e i ++ e' i) ∙ ranges a first (n - first) ∙ ap (range' a) (whole h))
+                rest_of_it
+                (subst (λ la. Offers (◌≡ range' (a + first) (n - first)) (X86.Sem.Physical.locateInPage la (n - first) (acc stores)))
+                  (sym next) (in_page stores (a + first) (n - first) omega omega)))
+            (X86.Sem.Physical.locateInPage (a # 64) first (acc stores)) (in_page stores a first omega omega)
+
+      one_or_two : first < n → (b : Bool)
+          → Offers (◌≡ range' a n) (if b then apart else X86.Sem.Physical.locateInPage (a # 64) n (acc stores))
+      one_or_two h true = both_lines h
+      one_or_two h false = in_page stores a n omega omega
+
+      go : (b : Bool) → Nat.ble n first ≡ b
+          → Offers (◌≡ range' a n) (
+              if b then X86.Sem.Physical.locateInPage (a # 64) n (acc stores)
+                else Prog.bind (X86.Machine.Prog.shows Choice.linesTranslatedApart)
+                    (λ b. if b then apart else X86.Sem.Physical.locateInPage (a # 64) n (acc stores)))
+      go true _ = in_page stores a n omega omega
+      go false h = one_or_two (below h)
+        where
+          below : Nat.ble n first ≡ false → first < n
+          below h = grind_qf
+
+  found : (stores : Bool) (a n : ℕ) → 0 < n → 0x60_0000 ≤ a → a + n < 0x60_1000
+      → Offers (◌≡ range' a n) (X86.Sem.Physical.locate (a # 64) n (acc stores))
+  unfolding X86.Proofs.Unfold.all
+  found stores a n some high low =
+      let e : min n (4096 - a % 18446744073709551616 % 4096) ≡ n = omega in
+      rw (e, X86.Std.Nat.beq_self n) (in_lines stores a n high low)
+
+  pub located : (stores : Bool) (o n : ℕ) → 0 < n → o + n ≤ 416
+      → Offers (◌≡ (range' (area + o) n, r)) (X86.Insn.Xsave.Area.locateField here o n (to_do stores) env r)
+  unfolding X86.Proofs.Unfold.all
+  located stores o n some small =
+      let e : min n 0 ≡ 0 = omega in
+      let e' : Nat.beq 0 n ≡ false = grind_qf in
+      let e'' : Nat.beq n 0 ≡ false = grind_qf in
+      let same : n - 0 ≡ n = omega in
+      rw (e, e') (rw same (rw (e'', linear stores o n some small)
+        (offers_bind (◌≡ range' (area + o) n) (◌≡ (range' (area + o) n, r)) _ (λ loc e. λ i. (e i, r)) _
+            (found stores (area + o) n some omega omega))))

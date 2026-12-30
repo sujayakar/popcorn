@@ -1,57 +1,121 @@
 -- What user code may do with X86.Insn.Xsave.StateInstr.
 use Ring3.Acts
 use Ring3.Acts.{Safe}
+use Ring3.Fields
+use Ring3.Fields.{Fits, Sound}
 use Ring3.OfArea
+use Ring3.OfFault
 use Ring3.OfProgress
+use Ring3.OfReadWrite
 use Ring3.OfUnits
 use Ring3.Settled.{before_never, requireCpl0_never}
-use Ring3.Stays.{World}
+use Ring3.Stays.{Each, World}
+use Ring3.Trees
+use X86.Base.Address.{Loc}
 use X86.Base.Bits.{Bits}
-use X86.Base.Prelude.{compareNat}
-use X86.Init.{List, addNat, divNat, eqBits, eqBool, eqNat, mulNat, subNat}
+use X86.Base.Size.{Size, Size32Up}
+use X86.Init.{Bool, List, Nat, Option, refl}
 use X86.Insn.ExecUnit
 use X86.Insn.ExecUnit.{ExecUnit}
-use X86.Insn.Xsave.Fields.{XsaveComponent, XsaveView, eqXsaveComponent}
+use X86.Insn.Xsave.Fields as Model
+use X86.Insn.Xsave.Fields.{XsaveComponent, XsaveField, XsaveView, eqXsaveComponent}
+use X86.Insn.Xsave.Area
 use X86.Insn.Xsave.StateInstr
 use X86.Sem.Sem
-use X86.Sem.Sem.{◌>>◌}
+use X86.Sem.Sem.{Sem, ◌>>◌}
+use X86.State.Translation.{AccessKind}
+use X86.Syntax.Operand.{Address}
 use X86.Syntax.Operand.Encoding.{legacy, vex}
-use X86.Syntax.System.{StateInstr, eqRestoreOp, eqSaveOp}
-use X86.Syntax.System.RestoreOp.{xrstor}
+use X86.Syntax.System.{StateInstr}
 use X86.Syntax.System.StateInstr.{
   emms, fxrstor, fxsave, ldmxcsr, stmxcsr, vldmxcsr, vstmxcsr, vzeroall, vzeroupper, xgetbv, xrstor,
   xsetbv,
 }
 
 module _ {world : World} where
+  touchLegacy_ok : {a : Address} {kind : AccessKind} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StateInstr.touchLegacy a kind) p
+  unfolding StateInstr.touchLegacy
+  touchLegacy_ok h = search OfArea.rules depth 40 fits 6000
+
+  -- MXCSR may be loaded, or refused, before the rest.
+  early_ok : {a : Address} {early : XsaveField → Bool} (fields : List XsaveField) {p : Unit → Type 0}
+      → Each (Fits {world = world}) fields
+      → p tt
+      → Safe world
+          (Sem.forM
+            (λ c. Sem.when (early c) (Sem.void (Area.XsaveField-load a c))) fields)
+          p
+  early_ok fields fit h = Acts.forM_ok fields
+      (λ c q fits_ done. Acts.when_ok
+          (λ _. Acts.void_ok (Fields.load_ok fits_ λ _ _. done)) done)
+      fit h
+
+  execFxrstor_ok : {pointers : Size32Up} {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StateInstr.execFxrstor pointers a) p
+  unfolding StateInstr.execFxrstor
+  execFxrstor_ok h = Acts.then_ok (Fields.legacyFields_ok λ cs fit. Acts.then_ok (
+        Fields.restoreFields_ok
+          (search (touchLegacy_ok, early_ok, fit, OfArea.rules) depth 40 fits 6000)
+          (Fields.loaded cs fit) (Acts.modify_same (λ _ _. refl) h)))
+
+  save_ok : {pointers : Size32Up} {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StateInstr.run (fxsave pointers a)) p
+  unfolding StateInstr.run
+  save_ok h = Acts.then_ok (Fields.legacyFields_ok λ cs _. Acts.then_ok (touchLegacy_ok (
+          Acts.then_ok (OfArea.savedRegs_ok λ r. Acts.then_ok (
+              Fields.fieldWrites_ok λ ws fine. Fields.writeArea_ok fine h)))))
+
+  change_ok : {x : Bits 32} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Sem.◌>>=◌ (Model.parseMxcsr x) Sem.modifyRegs) p
+  unfolding Model.parseMxcsr
+  change_ok h = Acts.then_ok (Acts.then_ok (Acts.cpu_ok λ c. Acts.then_ok (
+          OfFault.gpIf_ok (Acts.pure_ok (Acts.modify_same (λ _ _. refl) h)))))
+
+  loads : {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StateInstr.run (ldmxcsr a)) p
+  unfolding StateInstr.run
+  loads h = Acts.then_ok (OfReadWrite.readMem_ok {sz = Size.b32} λ x. change_ok h)
+
+  stores : {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (StateInstr.run (stmxcsr a)) p
+  unfolding StateInstr.run
+  stores h = search OfArea.rules depth 40 fits 6000
+
   inUse_ok : {view : XsaveView} {ks : List XsaveComponent} {p : List XsaveComponent → Type 0}
       → ((x : List XsaveComponent) → p x)
       → Safe world (StateInstr.inUse view ks) p
   unfolding StateInstr.inUse
   inUse_ok h = search (OfProgress.rules, OfArea.own) depth 40 fits 6000
 
-  pub execXgetbv_ok : {index : Bits 32} {p : Bits 64 → Type 0}
+  execXgetbv_ok : {index : Bits 32} {p : Bits 64 → Type 0}
       → ((x : Bits 64) → p x)
       → Safe world (StateInstr.execXgetbv index) p
   unfolding StateInstr.execXgetbv
   execXgetbv_ok h = search (OfProgress.rules, inUse_ok) depth 40 fits 6000
 
-  -- Only XGETBV does something, as the others need registers that a process can't use.
+  -- XGETBV may say which registers there are. The rest need the wider ones.
   pub run_ok : {i : StateInstr} {p : Unit → Type 0}
       → p tt
       → Safe world (Sem.◌>>◌ (ExecUnit.enter (ExecUnit.StateInstr-unit i)) (StateInstr.run i)) p
-  unfolding ExecUnit.StateInstr-unit ExecUnit.enter OfUnits.Barred StateInstr.run
+  unfolding ExecUnit.StateInstr-unit OfUnits.Barred StateInstr.run
   run_ok {i = xgetbv} h =
-      search (OfUnits.requireXsave_ok, execXgetbv_ok, OfProgress.rules) depth 40 fits 6000
-  run_ok {i = xsetbv} h = Acts.then_ok (OfUnits.requireXsave_ok (before_never requireCpl0_never))
-  run_ok {i = ldmxcsr _} h = before_never (OfUnits.enter_never (ExecUnit.simd legacy) tt)
-  run_ok {i = stmxcsr _} h = before_never (OfUnits.enter_never (ExecUnit.simd legacy) tt)
-  run_ok {i = vldmxcsr _} h = before_never (OfUnits.enter_never ExecUnit.vexMxcsr tt)
-  run_ok {i = vstmxcsr _} h = before_never (OfUnits.enter_never ExecUnit.vexMxcsr tt)
+      Acts.then_ok (OfUnits.enter_ok _ (search (execXgetbv_ok, OfProgress.rules) depth 40 fits 6000))
+  run_ok {i = xsetbv} h = Acts.then_ok (OfUnits.enter_ok _ (before_never requireCpl0_never))
+  run_ok {i = ldmxcsr _} h = Acts.then_ok (OfUnits.enter_ok _ (loads h))
+  run_ok {i = stmxcsr _} h = Acts.then_ok (OfUnits.enter_ok _ (stores h))
+  run_ok {i = vldmxcsr _} h = Acts.then_ok (OfUnits.enter_ok _ (loads h))
+  run_ok {i = vstmxcsr _} h = Acts.then_ok (OfUnits.enter_ok _ (stores h))
   run_ok {i = vzeroupper} h = before_never (OfUnits.enter_never (ExecUnit.simd vex) tt)
   run_ok {i = vzeroall} h = before_never (OfUnits.enter_never (ExecUnit.simd vex) tt)
-  run_ok {i = emms} h = before_never (OfUnits.enter_never ExecUnit.mmx tt)
-  run_ok {i = fxsave _ _} h = before_never (OfUnits.enter_never ExecUnit.x87 tt)
-  run_ok {i = fxrstor _ _} h = before_never (OfUnits.enter_never ExecUnit.x87 tt)
+  run_ok {i = emms} h = Acts.then_ok (OfUnits.enter_ok _ (Acts.modify_same (λ _ _. refl) h))
+  run_ok {i = fxsave _ _} h = Acts.then_ok (OfUnits.enter_ok _ (save_ok h))
+  run_ok {i = fxrstor _ _} h = Acts.then_ok (OfUnits.enter_ok _ (execFxrstor_ok h))
   run_ok {i = StateInstr.xsave _ _ _} h = before_never (OfUnits.enter_never ExecUnit.xsave tt)
   run_ok {i = xrstor _ _ _} h = before_never (OfUnits.enter_never ExecUnit.xsave tt)

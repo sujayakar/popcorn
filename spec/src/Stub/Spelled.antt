@@ -1,0 +1,481 @@
+-- `fxsave64`: whatever pieces the fields are cut into, the writes put one value in each byte.
+
+from Microkernel.Stub.Fields use before_splice
+from Microkernel.Stub.Laid use Part
+use Microkernel.Stub.Offers
+from Microkernel.Stub.Offers use Gives, gives_bind, gives_each, Each
+from native.Bool use leb, ltb
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use if◌then◌else◌, ◌>>>◌
+use X86.Insn.Xsave.Area
+from X86.Insn.Xsave.Area use AreaWrite, XsaveField-writes, fieldWrites, valueParts, valueWrites
+use X86.Insn.Xsave.Fields
+from X86.Insn.Xsave.Fields use XsaveField
+use X86.Machine.Memory
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌
+from X86.State.Regs use Regs
+use X86.Std.List
+use X86.Std.Nat
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A field of the area that `fxsave64` writes
+abbrev pub is_sound : XsaveField → Bool
+is_sound c = ltb 0 c.used && (leb c.used c.bytes && (leb c.bytes 16 && leb (c.offset + c.bytes) 416))
+
+pub sizes : (c : XsaveField) → is_sound c ≡ true
+    → (0 < c.used × c.used ≤ c.bytes) × (c.bytes ≤ 16 × c.offset + c.bytes ≤ 416)
+sizes c h = ((grind_qf, grind_qf), (grind_qf, grind_qf))
+
+abbrev pub is_in : ℕ → AreaWrite → Type 0
+is_in j w = w.offset ≤ j × j < w.offset + w.bytes
+
+-- The area is to hold the field's used bytes; and the writes put there what it is to hold.
+pub record Spells (old : ℕ → Bits 8) (r' : Regs) (c : XsaveField) (g : ℕ → Bits 8) (ws : List AreaWrite) : Type 0 where
+  pub value : (j : ℕ) → j < c.used → g (c.offset + j) ≡ Bits.lane (c.get r') 8 j
+  pub parts : (w : AreaWrite) → w ∈ ws → Part g w
+  pub inside : (w : AreaWrite) → w ∈ ws → c.offset ≤ w.offset × w.offset + w.bytes ≤ c.offset + c.bytes
+  pub covers : (j : ℕ) → c.offset ≤ j → j < c.offset + c.bytes
+      → ((w : AreaWrite) × (w ∈ ws) × is_in j w) ⊎ (g j ≡ old j)
+
+side : (j k : ℕ) → (j < k) ⊎ (k ≤ j)
+side j k = go (ltb j k) refl
+  where
+    go : (b : Bool) → ltb j k ≡ b → (j < k) ⊎ (k ≤ j)
+    go true h = inl grind_qf
+    go false h = inr grind_qf
+
+-- ## All fields
+
+abbrev pub apart : XsaveField → XsaveField → Bool
+apart c d = leb (c.offset + c.bytes) d.offset || leb (d.offset + d.bytes) c.offset
+
+abbrev pub all_apart : XsaveField → List XsaveField → Bool
+all_apart c [] = true
+all_apart c (d ∷ ds) = apart c d && all_apart c ds
+
+-- Every field is sound, and no two have a byte in common.
+abbrev pub fits_in : List XsaveField → Bool
+fits_in [] = true
+fits_in (c ∷ cs) = is_sound c && (all_apart c cs && fits_in cs)
+
+abbrev pub is_outside : AreaWrite → XsaveField → Type 0
+is_outside w c = (w.offset + w.bytes ≤ c.offset) ⊎ (c.offset + c.bytes ≤ w.offset)
+
+-- The area is to hold every field's used bytes; and the writes put there what it is to hold.
+pub record Holds (old : ℕ → Bits 8) (r' : Regs) (cs : List XsaveField) (g : ℕ → Bits 8) (ws : List AreaWrite)
+    : Type 0 where
+  pub sound : (c : XsaveField) → c ∈ cs → is_sound c ≡ true
+  pub values : (c : XsaveField) → c ∈ cs → (j : ℕ) → j < c.used → g (c.offset + j) ≡ Bits.lane (c.get r') 8 j
+  pub parts : (w : AreaWrite) → w ∈ ws → Part g w
+  pub clear : (c : XsaveField) → all_apart c cs ≡ true → (w : AreaWrite) → w ∈ ws → is_outside w c
+  pub covers : (j : ℕ) → ((w : AreaWrite) × (w ∈ ws) × is_in j w) ⊎ (g j ≡ old j)
+
+-- ## Lists
+
+pub is_mapped : {A B : Type 0} (f : A → B) (xs : List A) (x : A) → x ∈ xs → f x ∈ X86.Std.List.map f xs
+is_mapped f [] x never = elim never [ ]
+is_mapped f (_ ∷ xs) x ◌∈◌.head = ◌∈◌.head
+is_mapped f (_ ∷ xs) x (◌∈◌.tail there) = ◌∈◌.tail (is_mapped f xs x there)
+
+pub in_left : {A : Type 0} (xs ys : List A) (x : A) → x ∈ xs → x ∈ xs ++ ys
+in_left [] ys x never = elim never [ ]
+in_left (_ ∷ xs) ys x ◌∈◌.head = ◌∈◌.head
+in_left (_ ∷ xs) ys x (◌∈◌.tail there) = ◌∈◌.tail (in_left xs ys x there)
+
+pub in_right : {A : Type 0} (xs ys : List A) (x : A) → x ∈ ys → x ∈ xs ++ ys
+in_right [] ys x there = there
+in_right (_ ∷ xs) ys x there = ◌∈◌.tail (in_right xs ys x there)
+
+pub apart_sides : (c d : XsaveField) → apart c d ≡ true
+    → (c.offset + c.bytes ≤ d.offset) ⊎ (d.offset + d.bytes ≤ c.offset)
+apart_sides c d h = go (leb (c.offset + c.bytes) d.offset) refl
+  where
+    go : (b : Bool) → leb (c.offset + c.bytes) d.offset ≡ b
+        → (c.offset + c.bytes ≤ d.offset) ⊎ (d.offset + d.bytes ≤ c.offset)
+    go true e = inl grind_qf
+    go false e = inr grind_qf
+
+pub far_from : (c : XsaveField) (cs : List XsaveField) (d : XsaveField) → all_apart c cs ≡ true → d ∈ cs
+    → apart c d ≡ true
+far_from c [] d h never = elim never [ ]
+far_from c (_ ∷ cs) d h ◌∈◌.head = grind_qf
+far_from c (x ∷ cs) d h (◌∈◌.tail there) = far_from c cs d grind_qf there
+
+mod _ (old : ℕ → Bits 8) (env : Env) (r : Regs) where
+  -- ## The pieces of one value
+
+  -- Where its pieces are, and that they cover it
+  record Cut (n : ℕ) (ps : List (ℕ × ℕ)) : Type 0 where
+    each : (p : ℕ × ℕ) → p ∈ ps → 0 < p.1 × p.0 + p.1 ≤ n
+    all : (j : ℕ) → j < n → (p : ℕ × ℕ) × (p ∈ ps) × p.0 ≤ j × j < p.0 + p.1
+
+  cuts : (n k : ℕ) → 0 < n → k ≤ n - 1
+      → Cut n (if X86.Std.Nat.beq k 0 then [ (0, n) ] else [ (0, k), (k, n - k) ])
+  cuts n k some small = go (X86.Std.Nat.beq k 0) refl
+    where
+      in_two : (j : ℕ) → j < n → (j < k) ⊎ (k ≤ j)
+          → (p : ℕ × ℕ) × (p ∈ [ (0, k), (k, n - k) ]) × p.0 ≤ j × j < p.0 + p.1
+      in_two j l (inl h) = ((0, k), ◌∈◌.head, omega, omega)
+      in_two j l (inr h) = ((k, n - k), ◌∈◌.tail ◌∈◌.head, omega, omega)
+
+      one_fits : (p : ℕ × ℕ) → p ∈ [ (0, n) ] → 0 < p.1 × p.0 + p.1 ≤ n
+      one_fits p ◌∈◌.head = (some, omega)
+      one_fits p (◌∈◌.tail never) = elim never [ ]
+
+      two_fit : 0 < k → (p : ℕ × ℕ) → p ∈ [ (0, k), (k, n - k) ] → 0 < p.1 × p.0 + p.1 ≤ n
+      two_fit h p ◌∈◌.head = (h, omega)
+      two_fit h p (◌∈◌.tail ◌∈◌.head) = (omega, omega)
+      two_fit h p (◌∈◌.tail (◌∈◌.tail never)) = elim never [ ]
+
+      one : Cut n [ (0, n) ]
+      one = record {
+        each = one_fits;
+        all = λ j l. ((0, n), ◌∈◌.head, omega, omega);
+      }
+
+      two : 0 < k → Cut n [ (0, k), (k, n - k) ]
+      two h = record {
+        each = two_fit h;
+        all = λ j l. in_two j l (side j k);
+      }
+
+      go : (b : Bool) → X86.Std.Nat.beq k 0 ≡ b
+          → Cut n (if b then [ (0, n) ] else [ (0, k), (k, n - k) ])
+      go true _ = one
+      go false h = two grind_qf
+
+  some_up_to : (m : ℕ) → m < 64 → Gives env r (Sem.anyUpTo m) (λ k. k ≤ m)
+  unfolding X86.Proofs.Unfold.all
+  some_up_to m small = go (X86.Std.Nat.beq m 0)
+    where
+      go : (b : Bool) → Offers.Offers (λ (x : ℕ × Regs). (x.1 ≡ r) × x.0 ≤ m)
+          (Prog.bind (if b then Prog.pure 0 else Prog.request (X86.Machine.Request.Req.any m)) λ x. Prog.ret (x, r))
+      go true = (refl, omega)
+      go false = λ i l. (refl, l grind_qf)
+
+  cut_up : (n : ℕ) → 0 < n → n ≤ 16 → Gives env r (valueParts n) (Cut n)
+  unfolding valueParts X86.Proofs.Unfold.all
+  cut_up n some small = λ b.
+      gives_bind env r (tornly b) (λ k. Sem.pure (split k)) (λ k. k ≤ n - 1) (Cut n) (where_ b) λ k h. (refl, cuts n k some h)
+    where
+      tornly : Bool → Sem ℕ
+      tornly b = if b then Sem.anyUpTo (n - 1) else Sem.pure (if X86.Std.Nat.beq n 10 then 8 else 0)
+
+      split : ℕ → List (ℕ × ℕ)
+      split k = if X86.Std.Nat.beq k 0 then [ (0, n) ] else [ (0, k), (k, n - k) ]
+
+      ten : (b : Bool) → X86.Std.Nat.beq n 10 ≡ b → (if b then 8 else 0) ≤ n - 1
+      ten true h = let e : n ≡ 10 = X86.Std.Nat.eq_of_beq n 10 h in omega
+      ten false h = omega
+
+      where_ : (b : Bool) → Gives env r (tornly b) (λ k. k ≤ n - 1)
+      where_ true = some_up_to (n - 1) omega
+      where_ false = (refl, ten (X86.Std.Nat.beq n 10) refl)
+
+  -- ## One value
+
+  abbrev pub piece : (offset : ℕ) (v : Bits 512) → ℕ × ℕ → AreaWrite
+  piece offset v p = record {
+    offset = offset + p.0;
+    bytes = p.1;
+    perform = λ loc. X86.Sem.Access.storeAs X86.Sem.Physical.Atomicity.bytewise X86.Machine.Memory.StoreKind.plain loc (v >>> (8 * p.0));
+  }
+
+  abbrev pub pieces : (offset : ℕ) (v : Bits 512) → List (ℕ × ℕ) → List AreaWrite
+  pieces offset v ps = X86.Std.List.map (piece offset v) ps
+
+  -- Its first `n` bytes are written, and what else the area holds stays.
+  pub written_as : (offset n : ℕ) (v : Bits 512) → ℕ → Bits 8
+  written_as offset n v j =
+      if leb offset j && ltb j (offset + n) then Bits.lane v 8 (j - offset) else old j
+
+  was_mapped : {A B : Type 0} (f : A → B) (xs : List A) (y : B) → y ∈ X86.Std.List.map f xs
+      → (x : A) × (x ∈ xs) × y ≡ f x
+  was_mapped f [] y never = elim never [ ]
+  was_mapped f (x ∷ xs) y ◌∈◌.head = (x, ◌∈◌.head, refl)
+  was_mapped f (x ∷ xs) y (◌∈◌.tail there) =
+      let z = was_mapped f xs y there in (z.0, ◌∈◌.tail z.1, z.2)
+
+  in_part : (offset n : ℕ) (v : Bits 512) (j : ℕ) → j < n
+      → written_as offset n v (offset + j) ≡ Bits.lane v 8 j
+  unfolding written_as Bits.lane
+  in_part offset n v j l =
+      let a : leb offset (offset + j) ≡ true = grind_qf in
+      let b : ltb (offset + j) (offset + n) ≡ true = grind_qf in
+      let c : offset + j - offset ≡ j = omega in
+      rw (a, b) (ap (λ i. Bits.lane v 8 i) c)
+
+  pub outside : (offset n : ℕ) (v : Bits 512) (j : ℕ) → (j < offset) ⊎ (offset + n ≤ j)
+      → written_as offset n v j ≡ old j
+  unfolding written_as
+  outside offset n v j (inl h) = let a : leb offset j ≡ false = grind_qf in rw a refl
+  outside offset n v j (inr h) = let a : ltb j (offset + n) ≡ false = grind_qf in rw a (neither (leb offset j))
+    where
+      neither : (b : Bool) → (if b && false then Bits.lane v 8 (j - offset) else old j) ≡ old j
+      neither true = refl
+      neither false = refl
+
+  part_of : (offset n : ℕ) (v : Bits 512) → offset + n ≤ 416 → n ≤ 16
+      → (p : ℕ × ℕ) → 0 < p.1 → p.0 + p.1 ≤ n
+      → Part (written_as offset n v) (piece offset v p)
+  part_of offset n v small few p some fits = record {
+    value = v;
+    from_ = p.0;
+    performs = refl;
+    some = some;
+    inside = omega;
+    fits = omega;
+    has = λ j l.
+      let e : offset + p.0 + j ≡ offset + (p.0 + j) = omega in
+      ap (written_as offset n v) e ∙ in_part offset n v (p.0 + j) omega;
+  }
+
+  -- ## One field
+
+  spells : (r' : Regs) (c : XsaveField) (n : ℕ) (v : Bits 512)
+      → is_sound c ≡ true
+      → c.used ≤ n → n ≤ c.bytes
+      → ((j : ℕ) → j < c.used → Bits.lane v 8 j ≡ Bits.lane (c.get r') 8 j)
+      → (ps : List (ℕ × ℕ)) → Cut n ps
+      → Spells old r' c (written_as c.offset n v) (pieces c.offset v ps)
+  spells r' c n v sound more less same ps cut = record {
+    value = λ j l. in_part c.offset n v j omega ∙ same j l;
+    parts = λ w there. subst (Part (written_as c.offset n v)) (sym (its w there).2) (
+        let fit = cut.each (its w there).0 (its w there).1 in
+        part_of c.offset n v (omega (sizes c sound)) (omega (sizes c sound)) (its w there).0 fit.0 fit.1);
+    inside = λ w there.
+      subst (λ w. c.offset ≤ w.offset × w.offset + w.bytes ≤ c.offset + c.bytes) (sym (its w there).2) (
+        let fit = cut.each (its w there).0 (its w there).1 in (omega fit, omega fit));
+    covers = λ j above below. covered j above (side j (c.offset + n));
+  }
+    where
+      its : (w : AreaWrite) → w ∈ pieces c.offset v ps → (p : ℕ × ℕ) × (p ∈ ps) × w ≡ piece c.offset v p
+      its w there = was_mapped (piece c.offset v) ps w there
+
+      covered : (j : ℕ) → c.offset ≤ j → (j < c.offset + n) ⊎ (c.offset + n ≤ j)
+          → ((w : AreaWrite) × (w ∈ pieces c.offset v ps) × is_in j w) ⊎ (written_as c.offset n v j ≡ old j)
+      covered j above (inl l) =
+          let z = cut.all (j - c.offset) omega in
+          inl (piece c.offset v z.0, is_mapped (piece c.offset v) ps z.0 z.1, (omega, omega))
+      covered j above (inr m) = inr (outside c.offset n v j (inr m))
+
+  -- What one field's writes put
+  Spelt : Regs → XsaveField → List AreaWrite → Type 0
+  Spelt r' c ws = (n : ℕ) × (v : Bits 512) × (n ≤ c.bytes) × Spells old r' c (written_as c.offset n v) ws
+
+  one_value : (r' : Regs) (c : XsaveField) (n : ℕ) (v : Bits 512)
+      → is_sound c ≡ true
+      → c.used ≤ n → n ≤ c.bytes
+      → ((j : ℕ) → j < c.used → Bits.lane v 8 j ≡ Bits.lane (c.get r') 8 j)
+      → Gives env r (valueWrites c.offset n v) (Spelt r' c)
+  unfolding valueWrites Spelt X86.Sem.Sem.pure
+  one_value r' c n v sound more less same =
+      gives_bind env r (valueParts n) (λ ps. Sem.pure (pieces c.offset v ps)) (Cut n) (Spelt r' c)
+        (cut_up n (omega (sizes c sound)) (omega (sizes c sound))) λ ps cut.
+            (refl, (n, v, less, spells r' c n v sound more less same ps cut))
+
+  -- Its unused bytes are written too, or not, and then with anything.
+  one_field : (r' : Regs) (padding : Bool) (c : XsaveField) → is_sound c ≡ true
+      → Gives env r (XsaveField-writes r' padding c) (Spelt r' c)
+  unfolding XsaveField-writes X86.Proofs.Unfold.all
+  one_field r' padding c sound = go (padding && c.used <ᵇ c.bytes)
+    where
+      s : (0 < c.used × c.used ≤ c.bytes) × (c.bytes ≤ 16 × c.offset + c.bytes ≤ 416)
+      s = sizes c sound
+
+      size : ℕ → Type 0
+      size n = c.used ≤ n × n ≤ c.bytes
+
+      one_of_two : Gives env r (Sem.anyUpTo 1) (λ _. Unit)
+      one_of_two = λ i _. (refl, tt)
+
+      some_bits : Gives env r (Sem.anyBits 48) (λ _. Unit)
+      some_bits = λ i _. (refl, tt)
+
+      sized : (i : ℕ) → size (X86.Std.List.getD [ c.bytes ] i c.used)
+      sized zero = (omega s, omega s)
+      sized (suc i) = (omega s, omega s)
+
+      dirty : Bits 48 → Bits 512
+      dirty x = Bits.splice (c.get r') (8 * c.used) x
+
+      go : (b : Bool) → Gives env r (
+          if b
+          then (◌>>=◌ (Sem.anyOf c.used [ c.bytes ]) λ n. ◌>>=◌ (Sem.anyBits 48) λ x. valueWrites c.offset n (dirty x))
+          else valueWrites c.offset c.bytes (c.get r')) (Spelt r' c)
+      go true =
+          gives_bind env r (Sem.anyOf c.used [ c.bytes ])
+            (λ n. ◌>>=◌ (Sem.anyBits 48) λ x. valueWrites c.offset n (dirty x)) size (Spelt r' c)
+            (gives_bind env r (Sem.anyUpTo 1) (λ i. Sem.pure (X86.Std.List.getD [ c.bytes ] i c.used)) (λ _. Unit) size
+              one_of_two λ i _. (refl, sized i))
+            λ n h. gives_bind env r (Sem.anyBits 48) (λ x. valueWrites c.offset n (dirty x)) (λ _. Unit) (Spelt r' c)
+              some_bits
+              λ x _. one_value r' c n (dirty x) sound h.0 h.1 λ j l. before_splice (c.get r') c.used x j l (omega s)
+      go false = one_value r' c c.bytes (c.get r') sound (omega s) (omega s) λ j l. refl
+
+  -- ## All fields
+
+  in_either : {A : Type 0} (xs ys : List A) (x : A) → x ∈ xs ++ ys → (x ∈ xs) ⊎ (x ∈ ys)
+  in_either [] ys x there = inr there
+  in_either (_ ∷ xs) ys x ◌∈◌.head = inl ◌∈◌.head
+  in_either (_ ∷ xs) ys x (◌∈◌.tail there) = elim (in_either xs ys x there) [
+    | inl h ↦ inl (◌∈◌.tail h)
+    | inr h ↦ inr h
+  ]
+
+  same_part : (g g' : ℕ → Bits 8) (w : AreaWrite)
+      → ((j : ℕ) → j < w.bytes → g' (w.offset + j) ≡ g (w.offset + j))
+      → Part g w
+      → Part g' w
+  same_part g g' w same p = record {
+    value = p.value;
+    from_ = p.from_;
+    performs = p.performs;
+    some = p.some;
+    inside = p.inside;
+    fits = p.fits;
+    has = λ j l. same j l ∙ p.has j l;
+  }
+
+  -- Inside the field `c` as `g`, elsewhere as `rest`
+  both : XsaveField → (g rest : ℕ → Bits 8) → ℕ → Bits 8
+  both c g rest j = if leb c.offset j && ltb j (c.offset + c.bytes) then g j else rest j
+
+  both_in : (c : XsaveField) (g rest : ℕ → Bits 8) (j : ℕ) → c.offset ≤ j → j < c.offset + c.bytes
+      → both c g rest j ≡ g j
+  unfolding both
+  both_in c g rest j above below =
+      let a : leb c.offset j ≡ true = grind_qf in
+      let b : ltb j (c.offset + c.bytes) ≡ true = grind_qf in
+      rw (a, b) refl
+
+  both_out : (c : XsaveField) (g rest : ℕ → Bits 8) (j : ℕ) → (j < c.offset) ⊎ (c.offset + c.bytes ≤ j)
+      → both c g rest j ≡ rest j
+  unfolding both
+  both_out c g rest j (inl h) = let a : leb c.offset j ≡ false = grind_qf in rw a refl
+  both_out c g rest j (inr h) = let a : ltb j (c.offset + c.bytes) ≡ false = grind_qf in rw a (neither (leb c.offset j))
+    where
+      neither : (b : Bool) → (if b && false then g j else rest j) ≡ rest j
+      neither true = refl
+      neither false = refl
+
+  away : (c d : XsaveField) → apart c d ≡ true → (j : ℕ) → d.offset ≤ j → j < d.offset + d.bytes
+      → (j < c.offset) ⊎ (c.offset + c.bytes ≤ j)
+  away c d h j above below = elim (apart_sides c d h) [
+    | inl a ↦ inr (omega (a, above))
+    | inr a ↦ inl (omega (a, below))
+  ]
+
+  joined : (r' : Regs) (c : XsaveField) (cs : List XsaveField) (ws wss : List AreaWrite)
+      → is_sound c ≡ true → all_apart c cs ≡ true
+      → Spelt r' c ws
+      → (g : ℕ → Bits 8) → Holds old r' cs g wss
+      → (g : ℕ → Bits 8) × Holds old r' (c ∷ cs) g (ws ++ wss)
+  unfolding Spelt
+  joined r' c cs ws wss sound far (n, v, less, here) g rest = (both c mine g, record {
+    sound = all_sound;
+    values = values;
+    parts = λ w there. parts w (in_either ws wss w there);
+    clear = λ d h w there. clear d h w (in_either ws wss w there);
+    covers = λ j. covers j (side j c.offset) (side j (c.offset + c.bytes));
+  })
+    where
+      mine : ℕ → Bits 8
+      mine = written_as c.offset n v
+
+      size : (0 < c.used × c.used ≤ c.bytes) × (c.bytes ≤ 16 × c.offset + c.bytes ≤ 416)
+      size = sizes c sound
+
+      all_sound : (d : XsaveField) → d ∈ c ∷ cs → is_sound d ≡ true
+      all_sound d ◌∈◌.head = sound
+      all_sound d (◌∈◌.tail there) = rest.sound d there
+
+      values : (d : XsaveField) → d ∈ c ∷ cs → (j : ℕ) → j < d.used
+          → both c mine g (d.offset + j) ≡ Bits.lane (d.get r') 8 j
+      values d ◌∈◌.head j l = both_in c mine g (c.offset + j) omega (omega size) ∙ here.value j l
+      values d (◌∈◌.tail there) j l =
+          both_out c mine g (d.offset + j) (
+              away c d (far_from c cs d far there) (d.offset + j) omega (omega (sizes d (rest.sound d there))))
+          ∙ rest.values d there j l
+
+      parts : (w : AreaWrite) → (w ∈ ws) ⊎ (w ∈ wss) → Part (both c mine g) w
+      parts w (inl there) =
+          let i = here.inside w there in
+          same_part mine (both c mine g) w
+            (λ j l. both_in c mine g (w.offset + j) (omega i) (omega i)) (here.parts w there)
+      parts w (inr there) =
+          same_part g (both c mine g) w
+            (λ j l. both_out c mine g (w.offset + j) (beyond (rest.clear c far w there) j l)) (rest.parts w there)
+        where
+          beyond : is_outside w c → (j : ℕ) → j < w.bytes
+              → (w.offset + j < c.offset) ⊎ (c.offset + c.bytes ≤ w.offset + j)
+          beyond (inl h) j l = inl omega
+          beyond (inr h) j l = inr omega
+
+      clear : (d : XsaveField) → all_apart d (c ∷ cs) ≡ true → (w : AreaWrite) → (w ∈ ws) ⊎ (w ∈ wss) → is_outside w d
+      clear d h w (inl there) = shrinks (apart_sides d c grind_qf)
+        where
+          shrinks : (d.offset + d.bytes ≤ c.offset) ⊎ (c.offset + c.bytes ≤ d.offset) → is_outside w d
+          shrinks (inl a) = let i = here.inside w there in inr (omega i)
+          shrinks (inr a) = let i = here.inside w there in inl (omega i)
+      clear d h w (inr there) = rest.clear d grind_qf w there
+
+      not_here : (j : ℕ) → (j < c.offset) ⊎ (c.offset + c.bytes ≤ j)
+          → ((w : AreaWrite) × (w ∈ ws ++ wss) × is_in j w) ⊎ (both c mine g j ≡ old j)
+      not_here j h = elim (rest.covers j) [
+        | inl w ↦ inl (w.0, in_right ws wss w.0 w.1, w.2)
+        | inr e ↦ inr (both_out c mine g j h ∙ e)
+      ]
+
+      covers : (j : ℕ) → (j < c.offset) ⊎ (c.offset ≤ j) → (j < c.offset + c.bytes) ⊎ (c.offset + c.bytes ≤ j)
+          → ((w : AreaWrite) × (w ∈ ws ++ wss) × is_in j w) ⊎ (both c mine g j ≡ old j)
+      covers j (inr above) (inl below) = elim (here.covers j above below) [
+        | inl w ↦ inl (w.0, in_left ws wss w.0 w.1, w.2)
+        | inr e ↦ inr (both_in c mine g j above below ∙ e)
+      ]
+      covers j (inl under) _ = not_here j (inl under)
+      covers j _ (inr over) = not_here j (inr over)
+
+  all_joined : (r' : Regs) (cs : List XsaveField) (wss : List (List AreaWrite))
+      → fits_in cs ≡ true
+      → Each (Spelt r') cs wss
+      → (g : ℕ → Bits 8) × Holds old r' cs g (X86.Std.List.flatten wss)
+  all_joined r' [] [] h all = (old, record {
+    sound = λ c never. elim never [ ];
+    values = λ c never. elim never [ ];
+    parts = λ w never. elim never [ ];
+    clear = λ c _ w never. elim never [ ];
+    covers = λ j. inr refl;
+  })
+  all_joined r' [] (_ ∷ _) h never = absurd never
+  all_joined r' (_ ∷ _) [] h never = absurd never
+  all_joined r' (c ∷ cs) (ws ∷ wss) h (one, more) =
+      let z = all_joined r' cs wss grind_qf more in
+      joined r' c cs ws (X86.Std.List.flatten wss) grind_qf grind_qf one z.0 z.1
+
+  each_sound : (cs : List XsaveField) → fits_in cs ≡ true → (c : XsaveField) → c ∈ cs → is_sound c ≡ true
+  each_sound [] h c never = elim never [ ]
+  each_sound (_ ∷ cs) h c ◌∈◌.head = grind_qf
+  each_sound (d ∷ cs) h c (◌∈◌.tail there) = each_sound cs grind_qf c there
+
+  pub spelled : (r' : Regs) (cs : List XsaveField) → fits_in cs ≡ true
+      → Gives env r (fieldWrites r' cs) (λ ws. (g : ℕ → Bits 8) × Holds old r' cs g ws)
+  unfolding fieldWrites X86.Proofs.Unfold.all
+  spelled r' cs h = λ padding.
+      gives_bind env r (Sem.mapM (XsaveField-writes r' padding) cs) (λ wss. Sem.pure (X86.Std.List.flatten wss))
+        (Each (Spelt r') cs) (λ ws. (g : ℕ → Bits 8) × Holds old r' cs g ws)
+        (gives_each env r (XsaveField-writes r' padding) (Spelt r') cs λ c there.
+          one_field r' padding c (each_sound cs h c there))
+        λ wss all. (refl, all_joined r' cs wss h all)

@@ -1,0 +1,184 @@
+-- An instruction that ends in one of many ways, where each way is easy to follow: for each of them there is a part
+-- to put in the instruction's place, and what each part leads to, one of them does.
+
+from Microkernel.Stub.Checks use Fixed, Writes, anywhere, run_with
+from Microkernel.Stub.Evaluate use Mem, none_of, overlay
+from Microkernel.Stub.Good use Ends, Goes, goes_all, goes_keeps, goes_map
+from Microkernel.Stub.Loose use fetched, loose_cycle, traps
+from Microkernel.Stub.Refines use branch, same_bind
+from X86.Base.Address use Bytes, PAddr
+from X86.Cycle use cycleWith
+use X86.Insn.Instr
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr
+from X86.Syntax.System use Privileged, StateInstr
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use subst, sym, ◌≡◌
+
+mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) (C : Type 0) (c0 : C) (env : Env)
+    -- Something about memory that no store takes away
+    (I : Mem → Type 0)
+    (stays : (m : Mem) (bytes : Bytes) → none_of fixed bytes ≡ true → I m → I (overlay bytes m)) where
+  abbrev goes : {A : Type 0} (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) → Prog A → Type 0
+  goes = Goes calm plain fixed
+
+  abbrev pub Leads-to : {A : Type 0} (p : Prog A) (q : C → Prog A) → Type 1
+  Leads-to {A} p q =
+      (E : Exception → Ends) (K : C → A → Ends) (r : Regs) (m : Mem)
+      → I m
+      → ((c : C) → goes E (K c) r m (q c))
+      → goes E (λ x r m. (c : C) × K c x r m) r m p
+
+  pub record Among {A : Type 0} (s : Sem A) (t : C → Sem A) : Type 1 where
+    pub anywhere : (r : Regs) → Leads-to (s env r) (λ c. t c env r)
+
+  pub among_same : {A : Type 0} {s : Sem A} → Among s (λ _. s)
+  among_same {A} {s} = record {
+    anywhere = λ r E K rs m _ h.
+      goes_map calm plain fixed E E (λ x r m. (c : C) → K c x r m) (λ x r m. (c : C) × K c x r m)
+        (λ _ _ _ h. h) (λ x r m all. (c0, all c0)) (s env r) rs m
+        (goes_all calm plain fixed c0 E K (s env r) rs m h);
+  }
+
+  pub among_start : {A B : Type 0} {s : Sem A} {t : C → Sem A} {k : A → Sem B}
+      → Among s t
+      → Among (◌>>=◌ s k) (λ c. ◌>>=◌ (t c) k)
+  unfolding ◌>>=◌
+  among_start {A} {B} {s} {t} {k} first = record {
+    anywhere = λ r E K rs m i h.
+      let k : A × Regs → Prog (B × Regs) = λ x. k x.0 env x.1 in
+      subst (λ T. T) (sym (same_bind calm plain fixed E (λ x r m. (c : C) × K c x r m) k (s env r) rs m)) (
+        goes_map calm plain fixed E E (λ x r m. (c : C) × goes E (K c) r m (k x))
+          (λ x r m. goes E (λ x r m. (c : C) × K c x r m) r m (k x))
+          (λ _ _ _ h. h)
+          (λ x r m one.
+            goes_map calm plain fixed E E (K one.0) (λ x r m. (c : C) × K c x r m) (λ _ _ _ h. h)
+              (λ y r m q. (one.0, q)) (k x) r m one.1)
+          (s env r) rs m
+          (first.anywhere r E (λ c x r m. goes E (K c) r m (k x)) rs m i λ c.
+            subst (λ T. T) (same_bind calm plain fixed E (K c) k (t c env r) rs m) (h c)));
+  }
+
+  pub among_then : {A B : Type 0} {s : Sem A} {k : A → Sem B} {l : C → A → Sem B}
+      → ((x : A) → Among (k x) (λ c. l c x))
+      → Among (◌>>=◌ s k) (λ c. ◌>>=◌ s (l c))
+  unfolding ◌>>=◌
+  among_then {A} {B} {s} {k} {l} rest = record {
+    anywhere = λ r E K rs m i h.
+      let all : A × Regs → Ends = λ x r m. (c : C) → goes E (K c) r m (l c x.0 env x.1) in
+      subst (λ T. T) (sym (same_bind calm plain fixed E (λ x r m. (c : C) × K c x r m) (λ x. k x.0 env x.1) (s env r) rs m)) (
+        goes_map calm plain fixed E E (λ x r m. all x r m × I m) (λ x r m. goes E (λ x r m. (c : C) × K c x r m) r m (k x.0 env x.1))
+          (λ _ _ _ h. h) (λ x rs m (h, i). (rest x.0).anywhere x.1 E K rs m i h) (s env r) rs m
+          (goes_keeps calm plain fixed I stays E all (s env r) rs m i
+              (goes_all calm plain fixed c0 E (λ c x r m. goes E (K c) r m (l c x.0 env x.1)) (s env r) rs m λ c.
+            subst (λ T. T) (same_bind calm plain fixed E (K c) (λ x. l c x.0 env x.1) (s env r) rs m) (h c))));
+  }
+
+  among_branch : {A : Type 0} {b : Bool} {s s' : Sem A} {t : C → Sem A}
+      → Among s t
+      → Among (branch b s s') (λ c. branch b (t c) s')
+  unfolding branch
+  among_branch {b = true} h = h
+  among_branch {b = false} h = among_same
+
+  -- ## In the instruction cycle
+
+  abbrev set_state : Writes → (StateInstr → Fixed) → Writes
+  set_state w state = record w { state = state }
+
+  run_among : (w : Writes) (state : C → StateInstr → Fixed)
+      → ((i : StateInstr) → Among (anywhere (w.state i)) (λ c. anywhere (state c i)))
+      → (i : Instr) → Among (run_with w i) (λ c. run_with (set_state w (state c)) i)
+  run_among w state h (Instr.far i) = among_same
+  run_among w state h (Instr.move i) = among_same
+  run_among w state h (Instr.exchange i) = among_same
+  run_among w state h (Instr.stack i) = among_same
+  run_among w state h (Instr.arithmetic i) = among_same
+  run_among w state h (Instr.shift i) = among_same
+  run_among w state h (Instr.bitOps i) = among_same
+  run_among w state h (Instr.branch i) = among_same
+  run_among w state h (Instr.string i) = among_same
+  run_among w state h (Instr.port i) = among_same
+  run_among w state h (Instr.flag i) = among_same
+  run_among w state h (Instr.segment i) = among_same
+  run_among w state h (Instr.cache i) = among_same
+  run_among w state h (Instr.x87 i) = among_same
+  run_among w state h (Instr.mmxMove i) = among_same
+  run_among w state h (Instr.simdMove i) = among_same
+  run_among w state h (Instr.simdInt i) = among_same
+  run_among w state h (Instr.simdCompare i) = among_same
+  run_among w state h (Instr.simdShuffle i) = among_same
+  run_among w state h (Instr.opmask i) = among_same
+  run_among w state h (Instr.simdFloat i) = among_same
+  run_among w state h (Instr.simdMath i) = among_same
+  run_among w state h (Instr.simdConvert i) = among_same
+  run_among w state h (Instr.crypto i) = among_same
+  run_among w state h (Instr.amx i) = among_same
+  run_among w state h (Instr.system i) = among_same
+  run_among w state h (Instr.wait i) = among_same
+  run_among w state h (Instr.tsx i) = among_same
+  run_among w state h (Instr.cet i) = among_same
+  run_among w state h (Instr.uintr i) = among_same
+  run_among w state h (Instr.vmx i) = among_same
+  run_among w state h (Instr.svm i) = among_same
+  run_among w state h (Instr.confidential i) = among_same
+  run_among w state h (Instr.state i) = among_then λ _. among_then λ _. among_then λ _. h i
+  run_among w state h (Instr.privileged (Privileged.sysret a0)) = among_same
+  run_among w state h (Instr.privileged (Privileged.sysexit a0)) = among_same
+  run_among w state h (Instr.privileged Privileged.erets) = among_same
+  run_among w state h (Instr.privileged Privileged.eretu) = among_same
+  run_among w state h (Instr.privileged Privileged.swapgs) = among_same
+  run_among w state h (Instr.privileged Privileged.clac) = among_same
+  run_among w state h (Instr.privileged Privileged.stac) = among_same
+  run_among w state h (Instr.privileged Privileged.hlt) = among_same
+  run_among w state h (Instr.privileged (Privileged.movToCr a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.movFromCr a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.movToDr a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.movFromDr a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.lmsw a0)) = among_same
+  run_among w state h (Instr.privileged Privileged.clts) = among_same
+  run_among w state h (Instr.privileged Privileged.rdmsr) = among_same
+  run_among w state h (Instr.privileged Privileged.wrmsr) = among_same
+  run_among w state h (Instr.privileged Privileged.wrmsrns) = among_same
+  run_among w state h (Instr.privileged Privileged.rdmsrlist) = among_same
+  run_among w state h (Instr.privileged Privileged.wrmsrlist) = among_same
+  run_among w state h (Instr.privileged (Privileged.rdmsrImm a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.wrmsrnsImm a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.lgdt a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.lidt a0 a1)) = among_same
+  run_among w state h (Instr.privileged (Privileged.lldt a0)) = among_same
+  run_among w state h (Instr.privileged (Privileged.ltr a0)) = among_same
+  run_among w state h (Instr.privileged (Privileged.lkgs a0)) = among_same
+  run_among w state h (Instr.privileged (Privileged.invlpg a0)) = among_same
+  run_among w state h (Instr.privileged (Privileged.invlpga a0)) = among_same
+  run_among w state h (Instr.privileged (Privileged.invlpgb a0)) = among_same
+  run_among w state h (Instr.privileged Privileged.tlbsync) = among_same
+  run_among w state h (Instr.privileged (Privileged.invpcid a0 a1)) = among_same
+  run_among w state h (Instr.privileged Privileged.invd) = among_same
+  run_among w state h (Instr.privileged Privileged.wbinvd) = among_same
+  run_among w state h (Instr.privileged Privileged.wbnoinvd) = among_same
+  run_among w state h (Instr.privileged Privileged.repneWbinvd) = among_same
+  run_among w state h (Instr.privileged Privileged.hreset) = among_same
+
+  traps_among : (start : Regs) (i : Instr) (own : Sem Unit) {m : Sem Unit} {m' : C → Sem Unit}
+      → Among m m'
+      → Among (traps start i own m) (λ c. traps start i own (m' c))
+  traps_among start i own h = among_then λ _. among_start (among_then λ all. among_branch h)
+
+  pub cycle_among : (w v : Writes) (state : C → StateInstr → Fixed) (r : Regs)
+      → ((i : StateInstr) → Among (anywhere (v.state i)) (λ c. anywhere (state c i)))
+      → Leads-to (loose_cycle w v env r) (λ c. loose_cycle w (record v { state = state c }) env r)
+  unfolding cycleWith
+  cycle_among w v state r h =
+      (among_then λ start. among_then λ _. among_then λ dialect. among_then (step start)).anywhere r
+    where
+      step : (start : Regs) (i : Option Instr)
+          → Among (fetched w v start i) (λ c. fetched w (record v { state = state c }) start i)
+      step start none = among_same
+      step start (some i) = traps_among start i (run_with w i) (run_among v state h i)

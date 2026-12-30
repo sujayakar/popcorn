@@ -1,0 +1,318 @@
+-- What user code may do with X86.Insn.Simd.SimdMove.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Stays.{World}
+use Ring3.OfMaskedMove
+use Ring3.OfUnits
+use Ring3.OfVecOperand
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
+use X86.Insn.ExecUnit
+use X86.Sem.Sem
+use Ring3.Settled.{before_never}
+use X86.Insn.Simd.SimdMove
+use X86.Insn.Simd.SimdMove.{shape}
+use X86.Arith.Lanes.{laneAt, setLaneAt, setLanes}
+use X86.Arith.Packed.{Narrowing-apply, signBits}
+use X86.Arith.Scalar.{Sign-extend}
+use X86.Arith.Shuffle.{duplicate}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16Up-bits, Size16Up-size, Size32Up-bits, Size32Up-size, bits as Size-bits,
+}
+use X86.Base.Size.Size.{b32, b64, b8}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{
+  idleMoveAligned, nonTemporalLoadsReorder, partOrderFree, plainTrapsInexact, vmovddupReadsLess,
+  wrapFree,
+}
+use X86.Init.{
+  List, Nat, [], addNat, divNat, eqNat, id, some, subBits, subNat, !◌, if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌,
+  ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, GprMem-read, GprMem-write, linearStart, readMem, requireAligned, writeMem,
+}
+use X86.Insn.Simd.MaskedMove.{
+  LaneMask, gatherLanes, maskedLanes, scatterLanes, storeCheckingAll, storeSignMasked,
+  streamSelectedBytes, trySignMasked,
+}
+use X86.Insn.Simd.VecMemory.{
+  activeLanes, laneBase, loadLanes, loadUnmasked, loadVec, storeUnmasked, storeVec, touchMasked,
+}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-noFaultSuppression, VecDest-write, readScalar, readSource, readVec,
+  writeLanes, writeScalar, writeVec,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Sem.Breakpoint.{watchRange}
+use X86.Sem.Order.{inTurn}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Physical.Atomicity.{alignedMove, move, nonTemporal, ordinary}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.Sem.{Sem, anyBits, pure, shows, showsIf, undefinedResult, when, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{VReg}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.Empty
+use X86.Std.List
+use X86.Syntax.LaneSize.{Lane-size, Lane32Up-size, Widths-narrow, Widths-narrowBits, Widths-wide}
+use X86.Syntax.Operand.{
+  Address, Alignment, Half, Length, Masking, Merged, VecDest, VecForm, VecMem, VecSource,
+  eqAlignment,
+}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.Length.{v128, v256}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem}
+use X86.Syntax.Simd.{SimdMove}
+use X86.Syntax.Simd.SimdMove.{
+  duplicateHalf, extractps, extrq, extrqImm, insertps, insertq, insertqImm, lddqu, maskmovdqu, mov,
+  movFromInt, movHalf, movHalfStore, movLowest, movScalar, movScalarLoad, movScalarStore, movStore,
+  movToInt, movddup, movmsk, movntScalar, movntdq, movntdqa, movntp, narrow, pextr, pinsr, pmovmskb,
+  vextract, vgather, vgatherVex, vinsert, vmaskmovLoad, vmaskmovStore, vmovrs, vscatter, widen,
+}
+use X86.Syntax.VecShape.{
+  Half-index, Length-bits, Merged-dst, Merged-form, Merged-left, Merged-src, Packed-operands,
+  ScalarForm-shape, Shape, Shape-bits, Shape-bytes, Shape-whole, Unary-operands, VecDest-shape,
+  VecDest-src, VecForm-shape, VecMem-source, VexLength-length, Writemask-reg, merging,
+}
+
+module _ {world : World} where
+  pub Merged-withLane_ok : {w : Nat} {Mask Source : Type 0} {v : Merged Mask Source} {i : Nat} {x : Bits w} {p : Bits 128 → Type 0}
+      → ((x : Bits 128) → p x)
+      → Safe world (SimdMove.Merged-withLane {w = w} {Mask = Mask} {Source = Source} v i x) p
+  unfolding SimdMove.Merged-withLane ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  Merged-withLane_ok h = search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok) depth 40 fits 6000
+
+  pub VecMem-readLane_ok : {lane : Size} {i : Nat} {x1 : VecMem} {p : Bits (Size-bits lane) → Type 0}
+      → ((x : Bits (Size-bits lane)) → p x)
+      → Safe world (SimdMove.VecMem-readLane lane i x1) p
+  unfolding SimdMove.VecMem-readLane ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  VecMem-readLane_ok {lane = lane} {i = i} {x1 = (reg v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok) depth 40 fits 6000
+  VecMem-readLane_ok {lane = lane} {i = i} {x1 = (mem a)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok) depth 40 fits 6000
+
+  pub checkMoveAlignment_ok : {alignment : Alignment} {shape : Shape} {a : Address} {p : Atomicity → Type 0}
+      → ((x : Atomicity) → p x)
+      → Safe world (SimdMove.checkMoveAlignment alignment shape a) p
+  unfolding SimdMove.checkMoveAlignment ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  checkMoveAlignment_ok h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok) depth 40
+        fits 6000
+
+  pub streamTo_ok : {n : Nat} {a : Address} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdMove.streamTo {n = n} a x) p
+  unfolding SimdMove.streamTo ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  streamTo_ok h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok) depth 40 fits 6000
+
+  pub readDuplicated_ok : {shape : Shape} {x1 : VecSource} {x2 : Length} {p : Bits (Shape-bits shape) → Type 0}
+      → ((x : Bits (Shape-bits shape)) → p x)
+      → Safe world (SimdMove.readDuplicated shape x1 x2) p
+  unfolding SimdMove.readDuplicated ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  readDuplicated_ok {shape = shape} {x1 = (mem a)} {x2 = v128} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok) depth 40 fits 6000
+  readDuplicated_ok {shape = shape} {x1 = (mem a)} {x2 = v256} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok) depth 40 fits 6000
+  readDuplicated_ok {shape = shape} {x1 = src} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok) depth 40 fits 6000
+
+  pub VecDest-writeCheckingAll_ok : {n : Nat} {s : Shape} {x : Bits n} {x1 : VecDest} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdMove.VecDest-writeCheckingAll {n = n} s x x1) p
+  unfolding SimdMove.VecDest-writeCheckingAll ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  VecDest-writeCheckingAll_ok {s = s} {x = x} {x1 = (VecDest.mem (VecForm.evex _ (some _)) dst _)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok) depth 40 fits 6000
+  VecDest-writeCheckingAll_ok {s = s} {x = x} {x1 = v} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok) depth 40 fits 6000
+
+  pub updateField_ok : {u : ChipResult} {dst src : VReg} {length index : Bits 6} {f : Bits 64 → Nat → Bits 64} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdMove.updateField u dst src length index f) p
+  unfolding SimdMove.updateField ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  updateField_ok h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok) depth 40 fits 6000
+
+  pub extractField_ok : {dst : VReg} {length index : Bits 6} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdMove.extractField dst length index) p
+  unfolding SimdMove.extractField ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  extractField_ok h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok) depth 40
+          fits 6000
+
+  pub insertField_ok : {dst src : VReg} {length index : Bits 6} {p : Unit → Type 0}
+      → p tt
+      → Safe world (SimdMove.insertField dst src length index) p
+  unfolding SimdMove.insertField ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  insertField_ok h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok) depth 40 fits 6000
+
+  pub run_ok : {instr : SimdMove} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Sem.◌>>◌ (ExecUnit.enter (ExecUnit.SimdMove-unit instr)) (SimdMove.run instr)) p
+  unfolding SimdMove.run ExecUnit.SimdMove-unit OfUnits.Barred SimdMove.shape
+  run_ok {instr = (mov _ _ _ dst (reg v))} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (mov alignment _ _ dst (mem a))} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movStore alignment _ _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (lddqu _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (vmovrs _ _ _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movntdq _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movntp _ _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movntdqa _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movntScalar lane dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movFromInt encoding lane dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movToInt _ lane dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movLowest encoding lane dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movScalar lane v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movScalarLoad _ _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movScalarStore lane _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movHalf _ half v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movHalfStore _ half _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movddup v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (duplicateHalf half v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (pinsr lane v index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (pextr _ lane dst src index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (extractps _ dst src index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (insertps v srcIndex dstIndex zeroed)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (vinsert lane block v index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (vextract _ block v index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (extrq dst control)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (extrqImm dst length index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (insertq dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (insertqImm dst src length index)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (widen sign widths v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (narrow narrowing widths v)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (movmsk _ _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (pmovmskb _ dst src)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (maskmovdqu _ seg addressSize src mask)} h =
+      search (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok) depth 40 fits 6000
+  run_ok {instr = (vmaskmovLoad _ _ dst mask src)} h = before_never (OfUnits.enter_never _ tt)
+  run_ok {instr = (vmaskmovStore _ _ dst mask src)} h = before_never (OfUnits.enter_never _ tt)
+  run_ok {instr = (vgatherVex _ index _ dst src mask)} h = before_never (OfUnits.enter_never _ tt)
+  run_ok {instr = (vgather _ index _ dst src mask)} h = before_never (OfUnits.enter_never _ tt)
+  run_ok {instr = (vscatter _ index _ dst src mask)} h = before_never (OfUnits.enter_never _ tt)
+
+  pub ruleset rules =
+      (OfVecOperand.rules,OfMaskedMove.own,OfUnits.enter_ok, Merged-withLane_ok, VecMem-readLane_ok,
+        checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok, VecDest-writeCheckingAll_ok, updateField_ok,
+          extractField_ok, insertField_ok, run_ok)
+
+  pub ruleset own =
+      (Merged-withLane_ok, VecMem-readLane_ok, checkMoveAlignment_ok, streamTo_ok, readDuplicated_ok,
+        VecDest-writeCheckingAll_ok, updateField_ok, extractField_ok, insertField_ok, run_ok)

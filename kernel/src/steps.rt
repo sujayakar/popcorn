@@ -5,19 +5,20 @@
 //! looks again at what the process needs, so it doesn't matter how the caller has picked the thing. If that is the
 //! wrong one, nothing happens, and the result is `false`.
 //!
-//! A process may wait for messages at several handles. In one turn the kernel looks at one of them, and that is
-//! `handle`. It means nothing for what else a process may ask.
+//! A process may wait for several handles and children. In one turn the kernel looks at one of them, and that is
+//! `handle`, where the children follow the handles. It means nothing for what else a process may ask.
 
 use crate::image::word_in;
-use crate::kept::{Kept, PAGE};
+use crate::kept::{BLOCK, Kept};
 use crate::shared::Shared;
 use system::asking::{Answer, Ask};
 use system::channel::{Channel, End, Side};
 use system::passing::PLACES;
-use system::process::Ending;
+use system::process::{Ending, Guard};
 use system::table::is_chosen;
 
 ghost { from PopcornModel.Tables use look };
+ghost { from Prim.Native.Nat use ℕ };
 ghost { from Rattle.system.specs.Process use Process };
 ghost { from Rattle.ledger.specs.Held use Held, kept_of, line, nothing, slot };
 
@@ -31,12 +32,12 @@ pub enum Need {
 }
 
 impl Kept {
-    /// How many turns it gets in a row, for the kernel to look at each handle once.
+    /// How many turns it gets in a row, for the kernel to look at each handle and each child once.
     pub fn looks(&self) -> usize
-        ensures { result ≤ 16 }
+        ensures { result ≤ 32 }
     {
         match self.registers.ask() {
-            Ask::Receive { .. } => PLACES,
+            Ask::Receive { .. } => 2 * PLACES,
             _ => 1,
         }
     }
@@ -45,7 +46,10 @@ impl Kept {
     pub fn can_run(&self) -> bool
         ensures { result ≡ true → specs.CanRun self.now }
     {
-        self.process.next_to_close().is_none() && self.process.is_running() && !self.registers.has_stopped()
+        self.process.next_to_close().is_none()
+            && self.process.is_running()
+            && !self.stands_still()
+            && !self.registers.has_stopped()
     }
 
     pub fn needs(&self, handle: usize) -> Need {
@@ -60,14 +64,20 @@ impl Kept {
         }
         match self.registers.ask() {
             Ask::Send { handle, .. } => self.line_of(handle),
-            Ask::Receive { .. } => self.line_of(handle),
+            Ask::Receive { .. } => if handle < PLACES { self.line_of(handle) } else { self.slot_of(handle - PLACES) },
             Ask::Connect => Need::FreeLine,
             Ask::Spawn { .. } => Need::FreeSlot,
-            Ask::Wait { child } | Ask::Stop { child } => match self.process.child(child) {
-                Some(at) => Need::Slot(at as usize),
+            ask => match child_in(&ask) {
+                Some(child) => self.slot_of(child),
                 None => Need::Nothing,
             },
-            _ => Need::Nothing,
+        }
+    }
+
+    fn slot_of(&self, child: usize) -> Need {
+        match self.process.child(child) {
+            Some(at) => Need::Slot(at as usize),
+            None => Need::Nothing,
         }
     }
 
@@ -85,7 +95,11 @@ impl Kept {
         ensures { specs.Asks self.now result }
         ensures { specs.AreShort result }
     {
-        if self.process.next_to_close().is_some() || !self.process.is_running() || !self.registers.has_stopped() {
+        if self.process.next_to_close().is_some()
+            || !self.process.is_running()
+            || self.stands_still()
+            || !self.registers.has_stopped()
+        {
             return None;
         }
         Some(self.registers.ask())
@@ -94,12 +108,19 @@ impl Kept {
     /// A turn that needs nothing else. A page isn't the model's business until a process has it, so the free ones
     /// come and go here. What a process asks of a port is done in `ports`.
     pub fn alone(&mut self, handle: usize, shared: &Shared) -> bool
-        requires { handle < 16 }
+        requires { handle < 32 }
         requires { specs.Fits self.old nothing }
         requires { specs.HasDevices self.old }
         ensures { specs.IsTurn handle result self.old nothing self.new nothing }
     {
         let Some(ask) = self.asks() else { return false };
+        if let Some(child) = child_in(&ask) {
+            if self.process.child(child).is_some() {
+                return false;
+            }
+            self.reply(Some(Answer::Refused));
+            return true;
+        }
         match ask {
             Ask::Send { handle, .. } => {
                 if let Some(End { side: Side::Sending, .. }) = self.process.look(handle) {
@@ -107,31 +128,31 @@ impl Kept {
                 }
                 self.reply(Some(Answer::Refused));
             }
-            Ask::Receive { handles, .. } => {
-                if !is_chosen(handles, handle) {
-                    return false;
-                }
-                if let Some(End { side: Side::Receiving, .. }) = self.process.look(handle) {
-                    return false;
-                }
-                self.reply(Some(Answer::Refused));
-            }
-            Ask::Wait { child } | Ask::Stop { child } => {
-                if self.process.child(child).is_some() {
+            Ask::Receive { handles, children, .. } => {
+                let (chosen, is_there) = if handle < PLACES {
+                    (is_chosen(handles, handle), self.has_receiver(handle))
+                } else {
+                    let child = handle - PLACES;
+                    (is_chosen(children, child), self.process.child(child).is_some())
+                };
+                if !chosen || is_there {
                     return false;
                 }
                 self.reply(Some(Answer::Refused));
             }
             Ask::Close { handle } => self.close(handle),
-            Ask::Allocate { place } => {
+            Ask::Allocate { place, .. } => {
                 let Some(page) = shared.free_page() else { return false };
-                if let Some(page) = self.allocate(place, page) {
+                let unused = self.allocate(place, page);
+                self.answer(unused.is_none());
+                if let Some(page) = unused {
                     shared.give_page(page);
                 }
             }
-            Ask::Load { place, from } => return self.load(place, from, shared),
-            Ask::Free { place } => {
-                if let Some(page) = self.free(place) {
+            Ask::Free { place, .. } => {
+                let page = self.free(place);
+                self.answer(page.is_some());
+                if let Some(page) = page {
                     shared.give_page(page);
                 }
             }
@@ -143,37 +164,48 @@ impl Kept {
                 }
                 self.reply(Some(Answer::Refused));
             }
-            Ask::Fill { right, offset, place } => {
-                if self.port_to_fill(right, offset, place).is_some() {
+            Ask::Fill { right, offset, at } => {
+                if self.port_to_fill(right, offset, at).is_some() {
                     return false;
                 }
                 self.reply(Some(Answer::Refused));
             }
-            Ask::Pour { right, place, count } => {
-                if self.may_pour(right, place, count) {
+            Ask::Pour { right, at, count } => {
+                if self.may_pour(right, at, count) {
                     return false;
                 }
                 self.reply(Some(Answer::Refused));
             }
             Ask::Split { right, size } => self.split(right, size),
-            Ask::Connect | Ask::Spawn { .. } => return false,
+            // The others need something, or a child.
+            _ => return false,
         }
         true
     }
 
-    /// The port that this right means, if there is a page at that place to fill from it.
-    pub fn port_to_fill(&self, right: usize, offset: usize, place: usize) -> Option<usize>
-        requires { specs.AreSmall (Process.rights (Held.process self.now)) }
-        ensures { result ≡ specs.port_to_fill (kept_of self.now) right offset place }
+    fn has_receiver(&self, handle: usize) -> bool
+        requires { self.now.process.is_running ≡ true }
+        ensures { result ≡ specs.is_receiver (look handle (Process.handles (Held.process self.now))) }
     {
-        self.memory.get(place)?;
+        match self.process.look(handle) {
+            Some(End { side: Side::Receiving, .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// The port that this right means, if there is memory at that address to fill from it.
+    pub fn port_to_fill(&self, right: usize, offset: usize, at: usize) -> Option<usize>
+        requires { specs.AreSmall (Process.rights (Held.process self.now)) }
+        ensures { result ≡ specs.port_to_fill (kept_of self.now) right offset at }
+    {
+        self.bytes_at(at, BLOCK)?;
         self.process.port(right, offset)
     }
 
     /// What word `i` of these bytes says to write, and to which port, if this right has that.
-    pub fn write_in(&self, right: usize, bytes: &[u8; PAGE], i: usize) -> Option<(usize, u8)>
+    pub fn write_in(&self, right: usize, bytes: &[u8], i: usize) -> Option<(usize, u8)>
         requires { specs.AreSmall (Process.rights (Held.process self.now)) }
-        requires { i < 512 }
+        requires { 8 * i + 8 ≤ length bytes.now }
         ensures { result ≡ specs.write_in (look right (Process.rights (Held.process self.now))) (specs.word_in bytes.now i) }
     {
         let word = word_in(bytes, i);
@@ -181,29 +213,16 @@ impl Kept {
         Some((port, (word % 256) as u8))
     }
 
-    /// Whether it may do all of the writes that this page starts with.
-    pub fn may_pour(&self, right: usize, place: usize, count: usize) -> bool
+    /// Whether it may do all of the writes that its memory has there.
+    pub fn may_pour(&self, right: usize, at: usize, count: usize) -> bool
         requires { specs.AreSmall (Process.rights (Held.process self.now)) }
         requires { count ≤ 512 }
-        ensures { result ≡ specs.has_all (specs.all_to_pour (kept_of self.now) right place count) }
+        ensures { result ≡ specs.is_some (specs.all_to_pour (kept_of self.now) right at count) }
     {
-        let Some(page) = self.memory.get(place) else { return false };
+        let Some(bytes) = self.bytes_at(at, 8 * count) else { return false };
         for i in 0..count {
-            if self.write_in(right, &page.bytes, i).is_none() {
+            if self.write_in(right, bytes, i).is_none() {
                 return false;
-            }
-        }
-        true
-    }
-
-    /// Copies that page into the next child's code, if there is one for it or one can be had.
-    fn load(&mut self, place: usize, from: usize, shared: &Shared) -> bool
-        ensures { specs.MayHaveLoaded result self.old place from self.new }
-    {
-        if !self.load_again(place, from) {
-            let Some(page) = shared.free_page() else { return false };
-            if let Some(page) = self.load_new(place, from, page) {
-                shared.give_page(page);
             }
         }
         true
@@ -214,15 +233,12 @@ impl Kept {
         requires { specs.has_room_for_pages (Held.process self.old) (specs.pages_held self.old) }
         ensures { kept_of self.new ≡ specs.exited ending (kept_of self.old) }
     {
-        let (code, memory, loaded) = self.end(ending);
-        shared.give_pages(code);
-        shared.give_pages(memory);
-        shared.give_pages(loaded);
+        shared.give_pages(self.end(ending));
     }
 
     /// A turn with the line at this place.
     pub fn on_line(&mut self, handle: usize, at: usize, body: &mut Option<Channel>) -> bool
-        requires { handle < 16 }
+        requires { handle < 32 }
         requires { at < 64 }
         requires { specs.Fits self.old nothing }
         ensures { specs.IsTurn handle result self.old (line at body.old) self.new (line at body.new) }
@@ -250,7 +266,7 @@ impl Kept {
                 true
             }
             (Ask::Receive { handles, .. }, Some(channel)) => {
-                if !is_chosen(handles, handle) {
+                if handle >= PLACES || !is_chosen(handles, handle) {
                     return false;
                 }
                 let Some(End { side: Side::Receiving, channel: there }) = self.process.look(handle) else {
@@ -291,6 +307,7 @@ impl Kept {
 
     /// A turn with the slot at this place, which isn't its own.
     pub fn on_slot(&mut self, handle: usize, at: usize, body: &mut Option<Kept>, shared: &Shared) -> bool
+        requires { handle < 32 }
         requires { at < 64 }
         requires { specs.Fits self.old (slot at body.old) }
         ensures { specs.IsTurn handle result self.old (slot at body.old) self.new (slot at body.new) }
@@ -308,14 +325,24 @@ impl Kept {
         }
         let Some(ask) = self.asks() else { return false };
         match (ask, body) {
-            (Ask::Spawn { estate }, body @ None) => {
-                *body = self.spawn(estate, at);
+            (Ask::Spawn { budget }, body @ None) => {
+                *body = self.spawn(budget, at);
+                true
+            }
+            (Ask::Receive { children, .. }, Some(other)) => {
+                let Some(child) = handle.checked_sub(PLACES) else { return false };
+                if !is_chosen(children, child) || !self.is_child(child, at) {
+                    return false;
+                }
+                if other.process.is_running() && !other.stands_still() {
+                    return false;
+                }
+                self.reply(Some(Answer::Stood { child }));
                 true
             }
             (Ask::Wait { child }, body @ Some(_)) => {
-                let Some(there) = self.process.child(child) else { return false };
                 let Some(other) = body else { return false };
-                if there as usize != at {
+                if !self.is_child(child, at) {
                     return false;
                 }
                 let ending = other.process.ending();
@@ -325,8 +352,7 @@ impl Kept {
                 true
             }
             (Ask::Stop { child }, Some(other)) => {
-                let Some(there) = self.process.child(child) else { return false };
-                if there as usize != at {
+                if !self.is_child(child, at) {
                     return false;
                 }
                 if !self.halt(other, Some(Answer::Done), shared) {
@@ -334,7 +360,89 @@ impl Kept {
                 }
                 true
             }
+            (Ask::Pause { child }, Some(other)) => {
+                if !self.is_child(child, at) {
+                    return false;
+                }
+                other.process.hold();
+                self.reply(Some(Answer::Done));
+                true
+            }
+            (ask, Some(other)) => {
+                let Some(child) = child_in(&ask) else { return false };
+                if !self.is_child(child, at) {
+                    return false;
+                }
+                if other.stands_still() {
+                    self.on_still(ask, other, shared)
+                } else {
+                    self.reply(Some(Answer::Refused));
+                    true
+                }
+            }
             _ => false,
         }
+    }
+
+    fn is_child(&self, child: usize, at: usize) -> bool
+        ensures { result ≡ true → look child (Process.children (Held.process self.now)) ≡ Some at }
+        ensures { result ≡ false → look child (Process.children (Held.process self.now)) ≢ Some at }
+    {
+        match self.process.child(child) {
+            Some(there) => there as usize == at,
+            None => false,
+        }
+    }
+
+    /// What it may do to a child that stands still.
+    fn on_still(&mut self, ask: Ask, other: &mut Kept, shared: &Shared) -> bool
+        ghost handle: { ℕ }
+        ghost at: { ℕ }
+        requires { specs.Asks self.old (Some ask) }
+        requires { specs.HasChildAt self.old ask at }
+        requires { specs.stands_still (kept_of other.old) ≡ true }
+        requires { specs.Fits self.old (slot at (Some other.old)) }
+        ensures {
+            specs.IsTurn handle result self.old (slot at (Some other.old)) self.new (slot at (Some other.new))
+        }
+    {
+        match ask {
+            Ask::Start { child, watched, gift } => self.start(child, other, watched, gift),
+            Ask::Put { its, mine, count, .. } => self.put(other, its, mine, count),
+            Ask::Get { its, mine, count, .. } => self.get(other, its, mine, count),
+            Ask::Allocate { place, .. } => {
+                let Some(page) = shared.free_page() else { return false };
+                let unused = other.allocate(place, page);
+                self.answer(unused.is_none());
+                if let Some(page) = unused {
+                    shared.give_page(page);
+                }
+            }
+            Ask::Free { place, .. } => {
+                let page = other.free(place);
+                self.answer(page.is_some());
+                if let Some(page) = page {
+                    shared.give_page(page);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The child that it asks for something about, unless it just waits for news.
+fn child_in(ask: &Ask) -> Option<usize>
+    ensures { result ≡ specs.child_in ask.now }
+{
+    match ask {
+        Ask::Wait { child }
+        | Ask::Stop { child }
+        | Ask::Pause { child }
+        | Ask::Start { child, .. }
+        | Ask::Put { child, .. }
+        | Ask::Get { child, .. } => Some(*child),
+        Ask::Allocate { child, .. } | Ask::Free { child, .. } => *child,
+        _ => None,
     }
 }

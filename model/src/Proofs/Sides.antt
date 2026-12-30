@@ -2,16 +2,16 @@
 
 from PopcornModel.Isolation use Each, LeadTo, StaysOn
 from PopcornModel.Names use Name
-from PopcornModel.Proofs.Lists use picked
 use PopcornModel.Proofs.Turns as Turns
 use PopcornModel.System as Model
-from PopcornModel.System use Channel, Effect, End, Process, Processor, alone, on_channel, on_child, stopping
+from PopcornModel.System use Channel, Effect, End, Process, Processor, alone, on_channel, on_child, with_new
 from PopcornModel.Tables use contents
 from Prim.Native.Nat use ℕ
 from native.Nat use le_refl
-from std.Bool use Bool, false, true
+from std.Bool use Bool, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
-from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) (side : Bool)
     (self : Name) (kids : ℕ → Process cpu) where
@@ -25,16 +25,21 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) (side : Bo
   IsFine (alone me) = Stays self me
   IsFine (on_channel me name it) =
       Stays self me × (is_channel_inside name ≡ side) × Leads (Model.ends_in cpu it.queue)
-  IsFine (on_child me child it) =
+  IsFine (with_new me child it) =
       Stays self me × (is_inside (child ∷ self) ≡ side) × Stays (child ∷ self) it
-  IsFine (stopping me child it) =
-      Stays self me × StaysOn cpu is_inside is_channel_inside (is_inside (child ∷ self)) (child ∷ self) it
+  -- What it gives to a child leads to its own side.
+  IsFine (on_child me child it) =
+      Stays self me × (side ≡ true → is_inside (child ∷ self) ≡ true)
+      × (is_inside (child ∷ self) ≡ side → Stays (child ∷ self) it)
 
   abbrev Good : ℕ → Name → Type 0
   Good _ name = is_channel_inside name ≡ side
 
   abbrev GoodChild : ℕ → ℕ → Type 0
   GoodChild _ child = side ≡ true → is_inside (child ∷ self) ≡ true
+
+  abbrev GoodIts : ℕ → Name → Type 0
+  GoodIts child name = is_channel_inside name ≡ is_inside (child ∷ self)
 
   mod _ (me : Process cpu) (fine : Stays self me)
       (all_kids : (child : ℕ)
@@ -49,22 +54,22 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) (side : Bo
     all_children (_ ∷ rest) all =
         (λ inside. (all inside).0, all_children rest λ inside. (all inside).1)
 
-    stays : (it : Process cpu) → Turns.Stays cpu Good GoodChild self me.made kids it → Stays self it
+    stays : (it : Process cpu) → Turns.Stays cpu Good GoodChild GoodIts self me.made kids it → Stays self it
     stays it was = record {
       handles = was.handles;
       closing = was.closing;
       next = λ number more later. fine.next number more (omega (was.grows, later));
       children =
-          λ inside. Turns.each_grows (λ _ then. then inside) (contents it.children) was.children;
+          λ inside. Turns.each_all (λ _ then. then inside) (contents it.children) was.children;
     }
 
     born : (after it : Process cpu) (child : ℕ)
-        → Turns.IsNew cpu Good GoodChild self me.made kids after child it
+        → Turns.IsNew cpu Good GoodChild GoodIts self me.made kids after child it
         → (is_inside (child ∷ self) ≡ side) × Stays (child ∷ self) it
     born _ it child was =
         (subst (λ number. is_inside (number ∷ self) ≡ side) (sym was.number) own_next.0,
           record {
-            handles = was.handles;
+            handles = subst Leads (sym was.has_no_ends) tt;
             closing = subst Leads (sym was.closes_none) tt;
             next = λ number more _.
                 subst (λ (name : Name). (is_inside name ≡ side) × (is_channel_inside name ≡ side))
@@ -75,29 +80,39 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) (side : Bo
                   (sym was.has_none) tt;
           })
 
-    ended : (it : Process cpu) (child : ℕ)
-        → StaysOn cpu is_inside is_channel_inside (is_inside (child ∷ self)) (child ∷ self)
-            (Model.ended_as cpu Model.Ending.stopped (kids child))
-    unfolding Model.ended_as
-    ended _ child =
-        let was = all_kids child in
+    changed : (after it : Process cpu) (child : ℕ)
+        → Turns.IsChanged cpu Good GoodChild GoodIts self me.made kids after child it
+        → is_inside (child ∷ self) ≡ side
+        → Stays (child ∷ self) it
+    changed _ it child was same =
+        let kid = all_kids child in
         record {
-          handles = picked (λ _. false) (kids child).handles was.handles;
-          closing = was.handles;
-          next = was.next;
-          children = was.children;
+          handles =
+              Turns.each_all
+                (λ _ known. elim known [
+                  | inl good ↦ good
+                  | inr theirs ↦ theirs ∙ same
+                ])
+                (contents it.handles) was.handles;
+          closing = Turns.each_all (λ _ theirs. theirs ∙ same) it.closing was.closing;
+          next = λ number more later.
+              let was_next = kid.next number more (omega (was.same_made, later)) in
+              (was_next.0 ∙ same, was_next.1 ∙ same);
+          children = λ inside.
+              subst (Each λ (other : ℕ). is_inside (other ∷ child ∷ self) ≡ true)
+                (ap contents (sym was.same_children)) (kid.children (same ∙ inside));
         }
 
     all_fine :
-        (effect : Effect cpu) → Turns.IsFine cpu Good GoodChild self me.made kids effect → IsFine effect
+        (effect : Effect cpu)
+        → Turns.IsFine cpu Good GoodChild GoodIts self me.made kids effect
+        → IsFine effect
     all_fine (alone it) was = stays it was
     all_fine (on_channel it _ _) was = (stays it was.0, was.1, was.2)
-    all_fine (on_child after child it) was =
+    all_fine (with_new after child it) was =
         let (is_ours, its) = born after it child was.1 in (stays after was.0, is_ours, its)
-    all_fine (stopping after child it) was =
-        (stays after was.0,
-          subst⁻¹ (StaysOn cpu is_inside is_channel_inside (is_inside (child ∷ self)) (child ∷ self)) was.1.as_ended
-            (ended it child))
+    all_fine (on_child after child it) was =
+        (stays after was.0, was.1.is_ours, changed after it child was.1)
 
     pub turn_is_fine : (choice : cpu.Choice) (channels : Name → Channel cpu.Words)
         → ((name : Name)
@@ -106,7 +121,8 @@ mod _ (cpu : Processor) (is_inside is_channel_inside : Name → Bool) (side : Bo
         → (closing : List End) → me.closing ≡ closing
         → IsFine (Model.on_turn cpu choice self me channels kids closing)
     turn_is_fine choice channels lead closing same = all_fine _ (
-        Turns.turn_is_fine cpu Good GoodChild self me.made kids me
+        Turns.turn_is_fine cpu Good GoodChild GoodIts self me.made kids
+          (λ child. ((all_kids child).handles, (all_kids child).closing)) me
           (record {
             handles = fine.handles;
             closing = fine.closing;

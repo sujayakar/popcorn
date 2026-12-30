@@ -1,26 +1,174 @@
 -- What user code may do with X86.Insn.Xsave.Area.
 use Ring3.Acts
 use Ring3.Acts.{Safe}
-use Ring3.OfProgress
 use Ring3.Stays.{World}
-use X86.Base.Prelude.{compareNat}
-use X86.Init.{Bool, List, [], addNat, divNat, eqBits, eqNat, modNat, mulNat, subNat, ◌∷◌}
+use Ring3.OfVecOperand
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
 use X86.Insn.Xsave.Area
-use X86.State.Regs.{Regs, eqSeg}
+use X86.Insn.Xsave.Area.{AreaWrite}
+use X86.Base.Address.{Loc, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size32Up}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  areaAlignmentChecked, areaChecksFree, areaEndsChecked, areaFieldsJoined, areaStartChecked,
+  dataPointerCut, faultResetsFields, legacyAreaStartChecked, partialStoreOnFault, savePaddingFree,
+  tearUnpromised,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqNat, inl, inr, max, min, modNat, mulNat, subNat,
+  true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌,
+  ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, checkAlignedWrap, linearPart, linearStart, locatePart, locateRun, locateWrapping,
+  overhang, requireAligned,
+}
+use X86.Insn.Xsave.Fields.{RegUpdate, Regs-xsaveInitial, XsaveField, XsaveView}
+use X86.Machine.Memory.{StoreKind}
+use X86.Msr.Masks.{high32}
+use X86.Msr.XsaveOffsets.{XsaveFormat, mxcsrStart, tileDataOnly}
+use X86.Sem.Access.{checkAlignment, checksAlignment, loadAs, storeAs}
+use X86.Sem.Fault.{alignmentFault}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Progress.{commitProgress}
+use X86.Sem.Registers.{setUintr}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyOf, anyUpTo, attempt, beforeFault, cpu, maybe, modifyRegs, par, parAll,
+  parAllUnder, persist, pure, quirk, raise, regs, shows, showsIf, unlessShown, usually, void, when,
+  whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Mode.{Regs-in64BitMode, Regs-mode}
+use X86.State.Regs.{Regs, Seg, eqSeg}
+use X86.State.Segment
+use X86.State.Tiles
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{execute, read, write}
+use X86.State.X87
+use X86.Std.List
+use X86.Std.Sum
+use X86.Syntax.Operand.{Address}
 
 module _ {world : World} where
-  pub savedRegs_ok : {p : Regs → Type 0} → ((x : Regs) → p x) → Safe world Area.savedRegs p
-  unfolding Area.savedRegs
-  savedRegs_ok h = search (OfProgress.rules) depth 40 fits 6000
-
   pub dropAny_ok : {α : Type 0} {optional : α → Bool} {x1 : List α} {p : List α → Type 0}
       → ((x : List α) → p x)
       → Safe world (Area.dropAny {α = α} optional x1) p
   unfolding Area.dropAny
-  dropAny_ok {optional = optional} {x1 = []} h = search OfProgress.rules depth 40 fits 6000
-  dropAny_ok {optional = optional} {x1 = x ∷ rest} h =
-      Acts.then_ok (dropAny_ok {x1 = rest} λ kept. search (OfProgress.rules, h) depth 40 fits 6000)
+  dropAny_ok {optional = optional} {x1 = []} h = search (OfVecOperand.rules) depth 40 fits 6000
+  dropAny_ok {optional = optional} {x1 = (x ∷ rest)} h = 
+      Acts.then_ok (dropAny_ok {x1 = rest} λ kept. search (OfVecOperand.rules, h) depth 40 fits 6000)
 
-  pub ruleset rules = (OfProgress.rules, savedRegs_ok, dropAny_ok)
+  pub requireAreaAligned_ok : {a : Address} {alignment : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.requireAreaAligned a alignment) p
+  unfolding Area.requireAreaAligned
+  requireAreaAligned_ok h = search (OfVecOperand.rules, dropAny_ok) depth 40 fits 6000
 
-  pub ruleset own = (savedRegs_ok, dropAny_ok)
+  pub touchPage_ok : {a : Address} {kind : AccessKind} {first last : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.touchPage a kind first last) p
+  unfolding Area.touchPage
+  touchPage_ok h = search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok) depth 40 fits 6000
+
+  pub touchRun_ok : {a : Address} {kind : AccessKind} {size : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.touchRun a kind size) p
+  unfolding Area.touchRun
+  touchRun_ok h = search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok) depth 40 fits 6000
+
+  pub touchArea_ok : {a : Address} {kind : AccessKind} {size : Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.touchArea a kind size) p
+  unfolding Area.touchArea
+  touchArea_ok h = search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok) depth 40 fits 6000
+
+  pub touchSmallArea_ok : {a : Address} {kind : AccessKind} {size : Nat} {usual : List (Nat × Nat)} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.touchSmallArea a kind size usual) p
+  unfolding Area.touchSmallArea
+  touchSmallArea_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok) depth 40
+        fits 6000
+
+  pub probeArea_ok : {doubt : Choice} {a : Address} {kind : AccessKind} {size width : Nat}
+      {upwards downwards : List Nat} {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.probeArea doubt a kind size width upwards downwards) p
+  unfolding Area.probeArea
+  probeArea_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok) depth 40 fits 6000
+
+  pub locateField_ok : {a : Address} {offset bytes : Nat} {kind : AccessKind} {p : Loc → Type 0}
+      → ((x : Loc) → Each world.own x → p x)
+      → Safe world (Area.locateField a offset bytes kind) p
+  unfolding Area.locateField
+  locateField_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok) depth 40 fits 6000
+
+  pub loadPart_ok : {a : Address} {offset bytes : Nat} {p : Bits 512 → Type 0}
+      → ((x : Bits 512) → p x)
+      → Safe world (Area.loadPart a offset bytes) p
+  unfolding Area.loadPart
+  loadPart_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok) depth 40 fits 6000
+
+  pub valueParts_ok : {bytes : Nat} {p : (List (Nat × Nat)) → Type 0}
+      → ((x : List (Nat × Nat)) → p x)
+      → Safe world (Area.valueParts bytes) p
+  unfolding Area.valueParts
+  valueParts_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok, loadPart_ok) depth 40 fits 6000
+
+  pub AreaWrite-locate_ok : {a : Address} {w : AreaWrite} {p : Loc → Type 0}
+      → ((x : Loc) → Each world.own x → p x)
+      → Safe world (Area.AreaWrite-locate a w) p
+  unfolding Area.AreaWrite-locate
+  AreaWrite-locate_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok, loadPart_ok, valueParts_ok) depth 40 fits 6000
+
+  pub areaView_ok : {pointers : Size32Up} {format : XsaveFormat} {p : XsaveView → Type 0}
+      → ((x : XsaveView) → p x)
+      → Safe world (Area.areaView pointers format) p
+  unfolding Area.areaView
+  areaView_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok, loadPart_ok, valueParts_ok, AreaWrite-locate_ok) depth 40 fits
+          6000
+
+  pub savedRegs_ok : {p : Regs → Type 0}
+      → ((x : Regs) → p x)
+      → Safe world (Area.savedRegs) p
+  unfolding Area.savedRegs
+  savedRegs_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok, loadPart_ok, valueParts_ok, AreaWrite-locate_ok, areaView_ok)
+          depth 40 fits 6000
+
+  pub stopNotifications_ok : {p : Unit → Type 0}
+      → p tt
+      → Safe world (Area.stopNotifications) p
+  unfolding Area.stopNotifications
+  stopNotifications_ok h =
+      search (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok, loadPart_ok, valueParts_ok, AreaWrite-locate_ok, areaView_ok,
+          savedRegs_ok) depth 40 fits 6000
+
+  pub ruleset rules =
+      (OfVecOperand.rules, dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok,
+        touchSmallArea_ok, probeArea_ok, locateField_ok, loadPart_ok, valueParts_ok, AreaWrite-locate_ok, areaView_ok,
+          savedRegs_ok, stopNotifications_ok)
+
+  pub ruleset own =
+      (dropAny_ok, requireAreaAligned_ok, touchPage_ok, touchRun_ok, touchArea_ok, touchSmallArea_ok, probeArea_ok,
+        locateField_ok, loadPart_ok, valueParts_ok, AreaWrite-locate_ok, areaView_ok, savedRegs_ok,
+          stopNotifications_ok)

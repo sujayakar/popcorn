@@ -5,6 +5,9 @@ from X86.Machine.Memory use Fence, RmwKind
 from X86.Machine.Prog use Exit, Prog
 from X86.Machine.Request use Req
 from X86.State.Regs use Regs
+from X86.State.Translation use TlbOp
+from X86.Base.Bits use toNat
+from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 
 abbrev pub is_lock : RmwKind → Bool
@@ -18,7 +21,7 @@ pub data Care : Type 0 where
   storeless : Care
   -- Nor does it end before the buffer has been empty.
   settling : Care
-  -- Nor before the processor has then dropped what it fetched early.
+  -- Nor before the processor has then forgotten what it knew of the page tables, and dropped what it fetched early.
   renewing : Care
 
 -- What an instruction must do before it ends
@@ -27,13 +30,15 @@ pub data Need : Type 0 where
   settled : Need
   fresh : Need
 
--- What it has done: the buffer has been empty, and then what was fetched early was dropped.
+-- What it has done: the buffer has been empty, then what was known of the tables was forgotten, and then what was
+-- fetched early was dropped.
 pub record So : Type 0 where
   pub settled : Bool
+  pub flushed : Bool
   pub fresh : Bool
 
 abbrev pub so_far : So
-so_far = record { settled = false; fresh = false }
+so_far = record { settled = false; flushed = false; fresh = false }
 
 abbrev pub lacks : Need → So → Bool
 lacks Need.nothing so = false
@@ -47,7 +52,15 @@ abbrev pub locks : RmwKind → So → So
 locks who so = record so { settled = is_lock who || so.settled }
 
 abbrev pub drops : So → So
-drops so = record so { fresh = so.settled || so.fresh }
+drops so = record so { fresh = (so.settled && so.flushed) || so.fresh }
+
+-- It drops every walk of the tables that this processor may have here.
+abbrev pub forgets_all : TlbOp → Bool
+forgets_all (TlbOp.invpcidContext pcid) = eqb (toNat pcid) 0
+forgets_all _ = false
+
+abbrev pub flushes : TlbOp → So → So
+flushes v so = record so { flushed = (so.settled && forgets_all v) || so.flushed }
 
 -- After such a request the buffer is empty.
 abbrev pub settles : Req → Bool
@@ -65,6 +78,8 @@ checked need so (Prog.ask (Req.fence Fence.discardPrefetch) k) =
     Prog.ask (Req.fence Fence.discardPrefetch) λ a. checked need (drops so) (k a)
 checked need so (Prog.ask (Req.rmw who loc f) k) =
     Prog.ask (Req.rmw who loc f) λ a. checked need (locks who so) (k a)
+checked need so (Prog.ask (Req.changeTlb v) k) =
+    Prog.ask (Req.changeTlb v) λ a. checked need (flushes v so) (k a)
 checked need so (Prog.ask q k) = Prog.ask q λ a. checked need so (k a)
 
 abbrev pub careful : Care → Prog Regs → Prog Regs

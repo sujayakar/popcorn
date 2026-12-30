@@ -1,4 +1,5 @@
-//! Links a boot image: the boot stub, and then the kernel's memory as it is when the kernel starts.
+//! Links a boot image: the boot stubs, and then the kernel's memory as it is when the kernel starts. The loader adds the zeros
+//! that its .bss starts with.
 //!
 //! The compiler's own linker makes an executable, and `../../picture` reads off it how the kernel's memory looks.
 
@@ -19,50 +20,52 @@ use object::Object;
 use picture::fields_of;
 use pool::Pool;
 
-const STUB_LENGTH: usize = 0x6000;
+/// Where `boot.S` has the first byte of the image.
+const START: u64 = 0x10_0000;
 
-/// Where the stub has the 32-bit address that it jumps to.
+/// The stubs take all that is before the kernel.
+const STUBS_LENGTH: usize = (KERNEL_START - START) as usize;
+
+/// Where the first stub has the 32-bit address that it jumps to.
 const SLOT: usize = 0x100;
 
 const SLOT_END: usize = 0x104;
 
-/// `boot.S` loads the image at 1 MiB, and the kernel follows the stub.
-const KERNEL_START: u64 = 0x10_6000;
-
-/// The image ends where `boot.S` has the lowest byte of the kernel's stack, or before.
-const MAX_KERNEL_LENGTH: u64 = 0x40_0000 - KERNEL_START;
+/// `boot.S` has the kernel behind the regions of all the cores. The pages for processes start 8 KiB after
+/// `KERNEL_END`. Rattle's proofs want some room behind a program, and `../linked/lemmas/Room.antt` has the reason.
+const KERNEL_START: u64 = 0x200_0000;
+const KERNEL_END: u64 = 0x7ff_e000;
 
 /// The image boots if the program in `objects` is correct. `lemmas/Boots.antt` says so.
-pub fn link(stub: &[u8], objects: &[Object], pool: &Pool) -> Result<Vec<u8>, ImageError>
-    ensures { IfOk result (IsBootImage stub.now (as_linked objects.now)) }
+pub fn link(stubs: &[u8], objects: &[Object], pool: &Pool) -> Result<Vec<u8>, ImageError>
+    ensures { IfOk result (IsBootImage stubs.now (as_linked objects.now)) }
 {
     match link::link(objects, pool) {
-        Ok(file) => lay_out(stub, &file.to_vec()),
+        Ok(file) => lay_out(stubs, &file.to_vec()),
         Err(error) => Err(ImageError::Link(error)),
     }
 }
 
-fn lay_out(stub: &[u8], file: &[u8]) -> Result<Vec<u8>, ImageError>
+fn lay_out(stubs: &[u8], file: &[u8]) -> Result<Vec<u8>, ImageError>
     requires { HasHeaders file.now }
-    ensures { IfOk result (IsLaidOut stub.now file.now) }
+    ensures { IfOk result (IsLaidOut stubs.now file.now) }
 {
     let fields = fields_of(file);
 
-    if stub.len() != STUB_LENGTH {
-        return Err(ImageError::NotAStub);
+    if stubs.len() != STUBS_LENGTH {
+        return Err(ImageError::NotStubs);
     }
     if KERNEL_START % fields.alignment != 0 {
         return Err(ImageError::Misaligned);
     }
-    if fields.memory_end > MAX_KERNEL_LENGTH {
+    if fields.memory_end > KERNEL_END - KERNEL_START {
         return Err(ImageError::TooLarge);
     }
 
     let mut image = Vec::new();
-    image.extend_from_bytes(&stub[..SLOT]);
+    image.extend_from_bytes(&stubs[..SLOT]);
     image.extend_from_bytes(&((KERNEL_START + fields.entry) as u32).to_le_bytes());
-    image.extend_from_bytes(&stub[SLOT_END..]);
+    image.extend_from_bytes(&stubs[SLOT_END..]);
     image.extend_from_bytes(&file[..fields.file_end as usize]);
-    image.extend_with_copies(0, (fields.memory_end - fields.file_end) as usize);
     Ok(image)
 }

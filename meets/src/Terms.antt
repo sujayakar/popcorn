@@ -1,5 +1,9 @@
 -- What this stub says of a processor and of memory
 
+from Alone.Stub use is_entry
+from Alone.Stub use either
+from Microkernel.Stub.Places use is_place_byte
+from Microkernel.Stub.Places use any
 from Microkernel.Stub.Known use offset
 from Alone.Stub use region_of
 from Alone.Stub use first_copy
@@ -59,6 +63,7 @@ from Microkernel.Stub.Fits use resting
 from X86.State.Regs use Regs
 from std.Path use refl
 use Alone.Stub
+use X86.Base.Table
 
 -- Which processor this is about, and how far on its memory begins. `../../copies/move.pl` changes that in the copies
 -- of this folder for the others.
@@ -77,12 +82,18 @@ pub record IsBase (r : Regs) : Type 0 where
   pub no_ldt : toNat r.system.ldtr.table.limit < 7
 
 pub record IsPlaced (seen : Contents) : Type 0 where
-  pub tables : HasTables seen
+  pub tables : HasTables any seen
   pub code : image (mem_of seen) ≡ mem_of seen
   pub marked : busy (mem_of seen) ≡ mem_of seen
 
 abbrev pub its_terms : Alone.Stub.Terms
-its_terms = record { IsSet = IsBase; Rested = Rested; IsReady = IsPlaced; Pinned = Pinned }
+its_terms = record {
+  IsSet = IsBase;
+  Rested = Rested;
+  IsReady = IsPlaced;
+  Pinned = Pinned;
+  Marked = λ a. is_place_byte a ≡ true;
+}
 
 -- ## The same code in another memory
 
@@ -100,13 +111,19 @@ constant_above a h = go (is_door a) refl
     go true door = omega (in_door a door)
     go false none = grind only (h, none)
 
-kept_there : (a : PAddr) → 0x10_0000 ≤ a → a < 0x10_5f80 → is_constant its_region a ≡ true
-kept_there a above below =
-    rw ((leb-eq-true_iff 0x10_0000 a).1 above, (ltb-eq-true_iff a 0x10_5f80).1 below) refl
+kept_there : (a : PAddr) → 0x10_0000 ≤ a → a < 0x10_5f80 → is_entry its_region a ≡ false → is_constant its_region a ≡ true
+kept_there a above below other =
+    rw ((leb-eq-true_iff 0x10_0000 a).1 above, (ltb-eq-true_iff a 0x10_5f80).1 below, other) refl
 
 mod _ {before after : Contents} (same : SameAt (is_constant its_region) before after) where
-  pub same_there : (a : PAddr) → 0x10_0000 ≤ a → a < 0x10_5f80 → mem_of after a ≡ mem_of before a
-  same_there a above below = same a (kept_there a above below)
+  pub same_there : (a : PAddr) → 0x10_0000 ≤ a → a < 0x10_5f80 → is_entry its_region a ≡ false → mem_of after a ≡ mem_of before a
+  same_there a above below other = same a (kept_there a above below other)
+
+  below_all : (a : PAddr) → a < 0x10_3200 → is_entry its_region a ≡ false
+  below_all a low = grind only low
+
+  above_all : (a : PAddr) → 0x10_3228 ≤ a → is_entry its_region a ≡ false
+  above_all a high = grind only high
 
   same_door : (a : PAddr) → is_door a ≡ true → mem_of after a ≡ mem_of before a
   same_door a door = same a (right_of door)
@@ -114,11 +131,6 @@ mod _ {before after : Contents} (same : SameAt (is_constant its_region) before a
       right_of : {b c : Bool} → c ≡ true → (b || c) ≡ true
       right_of {b = true} _ = refl
       right_of {b = false} h = h
-
-  pub tables_stay : HasTables before → HasTables after
-  tables_stay = keeps_tables before after λ a h.
-      same_there a (omega ((leb-eq-true_iff 0x10_1000 a).0 (and_left _ _ h)))
-        (omega ((ltb-eq-true_iff a 0x10_5000).0 (and_right (leb 0x10_1000 a) _ h)))
 
   pub code_stays : image (mem_of before) ≡ mem_of before → image (mem_of after) ≡ mem_of after
   code_stays code = λ i a. at a (is_slot a || is_task a) (is_between 0x10_0020 a) refl refl i
@@ -131,8 +143,8 @@ mod _ {before after : Contents} (same : SameAt (is_constant its_region) before a
       at a false true e f =
           let below : a < 0x10_5f80 = code_below 0x10_0020 a f in
           let same_here : mem_of after a ≡ mem_of before a = elim (placed_code 0x10_0020 a f) [
-            | inl (low, _) ↦ same_there a (omega low) below
-            | inr (inl (low, _)) ↦ same_there a (omega low) below
+            | inl (low, high) ↦ same_there a (omega low) below (below_all a (omega high))
+            | inr (inl (low, _)) ↦ same_there a (omega low) below (above_all a (omega low))
             | inr (inr door) ↦ same_door a door
           ] in
           let was : byte_at (offset a) # 8 ≡ mem_of before a =
@@ -163,11 +175,37 @@ mod _ {before after : Contents} (same : SameAt (is_constant its_region) before a
           let is : 0x10_0130 + (a - 0x10_0130) ≡ a = omega in
           subst (λ a. busy (mem_of after) a ≡ busy (mem_of before) a) is (same_mark (a - 0x10_0130) omega)
           ∙ ap (λ m. m a) marked
-          ∙ sym (same_there a omega omega)
+          ∙ sym (same_there a omega omega (below_all a omega))
 
-  pub placed_stays : IsPlaced before → IsPlaced after
-  placed_stays it = record {
-    tables = tables_stay it.tables;
+  -- Its tables may have changed.
+  pub placed_with : HasTables any after → IsPlaced before → IsPlaced after
+  placed_with tables it = record {
+    tables = tables;
     code = code_stays it.code;
     marked = mark_stays it.marked;
   }
+
+-- Nothing has changed.
+mod _ {before after : Contents} (same : SameAt (either (is_constant its_region) (is_entry its_region)) before after) where
+  pub same_constant : SameAt (is_constant its_region) before after
+  same_constant a h = same a (rw h refl)
+
+  -- Not even there
+  pub same_all : (a : PAddr) → 0x10_0000 ≤ a → a < 0x10_5f80 → mem_of after a ≡ mem_of before a
+  same_all a above below = go (is_entry its_region a) refl
+    where
+      go : (b : Bool) → is_entry its_region a ≡ b → mem_of after a ≡ mem_of before a
+      go true e = same a (at_entry (is_constant its_region a) e)
+        where
+          at_entry : (b : Bool) {c : Bool} → c ≡ true → (b || c) ≡ true
+          at_entry true _ = refl
+          at_entry false e = e
+      go false e = same_there same_constant a above below e
+
+  pub tables_stay : HasTables any before → HasTables any after
+  tables_stay = keeps_tables before after λ a h.
+      same_all a (omega ((leb-eq-true_iff 0x10_1000 a).0 (and_left _ _ h)))
+        (omega ((ltb-eq-true_iff a 0x10_4000).0 (and_right (leb 0x10_1000 a) _ h)))
+
+  pub placed_stays : IsPlaced before → IsPlaced after
+  placed_stays it = placed_with same_constant (tables_stay it.tables) it

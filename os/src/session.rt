@@ -1,7 +1,8 @@
 //! A kernel's system calls. Many cores make them at once, so each belongs to a session, and only the session's
 //! owner can add to it.
 
-use core::marker::Owns;
+use crate::pages::PAGE;
+use core::marker::{Owns, PhantomData};
 
 /// Some of the kernel's calls, in order. Who has this knows what they were, whatever the other cores do.
 ///
@@ -15,8 +16,12 @@ unsafe impl Owns for Session {
     ghost definition = { specs.sessions.definition };
 }
 
-/// How many bytes the image of a process takes: 24598 words of 8.
-pub const IMAGE: usize = 196784;
+/// How many bytes the registers of a process take: 22 words of 8 with those that a trap leaves in memory, the base of `fs`
+/// in the next one, and from 512 on the x87 and SSE registers, as `fxsave` has them.
+pub const REGISTERS: usize = 1024;
+
+/// How many pages a process has at most.
+pub const MEMORY: usize = 5;
 
 /// This makes no system call, but it counts among `main`'s own, to number the session.
 pub fn start() -> Session
@@ -74,19 +79,53 @@ impl Session {
         unsafe { raw_inb(port as u32) }
     }
 
-    /// Runs a process in ring 3, until it traps. The image has it before, and then has what it left.
-    pub fn run(&mut self, image: &mut [u8; IMAGE])
+    /// Runs a process in ring 3, until it traps or its time is up. These have it before, and then have what it left.
+    pub fn run(&mut self, registers: &mut [u8; REGISTERS], pages: [Option<&mut [u8; PAGE]>; MEMORY])
         requires not_the_console { self.old.id ≢ 1 }
         total_if { ⊤ }
         panics_only_if { ⊥ }
-        spec { λ run. limited_to (λ _ _ _. specs.ports.calls_only specs.ports.run_name) this-clauses run }
+        spec { λ run. limited_to (λ _ _ _ _. specs.ports.calls_only specs.ports.run_name) this-clauses run }
         ensures same_owner { (self.new.run ≡ self.old.run) × (self.new.id ≡ self.old.id) }
         ensures was_made {
             specs.sessions.WasMade this-call.ends
-                (specs.sessions.image_in image.old) (specs.sessions.image_in image.new)
+                (specs.places.before registers pages) (specs.places.after registers pages)
         }
+        ensures are_whole { specs.places.AreWhole pages }
     {
-        unsafe { raw_run(&raw mut *image as *mut u8) };
+        let [a, b, c, d, e] = pages;
+        self.run_at(registers, Place::of(a), Place::of(b), Place::of(c), Place::of(d), Place::of(e));
+    }
+
+    fn run_at(
+        &mut self,
+        registers: &mut [u8; REGISTERS],
+        a: Place<'_>,
+        b: Place<'_>,
+        c: Place<'_>,
+        d: Place<'_>,
+        e: Place<'_>,
+    )
+        requires not_the_console { self.old.id ≢ 1 }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.ports.calls_only specs.ports.run_name) this-clauses run }
+        ensures same_owner { (self.new.run ≡ self.old.run) × (self.new.id ≡ self.old.id) }
+        ensures was_made {
+            specs.sessions.WasMade this-call.ends
+                (specs.places.before registers [ a, b, c, d, e ]) (specs.places.after registers [ a, b, c, d, e ])
+        }
+        ensures are_whole { specs.places.AreWhole [ a, b, c, d, e ] }
+    {
+        unsafe {
+            raw_run(
+                &raw mut *registers as *mut u8,
+                a.0 as *mut u8,
+                b.0 as *mut u8,
+                c.0 as *mut u8,
+                d.0 as *mut u8,
+                e.0 as *mut u8,
+            )
+        };
     }
 
     /// Gives the session up. So the calls that it has made are all that it ever makes.
@@ -99,6 +138,48 @@ impl Session {
     }
 }
 
+/// Where a page is, or null. The type only holds the lifetime. A contract sees what this was made from.
+#[derive(Drop)]
+struct Place<'a>(*const PhantomData<&'a mut [u8; PAGE]>);
+
+unsafe impl<'a> Owns for Place<'a> {
+    ghost Value = { specs.places.Lent };
+    ghost decode = { specs.places.decode };
+    ghost definition = { specs.places.definition Self-mir lifetime-a };
+}
+
+impl<'a> Place<'a> {
+    fn of(page: Option<&'a mut [u8; PAGE]>) -> Place<'a>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        ensures { result ≡ page }
+    {
+        match page {
+            Some(page) => Place::at(page),
+            None => Place::nowhere(),
+        }
+    }
+
+    fn at(page: &'a mut [u8; PAGE]) -> Place<'a>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        ensures { result ≡ Some page }
+    {
+        Place(&raw mut *page as *const PhantomData<&'a mut [u8; PAGE]>)
+    }
+
+    fn nowhere() -> Place<'a>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+        ensures { result ≡ None }
+    {
+        Place(0 as *const PhantomData<&'a mut [u8; PAGE]>)
+    }
+}
+
 // `../../calls/src/Rows.antt` says what the machine does for each.
 #[system_call = "outb"]
 unsafe fn raw_outb(port: u32, value: u32) -> isize;
@@ -107,4 +188,4 @@ unsafe fn raw_outb(port: u32, value: u32) -> isize;
 unsafe fn raw_inb(port: u32) -> isize;
 
 #[system_call = "run_process"]
-unsafe fn raw_run(image: *mut u8) -> isize;
+unsafe fn raw_run(registers: *mut u8, a: *mut u8, b: *mut u8, c: *mut u8, d: *mut u8, e: *mut u8) -> isize;

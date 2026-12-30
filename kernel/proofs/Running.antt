@@ -1,0 +1,192 @@
+-- A run of a process is a turn of it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Running ⦃this_target : ThisTarget⦄ where
+from KernelCalls.Lists use in_listed, is_listed, number_at
+from KernelCalls.Runs use word_in
+from PopcornModel.Machine use cpu
+from PopcornModel.System use rewrite
+from PopcornModel.Tables use Table, look
+from PopcornModel.X86 use
+    Image, Page, are_same, are_same_images, are_same_pages, image_of, is_running, listed, page_bytes, page_in,
+    page_size, registers_in, x86
+from Prim use grind, omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kernel.crate.proofs.Bytes use same_word, zero_word
+from Rattle.kernel.crate.proofs.Words use all_zero, past
+from Rattle.kernel.specs.Images use AreItsBytes, CanRun, TakesRun, image_held
+from Rattle.kernel.specs.Keeping use bytes_in
+use Rattle.kernel.types as Types
+from Rattle.ledger.specs.Held use Held, kept_of, page_from
+from Rattle.os.specs.Places use AreWhole, IsWhole, Lent
+from Rattle.system.specs.Table use mapped, on_some
+from Rattle.system.specs.Turn use Beside, is_held
+from RattleOwnership.References use MutValue
+from native.Bool use eqb-eq-true_iff, ltb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, map as map_option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Images
+
+always_same : (words : List ℕ) → are_same words words ≡ true
+unfolding are_same
+always_same [] = refl
+always_same (first ∷ rest) = rw ((eqb-eq-true_iff first first).1 refl, always_same rest) refl
+
+pages_same : (pages : Table (List ℕ)) → are_same_pages pages pages ≡ true
+unfolding are_same_pages
+pages_same [] = refl
+pages_same (none ∷ rest) = pages_same rest
+pages_same (some page ∷ rest) = rw (always_same page, pages_same rest) refl
+
+-- A run only changes what the pages hold, and they are whole before and after.
+abbrev pub OneFollows : (old new : Option (List ℕ)) → Type 0
+OneFollows none none = Unit
+OneFollows (some old) (some new) = (length old ≡ page_size) × (length new ≡ page_size)
+OneFollows _ _ = ⊥
+
+abbrev pub Follows : (old new : Table (List ℕ)) → Type 0
+Follows [] [] = Unit
+Follows (old ∷ olds) (new ∷ news) = OneFollows old new × Follows olds news
+Follows _ _ = ⊥
+
+-- The model has the same pages.
+same_pages : (old new : Table (List ℕ)) → Follows old new → old ≡ map (map_option page_bytes) (mapped page_from old)
+same_pages [] [] _ = refl
+same_pages [] (_ ∷ _) never = absurd never
+same_pages (_ ∷ _) [] never = absurd never
+same_pages (none ∷ olds) (none ∷ news) (_, rest) = ap (λ rest. none ∷ rest) (same_pages olds news rest)
+same_pages (none ∷ _) (some _ ∷ _) (never, _) = absurd never
+same_pages (some _ ∷ _) (none ∷ _) (never, _) = absurd never
+same_pages (some old ∷ olds) (some _ ∷ news) ((long, _), rest) =
+    (λ i. some (sym (is_listed old page_size long) i) ∷ olds) ∙ ap (λ rest. some _ ∷ rest) (same_pages olds news rest)
+
+-- And it has what a run leaves.
+rewritten : (writes : ℕ → Page) (old new : Table (List ℕ)) → Follows old new
+    → ((place : ℕ) (bytes : List ℕ) → look place new ≡ some bytes → length bytes ≡ page_size → writes place ≡ number_at bytes)
+    → rewrite (cpu x86) writes (mapped page_from old) ≡ mapped page_from new
+unfolding rewrite look
+rewritten _ [] [] _ _ = refl
+rewritten _ [] (_ ∷ _) never _ = absurd never
+rewritten _ (_ ∷ _) [] never _ = absurd never
+rewritten writes (none ∷ olds) (none ∷ news) (_, rest) is =
+    ap (λ rest. none ∷ rest)
+      (rewritten (λ place. writes (place + 1)) olds news rest λ place bytes there long.
+        ap writes omega ∙ is (suc place) bytes there long)
+rewritten _ (none ∷ _) (some _ ∷ _) (never, _) _ = absurd never
+rewritten _ (some _ ∷ _) (none ∷ _) (never, _) _ = absurd never
+rewritten writes (some _ ∷ olds) (some new ∷ news) ((_, long), rest) is =
+    (λ i. some (is 0 new refl long i) ∷ rewrite (cpu x86) (λ place. writes (place + 1)) (mapped page_from olds))
+    ∙ ap (λ rest. some (number_at new) ∷ rest)
+        (rewritten (λ place. writes (place + 1)) olds news rest λ place bytes there long.
+          ap writes omega ∙ is (suc place) bytes there long)
+
+-- What the image has at a place, in the model's words
+has_page : (image : Image) (place : ℕ) (bytes : List ℕ)
+    → look place image.pages ≡ some bytes
+    → length bytes ≡ page_size
+    → page_in image place ≡ number_at bytes
+has_page image place bytes there long = rw there (fun_ext λ i. by_test i (ltb i page_size) refl)
+  where
+    by_test : (i : ℕ) (test : Bool) → ltb i page_size ≡ test → cond test (number_at bytes i) 0 ≡ number_at bytes i
+    by_test _ true _ = refl
+    by_test i false is =
+        let more : page_size ≤ i = grind only is in
+        sym (past bytes i (subst (λ long. long ≤ i) (sym long) more))
+
+-- ## The turn that it is
+
+mod _ (old new : Held)
+    (same_process : new.process ≡ old.process)
+    (long : length new.registers ≡ 1024)
+    (follows : Follows old.memory new.memory)
+    (can : CanRun old) where
+  before : image_of (kept_of old).registers (kept_of old).memory ≡ image_held old
+  before = ap (λ pages. record { registers = listed 128 (word_in old.registers); pages = pages })
+      (sym (same_pages old.memory new.memory follows))
+
+  is_this : are_same_images (image_of (kept_of old).registers (kept_of old).memory) (image_held old) ≡ true
+  is_this =
+      ap (λ image. are_same_images image (image_held old)) before
+      ∙ rw (always_same (listed 128 (word_in old.registers)), pages_same old.memory) refl
+
+  awake : is_held x86 old.process.guard (word_in old.registers) ≡ false
+  awake = ap (λ runs. runs && is_held x86 old.process.guard (word_in old.registers)) (sym can.0.0) ∙ can.1
+
+  registers : registers_in (image_held new) ≡ word_in new.registers
+  registers = fun_ext λ i. rw (in_listed 128 (word_in new.registers) i) (by_test i (ltb i 128) refl)
+    where
+      by_test : (i : ℕ) (test : Bool) → ltb i 128 ≡ test
+          → cond test (cond test (word_in new.registers i) 0) 0 ≡ word_in new.registers i
+      by_test _ true _ = refl
+      by_test i false is =
+          let more : 128 ≤ i = grind only is in
+          sym (same_word new.registers (replicate 0 0) i 0 (λ b _.
+              past new.registers (8 * i + b) (omega (more, long)) ∙ sym (all_zero 0 (8 * 0 + b)))
+            ∙ zero_word 0 0)
+
+  memory : rewrite (cpu x86) (page_in (image_held new)) (kept_of old).memory ≡ (kept_of new).memory
+  memory = rewritten (page_in (image_held new)) old.memory new.memory follows (has_page (image_held new))
+
+  pub takes : TakesRun old new
+  takes =
+      (rw (can.0.1, can.0.0, awake, can.2, is_this)
+          ((λ i. some (record {
+              process = record old.process { is_running = sym can.0.0 i; closing = sym can.0.1 i };
+              registers = registers i;
+              memory = memory i;
+            }, Beside.nobody))
+            ∙ ap (λ process. some (record { process = process; registers = _; memory = _ }, Beside.nobody))
+                (sym same_process)),
+        rw (can.0.1, can.0.0, awake, can.2, is_this) refl)
+
+-- ## The pages that it lends
+
+abbrev pub Entry : Type 0
+Entry = Option (MutValue (MutValue Types.kept-Page))
+
+abbrev pub AllTheirs : List Entry → List Lent → Type 0
+AllTheirs [] [] = Unit
+AllTheirs (page ∷ pages) (bytes ∷ rest) = AreItsBytes page bytes × AllTheirs pages rest
+AllTheirs _ _ = ⊥
+
+abbrev pub old_of : Entry → Option (List ℕ)
+old_of it = on_some (λ page. page.old.bytes.old) (on_some (λ it. it.old) it)
+
+abbrev pub new_of : Entry → Option (List ℕ)
+new_of it = on_some (λ page. page.old.bytes.old) (on_some (λ it. it.new) it)
+
+record Lends (page : Entry) (lent : Lent) : Type 0 where
+  before : map_option (λ it. it.old) lent ≡ old_of page
+  after : map_option (λ it. it.new) lent ≡ new_of page
+  follows : OneFollows (old_of page) (new_of page)
+
+one_lent : (page : Entry) (lent : Lent) → AreItsBytes page lent → IsWhole lent → Lends page lent
+one_lent page none is _ = rw is record { before = refl; after = refl; follows = tt }
+one_lent page (some bytes) (it, is, old, long, new) whole =
+    rw is record {
+      before = ap some old;
+      after = ap some (sym new);
+      follows = (ap length (sym old) ∙ long, ap length new ∙ whole);
+    }
+
+pub record AllLent (them : List Entry) (lent : List Lent) : Type 0 where
+  pub before : map (map_option λ it. it.old) lent ≡ bytes_in (mapped (λ it. it.old) them)
+  pub after : map (map_option λ it. it.new) lent ≡ bytes_in (mapped (λ it. it.new) them)
+  pub follows : Follows (bytes_in (mapped (λ it. it.old) them)) (bytes_in (mapped (λ it. it.new) them))
+
+pub all_lent : (them : List Entry) (lent : List Lent) → AllTheirs them lent → AreWhole lent → AllLent them lent
+all_lent [] [] _ _ = record { before = refl; after = refl; follows = tt }
+all_lent [] (_ ∷ _) never _ = absurd never
+all_lent (_ ∷ _) [] never _ = absurd never
+all_lent (page ∷ them) (bytes ∷ lent) (is, are) (whole, wholes) =
+    let one = one_lent page bytes is whole in
+    let rest = all_lent them lent are wholes in
+    record {
+      before = λ i. one.before i ∷ rest.before i;
+      after = λ i. one.after i ∷ rest.after i;
+      follows = (one.follows, rest.follows);
+    }

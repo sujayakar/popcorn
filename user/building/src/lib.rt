@@ -9,8 +9,6 @@
 
 ghost { from Rattle.user_building.specs.Building use DoesAs };
 ghost { from Rattle.user_building.specs.Internal use AreObjects, AreStubs };
-ghost { use Rattle.user_linked.specs.Program };
-ghost { from Prim.Native.Nat use ◌<◌, ◌^◌, ◌≤◌ };
 ghost { from RattleLemmas.Results use IfOk };
 
 mod blank;
@@ -20,13 +18,8 @@ use bare_object::BareObject;
 use object::Object;
 use pool::Pool;
 
-/// Where a process's pages begin.
-const MEMORY: u32 = 0x802_0000;
-
-const PAGE: u32 = 4096;
-
-/// A process has a table of this many pages.
-pub const MOST_PAGES: u32 = 16;
+/// Where the stack starts: 16 bytes below the end of a process's page.
+const STACK_TOP: u32 = 0x820_0000 - 16;
 
 /// What a function may use before it looks for more room, and the 16 bytes that the stack starts below.
 const RESERVE: u32 = 4112 + 16;
@@ -38,69 +31,54 @@ const TABLE_BYTES: u64 = 4096;
 pub enum Error {
     Object(bare_object::Error),
     Image(image::Error),
-    /// A process has from 1 to 16 pages.
-    WrongPages,
     /// A process has only one thread.
     StartsThreads,
-    /// A process's own pages are blank, so for now each variable has to start as zeros.
+    /// The linker takes only code and constants from the file, so for now each variable has to start as zeros.
     HasInitialValues,
 }
 
-/// The process allocates `pages` pages before it runs `main`. They hold its variables and its stack.
-pub fn build<level l>(program: &BareObject, pages: u32, pool: &Pool) -> Result<Vec<u8>, Error>
+/// The program's variables and its stack get what is left of the process's page, behind its code.
+pub fn build<level l>(program: &BareObject, pool: &Pool) -> Result<Vec<u8>, Error>
 where
     l >= 1,
     logic l
     ensures { IfOk result (DoesAs program.now) }
 {
-    if pages == 0 || pages > MOST_PAGES {
-        return Err(Error::WrongPages);
-    }
     if program.starts_threads() {
         return Err(Error::StartsThreads);
     }
-    let numbered = objects(program, &image::Front::numbers(), pages)?;
+    let numbered = objects(program, &image::Front::numbers())?;
     let front = match image::front(&numbered, pool) {
         Ok(front) => front,
         Err(error) => return Err(Error::Image(error)),
     };
-    let all = objects(program, &front.words(), pages)?;
+    let all = objects(program, &front.words())?;
     if !blank::start_blank(&all) {
         return Err(Error::HasInitialValues);
     }
-    match image::link(&all, (top_of(pages) - RESERVE) as u64, pool) {
+    match image::link(&all, (STACK_TOP - RESERVE) as u64, pool) {
         Ok(piece) => Ok(piece),
         Err(error) => Err(Error::Image(error)),
     }
 }
 
 /// With `front` as the constant that the process starts in. It is the first of all that has to be in memory.
-fn objects(program: &BareObject, front: &[u32], pages: u32) -> Result<Vec<Object>, Error>
-    requires { (1 ≤ pages) × (pages ≤ 16) }
-    ensures { IfOk result (AreObjects program.now pages) }
+fn objects(program: &BareObject, front: &[u32]) -> Result<Vec<Object>, Error>
+    ensures { IfOk result (AreObjects program.now) }
 {
     let mut more = Vec::new();
     more.push(front::definition(front));
-    match program.with(stubs(program, pages, top_of(pages)), more) {
+    match program.with(stubs(program), more) {
         Ok(all) => Ok(all),
         Err(error) => Err(Error::Object(error)),
     }
 }
 
-/// Where the stack starts.
-fn top_of(pages: u32) -> u32
-    requires { pages ≤ 16 }
-    ensures { result ≡ Program.top_of pages }
-{
-    MEMORY + PAGE * pages - 16
-}
-
-fn stubs(program: &BareObject, pages: u32, top: u32) -> Object
-    requires { (pages ≤ 16) × (top < 2 ^ 31) }
-    ensures { AreStubs program.now.main pages top result }
+fn stubs(program: &BareObject) -> Object
+    ensures { AreStubs program.now.main result }
 {
     let reserve = tables::stack_reserve() as i32;
-    user_stubs::object(program.main(), pages as i32, top as i32, TABLE_BYTES, reserve)
+    user_stubs::object(program.main(), STACK_TOP as i32, TABLE_BYTES, reserve)
 }
 
 /// What to print.
@@ -108,7 +86,6 @@ pub fn describe(error: &Error) -> String {
     match error {
         Error::Object(error) => bare_object::describe(error),
         Error::Image(error) => image::describe(error),
-        Error::WrongPages => String::from("a process has from 1 to 16 pages"),
         Error::StartsThreads => String::from("the program may start a thread, and a process has only one"),
         Error::HasInitialValues => String::from(
             "the program has a variable that starts as something other than zeros, or a constant with pointers. \

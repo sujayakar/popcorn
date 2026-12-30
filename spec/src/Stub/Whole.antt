@@ -1,0 +1,548 @@
+-- `fxsave64` replaced by one store of the whole area.
+
+use Microkernel.Stub.Among
+from Microkernel.Stub.Checks use Fixed, Writes, anywhere, within
+from Microkernel.Stub.Evaluate use Mem, is_low, is_ordinary, none_of, overlay, spared_byte
+from Microkernel.Stub.Places use is_place_byte
+from Microkernel.Stub.Good use Ends, Goes
+use Microkernel.Stub.Laid
+use Microkernel.Stub.Pushes
+use Microkernel.Stub.Reads
+from Microkernel.Stub.Refines use same_bind
+use Microkernel.Stub.Offers
+from Microkernel.Stub.Offers use Finds-it, Gives, Offers, offers
+from Microkernel.Stub.Saving use area, here, kernel
+use Microkernel.Stub.Spelled
+from Microkernel.Stub.Spelled use Holds, fits_in, spelled
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Bytes, Bytes-loc, Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Base.Size use Size16Up, Size32Up
+from X86.Config.Choice use Choice
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Config.Config use CpuModel
+from X86.Init use if◌then◌else◌, ◌#◌, ◌==◌, ◌&&&◌, ~~~◌, !◌, ◌!=◌, eqBits
+use X86.State.X87
+from X86.State.Segment use CodeSize, SegmentKind, ring0
+from std.Option use none, some
+from X86.Proofs.Basics use eq_of_beq
+use X86.Insn.Xsave.Area
+from X86.Insn.Xsave.Area use AreaWrite, savedRegs
+use X86.Insn.Xsave.Fields
+from X86.Insn.Xsave.Fields use XsaveComponent, XsaveComponent-fields, XsaveField, XsaveView, XsaveView-looseFields
+use X86.Insn.Xsave.StateInstr
+from X86.Syntax.System use StateInstr
+from X86.Machine.Memory use StoreKind
+from X86.State.Interrupt use Exception
+from X86.Insn.Xsave.StateInstr use legacyFields, touchLegacy
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Msr.Masks use high32
+from X86.Msr.XsaveOffsets use XsaveFormat, tileDataOnly
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌
+from X86.State.Mode use Mode
+from X86.State.Regs use Regs, Seg
+use X86.State.Tiles
+from X86.State.Translation use Access, AccessKind, Privilege
+use X86.Std.List
+from X86.Std.List use ◌∈◌, range'
+from X86.Syntax.Operand use AddrOrigin, Address
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What is stored
+
+abbrev view : CpuModel → XsaveView
+view cpu = record { cpu = cpu; mode = Mode.long64; pointers = Size32Up.b64; format = XsaveFormat.standard }
+
+unfoldable pub fields : CpuModel → List XsaveField
+fields cpu =
+    X86.Std.List.flatMap (XsaveComponent-fields (view cpu)) [ XsaveComponent.x87, XsaveComponent.sse ]
+    ++ XsaveView-looseFields (view cpu) [ XsaveComponent.sse ]
+
+pub fields_fit : (cpu : CpuModel) → fits_in (fields cpu) ≡ true
+unfolding X86.Proofs.Unfold.all fields
+fields_fit cpu = refl
+
+-- The registers as they are saved: `hidden` forgets the last x87 instruction's pointers, and `cut` half of one.
+unfoldable pub shown : (hidden cut : Bool) → Regs → Regs
+shown hidden cut r =
+    let blank = record r.x87 {
+      lastOpcode = 0 # 11;
+      lastIp = 0 # 64;
+      lastData = 0 # 64;
+      lastCs = 0 # 16;
+      lastDs = 0 # 16;
+    } in
+    let whole = if cut then record r.x87 { lastData = r.x87.lastData &&& ~~~ high32 } else r.x87 in
+    record r {
+      x87 = if hidden then blank else whole;
+      tiles =
+        if Bits.subsetOf tileDataOnly r.xfd
+        then Tiles.withConfig Tiles.initial (Tiles.config r.tiles)
+        else r.tiles;
+    }
+
+mod _ (env : Env) (a b : Bool) (r0 : Regs) where
+  abbrev r : Regs
+  r = kernel a b r0
+
+  pub legacy : Finds-it env r (legacyFields Size32Up.b64 here) (fields env.cpu)
+  unfolding X86.Proofs.Unfold.all fields
+  legacy = offers (fields env.cpu, r) (legacyFields Size32Up.b64 here env r) refl
+
+  touched : Finds-it env r (touchLegacy here AccessKind.write) tt
+  unfolding X86.Proofs.Unfold.all
+  touched = offers (tt, r) (touchLegacy here AccessKind.write env r) refl
+
+  saved : Gives env r savedRegs (λ r'. (hidden cut : Bool) × r' ≡ shown hidden cut r)
+  unfolding X86.Proofs.Unfold.all shown
+  saved = go (r.x87.lastData &&& high32 != 0 # 64)
+    where
+      hidden : Bool
+      hidden = CpuModel-hasQuirk env.cpu Quirk.x87PointersNeedException && ! X87.pending r.x87
+
+      go : (b : Bool) → Offers (λ (x : Regs × Regs). (x.1 ≡ r) × ((hidden cut : Bool) × x.0 ≡ shown hidden cut r))
+          (Prog.bind (Sem.showsIf Choice.dataPointerCut b env r) λ x. Prog.ret (shown hidden x.0 r, x.1))
+      go true = λ cut. (refl, (hidden, cut, refl))
+      go false = (refl, (hidden, false, refl))
+
+-- ## One store
+
+-- What the model leaves open
+pub record Chosen : Type 0 where
+  pub hidden : Bool
+  pub cut : Bool
+  pub rest : ℕ → Bits 8
+
+-- The byte of the first field that has it, or else `rest`
+unfoldable pub spell : List XsaveField → Regs → (ℕ → Bits 8) → ℕ → Bits 8
+spell [] r rest j = rest j
+spell (c ∷ cs) r rest j =
+    if leb c.offset j && ltb j (c.offset + c.used) then Bits.lane (c.get r) 8 (j - c.offset) else spell cs r rest j
+
+unfoldable pub byte : Chosen → CpuModel → Regs → ℕ → Bits 8
+byte c cpu r j = spell (fields cpu) (shown c.hidden c.cut r) c.rest j
+
+abbrev pub stored : Chosen → CpuModel → Regs → Bytes
+stored c cpu r = X86.Std.List.map (λ j. (area + j, byte c cpu r j)) (range' 0 416)
+
+spell_same : (cs : List XsaveField) (r : Regs) (g : ℕ → Bits 8)
+    → ((c : XsaveField) → c ∈ cs → (j : ℕ) → j < c.used → g (c.offset + j) ≡ Bits.lane (c.get r) 8 j)
+    → (j : ℕ) → spell cs r g j ≡ g j
+unfolding spell
+spell_same [] r g h j = refl
+spell_same (c ∷ cs) r g h j = go (leb c.offset j && ltb j (c.offset + c.used)) refl
+    (spell_same cs r g (λ c there. h c (◌∈◌.tail there)) j)
+  where
+    go : (b : Bool) → (leb c.offset j && ltb j (c.offset + c.used)) ≡ b
+        → spell cs r g j ≡ g j
+        → (if b then Bits.lane (c.get r) 8 (j - c.offset) else spell cs r g j) ≡ g j
+    go true e _ =
+        let above : c.offset ≤ j = grind_qf in
+        let below : j < c.offset + c.used = grind_qf in
+        let back : c.offset + (j - c.offset) ≡ j = omega in
+        sym (h c ◌∈◌.head (j - c.offset) omega) ∙ ap g back
+    go false e rest = rest
+
+-- The instruction and the registers are those of the kernel's.
+abbrev pub is_code64 : SegmentKind → Bool
+is_code64 (SegmentKind.codeSegment CodeSize.code64 _ _) = true
+is_code64 _ = false
+
+abbrev pub is_kernel : Regs → Bool
+is_kernel r =
+    r.cr0.pe && ! r.cr0.am && ! r.cr3.lamU57 && ! r.cr3.lamU48 && r.cr4.osfxsr && ! r.cr4.lamSup && ! r.cr4.lass
+    && ! r.cr4.la57 && r.efer.lma && ! r.efer.ffxsr && ! r.efer.uaie && is_code64 r.cs.kind && ! r.systemFlags.vm
+    && r.cpl == ring0
+
+abbrev pub is_origin : AddrOrigin → Bool
+is_origin (AddrOrigin.regs none none) = true
+is_origin _ = false
+
+abbrev pub is_here : Size32Up → Address → Bool
+is_here p a =
+    elim p [ Size32Up.b64 ↦ true | _ ↦ false ] && elim a.seg [ Seg.ds ↦ true | _ ↦ false ] && is_origin a.origin
+    && elim a.addressSize [ Size16Up.b64 ↦ true | _ ↦ false ] && a.disp == 0x600200 # 64
+
+pub kernel_is : (r : Regs) → is_kernel r ≡ true → (a b : Bool) × r ≡ kernel a b r
+kernel_is r h =
+    let k = code_is r.cs.kind grind_qf in
+    let pe : r.cr0.pe ≡ true = grind_qf in
+    let am : r.cr0.am ≡ false = grind_qf in
+    let u57 : r.cr3.lamU57 ≡ false = grind_qf in
+    let u48 : r.cr3.lamU48 ≡ false = grind_qf in
+    let fx : r.cr4.osfxsr ≡ true = grind_qf in
+    let sup : r.cr4.lamSup ≡ false = grind_qf in
+    let lass : r.cr4.lass ≡ false = grind_qf in
+    let la57 : r.cr4.la57 ≡ false = grind_qf in
+    let lma : r.efer.lma ≡ true = grind_qf in
+    let ff : r.efer.ffxsr ≡ false = grind_qf in
+    let uaie : r.efer.uaie ≡ false = grind_qf in
+    let vm : r.systemFlags.vm ≡ false = grind_qf in
+    let cpl : r.cpl ≡ ring0 = eq_of_beq r.cpl ring0 grind_qf in
+    (k.0, k.1, λ i. record r {
+      cr0.pe = pe i;
+      cr0.am = am i;
+      cr3.lamU57 = u57 i;
+      cr3.lamU48 = u48 i;
+      cr4.osfxsr = fx i;
+      cr4.lamSup = sup i;
+      cr4.lass = lass i;
+      cr4.la57 = la57 i;
+      efer.lma = lma i;
+      efer.ffxsr = ff i;
+      efer.uaie = uaie i;
+      cs.kind = k.2 i;
+      systemFlags.vm = vm i;
+      cpl = cpl i;
+    })
+  where
+    code_is : (k : SegmentKind) → is_code64 k ≡ true
+        → (a b : Bool) × k ≡ SegmentKind.codeSegment CodeSize.code64 a b
+    code_is (SegmentKind.codeSegment CodeSize.code64 a b) h = (a, b, refl)
+    code_is (SegmentKind.codeSegment CodeSize.code16 a b) h = absurd (false≢true h)
+    code_is (SegmentKind.codeSegment CodeSize.code32 a b) h = absurd (false≢true h)
+    code_is (SegmentKind.codeSegment CodeSize.reserved a b) h = absurd (false≢true h)
+    code_is SegmentKind.unusable h = absurd (false≢true h)
+    code_is (SegmentKind.dataSegment _ _ _) h = absurd (false≢true h)
+
+pub here_is : (p : Size32Up) (a : Address) → is_here p a ≡ true → (p ≡ Size32Up.b64) × a ≡ here
+here_is p a h =
+    let seg = seg_is a.seg grind_qf in
+    let origin = origin_is a.origin grind_qf in
+    let size = size_is a.addressSize grind_qf in
+    let disp : a.disp ≡ 0x600200 # 64 = eq_of_beq a.disp (0x600200 # 64) grind_qf in
+    (pointers p grind_qf, λ i. record { seg = seg i; origin = origin i; disp = disp i; addressSize = size i })
+  where
+    pointers : (p : Size32Up) → elim p [ Size32Up.b64 ↦ true | _ ↦ false ] ≡ true → p ≡ Size32Up.b64
+    pointers Size32Up.b64 h = refl
+    pointers Size32Up.b32 h = absurd (false≢true h)
+
+    seg_is : (s : Seg) → elim s [ Seg.ds ↦ true | _ ↦ false ] ≡ true → s ≡ Seg.ds
+    seg_is Seg.ds h = refl
+    seg_is Seg.es h = absurd (false≢true h)
+    seg_is Seg.cs h = absurd (false≢true h)
+    seg_is Seg.ss h = absurd (false≢true h)
+    seg_is Seg.fs h = absurd (false≢true h)
+    seg_is Seg.gs h = absurd (false≢true h)
+
+    size_is : (s : Size16Up) → elim s [ Size16Up.b64 ↦ true | _ ↦ false ] ≡ true → s ≡ Size16Up.b64
+    size_is Size16Up.b64 h = refl
+    size_is Size16Up.b16 h = absurd (false≢true h)
+    size_is Size16Up.b32 h = absurd (false≢true h)
+
+    origin_is : (o : AddrOrigin) → is_origin o ≡ true → o ≡ AddrOrigin.regs none none
+    origin_is AddrOrigin.rip h = absurd (false≢true h)
+    origin_is (AddrOrigin.regs none none) h = refl
+    origin_is (AddrOrigin.regs none (some _)) h = absurd (false≢true h)
+    origin_is (AddrOrigin.regs (some _) _) h = absurd (false≢true h)
+
+-- ## Memory afterwards
+
+-- `g` in the area, and all else as in `m`
+pub laid : (ℕ → Bits 8) → Mem → Mem
+laid g m a = if leb area a && ltb a (area + 416) then g (a - area) else m a
+
+laid_in : (g : ℕ → Bits 8) (m : Mem) (j : ℕ) → j < 416 → laid g m (area + j) ≡ g j
+unfolding laid
+laid_in g m j l =
+    let a : leb area (area + j) ≡ true = grind_qf in
+    let b : ltb (area + j) (area + 416) ≡ true = grind_qf in
+    let c : area + j - area ≡ j = omega in
+    rw (a, b) (ap g c)
+
+laid_out : (g : ℕ → Bits 8) (m : Mem) (a : ℕ) → (a < area) ⊎ (area + 416 ≤ a) → laid g m a ≡ m a
+unfolding laid
+laid_out g m a (inl h) = let e : leb area a ≡ false = grind_qf in rw e refl
+laid_out g m a (inr h) = let e : ltb a (area + 416) ≡ false = grind_qf in rw e (neither (leb area a))
+  where
+    neither : (b : Bool) → (if b && false then g (a - area) else m a) ≡ m a
+    neither true = refl
+    neither false = refl
+
+sides : (a : ℕ) → (a < area) ⊎ ((area + 416 ≤ a) ⊎ (area ≤ a × a < area + 416))
+sides a = go (ltb a area) (ltb a (area + 416)) refl refl
+  where
+    go : (b c : Bool) → ltb a area ≡ b → ltb a (area + 416) ≡ c
+        → (a < area) ⊎ ((area + 416 ≤ a) ⊎ (area ≤ a × a < area + 416))
+    go true _ e _ = inl grind_qf
+    go false false e e' = inr (inl grind_qf)
+    go false true e e' = inr (inr (grind_qf, grind_qf))
+
+mod _ (fixed : PAddr → Bool) (g f : ℕ → Bits 8) (m : Mem) (same : (j : ℕ) → f j ≡ g j) where
+  abbrev bytes : ℕ → ℕ → Bytes
+  bytes s n = X86.Std.List.map (λ j. (area + j, f j)) (range' s n)
+
+  are_part : (s n : ℕ) → s + n ≤ 416 → Pushes.is_part fixed (laid g m) (bytes s n)
+  are_part s zero h = tt
+  are_part s (suc n) h = (same s ∙ sym (laid_in g m s omega), are_part (suc s) n omega)
+
+  has_place : (s n a : ℕ) → area + s ≤ a → a < area + s + n → a ∈ Bytes-loc (bytes s n)
+  unfolding Bytes-loc
+  has_place s zero a above below = absurd (nope above below)
+    where
+      nope : area + s ≤ a → a < area + s + 0 → ⊥
+      nope above below = omega
+  has_place s (suc n) a above below = go (eqb a (area + s)) refl (has_place (suc s) n a)
+    where
+      go : (b : Bool) → eqb a (area + s) ≡ b
+          → (area + suc s ≤ a → a < area + suc s + n → a ∈ Bytes-loc (bytes (suc s) n))
+          → a ∈ Bytes-loc (bytes s (suc n))
+      go true e _ = let e : area + s ≡ a = grind_qf in subst (λ a. a ∈ Bytes-loc (bytes s (suc n))) e ◌∈◌.head
+      go false e rest = ◌∈◌.tail (rest (let ne : a ≢ area + s = grind_qf in omega) omega)
+
+  are_free : (s n : ℕ) → none_of fixed (bytes s n) ≡ true → (j : ℕ) → s ≤ j → j < s + n → fixed (area + j) ≡ false
+  are_free s zero h j above below = absurd (nope above below)
+    where
+      nope : s ≤ j → j < s + 0 → ⊥
+      nope above below = omega
+  are_free s (suc n) h j above below = go (eqb j s) refl (are_free (suc s) n grind_qf j)
+    where
+      first : fixed (area + s) ≡ false
+      first = (spared_byte (fixed (area + s)) (area + s, f s) grind_qf).0
+
+      go : (b : Bool) → eqb j s ≡ b → (suc s ≤ j → j < suc s + n → fixed (area + j) ≡ false) → fixed (area + j) ≡ false
+      go true e _ = let e : s ≡ j = grind_qf in subst (λ j. fixed (area + j) ≡ false) e first
+      go false e rest = rest (let ne : j ≢ s = grind_qf in omega) omega
+
+  is_laid : overlay (bytes 0 416) m ≡ laid g m
+  is_laid = λ i a. there a i
+    where
+      go : (a : ℕ) → (a < area) ⊎ ((area + 416 ≤ a) ⊎ (area ≤ a × a < area + 416))
+          → (a ∈ Bytes-loc (bytes 0 416)) ⊎ (m a ≡ laid g m a)
+      go a (inl h) = inr (sym (laid_out g m a (inl h)))
+      go a (inr (inl h)) = inr (sym (laid_out g m a (inr h)))
+      go a (inr (inr h)) = inl (has_place 0 416 a omega omega)
+
+      there : (a : ℕ) → overlay (bytes 0 416) m a ≡ laid g m a
+      there a = Pushes.stays_right fixed (laid g m) (bytes 0 416) m a (are_part 0 416 omega) (go a (sides a))
+
+-- What stands for the instruction
+abbrev pub access : Access
+access = record { kind = AccessKind.write; privilege = Privilege.supervisor false; width = Size32Up.b64 }
+
+nothing_there : (is_ordinary access && is_low (0 # 64)) ≡ false
+unfolding X86.Proofs.Unfold.all
+nothing_there = refl
+
+abbrev pub at_once : Chosen → CpuModel → Size32Up → Address → Regs → Prog (Unit {0} × Regs)
+at_once c cpu p a r =
+    Prog.ask (Req.translate (if is_here p a && is_kernel r then 0x600200 # 64 else 0 # 64) access) λ _.
+      Prog.ask (Req.store StoreKind.plain (stored c cpu r)) λ _. Prog.ret (tt, r)
+
+byte_same : (c : Chosen) (cpu : CpuModel) (r : Regs)
+    → ((d : XsaveField) → d ∈ fields cpu → (j : ℕ) → j < d.used
+        → c.rest (d.offset + j) ≡ Bits.lane (d.get (shown c.hidden c.cut r)) 8 j)
+    → (j : ℕ) → byte c cpu r j ≡ c.rest j
+unfolding byte
+byte_same c cpu r h j = spell_same (fields cpu) (shown c.hidden c.cut r) c.rest h j
+
+-- Only these registers matter.
+pub stored_of : (c : Chosen) (cpu : CpuModel) (r x : Regs)
+    → stored c cpu (record x { x87 = r.x87; mxcsr = r.mxcsr; vec = r.vec }) ≡ stored c cpu r
+unfolding X86.Proofs.Unfold.all fields shown byte spell
+stored_of c cpu r x = refl
+
+pub byte_of : (c : Chosen) (cpu : CpuModel) (r x : Regs) (j : ℕ)
+    → byte c cpu (record x { x87 = r.x87; mxcsr = r.mxcsr; vec = r.vec }) j ≡ byte c cpu r j
+unfolding X86.Proofs.Unfold.all fields shown byte spell
+byte_of c cpu r x j = refl
+
+mod _ (fixed : PAddr → Bool) (after : Mem) where
+  in_range : (s n a : ℕ) → s ≤ a → a < s + n → a ∈ range' s n
+  in_range s zero a above below = absurd (nope above below)
+    where
+      nope : s ≤ a → a < s + 0 → ⊥
+      nope above below = omega
+  in_range s (suc n) a above below = go (eqb a s) refl (in_range (suc s) n a)
+    where
+      go : (b : Bool) → eqb a s ≡ b → (suc s ≤ a → a < suc s + n → a ∈ range' (suc s) n) → a ∈ range' s (suc n)
+      go true e _ = let e : s ≡ a = grind_qf in subst (λ a. a ∈ range' s (suc n)) e ◌∈◌.head
+      go false e rest = ◌∈◌.tail (rest (let ne : a ≢ s = grind_qf in omega) omega)
+
+  among_places : (ws : List AreaWrite) (w : AreaWrite) → w ∈ ws → (j : ℕ) → w.offset ≤ j → j < w.offset + w.bytes
+      → area + j ∈ Pushes.all_of_them fixed after (X86.Std.List.map (λ (w : AreaWrite). range' (area + w.offset) w.bytes) ws)
+  among_places (w ∷ ws) w' ◌∈◌.head j above below =
+      Pushes.in_left fixed after (range' (area + w.offset) w.bytes) _ (area + j) (in_range (area + w.offset) w.bytes (area + j) omega omega)
+  among_places (w ∷ ws) w' (◌∈◌.tail there) j above below =
+      Pushes.in_right fixed after (range' (area + w.offset) w.bytes) _ (area + j) (among_places ws w' there j above below)
+  among_places [] w never j above below = elim never [ ]
+
+abbrev pub any_way : Chosen
+any_way = record { hidden = false; cut = false; rest = λ _. 0 # 8 }
+
+mod _ (calm plain : Regs → Regs) (fixed : PAddr → Bool) (env : Env) where
+  abbrev goes : {A : Type 0} (E : Exception → Ends) (K : A → Ends) (r : Regs) (m : Mem) → Prog A → Type 0
+  goes = Goes calm plain fixed
+
+  -- A part that only finds something, and then the rest
+  goes_then : {A B : Type 0} (E : Exception → Ends) (K : B → Ends) (Q : A → Type 0) (k : A → Prog B) (rs : Regs) (m : Mem)
+      → ((x : A) → Q x → goes E K rs m (k x))
+      → (p : Prog A) → Offers Q p
+      → goes E K rs m (Prog.bind p k)
+  goes_then E K Q k rs m rest p h =
+      subst (λ T. T) (sym (same_bind calm plain fixed E K k p rs m))
+        (Reads.reads_goes Reads.anything calm plain fixed E (λ x r m. goes E K r m (k x)) rs m (λ _. tt) Q rest p
+          (Offers.to_reads Q Reads.anything p h))
+
+  mod _ (E : Exception → Ends) (K : Chosen → Unit {0} × Regs → Ends) (rs : Regs) (m : Mem) (a b : Bool) (r0 : Regs) where
+    abbrev k : Regs
+    k = kernel a b r0
+
+    abbrev One : Unit {0} × Regs → Ends
+    One x r m = (c : Chosen) × K c x r m
+
+    stores : ((c : Chosen) → (none_of fixed (stored c env.cpu k) ≡ true) × K c (tt, k) rs (overlay (stored c env.cpu k) m))
+        → goes E One rs m (StateInstr.run (StateInstr.fxsave Size32Up.b64 here) env k)
+    unfolding StateInstr.run ◌>>=◌
+    stores h =
+        goes_then E One (◌≡ (fields env.cpu, k)) (λ x. with_fields x.0 env x.1) rs m
+          (λ x e. subst (λ x. goes E One rs m (with_fields x.0 env x.1)) (sym e) touching) _ (legacy env a b r0)
+      where
+        last : List AreaWrite → Sem Unit
+        last ws = X86.Insn.Xsave.Area.writeArea Choice.accessesReorder here ws
+
+        with_saved : List XsaveField → Regs → Sem Unit
+        with_saved cs r' = ◌>>=◌ (X86.Insn.Xsave.Area.fieldWrites r' cs) last
+
+        with_fields : List XsaveField → Sem Unit
+        with_fields cs = ◌>>=◌ (touchLegacy here AccessKind.write) λ _. ◌>>=◌ savedRegs (with_saved cs)
+
+        old : ℕ → Bits 8
+        old j = m (area + j)
+
+        writing : (hidden cut : Bool) (g : ℕ → Bits 8) (ws : List AreaWrite)
+            → Holds old (shown hidden cut k) (fields env.cpu) g ws
+            → goes E One rs m (last ws env k)
+        writing hidden cut g ws all =
+            Pushes.writes_goes fixed (laid g m) calm plain E One rs (◌≡ (tt, k))
+              (λ x e. subst (λ x. One x rs (laid g m)) (sym e) (c, subst (K c (tt, k) rs) laid_so (h c).1))
+              (last ws env k) places m
+              (Laid.written fixed (laid g m) g (λ j l. (are_free fixed g now m same 0 416 (h c).0 j omega omega, apart j l))
+                (laid_in g m) env a b r0 Choice.accessesReorder ws all.parts)
+              λ a. pending a (sides a)
+          where
+            c : Chosen
+            c = record { hidden = hidden; cut = cut; rest = g }
+
+            now : ℕ → Bits 8
+            now = byte c env.cpu k
+
+            same : (j : ℕ) → now j ≡ g j
+            same = byte_same c env.cpu k all.values
+
+            laid_so : overlay (stored c env.cpu k) m ≡ laid g m
+            laid_so = is_laid fixed g now m same
+
+            places : Loc
+            places = Pushes.all_of_them fixed (laid g m) (X86.Std.List.map (λ w. range' (area + w.offset) w.bytes) ws)
+
+            apart : (j : ℕ) → j < 416 → is_place_byte (area + j) ≡ false
+            apart j l = grind_qf
+
+            pending : (a : ℕ) → (a < area) ⊎ ((area + 416 ≤ a) ⊎ (area ≤ a × a < area + 416))
+                → (a ∈ places) ⊎ (m a ≡ laid g m a)
+            pending a (inl h) = inr (sym (laid_out g m a (inl h)))
+            pending a (inr (inl h)) = inr (sym (laid_out g m a (inr h)))
+            pending a (inr (inr h)) =
+                let e : area + (a - area) ≡ a = omega in
+                subst (λ a. (a ∈ places) ⊎ (m a ≡ laid g m a)) e (elim (all.covers (a - area)) [
+                  | inl w ↦ inl (among_places fixed (laid g m) ws w.0 w.1 (a - area) w.2.0 w.2.1)
+                  | inr old ↦ inr (sym (laid_in g m (a - area) omega ∙ old))
+                ])
+
+        saving : goes E One rs m (◌>>=◌ savedRegs (with_saved (fields env.cpu)) env k)
+        saving =
+            goes_then E One (λ x. (x.1 ≡ k) × ((hidden cut : Bool) × x.0 ≡ shown hidden cut k))
+              (λ x. with_saved (fields env.cpu) x.0 env x.1) rs m
+              (λ x (same, (hidden, cut, e)).
+                subst (λ (x : Regs × Regs). goes E One rs m (with_saved (fields env.cpu) x.0 env x.1)) (λ i. (sym e i, sym same i))
+                  (goes_then E One (λ y. (y.1 ≡ k) × ((g : ℕ → Bits 8) × Holds old (shown hidden cut k) (fields env.cpu) g y.0))
+                    (λ y. last y.0 env y.1) rs m
+                    (λ y (same, (g, all)).
+                      subst (λ s. goes E One rs m (last y.0 env s)) (sym same) (writing hidden cut g y.0 all))
+                    _ (spelled old env k (shown hidden cut k) (fields env.cpu) (fields_fit env.cpu))))
+              _ (saved env a b r0)
+
+        touching : goes E One rs m (with_fields (fields env.cpu) env k)
+        touching =
+            goes_then E One (◌≡ (tt, k)) (λ x. ◌>>=◌ savedRegs (with_saved (fields env.cpu)) env x.1) rs m
+              (λ x e. subst (λ x. goes E One rs m (◌>>=◌ savedRegs (with_saved (fields env.cpu)) env x.1)) (sym e) saving)
+              _ (touched env a b r0)
+
+    whole : (p : Size32Up) (a' : Address)
+        → ((c : Chosen) → goes E (K c) rs m (at_once c env.cpu p a' k))
+        → goes E One rs m (StateInstr.run (StateInstr.fxsave p a') env k)
+    unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+    whole p a' h = go (is_here p a') refl h
+      where
+        any : Chosen
+        any = record { hidden = false; cut = false; rest = λ _. 0 # 8 }
+
+        go : (b : Bool) → is_here p a' ≡ b
+            → ((c : Chosen) → goes E (K c) rs m (
+                Prog.ask (Req.translate (if b && true then 0x600200 # 64 else 0 # 64) access) λ _.
+                  Prog.ask (Req.store StoreKind.plain (stored c env.cpu k)) λ _. Prog.ret (tt, k)))
+            → goes E One rs m (StateInstr.run (StateInstr.fxsave p a') env k)
+        go true e h =
+            let same = here_is p a' e in
+            subst (λ (x : Size32Up × Address). goes E One rs m (StateInstr.run (StateInstr.fxsave x.0 x.1) env k))
+              (λ i. (sym same.0 i, sym same.1 i)) (stores λ c. (h c).1)
+        go false e h = absurd (false≢true (sym nothing_there ∙ (h any).0))
+
+  -- Whatever the registers are, if the part that stands for the instruction can go on, they are the kernel's.
+  pub at_once_all : (p : Size32Up) (a : Address) (r : Regs)
+      → Among.Leads-to calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+          (StateInstr.run (StateInstr.fxsave p a) env r) (λ c. at_once c env.cpu p a r)
+  at_once_all p a r E K rs m _ h = go (is_here p a) (is_kernel r) refl h
+    where
+      go : (here_ kernel_ : Bool) → is_kernel r ≡ kernel_
+          → ((c : Chosen) → goes E (K c) rs m (
+              Prog.ask (Req.translate (if here_ && kernel_ then 0x600200 # 64 else 0 # 64) access) λ _.
+                Prog.ask (Req.store StoreKind.plain (stored c env.cpu r)) λ _. Prog.ret (tt, r)))
+          → goes E (λ x r m. (c : Chosen) × K c x r m) rs m (StateInstr.run (StateInstr.fxsave p a) env r)
+      go _ true e _ =
+          let k = kernel_is r e in
+          subst (λ r. ((c : Chosen) → goes E (K c) rs m (at_once c env.cpu p a r))
+              → goes E (λ x r m. (c : Chosen) × K c x r m) rs m (StateInstr.run (StateInstr.fxsave p a) env r))
+            (sym k.2) (whole E K rs m k.0 k.1 r p a) h
+      go false false e h = absurd (false≢true (sym nothing_there ∙ (h any_way).0))
+      go true false e h = absurd (false≢true (sym nothing_there ∙ (h any_way).0))
+
+  -- In the instruction cycle
+  abbrev pub saves_at_once : Writes → Chosen → StateInstr → Fixed
+  saves_at_once w c i = elim i [
+    | StateInstr.fxsave p a ↦ at_once c env.cpu p a
+    | i ↦ w.state i
+  ]
+
+  pub saves_among : (w : Writes)
+      → ((p : Size32Up) (a : Address)
+          → w.state (StateInstr.fxsave p a) ≡ within env (StateInstr.run (StateInstr.fxsave p a)))
+      → (i : StateInstr)
+      → Among.Among calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt) (anywhere (w.state i))
+          (λ c. anywhere (saves_at_once w c i))
+  saves_among w own (StateInstr.fxsave p a) = record {
+    anywhere = λ r E K rs m _ h.
+      subst (λ f. goes E (λ x r m. (c : Chosen) × K c x r m) rs m (f r)) (sym (own p a))
+        (at_once_all p a r E K rs m tt h);
+  }
+  saves_among w own (StateInstr.fxrstor _ _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own (StateInstr.xsave _ _ _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own (StateInstr.xrstor _ _ _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own StateInstr.xgetbv = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own StateInstr.xsetbv = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own StateInstr.emms = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own (StateInstr.ldmxcsr _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own (StateInstr.stmxcsr _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own (StateInstr.vldmxcsr _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own (StateInstr.vstmxcsr _) = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own StateInstr.vzeroall = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)
+  saves_among w own StateInstr.vzeroupper = Among.among_same calm plain fixed Chosen any_way env (λ _. Unit) (λ _ _ _ _. tt)

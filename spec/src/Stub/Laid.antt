@@ -1,0 +1,155 @@
+-- `fxsave64`: each field of the area is written at its place, in whatever pieces and whatever order.
+
+from Microkernel.Stub.Evaluate use Mem
+use Microkernel.Stub.Fields
+use Microkernel.Stub.Frames
+use Microkernel.Stub.Offers
+from Microkernel.Stub.Offers use Finds-it
+from Microkernel.Stub.Places use is_place_byte
+use Microkernel.Stub.Pushes
+use Microkernel.Stub.Saving
+from Microkernel.Stub.Saving use area, here, kernel
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use if◌then◌else◌, ◌>>>◌
+from X86.Config.Choice use Choice
+use X86.Insn.Xsave.Area
+from X86.Insn.Xsave.Area use AreaWrite
+from X86.Machine.Memory use StoreKind
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Sem.Access
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+use X86.Sem.Sem
+from X86.Sem.Sem use Env, Sem, ◌>>=◌, ◌>>◌
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Std.List use ◌∈◌, range'
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The write puts what the area is to hold.
+pub record Part (g : ℕ → Bits 8) (w : AreaWrite) : Type 0 where
+  pub value : Bits 512
+  pub from_ : ℕ
+  pub performs :
+      w.perform ≡ λ loc. X86.Sem.Access.storeAs Atomicity.bytewise StoreKind.plain loc (value >>> (8 * from_))
+  pub some : 0 < w.bytes
+  pub inside : w.offset + w.bytes ≤ 416
+  pub fits : 8 * (from_ + w.bytes) ≤ 512
+  pub has : (j : ℕ) → j < w.bytes → g (w.offset + j) ≡ Bits.lane value 8 (from_ + j)
+
+mod _ (fixed : PAddr → Bool) (after : Mem) (g : ℕ → Bits 8)
+    (free : Fields.Free fixed after area 416)
+    (is_after : (j : ℕ) → j < 416 → after (area + j) ≡ g j)
+    (env : Env) (a b : Bool) (r0 : Regs) where
+  abbrev r : Regs
+  r = kernel a b r0
+
+  abbrev Writes : {A : Type 0} (loc : Loc) (Q : A → Type 0) → Prog A → Type 0
+  Writes = Pushes.Writes fixed after
+
+  abbrev pub spot : AreaWrite → Loc
+  spot w = range' (area + w.offset) w.bytes
+
+  finds : (w : AreaWrite) → Part g w → Finds-it env r (X86.Insn.Xsave.Area.AreaWrite-locate here w) (spot w)
+  unfolding X86.Insn.Xsave.Area.AreaWrite-locate
+  finds w p = Saving.located env a b r0 true w.offset w.bytes p.some p.inside
+
+  performed : (w : AreaWrite) → Part g w → Writes (spot w) (◌≡ (tt, r)) (w.perform (spot w) env r)
+  unfolding X86.Sem.Access.storeAs X86.Sem.Sem.cpu ◌>>=◌ X86.Sem.Sem.lift X86.Machine.Prog.bind
+  performed w p =
+      subst (λ f. Writes (spot w) (◌≡ (tt, r)) (f (spot w) env r)) (sym p.performs)
+        (Pushes.writes_then fixed after (λ _. Unit) (◌≡ (tt, r)) (λ x. Prog.ret (x, r))
+          (λ x _. (λ a never. elim never [ ], refl)) _ (spot w)
+          (Fields.stores fixed after (p.value >>> (8 * p.from_)) env.cpu (area + w.offset) w.bytes omega free_here has_here))
+    where
+      free_here : Fields.Free fixed after (area + w.offset) w.bytes
+      free_here j l =
+          let e : area + (w.offset + j) ≡ area + w.offset + j = omega in
+          let i = p.inside in
+          subst (λ a. (fixed a ≡ false) × (is_place_byte a ≡ false)) e (free (w.offset + j) omega)
+
+      has_here : Fields.Has fixed after (p.value >>> (8 * p.from_)) 0 (area + w.offset) w.bytes
+      has_here j l =
+          let e : area + w.offset + j ≡ area + (w.offset + j) = omega in
+          let i = p.inside in
+          let f = p.fits in
+          ap after e ∙ is_after (w.offset + j) omega ∙ p.has j l
+          ∙ sym (subst (λ i. Bits.lane (p.value >>> (8 * p.from_)) 8 (0 + j) ≡ Bits.lane p.value 8 i) omega
+              (Fields.lane_shift p.value p.from_ (0 + j) omega))
+
+  -- One write, checked just before
+  runs : (w : AreaWrite) → Part g w → Writes (spot w) (◌≡ (tt, r)) (X86.Insn.Xsave.Area.AreaWrite-run here w env r)
+  unfolding X86.Insn.Xsave.Area.AreaWrite-run ◌>>=◌
+  runs w p = Pushes.writes_bind fixed after (◌≡ (spot w, r)) (◌≡ (tt, r)) (λ x. w.perform x.0 env x.1) (spot w)
+      (λ x e. subst (λ x. Writes (spot w) (◌≡ (tt, r)) (w.perform x.0 env x.1)) (sym e) (performed w p)) _ []
+      (Offers.to_writes (◌≡ (spot w, r)) fixed after _ (Offers.it_onFault env r _ _ (spot w) (finds w p)))
+
+  -- ## All of them
+
+  spots : List AreaWrite → List Loc
+  spots ws = X86.Std.List.map spot ws
+
+  each_of : (does : AreaWrite → Sem Unit)
+      → ((w : AreaWrite) → Part g w → Writes (spot w) (◌≡ (tt, r)) (does w env r))
+      → (ws : List AreaWrite) → ((w : AreaWrite) → w ∈ ws → Part g w)
+      → Frames.EachPart fixed after env r (spots ws) (X86.Std.List.map (λ _. tt) ws) (X86.Std.List.map does ws)
+  unfolding spots
+  each_of does h [] all = tt
+  each_of does h (w ∷ ws) all =
+      (h w (all w ◌∈◌.head), each_of does h ws λ w there. all w (◌∈◌.tail there))
+
+  zipped : (ws : List AreaWrite)
+      → X86.Std.List.map (λ (x : AreaWrite × Loc). x.0.perform x.1) (X86.Std.List.zip ws (X86.Std.List.map spot ws))
+      ≡ X86.Std.List.map (λ w. w.perform (spot w)) ws
+  zipped [] = refl
+  zipped (w ∷ ws) = ap (w.perform (spot w) ∷◌) (zipped ws)
+
+  pub written : (order : Choice) (ws : List AreaWrite)
+      → ((w : AreaWrite) → w ∈ ws → Part g w)
+      → Writes (Pushes.all_of_them fixed after (X86.Std.List.map spot ws)) (◌≡ (tt, r))
+          (X86.Insn.Xsave.Area.writeArea order here ws env r)
+  unfolding X86.Insn.Xsave.Area.writeArea X86.Sem.Sem.void X86.Sem.Sem.pure ◌>>=◌ spots
+  written order ws all = Frames.asks fixed after env r (◌≡ (tt, r)) places Choice.partialStoreOnFault which either_way
+    where
+      places : Loc
+      places = Pushes.all_of_them fixed after (X86.Std.List.map spot ws)
+
+      together : List (Sem Unit) → Sem Unit
+      together ss = X86.Sem.Sem.void (X86.Sem.Sem.parAllUnder order ss)
+
+      done : (does : AreaWrite → Sem Unit)
+          → ((w : AreaWrite) → Part g w → Writes (spot w) (◌≡ (tt, r)) (does w env r))
+          → Writes places (◌≡ (tt, r)) (together (X86.Std.List.map does ws) env r)
+      done does h =
+          Pushes.writes_then fixed after (◌≡ (X86.Std.List.map (λ _. tt) ws, r)) (◌≡ (tt, r))
+            (λ x. Prog.ret (tt, x.1)) (λ x e. (λ a never. elim never [ ], λ i. (tt, (e i).1))) _ places
+            (Frames.writes_parallel fixed after env r order (X86.Std.List.map spot ws) (X86.Std.List.map (λ _. tt) ws)
+              (X86.Std.List.map does ws) (each_of does h ws all))
+
+      performs : List Loc → Sem Unit
+      performs locs = together (X86.Std.List.map (λ (x : AreaWrite × Loc). x.0.perform x.1) (X86.Std.List.zip ws locs))
+
+      checked : Sem (List Loc)
+      checked = X86.Sem.Sem.mapM (X86.Insn.Xsave.Area.AreaWrite-locate here) ws
+
+      later : Writes places (◌≡ (tt, r)) (performs (X86.Std.List.map spot ws) env r)
+      later = subst (λ ss. Writes places (◌≡ (tt, r)) (together ss env r)) (sym (zipped ws))
+          (done (λ w. w.perform (spot w)) performed)
+
+      which : Bool → Sem Unit
+      which b =
+          if b then together (X86.Std.List.map (X86.Insn.Xsave.Area.AreaWrite-run here) ws) else ◌>>=◌ checked performs
+
+      either_way : (b : Bool) → Writes places (◌≡ (tt, r)) (which b env r)
+      either_way true = done (X86.Insn.Xsave.Area.AreaWrite-run here) runs
+      either_way false =
+          Pushes.writes_bind fixed after (◌≡ (X86.Std.List.map spot ws, r)) (◌≡ (tt, r)) (λ x. performs x.0 env x.1) places
+            (λ x e. subst (λ x. Writes places (◌≡ (tt, r)) (performs x.0 env x.1)) (sym e) later) _ []
+            (Offers.to_writes (◌≡ (X86.Std.List.map spot ws, r)) fixed after _
+              (Offers.it_each env r _ spot (Part g) finds ws all))

@@ -3,7 +3,9 @@
 
 sub moved {
     my ($digits) = @_;
-    my $value = hex($digits =~ tr/_//dr);
+    my $plain = $digits =~ tr/_//dr;
+    return "0x$digits" if length($plain) > 8;
+    my $value = hex($plain);
     return "0x$digits" if $value < 0x100000 || $value > 0x800000;
     my $moved = sprintf("%x", $value + $ENV{CORE} * 0x800000);
     if ($digits =~ /_/) { 1 while $moved =~ s/([0-9a-f])([0-9a-f]{4})(?![0-9a-f])/$1_$2/ }

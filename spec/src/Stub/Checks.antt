@@ -67,7 +67,9 @@ anywhere m _ r = m r
 pub record Writes : Type 0 where
   pub control : ControlReg → Bits 64 → Fixed
   pub model_specific : Bits 32 → Bits 64 → Fixed
-  pub features : Fixed
+  -- To the registers that say which others are in use. And no write, but those that save and load the vector registers
+  -- may do so in any order.
+  pub state : StateInstr → Fixed
   -- Not a write, but the last one's target is as hard to evaluate.
   pub jump : Branch → Fixed
   -- Nor is a return to ring 3 easy to.
@@ -94,10 +96,10 @@ run_with w (Instr.privileged Privileged.wrmsr) =
       when (not (Instr.isBranchTarget (← regs) (Instr.privileged i))) checkEndbranch
       ExecUnit.enter (Instr-unit (Instr.privileged i))
       Privileged.runWith i (access w)
-run_with w (Instr.state StateInstr.xsetbv) = do
-  when (not (Instr.isBranchTarget (← regs) (Instr.state StateInstr.xsetbv))) checkEndbranch
-  ExecUnit.enter (Instr-unit (Instr.state StateInstr.xsetbv))
-  anywhere w.features
+run_with w (Instr.state i) = do
+  when (not (Instr.isBranchTarget (← regs) (Instr.state i))) checkEndbranch
+  ExecUnit.enter (Instr-unit (Instr.state i))
+  anywhere (w.state i)
 run_with w (Instr.branch i) = do
   when (not (Instr.isBranchTarget (← regs) (Instr.branch i))) checkEndbranch
   ExecUnit.enter (Instr-unit (Instr.branch i))
@@ -125,7 +127,7 @@ abbrev pub own : Env → Writes
 own env = record {
   control = λ which value. within env (SystemAccess-direct.writeCr which value);
   model_specific = λ index value. within env (SystemAccess-direct.writeMsr index value);
-  features = within env (StateInstr.run StateInstr.xsetbv);
+  state = λ i. within env (StateInstr.run i);
   jump = λ i. within env (Branch.run i);
   far = λ i. within env (FarInstr.run i);
   move = λ i. within env (Move.run i);
@@ -222,7 +224,8 @@ fast env = record {
   control = λ which value r.
       cond (is_root which && eqb (toNat value) 0x101000) (within env (load_root (0x101000 # 64)) r)
         (cond (is_cr4 which && eqb (toNat value) 0x40620) (within env (load_cr4 (0x40620 # 64)) r)
-          ((own env).control which value r));
+          (cond (is_cr4 which && eqb (toNat value) 0x620) (within env (load_cr4 (0x620 # 64)) r)
+            ((own env).control which value r)));
   model_specific = λ index value r.
       cond (eqb (toNat index) 0xC0000080 && eqb (toNat value) 0x100)
         (within env (load_efer (0x100 # 64)) r)
@@ -230,9 +233,13 @@ fast env = record {
           (within env (load_base (0xFEE00C00 # 64)) r)
           (cond (eqb (toNat index) 0x1B && eqb (toNat value) 0xFEE00D00)
             (within env (load_base (0xFEE00D00 # 64)) r) ((own env).model_specific index value r)));
-  features = within env (
-      load_features (λ v. among v (CpuModel-reportedComponents env.cpu))
-        λ v. among v (CpuModel-userComponents env.cpu));
+  state = λ i. elim i [
+    | StateInstr.xsetbv ↦
+        within env (
+          load_features (λ v. among v (CpuModel-reportedComponents env.cpu))
+            λ v. among v (CpuModel-userComponents env.cpu))
+    | i ↦ (own env).state i
+  ];
   jump = (own env).jump;
   far = (own env).far;
   move = (own env).move;

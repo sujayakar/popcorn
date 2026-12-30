@@ -1,0 +1,306 @@
+-- What `fxsave64` stores. The model leaves open into how many pieces it cuts each register, and in which order they
+-- come to memory.
+
+from Microkernel.Stub.Evaluate use Mem, none_of
+from Microkernel.Stub.Places use is_place_byte
+use Microkernel.Stub.Frames
+use Microkernel.Stub.Pushes
+from native.Bits use
+    eq_of_test_bit-eq, zero-test_bit, bit_xor-div-two-pow, bit_xor-lt-two-pow, bit_xor-mod-two-pow, bit_xor-zero, test_bit-div-two-pow,
+    test_bit, test_bit-mod-two-pow, test_bit-mul-two-pow, two-pow-pos
+from native.Nat use div-div-eq-div-mul, div-le_self, min-eq_left, mod-eq_of_lt, mod-lt, pow-add
+from Prim.Native.Nat use bit_xor, ◌-◌, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use Bytes, Loc, Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use if◌then◌else◌, ◌>>>◌, ◌^^^◌
+from X86.Machine.Memory use StoreKind
+from X86.Base.Prelude use ◌<ᵇ◌, compareNat
+use X86.Config.Choice
+from X86.Config.Config use CpuModel
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Bytes use Bits-toNat_lane, Loc-place_loc
+use X86.Sem.Access
+use X86.Sem.Interleave
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity, Piece
+use X86.Sem.Sem
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.List use ◌∈◌, range'
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes of a value
+
+eight : (s j : ℕ) → 2 ^ (8 * (s + j)) ≡ 2 ^ (8 * s) * 2 ^ (8 * j)
+eight s j = let e : 8 * (s + j) ≡ 8 * s + 8 * j = omega in rw e (pow-add 2 (8 * s) (8 * j))
+
+pub lane_shift : {n : ℕ} (v : Bits n) (s j : ℕ)
+    → 8 * (s + j) ≤ n
+    → Bits.lane (v >>> (8 * s)) 8 j ≡ Bits.lane v 8 (s + j)
+unfolding ◌>>>◌ BitVec.toNat BitVec.ofNat
+lane_shift {n} v s j h =
+    BitVec.ext _ _ (Bits-toNat_lane (v >>> (8 * s)) j omega ∙ shifted ∙ sym (Bits-toNat_lane v (s + j) h))
+  where
+    all_of_it : toNat (v >>> (8 * s)) ≡ toNat v / 2 ^ (8 * s)
+    all_of_it =
+        rw (min-eq_left {n = 8 * s} {m = n} omega)
+          (mod-eq_of_lt (omega (div-le_self (toNat v) (2 ^ (8 * s)), BitVec.toNat_lt v)))
+
+    shifted : toNat (v >>> (8 * s)) / 2 ^ (8 * j) % 256 ≡ toNat v / 2 ^ (8 * (s + j)) % 256
+    shifted = rw (all_of_it, eight s j) (ap (λ n. n % 256) (div-div-eq-div-mul (toNat v) (2 ^ (8 * s)) (2 ^ (8 * j))))
+
+-- What is written at a byte leaves those before it.
+pub before_splice : {n k : ℕ} (v : Bits n) (u : ℕ) (x : Bits k) (j : ℕ)
+    → j < u
+    → 8 * u ≤ n
+    → Bits.lane (Bits.splice v (8 * u) x) 8 j ≡ Bits.lane v 8 j
+unfolding Bits.splice ◌^^^◌ BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+before_splice {n} {k} v u x j h fits = BitVec.ext _ _ (
+    Bits-toNat_lane (Bits.splice v (8 * u) x) j omega ∙ below ∙ sym (Bits-toNat_lane v j omega))
+  where
+    z : ℕ
+    z = toNat (Bits.zext n (Bits.slice v (8 * u) k ^^^ x))
+
+    w : ℕ
+    w = z * 2 ^ (8 * u) % 2 ^ n
+
+    w_small : w < 2 ^ n
+    w_small = mod-lt (z * 2 ^ (8 * u)) (two-pow-pos n)
+
+    whole : toNat (Bits.splice v (8 * u) x) ≡ bit_xor (toNat v) w
+    whole = rw (min-eq_left {n = 8 * u} {m = n} omega) (mod-eq_of_lt (bit_xor-lt-two-pow n (toNat v) w (BitVec.toNat_lt v) w_small))
+
+    by_place : (i : ℕ) → (ltb i 8 && (ltb (8 * j + i) n && (leb (8 * u) (8 * j + i) && test_bit z (8 * j + i - 8 * u)))) ≡ false
+    by_place i = grind_qf
+
+    none_low : w / 2 ^ (8 * j) % 256 ≡ 0
+    none_low = eq_of_test_bit-eq _ 0 λ i. rw (
+        test_bit-mod-two-pow 8 (w / 2 ^ (8 * j)) i, test_bit-div-two-pow (8 * j) w i,
+        test_bit-mod-two-pow n (z * 2 ^ (8 * u)) (8 * j + i), test_bit-mul-two-pow (8 * u) z (8 * j + i), zero-test_bit i) (by_place i)
+
+    below : toNat (Bits.splice v (8 * u) x) / 2 ^ (8 * j) % 256 ≡ toNat v / 2 ^ (8 * j) % 256
+    below = rw (whole, bit_xor-div-two-pow (8 * j) (toNat v) w, bit_xor-mod-two-pow 8 (toNat v / 2 ^ (8 * j)) (w / 2 ^ (8 * j)), none_low)
+        (bit_xor-zero _)
+
+mod _ (fixed : PAddr → Bool) (after : Mem) where
+  abbrev Writes : {A : Type 0} (loc : Loc) (Q : A → Type 0) → Prog A → Type 0
+  Writes = Pushes.Writes fixed after
+
+  -- The kernel may store anything there.
+  abbrev pub Free : (a : PAddr) (n : ℕ) → Type 0
+  Free a n = (j : ℕ) → j < n → (fixed (a + j) ≡ false) × (is_place_byte (a + j) ≡ false)
+
+  free_at : {a b : PAddr} → a ≡ b
+      → (fixed a ≡ false) × (is_place_byte a ≡ false)
+      → (fixed b ≡ false) × (is_place_byte b ≡ false)
+  free_at e = subst (λ b. (fixed b ≡ false) × (is_place_byte b ≡ false)) e
+
+  -- Memory is to have the bytes of `v` there, from byte `s` on.
+  abbrev pub Has : {w : ℕ} (v : Bits w) (s : ℕ) (a : PAddr) (n : ℕ) → Type 0
+  Has v s a n = (j : ℕ) → j < n → after (a + j) ≡ Bits.lane v 8 (s + j)
+
+  mod _ {w : ℕ} (v : Bits w) where
+    abbrev placed : (loc : Loc) (k : ℕ) → Bytes
+    placed loc k = X86.Std.List.map (λ x. (x.0, Bits.lane v 8 x.1)) (X86.Std.List.zipIdxFrom loc k)
+
+    at_byte : {a b : PAddr} {i j : ℕ} → a ≡ b → i ≡ j → after a ≡ Bits.lane v 8 i → after b ≡ Bits.lane v 8 j
+    at_byte e e' h = rw (← e, ← e') h
+
+    parts : (a : PAddr) (k n : ℕ)
+        → Free a n
+        → Has v k a n
+        → (none_of fixed (placed (range' a n) k) ≡ true) × Pushes.is_part fixed after (placed (range' a n) k)
+    parts a k zero free has = (refl, tt)
+    parts a k (suc n) free has =
+        let (f, p) : (fixed a ≡ false) × (is_place_byte a ≡ false) =
+          free_at omega (free 0 omega) in
+        let (h, h') = parts (suc a) (suc k) n (λ j l. free_at omega (free (suc j) omega)) λ j l.
+          at_byte omega omega (has (suc j) omega) in
+        (rw (f, p) h, (sym (at_byte omega omega (has 0 omega)), h'))
+
+  mod _ {w : ℕ} (v : Bits w) where
+    -- ## In pieces
+
+    abbrev spots : List Piece → Loc
+    spots [] = []
+    spots (p ∷ ps) = p.loc ++ spots ps
+
+    abbrev Stored : Piece → Type 0
+    Stored p =
+        let bytes = Loc-place p.loc (v >>> (8 * p.offset)) in
+        (none_of fixed bytes ≡ true) × Pushes.is_part fixed after bytes
+
+    pieces_write : (ps : List Piece)
+        → ((p : Piece) → p ∈ ps → Stored p)
+        → Writes (spots ps) (λ _. Unit) (X86.Machine.Prog.forM (Physical.storePiece StoreKind.plain v) ps)
+    unfolding X86.Machine.Prog.forM Physical.storePiece X86.Machine.Prog.request X86.Machine.Prog.bind
+    pieces_write [] h = (λ a never. elim never [ ], tt)
+    pieces_write (p ∷ ps) h =
+        ((h p ◌∈◌.head).0, (h p ◌∈◌.head).1, spots ps,
+          λ a there. subst (λ l. (a ∈ l) ⊎ (a ∈ spots ps)) (sym (Loc-place_loc p.loc (v >>> (8 * p.offset))))
+            (Pushes.in_either fixed after p.loc (spots ps) a there),
+          pieces_write ps λ p there. h p (◌∈◌.tail there))
+
+    -- One byte each
+    abbrev pub singles : (k : ℕ) → Loc → List Piece
+    singles k [] = []
+    singles k (a ∷ loc) = record { offset = k; loc = [ a ] } ∷ singles (suc k) loc
+
+    pub cut_all : (loc : Loc) (k : ℕ) → Physical.cut (λ _. true) (record { offset = k; loc = loc }) ≡ singles k loc
+    unfolding Physical.cut Physical.groups Physical.join
+    cut_all loc k = go loc k
+      where
+        joined : (k : ℕ) (a : PAddr) (gs : List (ℕ × Loc)) → Physical.join true k a gs ≡ (k, [ a ]) ∷ gs
+        joined k a [] = refl
+        joined k a (g ∷ gs) = refl
+
+        next : {k : ℕ} → k + 1 ≡ suc k
+        next = omega
+
+        go : (loc : Loc) (k : ℕ)
+            → X86.Std.List.map (λ g. record { offset = g.0; loc = g.1 }) (Physical.groups (λ _. true) k loc) ≡ singles k loc
+        go [] k = refl
+        go (a ∷ loc) k =
+            ap (X86.Std.List.map (λ g. record { offset = g.0; loc = g.1 }))
+              (joined k a (Physical.groups (λ _. true) (k + 1) loc))
+                ∙ ap (λ m. X86.Std.List.map (λ g. record { offset = g.0; loc = g.1 })
+                  ((k, [ a ]) ∷ Physical.groups (λ _. true) m loc)) next
+                    ∙ ap (record { offset = k; loc = [ a ] } ∷◌) (go loc (suc k))
+
+    -- They make up what goes to `loc`.
+    abbrev Fit : Loc → List Piece → Type 0
+    Fit loc ps = ((p : Piece) → p ∈ ps → Stored p) × ((a : PAddr) → a ∈ loc → a ∈ spots ps)
+
+    piece_stored : (k a n : ℕ)
+        → 8 * (k + n) ≤ w
+        → Free a n
+        → Has v k a n
+        → Stored (record { offset = k; loc = range' a n })
+    unfolding Loc-place
+    piece_stored k a n small free has = parts (v >>> (8 * k)) a 0 n free λ j l.
+        has j l ∙ sym (subst (λ i. Bits.lane (v >>> (8 * k)) 8 (0 + j) ≡ Bits.lane v 8 i) omega (lane_shift v k (0 + j) omega))
+
+    fit_one : (a n : ℕ) → 8 * n ≤ w → Free a n → Has v 0 a n → Fit (range' a n) [ record { offset = 0; loc = range' a n } ]
+    fit_one a n small free has = (one_, λ b there. Pushes.in_left fixed after (range' a n) [] b there)
+      where
+        one_ : (p : Piece) → p ∈ [ record { offset = 0; loc = range' a n } ] → Stored p
+        one_ _ ◌∈◌.head = piece_stored 0 a n omega free has
+        one_ p (◌∈◌.tail never) = elim never [ ]
+
+    fit_singles : (k a n : ℕ) → 8 * (k + n) ≤ w → Free a n → Has v k a n → Fit (range' a n) (singles k (range' a n))
+    fit_singles k a zero small free has = ((λ p never. elim never [ ]), λ b never. elim never [ ])
+    fit_singles k a (suc n) small free has =
+        let later : Fit (range' (suc a) n) (singles (suc k) (range' (suc a) n)) =
+          fit_singles (suc k) (suc a) n omega
+            (λ j l. free_at omega (free (suc j) omega))
+            λ j l. at_byte v omega omega (has (suc j) omega) in
+        (each later, all_of later)
+      where
+        each : Fit (range' (suc a) n) (singles (suc k) (range' (suc a) n))
+            → (p : Piece) → p ∈ singles k (range' a (suc n)) → Stored p
+        each later _ ◌∈◌.head = piece_stored k a 1 omega (λ j l. free j omega) λ j l. has j omega
+        each later p (◌∈◌.tail there) = later.0 p there
+
+        all_of : Fit (range' (suc a) n) (singles (suc k) (range' (suc a) n))
+            → (b : PAddr) → b ∈ range' a (suc n) → b ∈ spots (singles k (range' a (suc n)))
+        all_of later _ ◌∈◌.head = ◌∈◌.head
+        all_of later b (◌∈◌.tail there) = ◌∈◌.tail (later.1 b there)
+
+    spot : (ps : List Piece) (p : Piece) (a : PAddr) → p ∈ ps → a ∈ p.loc → a ∈ spots ps
+    spot (q ∷ ps) p a ◌∈◌.head there = Pushes.in_left fixed after q.loc (spots ps) a there
+    spot (q ∷ ps) p a (◌∈◌.tail h) there = Pushes.in_right fixed after q.loc (spots ps) a (spot ps p a h there)
+    spot [] p a never there = elim never [ ]
+
+    spots_in : (ps qs : List Piece) → ((p : Piece) → p ∈ ps → p ∈ qs) → (a : PAddr) → a ∈ spots ps → a ∈ spots qs
+    spots_in [] qs sub a never = elim never [ ]
+    spots_in (p ∷ ps) qs sub a there =
+        go (spots_in ps qs (λ p h. sub p (◌∈◌.tail h)) a) (Pushes.in_either fixed after p.loc (spots ps) a there)
+      where
+        go : (a ∈ spots ps → a ∈ spots qs) → (a ∈ p.loc) ⊎ (a ∈ spots ps) → a ∈ spots qs
+        go later (inl h) = spot qs p a (sub p ◌∈◌.head) h
+        go later (inr h) = later h
+
+    reordered : (loc : Loc) (ps : List Piece)
+        → Fit loc ps
+        → Writes [] (Fit loc) (X86.Sem.Interleave.Prog-permute ps)
+    unfolding X86.Sem.Interleave.Prog-permute
+    reordered loc ps fit = Pushes.writes_weaker fixed after (Pushes.Reordered fixed after ps) (Fit loc)
+        (λ qs (there, back). (λ p h. fit.0 p (back p h), λ a h. spots_in ps qs there a (fit.1 a h))) _ _
+            (Pushes.writes_reorder fixed after _ ps)
+
+    twice_fit : (loc : Loc) (ps : List Piece) → Fit loc ps → Fit loc (ps ++ ps)
+    twice_fit loc ps fit =
+        (λ p h. either_ p (Pushes.in_either fixed after ps ps p h),
+          λ a h. spots_in ps (ps ++ ps) (λ p. Pushes.in_left fixed after ps ps p) a (fit.1 a h))
+      where
+        either_ : (p : Piece) → (p ∈ ps) ⊎ (p ∈ ps) → Stored p
+        either_ p (inl h) = fit.0 p h
+        either_ p (inr h) = fit.0 p h
+
+    abbrev Splits : (a n : ℕ) → Prog (List Piece) → Type 0
+    Splits a n = Writes [] (Fit (range' a n))
+
+    split_fits : (cpu : CpuModel) (a n : ℕ)
+        → 8 * n ≤ w
+        → Free a n
+        → Has v 0 a n
+        → Splits a n (Physical.split cpu Atomicity.bytewise true (record { offset = 0; loc = range' a n }))
+    unfolding X86.Proofs.Unfold.all
+    split_fits cpu a n small free has =
+        at_tearing (Physical.tearing cpu Atomicity.bytewise (X86.Std.List.headD (range' a n) 0) (X86.Std.List.length (range' a n)))
+      where
+        p : Piece
+        p = record { offset = 0; loc = range' a n }
+
+        cut_or_not : Bool → Prog (List Piece)
+        cut_or_not b = if b then Physical.arrange Atomicity.bytewise true (Physical.cut (λ _. true) p) else Prog.ret [ p ]
+
+        at_choice : (b : Bool) → Splits a n (cut_or_not b)
+        at_choice true =
+            subst (λ ps. Splits a n (X86.Sem.Interleave.Prog-permute ps)) (sym (cut_all p.loc 0))
+              (reordered p.loc _ (fit_singles 0 a n omega free has))
+        at_choice false = (λ a never. elim never [ ], fit_one a n small free has)
+
+        at_tearing : (d : Option X86.Config.Choice.Choice)
+            → Splits a n (Prog.bind (elim d [ none ↦ Prog.ret false | some d ↦ X86.Machine.Prog.shows d ]) cut_or_not)
+        at_tearing none = at_choice false
+        at_tearing (some d) = at_choice
+
+    pub stores : (cpu : CpuModel) (a n : ℕ)
+        → 8 * n ≤ w
+        → Free a n
+        → Has v 0 a n
+        → Writes (range' a n) (λ _. Unit) (Physical.store cpu Atomicity.bytewise StoreKind.plain (range' a n) v)
+    unfolding X86.Proofs.Unfold.all
+    stores cpu a n small free has =
+        Pushes.writes_bind fixed after (Fit (range' a n)) (λ _. Unit) _ (range' a n) (λ ps fit. all_pieces ps fit) _ []
+          (split_fits cpu a n small free has)
+      where
+        in_order : (ps : List Piece) → Fit (range' a n) ps
+            → Writes (range' a n) (λ _. Unit) (X86.Machine.Prog.forM (Physical.storePiece StoreKind.plain v) ps)
+        in_order ps fit = Pushes.writes_less fixed after (λ _. Unit) _ (range' a n) (spots ps) fit.1 (pieces_write ps fit.0)
+
+        all_pieces : (ps : List Piece) → Fit (range' a n) ps → Writes (range' a n) (λ _. Unit) (Physical.storePieces StoreKind.plain v ps)
+        all_pieces ps fit = when_wide (64 <ᵇ w && 1 <ᵇ X86.Std.List.length ps)
+          where
+            repeated : (twice : Bool)
+                → Writes (range' a n) (λ _. Unit) (
+                    X86.Machine.Prog.forM (Physical.storePiece StoreKind.plain v) (if twice then ps ++ ps else ps))
+            repeated true = in_order (ps ++ ps) (twice_fit (range' a n) ps fit)
+            repeated false = in_order ps fit
+
+            when_wide : (b : Bool)
+                → Writes (range' a n) (λ _. Unit) (
+                    Prog.bind
+                      (Prog.bind (X86.Machine.Prog.showsIf X86.Config.Choice.Choice.wideStoresRepeat b) λ twice.
+                        Prog.ret (if twice then ps ++ ps else ps))
+                      (X86.Machine.Prog.forM (Physical.storePiece StoreKind.plain v)))
+            when_wide true = repeated
+            when_wide false = repeated false

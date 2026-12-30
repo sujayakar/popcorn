@@ -1,0 +1,1427 @@
+//! What the server does for each of Linux's system calls. A call that has to wait changes nothing that it can't pick up
+//! again, since the server just makes it once more later.
+
+use crate::Server;
+use crate::console::SETTINGS;
+use crate::errors::*;
+use crate::files::{Files, Found, Kind, NODES, ROOT};
+use crate::memory::{Memory, address_of, place_of};
+use crate::names::{LONGEST, Name, Text, same};
+use crate::opens::*;
+use crate::pipes;
+use crate::programs;
+use crate::signals::{Action, SIGCHLD, SIGPIPE};
+use crate::tasks::*;
+use crate::undo_frame;
+use os::{Child, PAGE, START};
+
+/// How much the server passes on at once
+const PIECE: usize = 4096;
+
+/// For the calls that take a folder: the program's own.
+const HERE: u64 = (-100i64) as u64;
+
+const NO_FOLLOWING: u64 = 0x100;
+const REMOVES_FOLDER: u64 = 0x200;
+const FOLLOWS: u64 = 0x400;
+const EMPTY_PATH: u64 = 0x1000;
+
+impl Server {
+    /// Makes the call that this program has stopped for. The result is what the program gets.
+    pub fn call(&mut self, i: usize) -> Result<u64, Stop> {
+        let Some(words) = &self.slots[i].registers else { return Err(Stop::Wait) };
+        let (a, b, c, d) = (words[RDI], words[RSI], words[RDX], words[R10]);
+        let (e, f) = (words[R8], words[R9]);
+        match words[RAX] {
+            0 => self.read(i, a, b, c as usize),
+            1 => self.write(i, a, b, c as usize),
+            2 => self.open(i, HERE, a, b as u32, c as u32),
+            3 => self.close(i, a),
+            4 => self.stat(i, HERE, a, b, 0),
+            5 => self.stat_file(i, a, b),
+            6 => self.stat(i, HERE, a, b, NO_FOLLOWING),
+            7 => self.poll(i, a, b as usize, if (c as i32) < 0 { None } else { Some(c as u32 as u64) }),
+            8 => self.seek(i, a, b as i64, c),
+            9 => self.map(i, a, b, d, e, f),
+            10 => Ok(0), // `mprotect`: a program may always read, write and run all that it has.
+            11 => self.unmap(i, a, b),
+            12 => self.set_heap(i, a),
+            13 => self.set_action(i, a as u32, b, c),
+            14 => self.set_blocked(i, a, b, c),
+            15 => self.return_from_handler(i),
+            16 => self.control(i, a, b as u32, c),
+            17 => self.read_at(i, a, b, c as usize, d as usize),
+            19 => self.vectors(i, a, b, c as usize, false),
+            20 => self.vectors(i, a, b, c as usize, true),
+            21 => self.can_access(i, HERE, a, b as u32),
+            22 => self.pipe(i, a, 0),
+            25 => self.move_map(i, a, b, c, d),
+            32 => self.duplicate(i, a, 0, false),
+            33 => self.duplicate_to(i, a, b, 0),
+            34 => self.wait_for_signal(i, None),
+            35 => self.sleep(i, a),
+            39 | 186 => Ok(self.task(i)?.pid as u64),
+            56 => self.clone(i, a, b),
+            57 | 58 => self.fork(i, 0),
+            59 => self.exec(i, a, b, c),
+            60 | 231 => {
+                self.end(i, (a as u32 & 0xff) << 8);
+                Err(Stop::Moved)
+            }
+            61 => self.wait(i, a as i32, b, c, d),
+            62 => {
+                let group = self.task(i)?.group;
+                self.kill(a as i32, b as u32, group)
+            }
+            63 => self.name_system(i, a),
+            72 => self.control_file(i, a, b as u32, c),
+            74 | 75 | 162 => Ok(0), // All files are in memory.
+            77 => self.resize(i, a, b as usize),
+            78 | 217 => self.list(i, a, b, c as usize),
+            79 => self.name_folder(i, a, b as usize),
+            80 => self.change_folder(i, a),
+            81 => self.change_folder_to(i, a),
+            82 => self.rename(i, HERE, a, HERE, b),
+            83 => self.make(i, HERE, a, Kind::Folder, b as u32),
+            84 => self.remove(i, HERE, a, true),
+            85 => self.open(i, HERE, a, CREATES | WRITES | TRUNCATES, b as u32),
+            87 => self.remove(i, HERE, a, false),
+            88 => self.link(i, a, HERE, b),
+            89 => self.read_link(i, HERE, a, b, c as usize),
+            90 => self.change_mode(i, HERE, a, b as u32),
+            91 => self.change_file_mode(i, a, b as u32),
+            92 | 93 | 94 | 260 => Ok(0), // Everything is the superuser's.
+            95 => {
+                let task = self.task(i)?;
+                let old = task.mask;
+                task.mask = a as u32 & 0o777;
+                Ok(old as u64)
+            }
+            96 => self.tell_time(i, a, 1000),
+            98 => {
+                self.write_memory(i, b, &[0; 144])?;
+                Ok(0)
+            }
+            99 => self.describe_system(i, a),
+            100 => {
+                if a != 0 {
+                    self.write_memory(i, a, &[0; 32])?;
+                }
+                Ok(self.clock.milliseconds() / 10)
+            }
+            102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 116 | 117 | 119 => Ok(0),
+            109 => self.set_group(i, a as u32, b as u32),
+            110 => Ok(self.task(i)?.parent as u64),
+            111 => Ok(self.task(i)?.group as u64),
+            112 => {
+                let task = self.task(i)?;
+                task.group = task.pid;
+                task.session = task.pid;
+                Ok(task.pid as u64)
+            }
+            115 => Ok(0),
+            121 => self.look_up(i, a as u32, |task: &Task| task.group),
+            124 => self.look_up(i, a as u32, |task: &Task| task.session),
+            130 => self.wait_for_signal(i, Some(a)),
+            131 => Ok(0), // No handler gets a stack of its own.
+            158 => self.set_base(i, a, b),
+            200 => self.kill(a as i32, b as u32, 0),
+            201 => {
+                let time = self.clock.seconds();
+                if a != 0 {
+                    self.write_memory(i, a, &time.to_le_bytes())?;
+                }
+                Ok(time)
+            }
+            218 => Ok(self.task(i)?.pid as u64),
+            228 => self.tell_clock(i, a, b),
+            229 => {
+                if b != 0 {
+                    self.write_memory(i, b, &times(0, 1))?;
+                }
+                Ok(0)
+            }
+            230 => self.sleep(i, c),
+            234 => self.kill(b as i32, c as u32, 0),
+            235 | 280 => self.touch(i, a, b),
+            257 => self.open(i, a, b, c as u32, d as u32),
+            258 => self.make(i, a, b, Kind::Folder, c as u32),
+            262 => self.stat(i, a, b, c, d),
+            263 => self.remove(i, a, b, c & REMOVES_FOLDER != 0),
+            264 | 316 => self.rename(i, a, b, c, d),
+            266 => self.link(i, a, b, c),
+            267 => self.read_link(i, a, b, c, d as usize),
+            268 => self.change_mode(i, a, b, c as u32),
+            269 | 439 => self.can_access(i, a, b, c as u32),
+            271 => {
+                let limit = if c == 0 { None } else { Some(self.read_span(i, c)? / 1_000_000) };
+                self.poll(i, a, b as usize, limit)
+            }
+            273 => Ok(0),
+            292 => self.duplicate_to(i, a, b, c as u32),
+            293 => self.pipe(i, a, b as u32),
+            302 => self.limits(i, d),
+            318 => self.random(i, a, b as usize),
+            _ => fail(ENOSYS),
+        }
+    }
+
+    // ## The program itself
+
+    fn task(&mut self, i: usize) -> Result<&mut Task, Stop> {
+        match &mut self.slots[i].task {
+            Some(task) => Ok(task),
+            None => fail(ESRCH),
+        }
+    }
+
+    fn read_memory(&mut self, i: usize, from: u64, into: &mut [u8]) -> Result<(), Stop> {
+        let Some(Task { memory: Some(memory), .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        memory.read(from, into)
+    }
+
+    fn write_memory(&mut self, i: usize, to: u64, from: &[u8]) -> Result<(), Stop> {
+        let Some(Task { memory: Some(memory), .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        memory.write(to, from)
+    }
+
+    fn read_path(&mut self, i: usize, from: u64) -> Result<Text, Stop> {
+        let Some(Task { memory: Some(memory), .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        let mut path = Text::new();
+        path.length = memory.read_text(from, &mut path.bytes)?;
+        Ok(path)
+    }
+
+    /// A `struct timespec`, in nanoseconds
+    fn read_span(&mut self, i: usize, from: u64) -> Result<u64, Stop> {
+        let mut bytes = [0; 16];
+        self.read_memory(i, from, &mut bytes)?;
+        let seconds = u64_at(&bytes, 0);
+        Ok(seconds.saturating_mul(1_000_000_000).saturating_add(u64_at(&bytes, 8)))
+    }
+
+    /// The open file that this number of the program is for
+    fn file(&mut self, i: usize, number: u64) -> Result<usize, Stop> {
+        let task = self.task(i)?;
+        if number as u32 as usize >= FILES {
+            return fail(EBADF);
+        }
+        match task.files[number as u32 as usize] {
+            Some(it) => Ok(it.open),
+            None => fail(EBADF),
+        }
+    }
+
+    /// Where a path of the program leads, from this folder on
+    fn find(&mut self, i: usize, folder: u64, path: u64, follows: bool) -> Result<Found, Stop> {
+        let path = self.read_path(i, path)?;
+        let from = self.folder(i, folder)?;
+        self.files.find(from, path.as_bytes(), follows)
+    }
+
+    fn folder(&mut self, i: usize, folder: u64) -> Result<usize, Stop> {
+        if folder as u32 == HERE as u32 {
+            return Ok(self.task(i)?.folder);
+        }
+        let open = self.file(i, folder)?;
+        match self.opens.get(open).target {
+            Target::Node(node) => Ok(node),
+            _ => fail(ENOTDIR),
+        }
+    }
+
+    fn find_node(&mut self, i: usize, folder: u64, path: u64, follows: bool) -> Result<usize, Stop> {
+        match self.find(i, folder, path, follows)?.node {
+            Some(node) => Ok(node),
+            None => fail(ENOENT),
+        }
+    }
+
+    // ## Files
+
+    fn read(&mut self, i: usize, number: u64, to: u64, size: usize) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let mut done = 0;
+        let mut piece = [0; PIECE];
+        while done < size {
+            let some = PIECE.min(size - done);
+            let count = match self.opens.read(&self.files, &mut self.console, open, &mut piece[..some]) {
+                Ok(count) => count,
+                Err(_) if done > 0 => break,
+                Err(Stop::Wait) if self.opens.get(open).flags & NEVER_WAITS != 0 => return fail(EAGAIN),
+                Err(stop) => return Err(stop),
+            };
+            self.write_memory(i, to.wrapping_add(done as u64), &piece[..count])?;
+            done += count;
+            // What there is of a pipe or a line may be all that comes for now.
+            if count < some || !matches!(self.opens.get(open).target, Target::Node(_)) {
+                break;
+            }
+        }
+        Ok(done as u64)
+    }
+
+    fn read_at(&mut self, i: usize, number: u64, to: u64, size: usize, from: usize) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let Target::Node(node) = self.opens.get(open).target else { return fail(ESPIPE) };
+        let mut done = 0;
+        let mut piece = [0; PIECE];
+        while done < size {
+            let some = PIECE.min(size - done);
+            let count = self.files.read(node, from.saturating_add(done), &mut piece[..some]);
+            if count == 0 {
+                break;
+            }
+            self.write_memory(i, to.wrapping_add(done as u64), &piece[..count])?;
+            done += count;
+        }
+        Ok(done as u64)
+    }
+
+    /// If the pipe is full, what is done so far is noted, and the rest follows later.
+    fn write(&mut self, i: usize, number: u64, from: u64, size: usize) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let time = self.clock.seconds();
+        let mut piece = [0; PIECE];
+        loop {
+            let done = self.task(i)?.done;
+            if done >= size {
+                return Ok(done as u64);
+            }
+            let some = PIECE.min(size - done);
+            self.read_memory(i, from.wrapping_add(done as u64), &mut piece[..some])?;
+            let whole = size <= pipes::ROOM;
+            match self.opens.write(&mut self.files, &mut self.console, open, &piece[..some], whole, time) {
+                Ok(count) => self.task(i)?.done = done + count,
+                Err(Stop::Wait) => {
+                    if self.opens.get(open).flags & NEVER_WAITS == 0 {
+                        return Err(Stop::Wait);
+                    }
+                    return if done > 0 { Ok(done as u64) } else { fail(EAGAIN) };
+                }
+                Err(stop) => {
+                    if let Stop::Error(EPIPE) = stop {
+                        self.task(i)?.signals.raise(SIGPIPE);
+                    }
+                    return if done > 0 { Ok(done as u64) } else { Err(stop) };
+                }
+            }
+        }
+    }
+
+    /// `readv` and `writev`. `done` counts over all pieces.
+    fn vectors(&mut self, i: usize, number: u64, list: u64, count: usize, writes: bool) -> Result<u64, Stop> {
+        if count > 64 {
+            return fail(EINVAL);
+        }
+        let mut bytes = [0; 16 * 64];
+        self.read_memory(i, list, &mut bytes[..16 * count])?;
+        if !writes {
+            let mut done = 0;
+            for n in 0..count {
+                let (start, size) = (u64_at(&bytes, 16 * n), u64_at(&bytes, 16 * n + 8));
+                if size == 0 {
+                    continue;
+                }
+                if done > 0 {
+                    let open = self.file(i, number)?;
+                    if !self.opens.can_read(open, &self.console) {
+                        break;
+                    }
+                }
+                let some = self.read(i, number, start, size as usize)?;
+                done += some;
+                if some < size {
+                    break;
+                }
+            }
+            return Ok(done);
+        }
+        // Whatever comes before `done` was written on an earlier try.
+        let before = self.task(i)?.done;
+        let mut start_of = 0;
+        for n in 0..count {
+            let (start, size) = (u64_at(&bytes, 16 * n), u64_at(&bytes, 16 * n + 8) as usize);
+            let done = self.task(i)?.done;
+            if done < start_of + size {
+                let skipped = done - start_of;
+                self.task(i)?.done = 0;
+                let result = self.write(i, number, start + skipped as u64, size - skipped);
+                let more = self.task(i)?.done;
+                self.task(i)?.done = done + more;
+                match result {
+                    Ok(_) if more == size - skipped => {}
+                    Err(Stop::Wait) => return Err(Stop::Wait),
+                    Err(stop) if done + more == 0 && before == 0 => return Err(stop),
+                    _ => break,
+                }
+            }
+            start_of += size;
+        }
+        Ok(self.task(i)?.done as u64)
+    }
+
+    fn open(&mut self, i: usize, folder: u64, path: u64, flags: u32, mode: u32) -> Result<u64, Stop> {
+        let creates = flags & CREATES != 0;
+        let follows = flags & NO_LINK == 0 && !(creates && flags & EXCLUSIVE != 0);
+        let found = self.find(i, folder, path, follows)?;
+        let time = self.clock.seconds();
+        let node = match found.node {
+            Some(_) if creates && flags & EXCLUSIVE != 0 => return fail(EEXIST),
+            Some(node) => node,
+            None if creates => {
+                let mask = self.task(i)?.mask;
+                self.files.make(&found, Kind::File, mode & 0o777 & !mask, time)?
+            }
+            None => return fail(ENOENT),
+        };
+        match self.files.nodes[node].kind {
+            Kind::Link => return fail(ELOOP),
+            Kind::Folder if flags & ACCESS != 0 || creates => return fail(EISDIR),
+            Kind::Folder => {}
+            _ if flags & FOLDER_ONLY != 0 => return fail(ENOTDIR),
+            Kind::File if flags & TRUNCATES != 0 => self.files.resize(node, 0, time)?,
+            _ => {}
+        }
+        let open = self.opens.add_node(&mut self.files, node, flags & (ACCESS | APPENDS | NEVER_WAITS))?;
+        self.add_file(i, open, flags)
+    }
+
+    /// Gives the program a number for an open file that nobody has yet.
+    fn add_file(&mut self, i: usize, open: usize, flags: u32) -> Result<u64, Stop> {
+        let result = self.task(i)?.add_file(open, 0, flags & CLOSES_ON_EXEC != 0);
+        if result.is_err() {
+            self.opens.close(&mut self.files, open);
+        }
+        result
+    }
+
+    fn close(&mut self, i: usize, number: u64) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        self.task(i)?.files[number as u32 as usize] = None;
+        self.opens.close(&mut self.files, open);
+        Ok(0)
+    }
+
+    fn pipe(&mut self, i: usize, to: u64, flags: u32) -> Result<u64, Stop> {
+        let (reader, writer) = self.opens.add_pipe(flags & NEVER_WAITS)?;
+        let one = match self.add_file(i, reader, flags) {
+            Ok(one) => one,
+            Err(stop) => {
+                self.opens.close(&mut self.files, writer);
+                return Err(stop);
+            }
+        };
+        let other = match self.add_file(i, writer, flags) {
+            Ok(other) => other,
+            Err(stop) => {
+                self.close(i, one)?;
+                return Err(stop);
+            }
+        };
+        self.write_memory(i, to, &(one + (other << 32)).to_le_bytes())?;
+        Ok(0)
+    }
+
+    fn duplicate(&mut self, i: usize, number: u64, from: usize, closes: bool) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let new = self.task(i)?.add_file(open, from, closes)?;
+        self.opens.share(open);
+        Ok(new)
+    }
+
+    fn duplicate_to(&mut self, i: usize, number: u64, to: u64, flags: u32) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        if to as usize >= FILES {
+            return fail(EBADF);
+        }
+        if number == to {
+            return Ok(to);
+        }
+        if self.file(i, to).is_ok() {
+            self.close(i, to)?;
+        }
+        self.opens.share(open);
+        self.task(i)?.files[to as usize] = Some(Descriptor { open, closes_on_exec: flags & CLOSES_ON_EXEC != 0 });
+        Ok(to)
+    }
+
+    fn control_file(&mut self, i: usize, number: u64, what: u32, value: u64) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        match what {
+            0 => self.duplicate(i, number, value as usize, false),
+            1030 => self.duplicate(i, number, value as usize, true),
+            1 => Ok(self.task(i)?.files[number as usize].is_some_and(|it| it.closes_on_exec) as u64),
+            2 => {
+                self.task(i)?.files[number as usize] = Some(Descriptor { open, closes_on_exec: value & 1 != 0 });
+                Ok(0)
+            }
+            3 => Ok(self.opens.get(open).flags as u64),
+            4 => {
+                let kept = self.opens.get(open).flags & ACCESS;
+                self.opens.set_flags(open, kept | value as u32 & (APPENDS | NEVER_WAITS));
+                Ok(0)
+            }
+            _ => fail(EINVAL),
+        }
+    }
+
+    fn seek(&mut self, i: usize, number: u64, offset: i64, from: u64) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let it = self.opens.get(open);
+        let Target::Node(node) = it.target else { return fail(ESPIPE) };
+        let start = match from {
+            0 => 0,
+            1 => it.position as i64,
+            2 => self.files.nodes[node].size as i64,
+            _ => return fail(EINVAL),
+        };
+        match start.checked_add(offset) {
+            Some(position) if position >= 0 => {
+                self.opens.set_position(open, position as usize);
+                Ok(position as u64)
+            }
+            _ => fail(EINVAL),
+        }
+    }
+
+    fn resize(&mut self, i: usize, number: u64, size: usize) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let time = self.clock.seconds();
+        match self.opens.get(open).target {
+            Target::Node(node) if matches!(self.files.nodes[node].kind, Kind::File) => {
+                self.files.resize(node, size, time)?;
+                Ok(0)
+            }
+            _ => fail(EINVAL),
+        }
+    }
+
+    fn stat(&mut self, i: usize, folder: u64, path: u64, to: u64, flags: u64) -> Result<u64, Stop> {
+        if flags & EMPTY_PATH != 0 && self.read_path(i, path)?.length == 0 {
+            return self.stat_file(i, folder, to);
+        }
+        let node = self.find_node(i, folder, path, flags & NO_FOLLOWING == 0)?;
+        let bytes = describe(&self.files, node);
+        self.write_memory(i, to, &bytes)?;
+        Ok(0)
+    }
+
+    fn stat_file(&mut self, i: usize, number: u64, to: u64) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let bytes = match self.opens.get(open).target {
+            Target::Node(node) => describe(&self.files, node),
+            Target::Console => status(NODES as u64, 0o020_620, 0, 0, 0x501),
+            _ => status((NODES + 1) as u64, 0o010_600, 0, 0, 0),
+        };
+        self.write_memory(i, to, &bytes)?;
+        Ok(0)
+    }
+
+    fn can_access(&mut self, i: usize, folder: u64, path: u64, wants: u32) -> Result<u64, Stop> {
+        let node = self.find_node(i, folder, path, true)?;
+        let it = &self.files.nodes[node];
+        // The superuser may read and write anything, but run only what someone may.
+        if wants & 1 != 0 && it.mode & 0o111 == 0 { fail(EACCES) } else { Ok(0) }
+    }
+
+    fn list(&mut self, i: usize, number: u64, to: u64, size: usize) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        let Target::Node(folder) = self.opens.get(open).target else { return fail(ENOTDIR) };
+        if !matches!(self.files.nodes[folder].kind, Kind::Folder) {
+            return fail(ENOTDIR);
+        }
+        let mut position = self.opens.get(open).position;
+        let mut piece = [0; PIECE];
+        let mut done = 0;
+        loop {
+            // Positions 0 and 1 are for the folder itself and the one above. After that comes each node.
+            let (node, name, next) = match position {
+                0 => (folder, Name::of(b".")?, 1),
+                1 => (self.files.nodes[folder].folder, Name::of(b"..")?, 2),
+                _ => match self.files.next_in(folder, position - 2) {
+                    Some((node, name)) => (node, Name::of(name)?, node + 3),
+                    None => break,
+                },
+            };
+            let name = name.as_bytes();
+            let length = (19 + name.len() + 1).next_multiple_of(8);
+            if done + length > PIECE.min(size) {
+                if done == 0 {
+                    return fail(EINVAL);
+                }
+                break;
+            }
+            let entry = &mut piece[done..done + length];
+            entry[..8].copy_from_slice(&(node as u64 + 1).to_le_bytes());
+            entry[8..16].copy_from_slice(&(next as u64).to_le_bytes());
+            entry[16..18].copy_from_slice(&(length as u16).to_le_bytes());
+            entry[18] = (mode_of(self.files.nodes[node].kind) >> 12) as u8;
+            entry[19..19 + name.len()].copy_from_slice(name);
+            done += length;
+            position = next;
+        }
+        self.write_memory(i, to, &piece[..done])?;
+        self.opens.set_position(open, position);
+        Ok(done as u64)
+    }
+
+    fn make(&mut self, i: usize, folder: u64, path: u64, kind: Kind, mode: u32) -> Result<u64, Stop> {
+        let found = self.find(i, folder, path, false)?;
+        let mask = self.task(i)?.mask;
+        let time = self.clock.seconds();
+        self.files.make(&found, kind, mode & 0o777 & !mask, time)?;
+        Ok(0)
+    }
+
+    fn link(&mut self, i: usize, target: u64, folder: u64, path: u64) -> Result<u64, Stop> {
+        let target = self.read_path(i, target)?;
+        let found = self.find(i, folder, path, false)?;
+        let time = self.clock.seconds();
+        let node = self.files.make(&found, Kind::Link, 0o777, time)?;
+        if let Err(stop) = self.files.write(node, 0, target.as_bytes(), time) {
+            self.files.remove(node);
+            return Err(stop);
+        }
+        Ok(0)
+    }
+
+    fn read_link(&mut self, i: usize, folder: u64, path: u64, to: u64, size: usize) -> Result<u64, Stop> {
+        let node = self.find_node(i, folder, path, false)?;
+        if !matches!(self.files.nodes[node].kind, Kind::Link) {
+            return fail(EINVAL);
+        }
+        let target = self.files.target(node)?;
+        let count = target.length.min(size);
+        self.write_memory(i, to, &target.bytes[..count])?;
+        Ok(count as u64)
+    }
+
+    fn remove(&mut self, i: usize, folder: u64, path: u64, is_folder: bool) -> Result<u64, Stop> {
+        let node = self.find_node(i, folder, path, false)?;
+        match self.files.nodes[node].kind {
+            Kind::Folder => {
+                if !is_folder {
+                    return fail(EISDIR);
+                }
+                if node == ROOT || !self.files.nodes[node].is_linked {
+                    return fail(EINVAL);
+                }
+                if self.files.next_in(node, 0).is_some() {
+                    return fail(ENOTEMPTY);
+                }
+                // Someone may still be in there, and paths go up from it. So it stays until nobody is.
+                for slot in &self.slots {
+                    if slot.task.as_ref().is_some_and(|task| task.folder == node) {
+                        return fail(EPERM);
+                    }
+                }
+            }
+            _ if is_folder => return fail(ENOTDIR),
+            _ => {}
+        }
+        self.files.remove(node);
+        Ok(0)
+    }
+
+    fn rename(&mut self, i: usize, folder: u64, path: u64, other: u64, to: u64) -> Result<u64, Stop> {
+        let node = self.find_node(i, folder, path, false)?;
+        let to = self.find(i, other, to, false)?;
+        if node == ROOT {
+            return fail(EINVAL);
+        }
+        self.files.rename(node, &to)?;
+        Ok(0)
+    }
+
+    fn change_mode(&mut self, i: usize, folder: u64, path: u64, mode: u32) -> Result<u64, Stop> {
+        let node = self.find_node(i, folder, path, true)?;
+        self.files.nodes[node].mode = mode & 0o777;
+        Ok(0)
+    }
+
+    fn change_file_mode(&mut self, i: usize, number: u64, mode: u32) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        if let Target::Node(node) = self.opens.get(open).target {
+            self.files.nodes[node].mode = mode & 0o777;
+        }
+        Ok(0)
+    }
+
+    /// `utimensat` and `futimesat`. Whatever time they ask for, the file gets the present one.
+    fn touch(&mut self, i: usize, folder: u64, path: u64) -> Result<u64, Stop> {
+        let node = if path == 0 {
+            let open = self.file(i, folder)?;
+            let Target::Node(node) = self.opens.get(open).target else { return Ok(0) };
+            node
+        } else {
+            self.find_node(i, folder, path, true)?
+        };
+        self.files.nodes[node].time = self.clock.seconds();
+        Ok(0)
+    }
+
+    fn name_folder(&mut self, i: usize, to: u64, size: usize) -> Result<u64, Stop> {
+        let folder = self.task(i)?.folder;
+        let path = self.files.path_of(folder)?;
+        let mut bytes = [0; LONGEST + 1];
+        bytes[..path.length].copy_from_slice(path.as_bytes());
+        if path.length + 1 > size {
+            return fail(ERANGE);
+        }
+        self.write_memory(i, to, &bytes[..path.length + 1])?;
+        Ok(path.length as u64 + 1)
+    }
+
+    fn change_folder(&mut self, i: usize, path: u64) -> Result<u64, Stop> {
+        let node = self.find_node(i, HERE, path, true)?;
+        if !matches!(self.files.nodes[node].kind, Kind::Folder) {
+            return fail(ENOTDIR);
+        }
+        self.task(i)?.folder = node;
+        Ok(0)
+    }
+
+    fn change_folder_to(&mut self, i: usize, number: u64) -> Result<u64, Stop> {
+        let node = self.folder(i, number)?;
+        if !matches!(self.files.nodes[node].kind, Kind::Folder) {
+            return fail(ENOTDIR);
+        }
+        self.task(i)?.folder = node;
+        Ok(0)
+    }
+
+    // ## The terminal
+
+    fn control(&mut self, i: usize, number: u64, what: u32, value: u64) -> Result<u64, Stop> {
+        let open = self.file(i, number)?;
+        if !matches!(self.opens.get(open).target, Target::Console) {
+            return fail(ENOTTY);
+        }
+        match what {
+            0x5401 => {
+                let settings = self.console.settings();
+                self.write_memory(i, value, &settings)?;
+            }
+            0x5402..=0x5404 => {
+                let mut settings = [0; SETTINGS];
+                self.read_memory(i, value, &mut settings)?;
+                self.console.set(&settings);
+            }
+            0x540e | 0x5422 => {}
+            0x540f => {
+                let group = self.console.group;
+                self.write_memory(i, value, &group.to_le_bytes())?;
+            }
+            0x5410 => {
+                let mut group = [0; 4];
+                self.read_memory(i, value, &mut group)?;
+                self.console.group = u32::from_le_bytes(group);
+            }
+            0x5413 => self.write_memory(i, value, &[24, 0, 80, 0, 0, 0, 0, 0])?,
+            0x541b => {
+                let count = self.console.typed_bytes() as u32;
+                self.write_memory(i, value, &count.to_le_bytes())?;
+            }
+            _ => return fail(EINVAL),
+        }
+        Ok(0)
+    }
+
+    /// The limit is in milliseconds.
+    fn poll(&mut self, i: usize, list: u64, count: usize, limit: Option<u64>) -> Result<u64, Stop> {
+        if count > FILES {
+            return fail(EINVAL);
+        }
+        let mut bytes = [0; 8 * FILES];
+        self.read_memory(i, list, &mut bytes[..8 * count])?;
+        let mut ready = 0;
+        for n in 0..count {
+            let entry = 8 * n;
+            let number = u32::from_le_bytes([bytes[entry], bytes[entry + 1], bytes[entry + 2], bytes[entry + 3]]);
+            let wanted = bytes[entry + 4];
+            let mut has = 0;
+            if number as i32 >= 0 {
+                match self.file(i, number as u64) {
+                    Ok(open) => {
+                        if wanted & 1 != 0 && self.opens.can_read(open, &self.console) {
+                            has |= 1;
+                        }
+                        if wanted & 4 != 0 && self.opens.can_write(open) {
+                            has |= 4;
+                        }
+                    }
+                    Err(_) => has = 0x20,
+                }
+            }
+            bytes[entry + 6] = has;
+            bytes[entry + 7] = 0;
+            if has != 0 {
+                ready += 1;
+            }
+        }
+        if ready == 0 && !self.is_over(i, limit)? {
+            return Err(Stop::Wait);
+        }
+        self.write_memory(i, list, &bytes[..8 * count])?;
+        Ok(ready)
+    }
+
+    /// Whether so many milliseconds have passed since the program made its call
+    fn is_over(&mut self, i: usize, limit: Option<u64>) -> Result<bool, Stop> {
+        let Some(limit) = limit else { return Ok(false) };
+        let now = self.clock.milliseconds();
+        let deadline = *self.task(i)?.deadline.get_or_insert(now.saturating_add(limit));
+        Ok(now >= deadline)
+    }
+
+    // ## Time
+
+    fn sleep(&mut self, i: usize, span: u64) -> Result<u64, Stop> {
+        let span = self.read_span(i, span)?;
+        if self.is_over(i, Some(span.div_ceil(1_000_000)))? { Ok(0) } else { Err(Stop::Wait) }
+    }
+
+    fn tell_clock(&mut self, i: usize, which: u64, to: u64) -> Result<u64, Stop> {
+        let since = self.clock.nanoseconds();
+        let start = if which == 0 || which == 5 { self.clock.time } else { 0 };
+        self.write_memory(i, to, &times(start + since / 1_000_000_000, since % 1_000_000_000))?;
+        Ok(0)
+    }
+
+    fn tell_time(&mut self, i: usize, to: u64, unit: u64) -> Result<u64, Stop> {
+        let since = self.clock.nanoseconds();
+        let time = times(self.clock.time + since / 1_000_000_000, since % 1_000_000_000 / unit);
+        if to != 0 {
+            self.write_memory(i, to, &time)?;
+        }
+        Ok(0)
+    }
+
+    // ## Memory
+
+    fn set_heap(&mut self, i: usize, end: u64) -> Result<u64, Stop> {
+        let Some(Task { memory: Some(memory), heap, heap_end, .. }) = &mut self.slots[i].task else {
+            return fail(ESRCH);
+        };
+        if end < *heap || end >= crate::memory::END {
+            return Ok(*heap_end);
+        }
+        let old = (*heap_end as usize - START).div_ceil(PAGE);
+        let new = (end as usize - START).div_ceil(PAGE);
+        for place in old..new {
+            if memory.map.has(place) || memory.add_blank(place).is_err() {
+                for added in old..place {
+                    memory.remove(added);
+                }
+                return Ok(*heap_end);
+            }
+        }
+        for place in new..old {
+            memory.remove(place);
+        }
+        *heap_end = end;
+        Ok(end)
+    }
+
+    /// `mmap`. Two programs never have the same page, so a mapping is always the program's own.
+    fn map(&mut self, i: usize, at: u64, size: u64, flags: u64, number: u64, from: u64) -> Result<u64, Stop> {
+        const SHARED: u64 = 1;
+        const FIXED: u64 = 0x10;
+        const NO_FILE: u64 = 0x20;
+        if size == 0 || from as usize % PAGE != 0 {
+            return fail(EINVAL);
+        }
+        if flags & SHARED != 0 {
+            return fail(ENODEV);
+        }
+        if size > (os::PLACES * PAGE) as u64 {
+            return fail(ENOMEM);
+        }
+        let node = if flags & NO_FILE != 0 {
+            None
+        } else {
+            let open = self.file(i, number)?;
+            match self.opens.get(open).target {
+                Target::Node(node) if matches!(self.files.nodes[node].kind, Kind::File) => Some(node),
+                _ => return fail(ENODEV),
+            }
+        };
+        let count = (size as usize).div_ceil(PAGE);
+        let Some(Task { memory: Some(memory), heap_end, .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        let first = if flags & FIXED != 0 {
+            if at as usize % PAGE != 0 {
+                return fail(EINVAL);
+            }
+            let first = place_of(at)?;
+            if first + count > os::PLACES {
+                return fail(ENOMEM);
+            }
+            for place in first..first + count {
+                memory.remove(place);
+            }
+            first
+        } else {
+            let bottom = (*heap_end as usize - START).div_ceil(PAGE);
+            match memory.map.find(count, bottom, os::PLACES) {
+                Some(first) => first,
+                None => return fail(ENOMEM),
+            }
+        };
+        for n in 0..count {
+            if memory.add_blank(first + n).is_err() {
+                for added in first..first + n {
+                    memory.remove(added);
+                }
+                return fail(ENOMEM);
+            }
+            if let Some(node) = node {
+                let mut page = [0; PAGE];
+                self.files.read(node, from as usize + n * PAGE, &mut page);
+                memory.write(address_of(first + n), &page)?;
+            }
+        }
+        Ok(address_of(first))
+    }
+
+    /// `mremap`. The pages that there are move, and blank ones follow them.
+    fn move_map(&mut self, i: usize, at: u64, old: u64, new: u64, flags: u64) -> Result<u64, Stop> {
+        const MAY_MOVE: u64 = 1;
+        if at as usize % PAGE != 0 || old == 0 || new == 0 || flags & !MAY_MOVE != 0 {
+            return fail(EINVAL);
+        }
+        if new > (os::PLACES * PAGE) as u64 || old > (os::PLACES * PAGE) as u64 {
+            return fail(ENOMEM);
+        }
+        let first = place_of(at)?;
+        let (old, new) = ((old as usize).div_ceil(PAGE), (new as usize).div_ceil(PAGE));
+        let Some(Task { memory: Some(memory), heap_end, .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        for place in first..first + old {
+            if !memory.map.has(place) {
+                return fail(EFAULT);
+            }
+        }
+        if new <= old {
+            for place in first + new..first + old {
+                memory.remove(place);
+            }
+            return Ok(at);
+        }
+        let bottom = (*heap_end as usize - START).div_ceil(PAGE);
+        let has_room = first + new <= os::PLACES && memory.map.is_empty(first + old, first + new);
+        let to = if has_room {
+            first
+        } else if flags & MAY_MOVE != 0 {
+            match memory.map.find(new, bottom, os::PLACES) {
+                Some(to) => to,
+                None => return fail(ENOMEM),
+            }
+        } else {
+            return fail(ENOMEM);
+        };
+        // The new pages come first, since only they can fail.
+        for n in old..new {
+            if memory.add_blank(to + n).is_err() {
+                for added in old..n {
+                    memory.remove(to + added);
+                }
+                return fail(ENOMEM);
+            }
+        }
+        if to != first {
+            for n in 0..old {
+                memory.relocate(first + n, to + n)?;
+            }
+        }
+        Ok(address_of(to))
+    }
+
+    fn unmap(&mut self, i: usize, at: u64, size: u64) -> Result<u64, Stop> {
+        let Some(Task { memory: Some(memory), .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        let Ok(first) = place_of(at) else { return fail(EINVAL) };
+        if at as usize % PAGE != 0 || size == 0 {
+            return fail(EINVAL);
+        }
+        let count = (size.min(crate::memory::END) as usize).div_ceil(PAGE).min(os::PLACES - first);
+        for place in first..first + count {
+            memory.remove(place);
+        }
+        Ok(0)
+    }
+
+    // ## Programs
+
+    /// `arch_prctl`, of which only the base for thread-local data matters.
+    fn set_base(&mut self, i: usize, what: u64, value: u64) -> Result<u64, Stop> {
+        let Some(words) = &mut self.slots[i].registers else { return fail(EINVAL) };
+        match what {
+            0x1002 => {
+                words[BASE] = value;
+                Ok(0)
+            }
+            0x1003 => {
+                let base = words[BASE];
+                self.write_memory(i, value, &base.to_le_bytes())?;
+                Ok(0)
+            }
+            _ => fail(EINVAL),
+        }
+    }
+
+    /// Threads would share their memory, so there are none. A program that only wants to start another one may ask for
+    /// that, and gets a copy.
+    fn clone(&mut self, i: usize, flags: u64, stack: u64) -> Result<u64, Stop> {
+        const SAME_MEMORY: u64 = 0x100;
+        const WAITS_FOR_EXEC: u64 = 0x4000;
+        if flags & SAME_MEMORY != 0 && flags & WAITS_FOR_EXEC == 0 {
+            return fail(ENOSYS);
+        }
+        self.fork(i, stack)
+    }
+
+    fn fork(&mut self, i: usize, stack: u64) -> Result<u64, Stop> {
+        let mut free = 0;
+        while free < TASKS && self.slots[free].task.is_some() {
+            free += 1;
+        }
+        if free == TASKS {
+            return fail(EAGAIN);
+        }
+        let Some(child) = Child::new() else { return fail(EAGAIN) };
+        let mut copy = Memory::new(child);
+        let Some(task) = &mut self.slots[i].task else { return fail(ESRCH) };
+        let Some(memory) = &mut task.memory else { return fail(ESRCH) };
+        if let Err(stop) = memory.copy_to(self.scratch, &mut copy) {
+            let Memory { child, .. } = copy;
+            child.end();
+            return Err(stop);
+        }
+        self.last_pid += 1;
+        let pid = self.last_pid;
+        for file in &task.files {
+            if let Some(it) = file {
+                self.opens.share(it.open);
+            }
+        }
+        let mut signals = task.signals;
+        signals.waiting = 0;
+        let new = Task {
+            pid,
+            parent: task.pid,
+            group: task.group,
+            session: task.session,
+            memory: Some(copy),
+            heap: task.heap,
+            heap_end: task.heap_end,
+            files: task.files,
+            folder: task.folder,
+            mask: task.mask,
+            signals,
+            call_sites: task.call_sites,
+            is_calling: false,
+            done: 0,
+            deadline: None,
+            status: 0,
+        };
+        let Some(mut registers) = self.slots[i].registers else { return fail(ESRCH) };
+        if stack != 0 {
+            registers[RSP] = stack;
+        }
+        let slot = &mut self.slots[free];
+        slot.task = Some(new);
+        slot.registers = Some(registers);
+        self.answer(free, 0);
+        self.resume(free);
+        Ok(pid as u64)
+    }
+
+    /// Finds a program that can be run. For a script, that is the one that its first line names, with an argument if
+    /// there is one.
+    pub fn find_program(&mut self, folder: usize, path: &[u8]) -> Result<(usize, Option<(Text, Text)>), Stop> {
+        let node = match self.files.find(folder, path, true)?.node {
+            Some(node) => node,
+            None => return fail(ENOENT),
+        };
+        let it = &self.files.nodes[node];
+        if !matches!(it.kind, Kind::File) || it.mode & 0o111 == 0 {
+            return fail(EACCES);
+        }
+        let mut line = [0; 128];
+        let count = self.files.read(node, 0, &mut line);
+        if count < 2 || !same(&line[..2], b"#!") {
+            return Ok((node, None));
+        }
+        let mut end = 2;
+        while end < count && line[end] != b'\n' {
+            end += 1;
+        }
+        let (name, rest) = split_word(&line[2..end]);
+        let (argument, _) = split_word(rest);
+        let node = match self.files.find(folder, name, true)?.node {
+            Some(node) => node,
+            None => return fail(ENOENT),
+        };
+        Ok((node, Some((Text::of(name)?, Text::of(argument)?))))
+    }
+
+    /// A script's interpreter gets the script's path as an argument, in place of the name that the script was called by.
+    pub fn name_script(&mut self, path: &Text, script: Option<(Text, Text)>) -> Result<(), Stop> {
+        let Some((name, argument)) = script else { return Ok(()) };
+        if argument.length == 0 {
+            self.texts.replace_first(&[name.as_bytes(), path.as_bytes()])
+        } else {
+            self.texts.replace_first(&[name.as_bytes(), argument.as_bytes(), path.as_bytes()])
+        }
+    }
+
+    fn read_texts(&mut self, i: usize, list: u64) -> Result<usize, Stop> {
+        let Some(Task { memory: Some(memory), .. }) = &mut self.slots[i].task else { return fail(ESRCH) };
+        let mut count = 0;
+        while list != 0 {
+            let text = memory.read_word(list.wrapping_add(8 * count as u64))?;
+            if text == 0 {
+                break;
+            }
+            let length = match memory.read_text(text, self.texts.room()) {
+                Ok(length) => length,
+                Err(Stop::Error(ENAMETOOLONG)) => return fail(E2BIG),
+                Err(stop) => return Err(stop),
+            };
+            self.texts.end_text(length)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// The new program gets a new process, and the old one ends.
+    fn exec(&mut self, i: usize, path: u64, arguments: u64, environment: u64) -> Result<u64, Stop> {
+        let path = self.read_path(i, path)?;
+        let folder = self.task(i)?.folder;
+        let (node, script) = self.find_program(folder, path.as_bytes())?;
+        self.texts.arguments = 0;
+        self.texts.count = 0;
+        self.texts.arguments = self.read_texts(i, arguments)?;
+        self.read_texts(i, environment)?;
+        self.name_script(&path, script)?;
+        let started = programs::start(&self.files, node, &self.texts)?;
+
+        for number in 0..FILES {
+            if self.task(i)?.files[number].is_some_and(|it| it.closes_on_exec) {
+                self.close(i, number as u64)?;
+            }
+        }
+        let task = self.task(i)?;
+        task.signals.after_exec();
+        task.call_sites = [0; SITES];
+        task.heap = started.heap;
+        task.heap_end = started.heap;
+        if let Some(Memory { child, .. }) = task.memory.replace(started.memory) {
+            child.end();
+        }
+        self.set_start(i, started.entry, started.stack);
+        Err(Stop::Moved)
+    }
+
+    /// The program is over. Its parent can still ask how it ended.
+    pub fn end(&mut self, i: usize, status: u32) {
+        let slot = &mut self.slots[i];
+        let Some(task) = &mut slot.task else { return };
+        let Some(Memory { child, .. }) = task.memory.take() else { return };
+        // It stands still, so its memory comes back at once.
+        child.end();
+        slot.registers = None;
+        task.status = status;
+        task.is_calling = false;
+        let (pid, parent) = (task.pid, task.parent);
+        for file in &mut task.files {
+            if let Some(it) = file.take() {
+                self.opens.close(&mut self.files, it.open);
+            }
+        }
+        // Its own children are now the first program's.
+        for slot in &mut self.slots {
+            if let Some(other) = &mut slot.task {
+                if other.parent == pid {
+                    other.parent = 1;
+                }
+            }
+        }
+        self.raise(parent, SIGCHLD);
+        self.raise(1, SIGCHLD);
+    }
+
+    fn wait(&mut self, i: usize, which: i32, to: u64, options: u64, usage: u64) -> Result<u64, Stop> {
+        let (me, group) = {
+            let task = self.task(i)?;
+            (task.pid, task.group)
+        };
+        let mut has_any = false;
+        for j in 0..TASKS {
+            let Some(task) = &self.slots[j].task else { continue };
+            let is_meant = match which {
+                -1 => true,
+                0 => task.group == group,
+                1.. => task.pid == which as u32,
+                _ => task.group == which.unsigned_abs(),
+            };
+            if task.parent != me || !is_meant {
+                continue;
+            }
+            has_any = true;
+            if task.has_ended() {
+                let (pid, status) = (task.pid, task.status);
+                if to != 0 {
+                    self.write_memory(i, to, &status.to_le_bytes())?;
+                }
+                if usage != 0 {
+                    self.write_memory(i, usage, &[0; 144])?; // Nobody counts what a program uses.
+                }
+                self.slots[j].task = None;
+                return Ok(pid as u64);
+            }
+        }
+        if !has_any {
+            return fail(ECHILD);
+        }
+        if options & 1 != 0 { Ok(0) } else { Err(Stop::Wait) }
+    }
+
+    fn look_up(&mut self, i: usize, pid: u32, what: fn(&Task) -> u32) -> Result<u64, Stop> {
+        if pid == 0 {
+            return Ok(what(self.task(i)?) as u64);
+        }
+        for slot in &self.slots {
+            if let Some(task) = &slot.task {
+                if task.pid == pid {
+                    return Ok(what(task) as u64);
+                }
+            }
+        }
+        fail(ESRCH)
+    }
+
+    fn set_group(&mut self, i: usize, pid: u32, group: u32) -> Result<u64, Stop> {
+        let pid = if pid == 0 { self.task(i)?.pid } else { pid };
+        for slot in &mut self.slots {
+            if let Some(task) = &mut slot.task {
+                if task.pid == pid {
+                    task.group = if group == 0 { pid } else { group };
+                    return Ok(0);
+                }
+            }
+        }
+        fail(ESRCH)
+    }
+
+    // ## Signals
+
+    fn kill(&mut self, pid: i32, signal: u32, own_group: u32) -> Result<u64, Stop> {
+        if signal > 64 {
+            return fail(EINVAL);
+        }
+        let mut has_any = false;
+        for slot in &mut self.slots {
+            let Some(task) = &mut slot.task else { continue };
+            let is_meant = match pid {
+                1.. => task.pid == pid as u32,
+                0 => task.group == own_group,
+                -1 => task.pid != 1,
+                _ => task.group == pid.unsigned_abs(),
+            };
+            if is_meant {
+                has_any = true;
+                if signal > 0 && !task.has_ended() {
+                    task.signals.raise(signal);
+                }
+            }
+        }
+        if has_any { Ok(0) } else { fail(ESRCH) }
+    }
+
+    fn set_action(&mut self, i: usize, signal: u32, new: u64, old: u64) -> Result<u64, Stop> {
+        if signal == 0 || signal > 64 {
+            return fail(EINVAL);
+        }
+        let at = signal as usize - 1;
+        let before = self.task(i)?.signals.actions[at];
+        if new != 0 {
+            let mut bytes = [0; 32];
+            self.read_memory(i, new, &mut bytes)?;
+            self.task(i)?.signals.actions[at] = Action {
+                handler: u64_at(&bytes, 0),
+                flags: u64_at(&bytes, 8),
+                restorer: u64_at(&bytes, 16),
+                mask: u64_at(&bytes, 24),
+            };
+        }
+        if old != 0 {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&before.handler.to_le_bytes());
+            bytes[8..16].copy_from_slice(&before.flags.to_le_bytes());
+            bytes[16..24].copy_from_slice(&before.restorer.to_le_bytes());
+            bytes[24..].copy_from_slice(&before.mask.to_le_bytes());
+            self.write_memory(i, old, &bytes)?;
+        }
+        Ok(0)
+    }
+
+    fn set_blocked(&mut self, i: usize, how: u64, new: u64, old: u64) -> Result<u64, Stop> {
+        let before = self.task(i)?.signals.blocked;
+        if new != 0 {
+            let mut bytes = [0; 8];
+            self.read_memory(i, new, &mut bytes)?;
+            let mask = u64::from_le_bytes(bytes);
+            let blocked = match how {
+                0 => before | mask,
+                1 => before & !mask,
+                2 => mask,
+                _ => return fail(EINVAL),
+            };
+            self.task(i)?.signals.set_blocked(blocked);
+        }
+        if old != 0 {
+            self.write_memory(i, old, &before.to_le_bytes())?;
+        }
+        Ok(0)
+    }
+
+    /// `pause`, or `sigsuspend` with what to block meanwhile
+    fn wait_for_signal(&mut self, i: usize, blocked: Option<u64>) -> Result<u64, Stop> {
+        if let Some(from) = blocked {
+            if self.task(i)?.signals.before.is_none() {
+                let mut bytes = [0; 8];
+                self.read_memory(i, from, &mut bytes)?;
+                let signals = &mut self.task(i)?.signals;
+                signals.before = Some(signals.blocked);
+                signals.set_blocked(u64::from_le_bytes(bytes));
+            }
+        }
+        Err(Stop::Wait)
+    }
+
+    fn return_from_handler(&mut self, i: usize) -> Result<u64, Stop> {
+        let slot = &mut self.slots[i];
+        let (Some(task), Some(words)) = (&mut slot.task, &mut slot.registers) else { return fail(ESRCH) };
+        let Some(memory) = &mut task.memory else { return fail(ESRCH) };
+        let blocked = undo_frame(words, memory)?;
+        task.signals.set_blocked(blocked);
+        Err(Stop::Moved)
+    }
+
+    // ## The system
+
+    fn name_system(&mut self, i: usize, to: u64) -> Result<u64, Stop> {
+        let mut bytes = [0; 6 * 65];
+        let names: [&[u8]; 5] = [b"Linux", b"popcorn", b"6.1.0-popcorn", b"#1", b"x86_64"];
+        for n in 0..5 {
+            bytes[65 * n..65 * n + names[n].len()].copy_from_slice(names[n]);
+        }
+        self.write_memory(i, to, &bytes)?;
+        Ok(0)
+    }
+
+    /// `sysinfo`, of which only the time is filled in
+    fn describe_system(&mut self, i: usize, to: u64) -> Result<u64, Stop> {
+        let mut bytes = [0; 112];
+        bytes[..8].copy_from_slice(&(self.clock.milliseconds() / 1000).to_le_bytes());
+        bytes[104] = 1;
+        self.write_memory(i, to, &bytes)?;
+        Ok(0)
+    }
+
+    /// There are none that a program could ask about.
+    fn limits(&mut self, i: usize, to: u64) -> Result<u64, Stop> {
+        if to != 0 {
+            self.write_memory(i, to, &[0xff; 16])?;
+        }
+        Ok(0)
+    }
+
+    /// Not random enough for secrets
+    fn random(&mut self, i: usize, to: u64, size: usize) -> Result<u64, Stop> {
+        let size = size.min(256);
+        let mut bytes = [0; 256];
+        let mut state = os::ticks() | 1;
+        for byte in &mut bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 32) as u8;
+        }
+        self.write_memory(i, to, &bytes[..size])?;
+        Ok(size as u64)
+    }
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+/// A `struct timespec`
+fn times(seconds: u64, rest: u64) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&seconds.to_le_bytes());
+    bytes[8..].copy_from_slice(&rest.to_le_bytes());
+    bytes
+}
+
+/// The first word of the line, and what follows
+fn split_word(line: &[u8]) -> (&[u8], &[u8]) {
+    let mut start = 0;
+    while start < line.len() && (line[start] == b' ' || line[start] == b'\t') {
+        start += 1;
+    }
+    let mut end = start;
+    while end < line.len() && line[end] != b' ' && line[end] != b'\t' {
+        end += 1;
+    }
+    (&line[start..end], &line[end..])
+}
+
+fn mode_of(kind: Kind) -> u32 {
+    match kind {
+        Kind::Folder => 0o040_000,
+        Kind::Link => 0o120_000,
+        Kind::File | Kind::Free => 0o100_000,
+        Kind::Console | Kind::Null | Kind::Zero | Kind::Disk => 0o020_000,
+    }
+}
+
+fn describe(files: &Files, node: usize) -> [u8; 144] {
+    let it = &files.nodes[node];
+    let device = match it.kind {
+        Kind::Null => 0x103,
+        Kind::Zero => 0x105,
+        Kind::Console => 0x501,
+        Kind::Disk => 0x800,
+        _ => 0,
+    };
+    status(node as u64 + 1, mode_of(it.kind) | it.mode, it.size as u64, it.time, device)
+}
+
+/// Linux's `struct stat`
+fn status(number: u64, mode: u32, size: u64, time: u64, device: u64) -> [u8; 144] {
+    let mut bytes = [0; 144];
+    let mut put = |at: usize, value: u64| bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    put(0, 1);
+    put(8, number);
+    put(16, 1);
+    put(24, mode as u64);
+    put(40, device);
+    put(48, size);
+    put(56, PAGE as u64);
+    put(64, size.div_ceil(512));
+    put(72, time);
+    put(88, time);
+    put(104, time);
+    bytes
+}

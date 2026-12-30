@@ -1,0 +1,241 @@
+-- What user code may do with X86.Insn.Simd.VecOperand.
+use Ring3.Acts
+use Ring3.Acts.{Safe}
+use Ring3.Stays.{World}
+use Ring3.OfVecMemory
+use Ring3.Stays.{Each}
+use Ring3.Storing.{Lands}
+use X86.Insn.Simd.VecOperand
+use X86.Insn.Simd.VecOperand.{VecFn}
+use X86.Arith.Lanes.{setLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, bits as Size-bits}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  evexNeedsSse, halfReadChecksWhole, legacyFormRestarts, unpackReadsHalf, vexNeedsSse,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, Nat, eqBits, eqNat, max, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌==◌, ◌|||◌, ◌||◌,
+}
+use X86.Insn.ReadWrite.{linearPart, readMem, requireAligned}
+use X86.Insn.Simd.VecMemory.{
+  activeLanes, activeWithin, checkElementRange, loadBroadcast, loadUnmasked, loadVec, storeVec,
+  touchMasked, writeMask,
+}
+use X86.Sem.Access.{checkAlignment}
+use X86.Sem.Fault.{nmIf, udIf}
+use X86.Sem.Physical.Atomicity.{ordinary}
+use X86.Sem.Progress.{restart, setResumeFlag}
+use X86.Sem.Sem.{
+  Sem, anyBits, maybe, modifyRegs, pure, quirk, regs, shows, showsIf, startRegs, void, when,
+  whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flags-toBits}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Mxcsr
+use X86.State.Regs.{KReg, VReg}
+use X86.State.Translation.AccessKind.{read}
+use X86.Std.List
+use X86.Syntax.Operand.{Address, Encoding, Length, Masking, VecDest, VecMem, VecSource, eqEncoding}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem, reg}
+use X86.Syntax.VecShape.{Length-bits, Operands, Shape, Shape-bits, Shape-whole, VecMem-source}
+
+module _ {world : World} where
+  pub requireSimd_ok : {encoding : Encoding} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.requireSimd encoding) p
+  unfolding VecOperand.requireSimd
+  requireSimd_ok h = search (OfVecMemory.rules) depth 40 fits 6000
+
+  pub readVec_ok : {n : Nat} {v : VReg} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecOperand.readVec n v) p
+  unfolding VecOperand.readVec
+  readVec_ok h = search (OfVecMemory.rules, requireSimd_ok) depth 40 fits 6000
+
+  pub setVec_ok : {v : VReg} {x : Bits 512} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.setVec v x) p
+  unfolding VecOperand.setVec
+  setVec_ok h = search (OfVecMemory.rules, requireSimd_ok, readVec_ok) depth 40 fits 6000
+
+  pub writeVec_ok : {n : Nat} {encoding : Encoding} {v : VReg} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.writeVec {n = n} encoding v x) p
+  unfolding VecOperand.writeVec
+  writeVec_ok h = search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok) depth 40 fits 6000
+
+  pub keepLowBits_ok : {n : Nat} {v : VReg} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.keepLowBits n v) p
+  keepLowBits_ok h = search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok) depth 40 fits 6000
+
+  pub writeOrRestart_ok : {encoding : Encoding} {finish : Sem Unit} {p : Unit → Type 0}
+      → ((q : Unit → Type 0) → q tt → Safe world finish q)
+      → p tt
+      → Safe world (VecOperand.writeOrRestart encoding finish) p
+  unfolding VecOperand.writeOrRestart
+  writeOrRestart_ok h0 h = search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok) depth 40 fits 6000
+
+  pub requireSseAligned_ok : {a : Address} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.requireSseAligned a) p
+  unfolding VecOperand.requireSseAligned
+  requireSseAligned_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok)
+        depth 40 fits 6000
+
+  pub readSource_ok : {s : Shape} {n : Nat} {x1 : VecSource} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecOperand.readSource s n x1) p
+  unfolding VecOperand.readSource
+  readSource_ok {s = s} {n = n} {x1 = (reg v)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok) depth 40 fits 6000
+  readSource_ok {s = s} {n = n} {x1 = (broadcast a)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok) depth 40 fits 6000
+  readSource_ok {s = s} {n = n} {x1 = (mem a)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok) depth 40 fits 6000
+
+  pub readUnaligned_ok : {n : Nat} {x1 : VecMem} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecOperand.readUnaligned n x1) p
+  unfolding VecOperand.readUnaligned
+  readUnaligned_ok {n = n} {x1 = (reg v)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok) depth 40 fits 6000
+  readUnaligned_ok {n = n} {x1 = (mem a)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok) depth 40 fits 6000
+
+  pub loadScalar_ok : {s : Shape} {a : Address} {p : Bits (Size-bits s.lane) → Type 0}
+      → ((x : Bits (Size-bits s.lane)) → p x)
+      → Safe world (VecOperand.loadScalar s a) p
+  loadScalar_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok) depth 40 fits 6000
+
+  pub readScalar_ok : {s : Shape} {x1 : VecSource} {p : Bits (Size-bits s.lane) → Type 0}
+      → ((x : Bits (Size-bits s.lane)) → p x)
+      → Safe world (VecOperand.readScalar s x1) p
+  unfolding VecOperand.readScalar
+  readScalar_ok {s = s} {x1 = (reg v)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok) depth 40 fits 6000
+  readScalar_ok {s = s} {x1 = (mem a)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok) depth 40 fits 6000
+  readScalar_ok {s = s} {x1 = (broadcast a)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok) depth 40 fits 6000
+
+  pub inactiveLanes_ok : {n : Nat} {dst : VReg} {x1 : Masking} {p : Bits n → Type 0}
+      → ((x : Bits n) → p x)
+      → Safe world (VecOperand.inactiveLanes n dst x1) p
+  unfolding VecOperand.inactiveLanes
+  inactiveLanes_ok {n = n} {dst = dst} {x1 = (Masking.zero _)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok) depth 40 fits 6000
+  inactiveLanes_ok {n = n} {dst = dst} {x1 = Masking.none} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok) depth 40 fits 6000
+  inactiveLanes_ok {n = n} {dst = dst} {x1 = (Masking.merge _)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok) depth 40 fits 6000
+
+  pub writeLanes_ok : {n : Nat} {s : Shape} {dst : VReg} {x : Bits n} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.writeLanes {n = n} s dst x) p
+  unfolding VecOperand.writeLanes
+  writeLanes_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok) depth 40
+          fits 6000
+
+  pub writeScalar_ok : {s : Shape} {dst : VReg} {x : Bits 128} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.writeScalar s dst x) p
+  unfolding VecOperand.writeScalar
+  writeScalar_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok) depth 40 fits 6000
+
+  pub VecDest-write_ok : {n : Nat} {s : Shape} {x : Bits n} {x1 : VecDest} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.VecDest-write {n = n} s x x1) p
+  unfolding VecOperand.VecDest-write
+  VecDest-write_ok {s = s} {x = x} {x1 = (VecDest.reg _ dst _)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok) depth 40 fits 6000
+  VecDest-write_ok {s = s} {x = x} {x1 = (VecDest.mem _ dst _)} h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok) depth 40 fits 6000
+
+  pub writeBits_ok : {s : Shape} {dst : KReg} {bit : Nat → Bool} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.writeBits s dst bit) p
+  unfolding VecOperand.writeBits
+  writeBits_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok, VecDest-write_ok) depth 40 fits 6000
+
+  pub Operands-run_ok : {v : Operands} {source : Shape → Shape} {f : VecFn} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.Operands-run v source f) p
+  unfolding VecOperand.Operands-run
+  Operands-run_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok, VecDest-write_ok, writeBits_ok) depth 40 fits 6000
+
+  pub readPair_ok : {s : Shape} {left : VReg} {right : VecSource} {p : (Bits (Shape-bits s) × Bits (Shape-bits s)) → Type 0}
+      → ((x : Bits (Shape-bits s) × Bits (Shape-bits s)) → p x)
+      → Safe world (VecOperand.readPair s left right) p
+  unfolding VecOperand.readPair
+  readPair_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok, VecDest-write_ok, writeBits_ok, Operands-run_ok) depth 40 fits 6000
+
+  pub runOnLowHalf_ok : {dst : VReg} {a : Address} {f : (left right : Bits 128) → Bits 128} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.runOnLowHalf dst a f) p
+  unfolding VecOperand.runOnLowHalf
+  runOnLowHalf_ok h =
+      search (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok, VecDest-write_ok, writeBits_ok, Operands-run_ok, readPair_ok) depth 40 fits
+            6000
+
+  pub runAt_ok : {encoding : Encoding} {length : Length} {dst left : VReg} {right : VecMem}
+      {f : (old left right : Bits (Length-bits length)) → Bits (Length-bits length)} {p : Unit → Type 0}
+      → p tt
+      → Safe world (VecOperand.runAt encoding length dst left right f) p
+  unfolding VecOperand.runAt
+  runAt_ok h = search
+      (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok, VecDest-write_ok, writeBits_ok, Operands-run_ok, readPair_ok, runOnLowHalf_ok)
+            depth 40 fits 6000
+
+  pub ruleset rules =
+      (OfVecMemory.rules, requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok,
+        requireSseAligned_ok, readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok,
+          writeLanes_ok, writeScalar_ok, VecDest-write_ok, writeBits_ok, Operands-run_ok, readPair_ok, runOnLowHalf_ok,
+            runAt_ok)
+
+  pub ruleset own =
+      (requireSimd_ok, readVec_ok, setVec_ok, writeVec_ok, keepLowBits_ok, writeOrRestart_ok, requireSseAligned_ok,
+        readSource_ok, readUnaligned_ok, loadScalar_ok, readScalar_ok, inactiveLanes_ok, writeLanes_ok, writeScalar_ok,
+          VecDest-write_ok, writeBits_ok, Operands-run_ok, readPair_ok, runOnLowHalf_ok, runAt_ok)

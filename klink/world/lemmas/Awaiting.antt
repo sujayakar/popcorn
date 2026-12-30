@@ -1,13 +1,49 @@
--- **Threads that have started, and whose processors are still on their way to them.** With which registers each will
--- begin, nobody knows yet. The kernel's process could have come this far with any that suit.
+-- **Threads whose processors are still on their way to them, or busy for them with a process.** With which registers a
+-- new thread will begin, nobody knows yet, nor what the process will leave. The kernel's process could have come this
+-- far with any that suit.
 
+from RattleThreads.Machine use KernelStep
+from RattleThreads.Machine use ProcessStep
+from RattleThreads.Buffers use seen_by
+from std.List use ◌∷◌
+from RattleThreads.Machine use Phase
+from Rattle.world.specs.Lemmas.Traces use honest_append
+from Rattle.world.specs.Lemmas.Traces use ports_append
+from Prim.Native.Nat use ◌≤◌
+from Rattle.world.specs.Lemmas.Dressed use IsBlind, StandsFor, Rests, worn, dress, steps_dressed
+from std.List use append-nil, []
+from RattleThreads.Kernel use filled_with
+from Rattle.world.specs.Lemmas.Traces use ports_of
+from RattleThreads.Kernel use transfers
+from std.List use ◌++◌
+from Rattle.world.specs.Lemmas.Traces use AreHonest
+from RattleDenotation.Platform use Event
+from RattleDenotation.Platform use Exchange
+from PopcornModel.X86 use Image as Snapshot
+from Prim.Native.String use String
+from RattleDenotation.Platform use SystemCall
+from RattleThreads.Kernel use Transfer
+from RattleThreads.Kernel use fits_buffers
+from KernelCalls.Rows use in_name
+from KernelCalls.Rows use in_row
+from RattleGuarantees.Calls use is_named
+from RattleLanguage.Target use is_report
+from std.Option use none-ne-some
+from KernelCalls.Rows use out_name
+from KernelCalls.Rows use out_row
+from KernelCalls.Rows use port_calls
+from RattleIntegers.Integer use pos
+from RattleDenotation.Platform use replied
+from RattleThreads.Kernel use request_for
+from KernelCalls.Rows use run_name
+from KernelCalls.Rows use run_row
+from RattleStatements.Linking.Bare {0} use silent_report
 from Rattle.bare.specs.Lemmas.Runs use steps_append
 from Rattle.x86_processor.specs.Processor use Abi
 from Rattle.world.specs.Lemmas.Pins use AreCalm
 from Rattle.world.specs.Lemmas.Pins use AsksCalmly
 from X86.Init use Bool
 from X86.Config.Config use Config
-from Rattle.bare.specs.Lemmas.Acting use Spares as DoesNothing
 from RattleThreads.Machine use Host as Executable
 from X86.Init use Fin
 from Rattle.world.specs.Lemmas.Services use Hands
@@ -32,7 +68,6 @@ from X86.Proofs.Basics use beq_self
 from X86.Proofs.Basics use by_cases
 from Rattle.world.specs.Lemmas.Setups use chip
 from std.Bool use cond
-from Rattle.world.specs.Lemmas.Dressed use dress
 from X86.Init use eqFin
 from X86.Init use eqNat
 from X86.Proofs.Basics use eq_of_beq
@@ -51,14 +86,11 @@ from Microkernel.Stub.Handler use others
 from Alone.Stub use region_of
 from X86.Init use some
 from std.Option use some-injective
-from Rattle.world.specs.Lemmas.Steps use spares
-from Rattle.world.specs.Lemmas.Dressed use steps_dressed
 from std.Path use subst
 from std.Path use sym
 from X86.Init use true
 from std.Bool use true≢false
 from RattleThreads.Machine use with_task
-from Rattle.world.specs.Lemmas.Dressed use worn
 from Rattle.x86_processor.specs.Processor use x86
 from Prim.Native.Nat use ℕ
 from Prim.Native.Nat use ◌<◌
@@ -69,25 +101,30 @@ from std.Logic use ◌≢◌
 from std.Logic use ◌⊎◌
 from std.Path use refl
 
-
-
-
 -- What a processor's thread waits for
 pub data Awaits : Type 0 where
   nobody : Awaits
   child : (parent : Registers) → Awaits
+  -- It has an answer to its call, which will have been right in the end.
+  reply : (registers : Registers) (it : Transfer) (sent : List (List ℕ)) (base : ℕ → ℕ) → Awaits
 
 abbrev pub is_due : Awaits → Bool
 is_due Awaits.nobody = false
 is_due _ = true
 
-abbrev pub Fits : Awaits → Registers → Type 0
-Fits Awaits.nobody _ = ⊥
-Fits (Awaits.child parent) after = Hands parent after
+-- What may turn out: the registers of a new thread, or what a call has received
+pub record Guess : Type 0 where
+  pub registers : Registers
+  pub received : List (List ℕ)
 
-abbrev pub one_wears : Awaits → Registers → Option Registers
-one_wears Awaits.nobody _ = none
-one_wears (Awaits.child _) after = some after
+abbrev pub answer_of : (it : Transfer) (sent received : List (List ℕ)) → Exchange
+answer_of it sent received = record { request = request_for it sent; received = received; result = pos 0 }
+
+abbrev pub Fits : (Real : Fin 4 → (before after : Snapshot) → Type 0) → Awaits → Guess → Type 0
+Fits _ Awaits.nobody _ = ⊥
+Fits _ (Awaits.child parent) guess = Hands parent guess.registers
+Fits Real (Awaits.reply _ it sent _) guess =
+    (fits_buffers it.filled guess.received ≡ true) × AreHonest Real [ replied 0 (answer_of it sent guess.received) ]
 
 -- ## Which processor has a thread
 
@@ -114,27 +151,6 @@ core_is id {j} = go (ltb id 4) refl
     go true less is = ap (λ (o : Option (Fin 4)). elim o [ some k ↦ k.val | none ↦ id ]) is
     go false _ never = absurd (cc only never)
 
-mod _ (awaits : Fin 4 → Awaits) (wearing : Fin 4 → Registers) where
-  abbrev pub at_core : Option (Fin 4) → Option Registers
-  at_core none = none
-  at_core (some j) = one_wears (awaits j) (wearing j)
-
-  abbrev pub wears : ℕ → Option Registers
-  wears id = at_core (core_at id)
-
-  pub who_wears : (id : ℕ) {it : Registers} → wears id ≡ some it
-      → (j : Fin 4) × (id ≡ j.val) × (is_due (awaits j) ≡ true) × (wearing j ≡ it)
-  who_wears id {it} = go (core_at id) refl
-    where
-      due : (a : Awaits) {given : Registers} → one_wears a given ≡ some it → (is_due a ≡ true) × (given ≡ it)
-      due Awaits.nobody never = absurd (cc only never)
-      due (Awaits.child _) is = (refl, some-injective _ _ is)
-
-      go : (o : Option (Fin 4)) → core_at id ≡ o → at_core o ≡ some it
-          → (j : Fin 4) × (id ≡ j.val) × (is_due (awaits j) ≡ true) × (wearing j ≡ it)
-      go none _ never = absurd (cc only never)
-      go (some j) is worn = let (a, b) = due (awaits j) worn in (j, core_is id is, a, b)
-
 -- One of them changes.
 abbrev pub change : {A : Type 0} → Fin 4 → A → (Fin 4 → A) → Fin 4 → A
 change j new old i = cond (i == j) new (old i)
@@ -150,9 +166,25 @@ is_its j id = by_cases (eqb id j.val)
       (λ same. absurd (false≢true (sym off ∙ (eqb-eq-true_iff id j.val).1 (core_is id is ∙ ap (λ (i : Fin 4). i.val) (eq_of_beq i j same)))))
       λ other. other)
 
+-- What the kernel's calls answer doesn't depend on what it has done before.
+pub are_blind : (name : String) (row : SystemCall) → port_calls name ≡ some row
+    → (one other : List Event) (event : Exchange) → row.allows one event ≡ row.allows other event
+are_blind name row is one other event =
+    go (is_named out_name name) (is_named in_name name) (is_named run_name name) (is_report name) is
+  where
+    go : (writes reads runs reports : Bool)
+        → cond writes (some out_row)
+            (cond reads (some in_row) (cond runs (some run_row) (cond reports (some silent_report) none))) ≡ some row
+        → row.allows one event ≡ row.allows other event
+    go true _ _ _ is = subst (λ (row : SystemCall). row.allows one event ≡ row.allows other event) (some-injective _ _ is) refl
+    go false true _ _ is = subst (λ (row : SystemCall). row.allows one event ≡ row.allows other event) (some-injective _ _ is) refl
+    go false false true _ is = subst (λ (row : SystemCall). row.allows one event ≡ row.allows other event) (some-injective _ _ is) refl
+    go false false false true is = subst (λ (row : SystemCall). row.allows one event ≡ row.allows other event) (some-injective _ _ is) refl
+    go false false false false never = absurd (none-ne-some row never)
+
 mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
     (rules : (k : Fin 4) → Rules (alone cfg k) (region_of k.val) (terms k)) (abi : Abi) (image : Image)
-    (is_loaded is_loaded_writable : ℕ → Bool) (stack_room : Range)
+    (is_loaded is_loaded_writable : ℕ → Bool) (stack_room : Range) (Real : Fin 4 → (before after : Snapshot) → Type 0)
     (first_process : Process (x86 (chip cfg host) abi)) where
   abbrev K : Executable (x86 (chip cfg host) abi)
   K = kernel cfg host terms rules abi image is_loaded is_loaded_writable stack_room
@@ -160,139 +192,416 @@ mod _ (cfg : Config 4) (host : IsHost cfg) (terms : Fin 4 → Terms)
   abbrev P : Type 0
   P = Process (x86 (chip cfg host) abi)
 
+  abbrev J : Type 0
+  J = Task (x86 (chip cfg host) abi)
+
+  blind : IsBlind K
+  blind = are_blind
+
   -- The kernel's process comes to this.
   pub record HasCome (now : P) : Type 0 where
     pub labels : List Told
     pub steps : ProcessSteps K first_process labels now
 
-  abbrev pub AllFit : (awaits : Fin 4 → Awaits) → (wearing : Fin 4 → Registers) → Type 0
-  AllFit awaits wearing = (j : Fin 4) → is_due (awaits j) ≡ true → Fits (awaits j) (wearing j)
+  -- ## What it is like with some guesses
 
-  abbrev pub worn_by : (awaits : Fin 4 → Awaits) (wearing : Fin 4 → Registers) → P → P
-  worn_by awaits wearing now = dress {host = K} (wears awaits wearing) now
+  abbrev pub one_wears : Awaits → Guess → Option J
+  one_wears Awaits.nobody _ = none
+  one_wears (Awaits.child _) guess = some (Task.ready guess.registers)
+  one_wears (Awaits.reply registers it _ base) guess =
+      some (Task.in_kernel registers (transfers it) (Phase.copying (filled_with it.filled guess.received base) (pos 0)))
 
-  -- It does so whatever suits those that have yet to begin.
-  abbrev pub ComesTo : (awaits : Fin 4 → Awaits) → P → Type 0
-  ComesTo awaits now = (wearing : Fin 4 → Registers) → AllFit awaits wearing → HasCome (worn_by awaits wearing now)
+  abbrev pub at_core : (awaits : Fin 4 → Awaits) (guesses : Fin 4 → Guess) → Option (Fin 4) → Option J
+  at_core _ _ none = none
+  at_core awaits guesses (some j) = one_wears (awaits j) (guesses j)
 
-  -- The threads are there, each with some such registers.
-  abbrev pub AreDue : (awaits : Fin 4 → Awaits) → P → Type 0
-  AreDue awaits now = (j : Fin 4) → is_due (awaits j) ≡ true
-      → (after : Registers) × (now.tasks j.val ≡ Task.ready after) × Fits (awaits j) after
+  abbrev pub wears : (awaits : Fin 4 → Awaits) (guesses : Fin 4 → Guess) → ℕ → Option J
+  wears awaits guesses id = at_core awaits guesses (core_at id)
+
+  who_wears : (awaits : Fin 4 → Awaits) (guesses : Fin 4 → Guess) (id : ℕ) {it : J} → wears awaits guesses id ≡ some it
+      → (j : Fin 4) × (id ≡ j.val) × (is_due (awaits j) ≡ true) × (one_wears (awaits j) (guesses j) ≡ some it)
+  who_wears awaits guesses id {it} = go (core_at id) refl
+    where
+      due : (a : Awaits) (guess : Guess) → one_wears a guess ≡ some it → is_due a ≡ true
+      due Awaits.nobody _ never = absurd (none-ne-some it never)
+      due (Awaits.child _) _ _ = refl
+      due (Awaits.reply _ _ _ _) _ _ = refl
+
+      go : (o : Option (Fin 4)) → core_at id ≡ o → at_core awaits guesses o ≡ some it
+          → (j : Fin 4) × (id ≡ j.val) × (is_due (awaits j) ≡ true) × (one_wears (awaits j) (guesses j) ≡ some it)
+      go none _ never = absurd (none-ne-some it never)
+      go (some j) is worn = (j, core_is id is, due (awaits j) (guesses j) worn, worn)
+
+  stands : (a : Awaits) (one other : Guess) {task it : J} → some task ≡ one_wears a one → one_wears a other ≡ some it → StandsFor task it
+  stands Awaits.nobody _ _ {it = it} _ never = absurd (none-ne-some it never)
+  stands (Awaits.child _) one other {task} {it} is worn =
+      subst⁻¹ (λ (task : J). StandsFor task it) (some-injective _ _ is)
+        (subst (λ (it : J). StandsFor (Task.ready one.registers) it) (some-injective _ _ worn) StandsFor.begins)
+  stands (Awaits.reply registers call _ base) one other {task} {it} is worn =
+      subst⁻¹ (λ (task : J). StandsFor task it) (some-injective _ _ is)
+        (subst (λ (it : J).
+            StandsFor (Task.in_kernel registers (transfers call)
+              (Phase.copying (filled_with call.filled one.received base) (pos 0))) it)
+          (some-injective _ _ worn) StandsFor.waits)
+
+  abbrev pub AllFit : (awaits : Fin 4 → Awaits) → (guesses : Fin 4 → Guess) → Type 0
+  AllFit awaits guesses = (j : Fin 4) → is_due (awaits j) ≡ true → Fits Real (awaits j) (guesses j)
+
+  abbrev pub All-received : Type 0
+  All-received = Fin 4 → List (List ℕ)
+
+  abbrev pub received_by : (Fin 4 → Guess) → All-received
+  received_by guesses j = (guesses j).received
+
+  abbrev pub worn_by : (awaits : Fin 4 → Awaits) (guesses : Fin 4 → Guess) (trace : List Event) → P → P
+  worn_by awaits guesses trace now = dress {host = K} (wears awaits guesses) trace now
+
+  -- **It comes to this with whatever suits**, and tells the same but for what it has received.
+  pub record ComesTo (awaits : Fin 4 → Awaits) (now : P) : Type 0 where
+    pub tale : All-received → List Event
+    -- As it is now
+    pub seems : Fin 4 → Guess
+    pub fits : AllFit awaits seems
+    pub same_tasks : (j : Fin 4) → is_due (awaits j) ≡ true → some (now.tasks j.val) ≡ one_wears (awaits j) (seems j)
+    pub same_trace : now.trace ≡ tale (received_by seems)
+    pub same_ports : (received : All-received) → ports_of (tale received) ≡ ports_of now.trace
+    pub honest : (guesses : Fin 4 → Guess) → AllFit awaits guesses → AreHonest Real (tale (received_by guesses))
+    pub steps : (guesses : Fin 4 → Guess) → AllFit awaits guesses → HasCome (worn_by awaits guesses (tale (received_by guesses)) now)
 
   same_process : {one other : P} → ((id : ThreadId) → one.tasks id ≡ other.tasks id)
-      → other ≡ record one { tasks = other.tasks } → one ≡ other
-  same_process {one} tasks rest = (λ i. record one { tasks = fun_ext tasks i }) ∙ sym rest
+      → one.trace ≡ other.trace
+      → other ≡ record one { tasks = other.tasks; trace = other.trace } → one ≡ other
+  same_process {one} tasks trace rest = (λ i. record one { tasks = fun_ext tasks i; trace = trace i }) ∙ sym rest
 
   -- Nobody has yet to begin.
-  pub none_due : {now : P} → HasCome now → ComesTo (λ _. Awaits.nobody) now
-  none_due {now} come wearing _ = subst⁻¹ HasCome (same_process (λ id. go id (core_at id)) refl) come
+  pub none_due : {now : P} → (unseen : Registers) → HasCome now → AreHonest Real now.trace → ComesTo (λ _. Awaits.nobody) now
+  none_due {now} unseen come honest = record {
+    tale = λ _. now.trace;
+    seems = λ _. record { registers = unseen; received = [] };
+    fits = λ _ never. absurd (false≢true never);
+    same_tasks = λ _ never. absurd (false≢true never);
+    same_trace = refl;
+    same_ports = λ _. refl;
+    honest = λ _ _. honest;
+    steps = λ guesses _. subst⁻¹ HasCome (same_process (λ id. go guesses id (core_at id)) refl refl) come;
+  }
     where
-      go : (id : ThreadId) (o : Option (Fin 4)) → worn (at_core (λ _. Awaits.nobody) wearing o) (now.tasks id) ≡ now.tasks id
-      go _ none = refl
-      go _ (some _) = refl
+      go : (guesses : Fin 4 → Guess) (id : ThreadId) (o : Option (Fin 4))
+          → worn (at_core (λ _. Awaits.nobody) guesses o) (now.tasks id) ≡ now.tasks id
+      go _ _ none = refl
+      go _ _ (some _) = refl
 
-  pub comes_on : {awaits : Fin 4 → Awaits} {now later : P} {labels : List Told}
-      → AsksCalmly K → AreCalm K now
-      → ((j : Fin 4) → is_due (awaits j) ≡ true → j.val < now.task_count)
-      → (steps : ProcessSteps K now labels later)
-      → ((j : Fin 4) → is_due (awaits j) ≡ true → DoesNothing j.val steps)
-      → ComesTo awaits now → ComesTo awaits later
-  comes_on {awaits} asks calm counted steps spares comes wearing fit =
-      let before = comes wearing fit in
-      record {
-        labels = _;
-        steps = steps_append before.steps
-          (steps_dressed (wears awaits wearing) asks calm
-            (λ id child is. let (j, at, due, _) = who_wears awaits wearing id is in subst⁻¹ (λ id. id < _) at (counted j due))
-            steps
-            λ id child is. let (j, at, due, _) = who_wears awaits wearing id is in
-              subst⁻¹ (λ id. DoesNothing id steps) at (spares j due));
+  mod _ {awaits : Fin 4 → Awaits} {now : P} (comes : ComesTo awaits now) where
+    -- **So it comes to where it is**, and what it tells is honest.
+    pub is_here : HasCome now
+    is_here = subst HasCome same (comes.steps comes.seems comes.fits)
+      where
+        same : worn_by awaits comes.seems (comes.tale (received_by comes.seems)) now ≡ now
+        same = same_process (λ id. go id (wears awaits comes.seems id) refl) (sym comes.same_trace) refl
+          where
+            go : (id : ThreadId) (o : Option J) → wears awaits comes.seems id ≡ o → worn o (now.tasks id) ≡ now.tasks id
+            go _ none _ = refl
+            go id (some it) is =
+                let (j, at, due, worn) = who_wears awaits comes.seems id is in
+                sym (some-injective _ _ (comes.same_tasks j due ∙ worn)) ∙ ap now.tasks (sym at)
+
+    pub is_honest : AreHonest Real now.trace
+    is_honest = subst⁻¹ (AreHonest Real) comes.same_trace (comes.honest comes.seems comes.fits)
+
+    -- The others go on with it.
+    mod _ (asks : AsksCalmly K) (calm : AreCalm K now) (counted : (j : Fin 4) → is_due (awaits j) ≡ true → j.val < now.task_count)
+        {later : P} {labels : List Told} (steps : ProcessSteps K now labels later)
+        (rests : (j : Fin 4) → is_due (awaits j) ≡ true → Rests j.val steps)
+        (shown : List Event) (shows : later.trace ≡ now.trace ++ shown) where
+      dressed_so : (guesses : Fin 4 → Guess)
+          → ((trace : List Event)
+              → ProcessSteps K (worn_by awaits guesses trace now) labels
+                (worn_by awaits guesses (trace ++ shown) later))
+            × ((id : ThreadId) (it : J) → wears awaits guesses id ≡ some it → later.tasks id ≡ now.tasks id)
+            × now.task_count ≤ later.task_count
+      dressed_so guesses = steps_dressed (wears awaits guesses) blind asks calm
+          (λ id it is. let (j, at, due, worn) = who_wears awaits guesses id is in
+            (subst⁻¹ (λ id. id < now.task_count) at (counted j due),
+              subst⁻¹ (λ id. StandsFor (now.tasks id) it) at (stands (awaits j) (comes.seems j) (guesses j) (comes.same_tasks j due) worn)))
+          steps
+          (λ id _ is. let (j, at, due, _) = who_wears awaits guesses id is in subst⁻¹ (λ id. Rests id steps) at (rests j due))
+          shown shows
+
+      pub still_waits : (j : Fin 4) → is_due (awaits j) ≡ true → later.tasks j.val ≡ now.tasks j.val
+      still_waits j due =
+          let (_, alike, _) = dressed_so comes.seems in
+          alike j.val (now.tasks j.val) (ap (at_core awaits comes.seems) (core_of_its j) ∙ sym (comes.same_tasks j due))
+
+      pub comes_with : (guesses : Fin 4 → Guess) → AllFit awaits guesses
+          → HasCome (worn_by awaits guesses (comes.tale (received_by guesses) ++ shown) later)
+      comes_with guesses fit =
+          let before = comes.steps guesses fit in
+          record { labels = _; steps = steps_append before.steps ((dressed_so guesses).0 (comes.tale (received_by guesses))) }
+
+      pub comes_on : AreHonest Real shown → ComesTo awaits later
+      comes_on honest = record {
+        tale = λ received. comes.tale received ++ shown;
+        seems = comes.seems;
+        fits = comes.fits;
+        same_tasks = λ j due. ap some (still_waits j due) ∙ comes.same_tasks j due;
+        same_trace = shows ∙ ap (◌++ shown) comes.same_trace;
+        same_ports = λ received. ports_append (comes.tale received) shown ∙ ap (◌++ ports_of shown) (comes.same_ports received)
+            ∙ sym (ports_append now.trace shown) ∙ sym (ap ports_of shows);
+        honest = λ guesses fit. honest_append Real (comes.tale (received_by guesses)) shown (comes.honest guesses fit) honest;
+        steps = comes_with;
       }
 
-  -- **So it comes to where it is.**
-  pub is_here : {awaits : Fin 4 → Awaits} {now : P} → (some_registers : Registers) → AreDue awaits now → ComesTo awaits now → HasCome now
-  is_here {awaits} {now} some_registers due comes = subst HasCome same (comes wearing fit)
+  -- ## One of them changes
+
+  change_received : (j : Fin 4) (it : Guess) (guesses : Fin 4 → Guess) → received_by (change j it guesses)
+      ≡ change j it.received (received_by guesses)
+  change_received j it guesses = fun_ext λ i. by_cases (i == j) (λ is. rw is refl) λ off. rw off refl
+
+  same_received : (j : Fin 4) (it : Guess) (guesses : Fin 4 → Guess) → it.received ≡ (guesses j).received
+      → received_by (change j it guesses) ≡ received_by guesses
+  same_received j it guesses same = fun_ext λ i. by_cases (i == j)
+    (λ is. rw is (same ∙ ap (received_by guesses) (sym (eq_of_beq i j is))))
+    λ off. rw off refl
+
+  -- Those that suit after the change, before it
+  fit_before : {awaits : Fin 4 → Awaits} (j : Fin 4) (it : Guess) (a : Awaits) (guesses : Fin 4 → Guess)
+      → Fits Real (awaits j) it → AllFit (change j a awaits) guesses → AllFit awaits (change j it guesses)
+  fit_before {awaits} j it a guesses fits fit i is = by_cases (i == j)
+      (λ at. rw at (subst⁻¹ (λ i. Fits Real (awaits i) it) (eq_of_beq i j at) fits))
+      λ off. rw off (subst (λ (a : Awaits). Fits Real a (guesses i)) (rw off refl) (fit i (rw off is)))
+
+  fit_after : {awaits : Fin 4 → Awaits} (j : Fin 4) (a : Awaits) (guesses : Fin 4 → Guess)
+      → awaits j ≡ Awaits.nobody → AllFit (change j a awaits) guesses → AllFit awaits guesses
+  fit_after {awaits} j a guesses free fit i is = by_cases (i == j)
+      (λ at. absurd (false≢true (sym (ap is_due (ap awaits (eq_of_beq i j at) ∙ free)) ∙ is)))
+      λ off. subst (λ (a : Awaits). Fits Real a (guesses i)) (rw off refl) (fit i (rw off is))
+
+  -- It is what `j` wears, or as good as that, and the others are as they were.
+  worn_else : {one other : Fin 4 → Awaits} {guesses guesses' : Fin 4 → Guess} (j : Fin 4) (tasks tasks' : ThreadId → J)
+      → ((i : Fin 4) → (i == j) ≡ false → one_wears (one i) (guesses i) ≡ one_wears (other i) (guesses' i))
+      → ((id : ThreadId) → id ≢ j.val → tasks id ≡ tasks' id)
+      → worn (one_wears (one j) (guesses j)) (tasks j.val) ≡ worn (one_wears (other j) (guesses' j)) (tasks' j.val)
+      → (id : ThreadId) → worn (wears one guesses id) (tasks id) ≡ worn (wears other guesses' id) (tasks' id)
+  worn_else {one} {other} {guesses} {guesses'} j tasks tasks' others same mine id = elim (is_its j id) [
+    | inl (at, is) ↦ rw (is, at) mine
+    | inr (off, else) ↦ ap (worn (wears one guesses id)) (same id off) ∙ ap (λ (o : Option J). worn o (tasks' id)) (go (core_at id) else)
+  ]
     where
-      wearing : Fin 4 → Registers
-      wearing j = elim (now.tasks j.val) [ Task.ready after ↦ after | _ ↦ some_registers ]
+      go : (o : Option (Fin 4)) → ((i : Fin 4) → o ≡ some i → (i == j) ≡ false) → at_core one guesses o ≡ at_core other guesses' o
+      go none _ = refl
+      go (some i) else = others i (else i refl)
 
-      fit : AllFit awaits wearing
-      fit j is = let (after, ready, fits) = due j is in
-          subst⁻¹ (λ (task : Task (x86 (chip cfg host) abi)). Fits (awaits j) (elim task [ Task.ready after ↦ after | _ ↦ some_registers ])) ready fits
+  -- **What has been guessed for `j` is known now.** The trace says that instead.
+  pub settles : {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) (it : Guess) (task : J)
+      → is_due (awaits j) ≡ true → Fits Real (awaits j) it → one_wears (awaits j) it ≡ some task
+      → (comes : ComesTo awaits now)
+      → ComesTo (change j Awaits.nobody awaits)
+          (record (with_task now j.val task) { trace = comes.tale (received_by (change j it comes.seems)) })
+  settles {awaits} {now} j it task due fits worn_ comes = record {
+    tale = λ received. comes.tale (change j it.received received);
+    seems = comes.seems;
+    fits = λ i is. by_cases (i == j)
+        (λ at. absurd (false≢true (rw at refl ∙ is)))
+        λ off. rw off (comes.fits i (rw off refl ∙ is));
+    same_tasks = λ i is. by_cases (i == j)
+        (λ at. absurd (false≢true (rw at refl ∙ is)))
+        λ off. rw off (comes.same_tasks i (rw off refl ∙ is));
+    same_trace = ap comes.tale (change_received j it comes.seems);
+    same_ports = λ received. comes.same_ports _ ∙ sym (comes.same_ports _);
+    honest = λ guesses fit. subst (λ received. AreHonest Real (comes.tale received)) (change_received j it guesses)
+        (comes.honest (change j it guesses) (fit_before j it Awaits.nobody guesses fits fit));
+    steps = λ guesses fit. subst HasCome
+        (same_process
+          (worn_else j now.tasks (assigned now.tasks j.val task) (λ i off. rw off refl)
+            (λ id off. sym (assigned_else now.tasks j.val task id off))
+            (rw (beq_self j) (ap (λ (o : Option J). worn o (now.tasks j.val)) worn_)))
+          (ap comes.tale (change_received j it guesses)) refl)
+        (comes.steps (change j it guesses) (fit_before j it Awaits.nobody guesses fits fit));
+  }
 
-      same : worn_by awaits wearing now ≡ now
-      same = same_process (λ id. go id (wears awaits wearing id) refl) refl
-        where
-          go : (id : ThreadId) (o : Option Registers) → wears awaits wearing id ≡ o → worn o (now.tasks id) ≡ now.tasks id
-          go _ none _ = refl
-          go id (some it) is =
-              let (j, at, is_so, worn) = who_wears awaits wearing id is in
-              let (after, ready, _) = due j is_so in
-              ap Task.ready (sym worn ∙ ap (λ (task : Task (x86 (chip cfg host) abi)). elim task [ Task.ready after ↦ after | _ ↦ some_registers ]) ready)
-                ∙ sym ready ∙ ap now.tasks (sym at)
-
-  -- One begins.
-  pub begun_is : {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) {after : Registers} (wearing : Fin 4 → Registers)
-      → is_due (awaits j) ≡ true
-      → worn_by awaits (change j after wearing) now
-        ≡ worn_by (change j Awaits.nobody awaits) wearing (with_task now j.val (Task.ready after))
-  begun_is {awaits} {now} j {after} wearing due = same_process same refl
-    where
-      same : (id : ThreadId) → worn (wears awaits (change j after wearing) id) (now.tasks id)
-          ≡ worn (wears (change j Awaits.nobody awaits) wearing id) (assigned now.tasks j.val (Task.ready after) id)
-      same id = elim (is_its j id) [
-        | inl (at, is) ↦ rw (is, beq_self j, at) (mine (awaits j) due ∙ sym (assigned_same now.tasks j.val (Task.ready after)))
-        | inr (off, others) ↦
-            ap (λ (o : Option Registers). worn o (now.tasks id)) (by_others (core_at id) others)
-            ∙ ap (worn (wears (change j Awaits.nobody awaits) wearing id)) (sym (assigned_else now.tasks j.val (Task.ready after) id off))
-      ]
-        where
-          mine : (a : Awaits) → is_due a ≡ true → worn (one_wears a after) (now.tasks j.val) ≡ Task.ready after
-          mine Awaits.nobody never = absurd (false≢true never)
-          mine (Awaits.child _) _ = refl
-
-          by_others : (o : Option (Fin 4)) → ((i : Fin 4) → o ≡ some i → (i == j) ≡ false)
-              → at_core awaits (change j after wearing) o ≡ at_core (change j Awaits.nobody awaits) wearing o
-          by_others none _ = refl
-          by_others (some i) others = rw (others i refl) refl
-
-  pub begins : {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) {after : Registers}
-      → is_due (awaits j) ≡ true → Fits (awaits j) after
+  -- A new thread begins.
+  pub begins : {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) {parent after : Registers}
+      → awaits j ≡ Awaits.child parent → Hands parent after
       → ComesTo awaits now → ComesTo (change j Awaits.nobody awaits) (with_task now j.val (Task.ready after))
-  begins {awaits} {now} j {after} due fits comes wearing fit =
-      subst HasCome (begun_is j wearing due) (comes (change j after wearing) λ i is. by_cases (i == j)
-        (λ at. rw at (subst⁻¹ (λ i. Fits (awaits i) after) (eq_of_beq i j at) fits))
-        λ off. rw off (subst (λ (a : Awaits). Fits a (wearing i)) (rw off refl) (fit i (rw off is))))
-
-  -- One starts.
-  pub started_is : {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) (parent : Registers) (wearing : Fin 4 → Registers)
-      → awaits j ≡ Awaits.nobody
-      → worn_by awaits wearing (with_task now j.val (Task.ready (wearing j)))
-        ≡ worn_by (change j (Awaits.child parent) awaits) wearing now
-  started_is {awaits} {now} j parent wearing free = same_process same refl
+  begins {awaits} {now} j {parent} {after} is hands comes =
+      subst (λ trace. ComesTo (change j Awaits.nobody awaits) (record (with_task now j.val (Task.ready after)) { trace = trace }))
+        (ap comes.tale (same_received j it comes.seems refl) ∙ sym comes.same_trace)
+        (settles j it (Task.ready after) (ap is_due is) (subst⁻¹ (λ (a : Awaits). Fits Real a it) is hands)
+          (ap (λ (a : Awaits). one_wears a it) is) comes)
     where
-      same : (id : ThreadId) → worn (wears awaits wearing id) (assigned now.tasks j.val (Task.ready (wearing j)) id)
-          ≡ worn (wears (change j (Awaits.child parent) awaits) wearing id) (now.tasks id)
-      same id = elim (is_its j id) [
-        | inl (at, is) ↦ rw (is, beq_self j, free, at) (assigned_same now.tasks j.val (Task.ready (wearing j)))
-        | inr (off, others) ↦
-            ap (worn (wears awaits wearing id)) (assigned_else now.tasks j.val (Task.ready (wearing j)) id off)
-            ∙ ap (λ (o : Option Registers). worn o (now.tasks id)) (by_others (core_at id) others)
-      ]
-        where
-          by_others : (o : Option (Fin 4)) → ((i : Fin 4) → o ≡ some i → (i == j) ≡ false)
-              → at_core awaits wearing o ≡ at_core (change j (Awaits.child parent) awaits) wearing o
-          by_others none _ = refl
-          by_others (some i) others = rw (others i refl) refl
+      it : Guess
+      it = record { registers = after; received = (comes.seems j).received }
 
-  pub starts : {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) (parent : Registers)
-      → awaits j ≡ Awaits.nobody
-      → ((child : Registers) → Hands parent child → ComesTo awaits (with_task now j.val (Task.ready child)))
-      → ComesTo (change j (Awaits.child parent) awaits) now
-  starts {awaits} {now} j parent free comes wearing fit =
-      subst HasCome (started_is j parent wearing free)
-        (comes (wearing j) (subst (λ (b : Bool). Fits (cond b (Awaits.child parent) (awaits j)) (wearing j)) (beq_self j) (fit j (rw (beq_self j) refl)))
-          wearing λ i is. by_cases (i == j)
-            (λ at. absurd (false≢true (sym (ap is_due (ap awaits (eq_of_beq i j at) ∙ free)) ∙ is)))
-            λ off. subst (λ (a : Awaits). Fits a (wearing i)) (rw off refl) (fit i (rw off is)))
+  fit_changed : {awaits : Fin 4 → Awaits} (j : Fin 4) (it : Guess) (a : Awaits) (guesses : Fin 4 → Guess)
+      → Fits Real a it → awaits j ≡ Awaits.nobody → AllFit awaits guesses → AllFit (change j a awaits) (change j it guesses)
+  fit_changed j it a guesses fits free fit i is = by_cases (i == j) (λ at. rw at fits) λ off. rw off (fit i (rw off refl ∙ is))
+
+  -- **It has started one**, `child`. It might have been another.
+  pub starts : {awaits : Fin 4 → Awaits} {now later : P} (j : Fin 4) (parent childs : Registers) {labels : List Told}
+      → AsksCalmly K → AreCalm K now
+      → ((i : Fin 4) → is_due (awaits i) ≡ true → i.val < now.task_count)
+      → awaits j ≡ Awaits.nobody → later.trace ≡ now.trace
+      → Hands parent childs → later.tasks j.val ≡ Task.ready childs
+      → ((childs : Registers) → Hands parent childs
+          → (steps : ProcessSteps K now labels (with_task later j.val (Task.ready childs)))
+            × ((i : Fin 4) → is_due (awaits i) ≡ true → Rests i.val steps))
+      → ComesTo awaits now → ComesTo (change j (Awaits.child parent) awaits) later
+  starts {awaits} {now} {later} j parent childs asks calm counted free silent hands is takes comes = record {
+    tale = comes.tale;
+    seems = change j it comes.seems;
+    fits = fit_changed j it (Awaits.child parent) comes.seems hands free comes.fits;
+    same_tasks = λ i due. by_cases (i == j)
+        (λ at. rw at (ap (λ (i : Fin 4). some (later.tasks i.val)) (eq_of_beq i j at) ∙ ap some is))
+        λ off. rw off
+            (ap some (sym
+              (assigned_else later.tasks j.val (Task.ready childs) i.val
+                (λ same. false≢true (sym off ∙ rw (X86.Std.Fin.ext i j same) (beq_self j))))
+            ∙ still_waits comes asks calm counted (takes childs hands).0 (takes childs hands).1 [] shows i (rw off refl ∙ due))
+          ∙ comes.same_tasks i (rw off refl ∙ due));
+    same_trace = silent ∙ comes.same_trace ∙ ap comes.tale (sym (same_received j it comes.seems refl));
+    same_ports = λ received. comes.same_ports received ∙ sym (ap ports_of silent);
+    honest = λ guesses fit. comes.honest guesses (fit_after j (Awaits.child parent) guesses free fit);
+    steps = λ guesses fit.
+      let hands' : Hands parent (guesses j).registers =
+        subst (λ (b : Bool). Fits Real (cond b (Awaits.child parent) (awaits j)) (guesses j)) (beq_self j) (fit j (rw (beq_self j) refl)) in
+      let (steps, rests) = takes (guesses j).registers hands' in
+      subst HasCome
+        (same_process
+          (worn_else j (assigned later.tasks j.val (Task.ready (guesses j).registers)) later.tasks (λ i off. rw off refl)
+            (λ id off. assigned_else later.tasks j.val (Task.ready (guesses j).registers) id off)
+            (rw (beq_self j, free) refl))
+          (append-nil (comes.tale (received_by guesses))) refl)
+        (comes_with comes asks calm counted steps rests [] shows guesses (fit_after j (Awaits.child parent) guesses free fit));
+  }
+    where
+      it : Guess
+      it = record { registers = childs; received = (comes.seems j).received }
+
+      shows : later.trace ≡ now.trace ++ []
+      shows = silent ∙ sym (append-nil now.trace)
+
+  -- **It has got an answer to a call**, `received`. It might have been another.
+  mod _ {awaits : Fin 4 → Awaits} {now : P} (j : Fin 4) {registers : Registers} {call : Transfer} {sent : List (List ℕ)}
+      (row : SystemCall) (is_row : port_calls call.name ≡ some row)
+      (allows : (received : List (List ℕ)) → row.allows [] (answer_of call sent received) ≡ true)
+      (free : awaits j ≡ Awaits.nobody) (goes_on : now.ended ≡ none)
+      (is : now.tasks j.val ≡ Task.in_kernel registers (transfers call) (Phase.asking sent)) where
+    abbrev base : ℕ → ℕ
+    base = seen_by now.memory j.val
+
+    abbrev pub waiting : Awaits
+    waiting = Awaits.reply registers call sent base
+
+    abbrev pub answered_with : List (List ℕ) → J
+    answered_with received = Task.in_kernel registers (transfers call) (Phase.copying (filled_with call.filled received base) (pos 0))
+
+    abbrev pub with_answer : List (List ℕ) → P
+    with_answer received =
+        with_task (record now { trace = now.trace ++ [ replied j.val (answer_of call sent received) ] }) j.val (answered_with received)
+
+    pub answers : (received : List (List ℕ)) → fits_buffers call.filled received ≡ true
+        → ProcessSteps K now [ Told.other_step ] (with_answer received)
+    answers received fits = ProcessSteps.then_steps j.val goes_on
+        (ProcessStep.by_kernel is
+          (KernelStep.replies row received (pos 0) (answer_of call sent received) refl is_row
+            (are_blind call.name row is_row now.trace [] (answer_of call sent received) ∙ allows received) refl fits))
+        ProcessSteps.stays
+
+    dressed_answer : (guesses : Fin 4 → Guess) (trace : List Event) (received : List (List ℕ)) → fits_buffers call.filled received ≡ true
+        → ProcessSteps K (worn_by awaits guesses trace now) [ Told.other_step ]
+            (with_task (record (worn_by awaits guesses trace now)
+                { trace = trace ++ [ replied j.val (answer_of call sent received) ] }) j.val (answered_with received))
+    dressed_answer guesses trace received fits = ProcessSteps.then_steps j.val goes_on
+        (ProcessStep.by_kernel
+          (ap (λ (o : Option J). worn o (now.tasks j.val))
+              (ap (at_core awaits guesses) (core_of_its j) ∙ ap (λ (a : Awaits). one_wears a (guesses j)) free) ∙ is)
+          (KernelStep.replies row received (pos 0) (answer_of call sent received) refl is_row
+            (are_blind call.name row is_row trace [] (answer_of call sent received) ∙ allows received) refl fits))
+        ProcessSteps.stays
+
+    pub gets_answer : (received : List (List ℕ)) → fits_buffers call.filled received ≡ true
+        → AreHonest Real [ replied j.val (answer_of call sent received) ]
+        → ComesTo awaits now → ComesTo (change j waiting awaits) (with_answer received)
+    gets_answer received fits_ honest_ comes = record {
+      tale = λ all. comes.tale (change j was all) ++ [ replied j.val (answer_of call sent (all j)) ];
+      seems = change j it comes.seems;
+      fits = fit_changed j it waiting comes.seems (fits_, honest_) free comes.fits;
+      same_tasks = λ i due. by_cases (i == j)
+          (λ at. rw at refl)
+          λ off. rw off (comes.same_tasks i (rw off refl ∙ due));
+      same_trace = ap (◌++ [ replied j.val (answer_of call sent received) ]) comes.same_trace ∙ sees_it;
+      same_ports = λ all. ports_append (comes.tale (change j was all)) [ replied j.val (answer_of call sent (all j)) ]
+          ∙ ap (◌++ ports_of [ replied j.val (answer_of call sent received) ]) (comes.same_ports (change j was all))
+          ∙ sym (ports_append now.trace [ replied j.val (answer_of call sent received) ]);
+      honest = λ guesses fit.
+          honest_append Real (comes.tale (change j was (received_by guesses)))
+            [ replied j.val (answer_of call sent (guesses j).received) ]
+          (subst (λ all. AreHonest Real (comes.tale all)) (change_received j (comes.seems j) guesses)
+            (comes.honest (without guesses) (fits_without guesses fit)))
+          (fits_it guesses fit).1;
+      steps = λ guesses fit.
+        let before = comes.steps (without guesses) (fits_without guesses fit) in
+        subst HasCome
+          (same_process
+            (its guesses)
+                (ap (λ all. comes.tale all ++ [ replied j.val (answer_of call sent (guesses j).received) ])
+                  (change_received j (comes.seems j) guesses)) refl)
+          (record { labels = _; steps =
+              steps_append before.steps
+                (dressed_answer (without guesses) (comes.tale (received_by (without guesses))) (guesses j).received
+                  (fits_it guesses fit).0) });
+    }
+      where
+        it : Guess
+        it = record { registers = (comes.seems j).registers; received = received }
+
+        fits_it : (guesses : Fin 4 → Guess) → AllFit (change j waiting awaits) guesses → Fits Real waiting (guesses j)
+        fits_it guesses fit =
+            subst (λ (b : Bool). Fits Real (cond b waiting (awaits j)) (guesses j)) (beq_self j)
+              (fit j (rw (beq_self j) refl))
+
+        -- Of what it seemed to receive before that, there is nothing to tell.
+        was : List (List ℕ)
+        was = (comes.seems j).received
+
+        without : (Fin 4 → Guess) → Fin 4 → Guess
+        without guesses = change j (comes.seems j) guesses
+
+        fits_without : (guesses : Fin 4 → Guess) → AllFit (change j waiting awaits) guesses → AllFit awaits (without guesses)
+        fits_without guesses fit i due = by_cases (i == j)
+            (λ at. absurd (false≢true (sym (ap is_due (ap awaits (eq_of_beq i j at) ∙ free)) ∙ due)))
+            λ off. rw off (subst (λ (a : Awaits). Fits Real a (guesses i)) (rw off refl) (fit i (rw off due)))
+
+        sees_it : comes.tale (received_by comes.seems) ++ [ replied j.val (answer_of call sent received) ]
+            ≡ comes.tale (change j was (received_by (change j it comes.seems)))
+              ++ [ replied j.val (answer_of call sent (received_by (change j it comes.seems) j)) ]
+        sees_it =
+            ap (λ all. comes.tale all ++ [ replied j.val (answer_of call sent received) ])
+              (fun_ext λ i. by_cases (i == j) (λ at. rw at (ap (received_by comes.seems) (eq_of_beq i j at))) λ off. rw off refl)
+            ∙ ap (λ got. comes.tale (change j was (received_by (change j it comes.seems))) ++ [ replied j.val (answer_of call sent got) ])
+                (rw (beq_self j) refl)
+
+        its : (guesses : Fin 4 → Guess) (id : ThreadId)
+            → assigned (λ id. worn (wears awaits (without guesses) id) (now.tasks id)) j.val (answered_with (guesses j).received) id
+              ≡ worn (wears (change j waiting awaits) guesses id) (assigned now.tasks j.val (answered_with received) id)
+        its guesses id = elim (is_its j id) [
+          | inl (at, is) ↦
+              ap (assigned (λ id. worn (wears awaits (without guesses) id) (now.tasks id)) j.val (answered_with (guesses j).received)) at
+              ∙ assigned_same (λ id. worn (wears awaits (without guesses) id) (now.tasks id)) j.val (answered_with (guesses j).received)
+              ∙ sym (seems_so id is)
+          | inr (off, else) ↦
+              assigned_else (λ id. worn (wears awaits (without guesses) id) (now.tasks id)) j.val
+                  (answered_with (guesses j).received) id off
+              ∙ ap (λ (o : Option J). worn o (now.tasks id)) (go (core_at id) else)
+              ∙ ap (worn (wears (change j waiting awaits) guesses id)) (sym (assigned_else now.tasks j.val (answered_with received) id off))
+        ]
+          where
+            seems_so : (id : ThreadId) → core_at id ≡ some j
+                → worn (wears (change j waiting awaits) guesses id) (assigned now.tasks j.val (answered_with received) id)
+                  ≡ answered_with (guesses j).received
+            seems_so id is = rw (is, beq_self j) refl
+
+            go : (o : Option (Fin 4)) → ((i : Fin 4) → o ≡ some i → (i == j) ≡ false)
+                → at_core awaits (without guesses) o ≡ at_core (change j waiting awaits) guesses o
+            go none _ = refl
+            go (some i) else = rw (else i refl) refl

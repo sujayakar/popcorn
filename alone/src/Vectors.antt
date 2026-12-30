@@ -1,0 +1,74 @@
+-- A process's x87 and SSE registers, as the kernel keeps them while the process doesn't run: in the 512 bytes that
+-- `fxsave64` stores and `fxrstor64` loads. SDM 1, 10.5.
+
+from Alone.Bytes use Mem, shown
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Init use ◌#◌, ◌&&&◌, ~~~◌
+from X86.Insn.Xsave.Fields use CpuModel-mxcsrMask
+from X86.State.Mxcsr use Mxcsr
+use X86.State.Mxcsr
+from X86.State.Regs use Regs
+use X86.State.X87
+from X86.State.X87 use X87, X87Control-ofBits, X87Control-toBits, X87Status-ofBits
+from X86.Std.List use range'
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- `area` has the 512 bytes, from address 0 on.
+abbrev pub part : (area : Mem) (start count : ℕ) → Bits (8 * X86.Std.List.length (range' start count))
+part area start count = shown area (range' start count)
+
+-- The address that some instruction had. A processor has 48 or 57 bits for that, and may keep all 64.
+abbrev pub KeepsAddress : (said kept : Bits 64) → Type 0
+KeepsAddress said kept =
+    (kept ≡ said) ⊎ (kept ≡ Bits.sext 64 (Bits.zext 48 said)) ⊎ (kept ≡ Bits.sext 64 (Bits.zext 57 said))
+
+-- The registers are what these bytes say. Of MXCSR the lower half counts, since the kernel blanks the rest. The upper
+-- halves of the vectors are gone.
+pub record Loaded (area : Mem) (r : Regs) : Type 0 where
+  pub control : r.x87.control ≡ X87Control-ofBits (part area 0 2)
+  pub status : r.x87.status ≡ X87Status-ofBits (part area 2 2)
+  pub tags : (n : ℕ) → n < 8 → Table.get r.x87.inUse (n # 3) ≡ Bits.bit (part area 4 1) n
+  pub opcode : r.x87.lastOpcode ≡ Bits.zext 11 (part area 6 2)
+  pub code_address : KeepsAddress (part area 8 8) r.x87.lastIp
+  pub data_address : KeepsAddress (part area 16 8) r.x87.lastData
+  pub code_segment : r.x87.lastCs ≡ 0 # 16
+  pub data_segment : r.x87.lastDs ≡ 0 # 16
+  pub stack : (n : ℕ) → n < 8 → X87.st r.x87 (record { depth = n # 3 }) ≡ part area (32 + 16 * n) 10
+  pub mxcsr : r.mxcsr ≡ Mxcsr.ofBits (Bits.zext 32 (part area 24 2))
+  pub vectors : (n : ℕ) → n < 16 → Bits.slice (Table.get r.vec (n # 5)) 0 128 ≡ part area (160 + 16 * n) 16
+  pub upper_halves : (n : ℕ) → n < 16 → Bits.slice (Table.get r.vec (n # 5)) 128 128 ≡ 0 # 128
+
+-- What some processors make of the last instruction that used the x87 unit: they forget it, unless that has an
+-- exception to report, or they keep only half of its data's address.
+pub data IsSeenAs (it : X87) : X87 → Type 0 where
+  whole : IsSeenAs it it
+  cut : IsSeenAs it (record it { lastData = it.lastData &&& ~~~ (0xffff_ffff_0000_0000 # 64) })
+  forgotten : IsSeenAs it (record it {
+        lastOpcode = 0 # 11;
+        lastIp = 0 # 64;
+        lastData = 0 # 64;
+        lastCs = 0 # 16;
+        lastDs = 0 # 16;
+      })
+
+-- The bytes are what these registers have. The model says nothing of the gaps between them, one of a byte and
+-- one after each of the registers on the stack. All that comes after the vectors is as it was, in `before`.
+pub record Stored (cpu : CpuModel) (before : Mem) (r : Regs) (area : Mem) : Type 0 where
+  pub it : X87
+  pub seen : IsSeenAs r.x87 it
+  pub control : part area 0 2 ≡ X87Control-toBits it.control
+  pub status : part area 2 2 ≡ X87.statusWord it
+  pub tags : part area 4 1 ≡ X87.shortTags it
+  pub opcode : part area 6 2 ≡ Bits.zext 16 it.lastOpcode
+  pub code_address : part area 8 8 ≡ it.lastIp
+  pub data_address : part area 16 8 ≡ it.lastData
+  pub mxcsr : part area 24 4 ≡ Mxcsr.toBits r.mxcsr
+  pub mask : part area 28 4 ≡ CpuModel-mxcsrMask cpu
+  pub stack : (n : ℕ) → n < 8 → part area (32 + 16 * n) 10 ≡ X87.st it (record { depth = n # 3 })
+  pub vectors : (n : ℕ) → n < 16 → part area (160 + 16 * n) 16 ≡ Bits.slice (Table.get r.vec (n # 5)) 0 128
+  pub rest : (n : ℕ) → n < 96 → area (416 + n) ≡ before (416 + n)

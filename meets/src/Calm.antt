@@ -1,5 +1,12 @@
 -- What the first processor does on its own while the kernel runs
 
+from Alone.Stub use is_entry
+from Microkernel.Stub.Tables use Settles
+from Microkernel.Stub.Tables use field_is
+from Microkernel.Stub.Place use window_page
+from Microkernel.Stub.Places use any
+from std.Bool use not
+from X86.Init use ◌⊎◌
 use X86.Base.Bits
 use X86.Base.Table
 use X86.State.Mxcsr
@@ -174,41 +181,56 @@ only_so : (event : Option MemEvent) → Microkernel.Around.only_reads event ≡ 
 only_so none _ = refl
 only_so (some event) reads = reads_so event reads
 
-low_there : (address : Bits 64) → first_copy ≤ toNat address → toNat address < 0x200_0000
-    → toNat address / 2 ^ 21 % 4 < 3 → IsLow address
+low_there : (address : Bits 64) → first_copy ≤ toNat address → toNat address < 0x800_0000
+    → (toNat address / 2 ^ 21 % 4 < 3) ⊎ (0x200_0000 ≤ toNat address) → IsLow address
 low_there address above low mapped =
-    (rw ((ltb-eq-true_iff (toNat address / 4096 / 512) 16).1 omega, (leb-eq-true_iff 256 (toNat address / 4096)).1 omega,
-        not_window)
+    (rw ((ltb-eq-true_iff (toNat address / 4096 / 512) 64).1 omega, (leb-eq-true_iff 256 (toNat address / 4096)).1 omega,
+        elsewhere mapped)
       refl,
       omega low)
   where
     same : toNat address / 4096 / 512 ≡ toNat address / 2 ^ 21
     same = omega
 
-    not_window : eqb (toNat address / 4096 / 512 % 4) 3 ≡ false
-    not_window = by_cases (eqb (toNat address / 4096 / 512 % 4) 3)
-      (λ is. absurd (omega ((eqb-eq-true_iff _ _).0 is, mapped, same))) λ is_not. is_not
+    n : Nat
+    n = toNat address / 4096 / 512
+
+    always : (b : Bool) → (b || true) ≡ true
+    always true = refl
+    always false = refl
+
+    elsewhere : (toNat address / 2 ^ 21 % 4 < 3) ⊎ (0x200_0000 ≤ toNat address)
+        → (leb 16 n || (not (eqb (n % 4) 3) || eqb n window_page)) ≡ true
+    elsewhere (inl mapped) =
+        let not_window : eqb (n % 4) 3 ≡ false = by_cases (eqb (n % 4) 3)
+          (λ is. absurd (omega ((eqb-eq-true_iff _ _).0 is, mapped, same))) λ is_not. is_not in
+        rw not_window (ap (λ b. b) (always (leb 16 n)))
+    elsewhere (inr high) = rw ((leb-eq-true_iff 16 n).1 omega) refl
 
 same_paging : (r boot : Regs) → Alone.Calm.blanked r ≡ Alone.Calm.blanked boot → r.cr0.pg ≡ boot.cr0.pg
 unfolding Alone.Calm.blanked
 same_paging r boot same = ap (λ (r : Regs). r.cr0.pg) same
 
 constant_there : (a : PAddr) → Pinned a → is_constant its_region a ≡ true
-constant_there a (inl above, below, _, _) =
-    rw ((leb-eq-true_iff 0x10_0000 a).1 above, (ltb-eq-true_iff a 0x10_5f80).1 below) refl
-constant_there a (inr door, below, _, _) = go (leb 0x10_0000 a && ltb a 0x10_5f80)
+constant_there a (inl above, below, _, _, other) =
+    rw ((leb-eq-true_iff 0x10_0000 a).1 above, (ltb-eq-true_iff a 0x10_5f80).1 below, other) refl
+constant_there a (inr door, below, _, _, _) = go (leb 0x10_0000 a && ltb a 0x10_5f80 && not (is_entry its_region a))
   where
     go : (b : Bool) → (b || is_door a) ≡ true
     go true = refl
     go false = door
 
-without_some : (ahead : Option ReadAhead) (ours : Reach) → IsSettled ahead → IsSettled (Option.map (only_kept ours) ahead)
+pub without_some : (ahead : Option ReadAhead) (ours : Reach) → IsSettled any ahead → IsSettled any (Option.map (only_kept ours) ahead)
 without_some none _ it = it
 without_some (some _) _ it = it
 
-with_the_rest : (ahead : Option ReadAhead) (ours : Reach) → IsSettled (Option.map (only_kept ours) ahead) → IsSettled ahead
+pub with_the_rest : (ahead : Option ReadAhead) (ours : Reach) → IsSettled any (Option.map (only_kept ours) ahead) → IsSettled any ahead
 with_the_rest none _ it = it
 with_the_rest (some _) _ it = it
+
+-- None of the five entries is for an address there.
+settles_off : (address : Bits 64) → toNat address / 2 ^ 21 % 2 ^ 9 < 0x40 → Settles any address
+settles_off address off k small there v w _ _ = absurd (omega (off, there, field_is address 21 9 omega))
 
 pub first_rules : (cfg : Config 1) → HasRam (Config.isRam cfg) → Alone.Calm.Rules cfg its_region its_terms
 first_rules cfg ram = record {
@@ -222,6 +244,7 @@ first_rules cfg ram = record {
     silent = (bsp, serving, it.silent);
   };
   pins = λ {a} pinned. constant_there a pinned;
+  marks = λ {a} place. place;
   without = λ {ahead = ahead} ours it. record { tidy = it.tidy; settled = without_some ahead ours it.settled; silent = it.silent };
   with_all = λ {ahead = ahead} ours it. record { tidy = it.tidy; settled = with_the_rest ahead ours it.settled; silent = it.silent };
   rests = λ {c} {boot} set same it. (it.silent.0, it.silent.1, record {
@@ -252,9 +275,10 @@ first_rules cfg ram = record {
       (reads_so event reads, calm);
   never_marks = λ {boot} set now ready marked.
       Microkernel.Around.never_marks (stays_plain boot set) now ready.tables marked;
-  reads_ahead = λ {boot} {contents = contents} {event = event} set now ready step shown.
+  reads_ahead = λ {boot} {contents = contents} {address = address} {event = event} set now ready step off shown.
       let (reads, calm) =
-        Microkernel.Around.reads_ahead (stays_plain boot set) now ready.tables step (shows_so contents event shown) in
+        Microkernel.Around.reads_ahead (stays_plain boot set) now ready.tables (settles_off address off) step
+            (shows_so contents event shown) in
       (reads_so event reads, calm);
   drops_failed = λ {boot} set now. Microkernel.Around.drops_failed (stays_plain boot set) now;
   evicts = λ {boot} set now evicted. Microkernel.Around.evicts (stays_plain boot set) now evicted;

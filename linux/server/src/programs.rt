@@ -1,0 +1,271 @@
+//! Starts a program: puts an ELF file into the memory of a new process, with its arguments.
+//!
+//! The file has to be linked statically. It may be one that runs at any address, or one for addresses from `START` on.
+
+use crate::errors::*;
+use crate::files::Files;
+use crate::memory::{END, Memory};
+use os::{Child, PAGE, START};
+
+/// How many pages of stack a program has. It can't get more later.
+const STACK: usize = 32;
+
+/// Room for the arguments and the environment
+const TEXTS: usize = 32768;
+const MOST_TEXTS: usize = 1024;
+
+/// The arguments, and then the environment.
+pub struct Texts {
+    pub bytes: [u8; TEXTS],
+    /// Where each ends. Each has its zero.
+    ends: [usize; MOST_TEXTS],
+    pub arguments: usize,
+    pub count: usize,
+}
+
+impl Texts {
+    pub fn new() -> Texts {
+        Texts { bytes: [0; TEXTS], ends: [0; MOST_TEXTS], arguments: 0, count: 0 }
+    }
+
+    pub fn length(&self) -> usize {
+        if self.count == 0 { 0 } else { self.ends[self.count - 1] }
+    }
+
+    /// What is after the last text, for the next one. `end_text` then says how long that is, without its zero.
+    pub fn room(&mut self) -> &mut [u8] {
+        let start = self.length();
+        &mut self.bytes[start..]
+    }
+
+    pub fn end_text(&mut self, length: usize) -> Result<(), Stop> {
+        let end = self.length() + length + 1;
+        if self.count == MOST_TEXTS || end > TEXTS {
+            return fail(E2BIG);
+        }
+        self.bytes[end - 1] = 0;
+        self.ends[self.count] = end;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn push(&mut self, text: &[u8]) -> Result<(), Stop> {
+        let start = self.length();
+        if start + text.len() >= TEXTS {
+            return fail(E2BIG);
+        }
+        self.bytes[start..start + text.len()].copy_from_slice(text);
+        self.end_text(text.len())
+    }
+
+    /// Puts the two or three of `first` in place of the first argument, as a script asks for.
+    pub fn replace_first(&mut self, first: &[&[u8]]) -> Result<(), Stop> {
+        let old = *self;
+        self.count = 0;
+        for text in first {
+            self.push(text)?;
+        }
+        for i in 1..old.count {
+            self.push(&old.bytes[old.ends[i - 1]..old.ends[i] - 1])?;
+        }
+        self.arguments = old.arguments - old.arguments.min(1) + first.len();
+        Ok(())
+    }
+}
+
+impl Clone for Texts {
+    fn clone(&self) -> Texts {
+        *self
+    }
+}
+
+impl Copy for Texts {}
+
+/// A program that is ready to go.
+pub struct Started {
+    pub memory: Memory,
+    pub entry: u64,
+    pub stack: u64,
+    pub heap: u64,
+}
+
+/// What the file says of itself.
+struct Header {
+    /// What is added to each address in it
+    base: u64,
+    entry: u64,
+    parts: u64,
+    part_count: usize,
+}
+
+const PART: usize = 56;
+const MOST_PARTS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Part {
+    from: usize,
+    address: u64,
+    size_in_file: usize,
+    size: usize,
+}
+
+fn number(bytes: &[u8], at: usize, size: usize) -> u64 {
+    let mut it = 0;
+    for i in 0..size {
+        it += (bytes[at + i] as u64) << (8 * i);
+    }
+    it
+}
+
+fn header_of(files: &Files, node: usize) -> Result<Header, Stop> {
+    let mut bytes = [0; 64];
+    if files.read(node, 0, &mut bytes) < 64 || number(&bytes, 0, 4) != 0x464c_457f {
+        return fail(ENOEXEC);
+    }
+    let kind = number(&bytes, 16, 2);
+    if number(&bytes, 18, 2) != 62 || (kind != 2 && kind != 3) || number(&bytes, 54, 2) != PART as u64 {
+        return fail(ENOEXEC);
+    }
+    Ok(Header {
+        base: if kind == 3 { START as u64 } else { 0 },
+        entry: number(&bytes, 24, 8),
+        parts: number(&bytes, 32, 8),
+        part_count: number(&bytes, 56, 2) as usize,
+    })
+}
+
+/// Reads what goes into memory.
+fn parts_of(files: &Files, node: usize, header: &Header) -> Result<([Part; MOST_PARTS], usize), Stop> {
+    let mut parts = [Part { from: 0, address: 0, size_in_file: 0, size: 0 }; MOST_PARTS];
+    let mut count = 0;
+    for i in 0..header.part_count {
+        let mut bytes = [0; PART];
+        let at = header.parts.wrapping_add((i * PART) as u64) as usize;
+        if files.read(node, at, &mut bytes) < PART {
+            return fail(ENOEXEC);
+        }
+        match number(&bytes, 0, 4) {
+            1 => {}
+            3 => return fail(ENOEXEC), // It asks for another program to load it.
+            _ => continue,
+        }
+        let part = Part {
+            from: number(&bytes, 8, 8) as usize,
+            address: number(&bytes, 16, 8).wrapping_add(header.base),
+            size_in_file: number(&bytes, 32, 8) as usize,
+            size: number(&bytes, 40, 8) as usize,
+        };
+        let end = part.address.saturating_add(part.size as u64);
+        if part.address < START as u64 || end > END - (STACK * PAGE) as u64 || part.size_in_file > part.size {
+            return fail(ENOEXEC);
+        }
+        if count == MOST_PARTS {
+            return fail(ENOEXEC);
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    if count == 0 { fail(ENOEXEC) } else { Ok((parts, count)) }
+}
+
+pub fn start(files: &Files, node: usize, texts: &Texts) -> Result<Started, Stop> {
+    let header = header_of(files, node)?;
+    let (parts, count) = parts_of(files, node, &header)?;
+    let Some(child) = Child::new() else { return fail(EAGAIN) };
+    let mut memory = Memory::new(child);
+    match fill(files, node, &header, &parts[..count], texts, &mut memory) {
+        Ok((stack, heap)) => Ok(Started { memory, entry: header.base.wrapping_add(header.entry), stack, heap }),
+        Err(stop) => {
+            let Memory { child, .. } = memory;
+            child.end();
+            Err(stop)
+        }
+    }
+}
+
+fn fill(
+    files: &Files, node: usize, header: &Header, parts: &[Part], texts: &Texts, memory: &mut Memory,
+) -> Result<(u64, u64), Stop> {
+    let mut last = 0;
+    for part in parts {
+        let first = (part.address as usize - START) / PAGE;
+        let end = (part.address as usize - START + part.size).div_ceil(PAGE);
+        for place in first..end {
+            // Several parts may have some of the same page.
+            if !memory.map.has(place) {
+                memory.add_blank(place)?;
+            }
+        }
+        let mut done = 0;
+        while done < part.size_in_file {
+            let mut bytes = [0; 8 * PAGE];
+            let count = files.read(node, part.from + done, &mut bytes).min(part.size_in_file - done);
+            if count == 0 {
+                return fail(ENOEXEC);
+            }
+            memory.write(part.address + done as u64, &bytes[..count])?;
+            done += count;
+        }
+        last = last.max(end);
+    }
+    let top = os::PLACES;
+    for place in top - STACK..top {
+        memory.add_blank(place)?;
+    }
+    let stack = push_texts(header, texts, memory)?;
+    Ok((stack, (START + last * PAGE) as u64))
+}
+
+/// Lays out the top of the stack as Linux does. The result is where the stack then starts.
+fn push_texts(header: &Header, texts: &Texts, memory: &mut Memory) -> Result<u64, Stop> {
+    let length = texts.length();
+    let first_text = END - 16 - length as u64;
+    memory.write(first_text, &texts.bytes[..length])?;
+    let random = first_text - 16;
+    let seed = os::ticks();
+    memory.write(random, &seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes())?;
+    memory.write(random + 8, &seed.wrapping_mul(0xbf58_476d_1ce4_e5b9).to_le_bytes())?;
+
+    // What the program can ask its loader, as `getauxval` has it: the parts of its file, the size of a page, where it
+    // starts, who runs it, and 16 random bytes
+    let facts: [(u64, u64); 11] = [
+        (3, header.base.wrapping_add(header.parts)),
+        (4, PART as u64),
+        (5, header.part_count as u64),
+        (6, PAGE as u64),
+        (9, header.base.wrapping_add(header.entry)),
+        (11, 0),
+        (12, 0),
+        (13, 0),
+        (14, 0),
+        (25, random),
+        (0, 0),
+    ];
+    let words = 1 + texts.count + 2 + 2 * facts.len();
+    let start = (random - 8 * words as u64) & !15;
+    let mut bytes = [0; 8 * (1 + MOST_TEXTS + 2 + 22)];
+    let mut at = 0;
+    let mut push = |word: u64| {
+        bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        at += 8;
+    };
+    push(texts.arguments as u64);
+    let mut text = first_text;
+    for i in 0..texts.count {
+        if i == texts.arguments {
+            push(0);
+        }
+        push(text);
+        text = first_text + texts.ends[i] as u64;
+    }
+    if texts.count == texts.arguments {
+        push(0);
+    }
+    push(0);
+    for (kind, value) in facts {
+        push(kind);
+        push(value);
+    }
+    memory.write(start, &bytes[..8 * words])?;
+    Ok(start)
+}

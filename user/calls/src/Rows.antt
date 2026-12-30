@@ -15,7 +15,7 @@ from RattleLanguage.Syntax use i64, u64
 from RattleLanguage.Value use Value, from_bits, int, ptr
 from native.Bool use eqb, ltb
 from native.List use drop, length, take
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl
@@ -39,16 +39,25 @@ close_name = "close"
 abbrev pub connect_name : String
 connect_name = "connect"
 
--- It takes a page's place in the code of the next child, and where a page of the program's own memory starts. The kernel
--- copies that one. It answers 0.
-abbrev pub load_name : String
-load_name = "load"
-
--- It takes a bit for each handle to give away, a bit for each page, a bit for each right to lend, and two budgets. The child
--- runs the code that has been loaded. It answers the child's place. The compiler doesn't know that a page can go, so a
--- program may give none.
+-- It takes two budgets, for pages and for what else the child may make. It answers the child's place. The child has no memory
+-- yet, and stands still.
 abbrev pub spawn_name : String
 spawn_name = "spawn"
+
+-- It takes 1 more than the place of a child that stands still, and a page's place there. It answers 0. The kernel would take
+-- 0 for the program itself, but the compiler doesn't know that a page can come, so a program may not ask for that.
+abbrev pub allocate_name : String
+allocate_name = "allocate"
+
+-- It takes the place of a child that stands still, an address there, an address of the program's own, and how many bytes to
+-- copy to the child from here. That is always 4096. It answers 0.
+abbrev pub put_name : String
+put_name = "put"
+
+-- It takes the place of a child that stands still, whether to watch it, a bit for each handle to give away, and a bit for
+-- each right to lend. From then on the child runs. No program watches any yet. It answers 0.
+abbrev pub start_name : String
+start_name = "start"
 
 -- It takes a child's place, and answers the status that this exited with, 256 if it crashed, or 257 if it
 -- was stopped.
@@ -64,8 +73,8 @@ stop_name = "stop"
 abbrev pub read_name : String
 read_name = "read_port"
 
--- It takes a right's place, which port of the right's, and where a page of the program's own memory starts. It fills that
--- with 4096 bytes from the port, one after another, and answers 0.
+-- It takes a right's place, which port of the right's, and an address of the program's own. It puts 4096 bytes there from the
+-- port, one after another, and answers 0.
 abbrev pub fill_name : String
 fill_name = "fill"
 
@@ -73,9 +82,8 @@ fill_name = "fill"
 abbrev pub write_name : String
 write_name = "write_port"
 
--- It takes a right's place, where a page of the program's own memory starts, and how many writes that has, up to 512. The
--- kernel does all of these with nothing in between. Each is a word of the page: the byte, plus 256 times which port of the
--- right's it goes to. It answers 0.
+-- It takes a right's place, an address of the program's own, and how many writes are there, up to 512. The kernel does all of
+-- these with nothing in between. Each is a word: the byte, plus 256 times which port of the right's it goes to. It answers 0.
 abbrev pub pour_name : String
 pour_name = "pour"
 
@@ -101,6 +109,7 @@ abbrev pub is_one_of : (size : ℕ) → List (List ℕ) → Bool
 is_one_of size [ bytes ] = eqb (length bytes) size
 is_one_of _ _ = false
 
+-- How much goes with a call that takes or fills more than a letter
 abbrev pub page_size : ℕ
 page_size = 4096
 
@@ -165,12 +174,15 @@ abbrev pub connect_footprint : List Value → Option Footprint
 connect_footprint [] = some (with_words [])
 connect_footprint _ = none
 
-abbrev pub spawn_footprint : List Value → Option Footprint
-spawn_footprint [
-      int u64 (pos handles), int u64 (pos pages), int u64 (pos rights), int u64 (pos budget), int u64 (pos slots),
-    ] =
-    cond (eqb pages 0) (some (with_words [ handles, pages, rights, budget, slots ])) none
-spawn_footprint _ = none
+abbrev pub allocate_footprint : List Value → Option Footprint
+allocate_footprint [ int u64 (pos who), int u64 (pos place) ] =
+    cond (eqb who 0) none (some (with_words [ who, place ]))
+allocate_footprint _ = none
+
+abbrev pub start_footprint : List Value → Option Footprint
+start_footprint [ int u64 (pos child), int u64 (pos watched), int u64 (pos handles), int u64 (pos rights) ] =
+    cond (eqb watched 0) (some (with_words [ child, watched, handles, rights ])) none
+start_footprint _ = none
 
 abbrev pub two_footprint : List Value → Option Footprint
 two_footprint [ int u64 (pos one), int u64 (pos other) ] = some (with_words [ one, other ])
@@ -182,11 +194,11 @@ read_footprint [ int u64 (pos right), int u64 (pos offset), int u64 (pos count) 
 read_footprint _ = none
 
 -- To Rattle a pointer that is only read may be null, and an argument says whether it is. This one may not be.
-abbrev pub load_footprint : List Value → Option Footprint
-load_footprint [ int u64 (pos place), ptr start ] =
-    cond (eqb start.address 0) none
-      (some (record (with_words [ place, 1 ]) { sent = [ record { start = start; size = page_size } ] }))
-load_footprint _ = none
+abbrev pub put_footprint : List Value → Option Footprint
+put_footprint [ int u64 (pos child), int u64 (pos address), ptr start, int u64 (pos count) ] =
+    cond (eqb start.address 0 || not (eqb count page_size)) none
+      (some (record (with_words [ child, address, 1, count ]) { sent = [ record { start = start; size = page_size } ] }))
+put_footprint _ = none
 
 abbrev pub fill_footprint : List Value → Option Footprint
 fill_footprint [ int u64 (pos right), int u64 (pos offset), ptr start ] =
@@ -232,10 +244,16 @@ abbrev pub connect_row : SystemCall
 connect_row = row_with connect_footprint (gives_below 256)
 
 abbrev pub spawn_row : SystemCall
-spawn_row = row_with spawn_footprint (gives_below 16)
+spawn_row = row_with two_footprint (gives_below 16)
 
-abbrev pub load_row : SystemCall
-load_row = row_with load_footprint (gives_below 1)
+abbrev pub allocate_row : SystemCall
+allocate_row = row_with allocate_footprint (gives_below 1)
+
+abbrev pub put_row : SystemCall
+put_row = row_with put_footprint (gives_below 1)
+
+abbrev pub start_row : SystemCall
+start_row = row_with start_footprint (gives_below 1)
 
 abbrev pub wait_row : SystemCall
 wait_row = row_with one_footprint (gives_below 258)
@@ -280,7 +298,9 @@ all_rows = [
   (close_name, close_row),
   (connect_name, connect_row),
   (spawn_name, spawn_row),
-  (load_name, load_row),
+  (allocate_name, allocate_row),
+  (put_name, put_row),
+  (start_name, start_row),
   (wait_name, wait_row),
   (stop_name, stop_row),
   (read_name, read_row),

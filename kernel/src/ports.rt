@@ -3,7 +3,7 @@
 //! That is also where a process waits for a line. The kernel asks the interrupt controller for it.
 
 use crate::controller;
-use crate::kept::{Kept, PAGE};
+use crate::kept::{BLOCK, Kept};
 use crate::objects::{Console, Slot};
 use crate::shared::{SLOTS, Shared};
 use crate::turns::commit_at_ports;
@@ -22,8 +22,8 @@ ghost { from native.List use take };
 pub enum Event {
     /// It has used one, and this is the answer.
     Used { answer: Answer },
-    /// A port has said these bytes, for this page of its memory.
-    Filled { place: usize, bytes: [u8; PAGE] },
+    /// A port has said these bytes, for this part of its memory.
+    Filled { at: usize, bytes: [u8; BLOCK] },
     /// The kernel has looked at the line of this right, and the controller has said this byte. There is no answer as
     /// long as the line isn't up.
     Looked { right: usize, byte: u8, answer: Option<Answer> },
@@ -48,7 +48,6 @@ pub fn turn(slot: &mut Slot, console: &mut Console)
     requires { console.old.session.run ≡ this-call.ends }
     ensures { specs.IsSameConsole console.old console.new }
     ensures { slot.new.at ≡ slot.old.at }
-    ensures stays { specs.StaysThere slot.old.body slot.new.body }
 {
     let Slot { at: _, body, part } = slot;
     if let Some(kept) = body {
@@ -107,17 +106,17 @@ impl Kept {
                 say(session, port as u16, count, &bytes);
                 Some(Event::Used { answer: Answer::Done })
             }
-            Ask::Fill { right, offset, place } => {
-                let port = self.port_to_fill(right, offset, place)?;
+            Ask::Fill { right, offset, at } => {
+                let port = self.port_to_fill(right, offset, at)?;
                 part.foresee(ports);
-                Some(Event::Filled { place, bytes: hear(session, port as u16, PAGE) })
+                Some(Event::Filled { at, bytes: hear(session, port as u16, BLOCK) })
             }
-            Ask::Pour { right, place, count } => {
-                if !self.may_pour(right, place, count) {
+            Ask::Pour { right, at, count } => {
+                if !self.may_pour(right, at, count) {
                     return None;
                 }
                 part.foresee(ports);
-                self.pour(right, place, count, session);
+                self.pour(right, at, count, session);
                 Some(Event::Used { answer: Answer::Done })
             }
             Ask::Receive { rights, .. } => {
@@ -136,29 +135,28 @@ impl Kept {
         }
     }
 
-    /// Does the writes that this page starts with, one after another.
-    fn pour(&self, right: usize, place: usize, count: usize, session: &mut Session)
+    /// Does the writes that its memory has there, one after another.
+    fn pour(&self, right: usize, at: usize, count: usize, session: &mut Session)
         requires { specs.HasDevices self.now }
         requires { count ≤ 512 }
-        requires is_next { specs.MayPour (specs.all_to_pour (kept_of self.now) right place count) session.old }
-        ensures poured { specs.HasPoured (specs.all_to_pour (kept_of self.now) right place count) session.old session.new }
+        requires is_next { specs.MayPour (specs.all_to_pour (kept_of self.now) right at count) session.old }
+        ensures poured { specs.HasPoured (specs.all_to_pour (kept_of self.now) right at count) session.old session.new }
     {
-        let Some(page) = self.memory.get(place) else { return };
+        let Some(bytes) = self.bytes_at(at, 8 * count) else { return };
         for i in 0..count {
-            let Some((port, byte)) = self.write_in(right, &page.bytes, i) else { return };
+            let Some((port, byte)) = self.write_in(right, bytes, i) else { return };
             unsafe { session.outb(port as u16, byte) };
         }
     }
 
     /// The process gets what the ports have for it.
     fn finish(&mut self, event: &Event)
-        requires { specs.HasPageFor event.now self.old }
         ensures { kept_of self.new ≡ specs.after_event event.now (kept_of self.old) }
     {
         match event {
             Event::Used { answer } => self.reply(Some(*answer)),
             Event::Looked { answer, .. } => self.reply(*answer),
-            Event::Filled { place, bytes } => self.fill(*place, bytes),
+            Event::Filled { at, bytes } => self.fill(*at, bytes),
         }
     }
 }

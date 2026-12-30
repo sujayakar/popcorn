@@ -1,60 +1,179 @@
--- What is known of a process's pages in the past: what they held at some time, and what the processor
--- has stored since. It is all that the processor may still find there.
+-- What is known of memory in the past, where that matters: of a process's pages, what they held at some time, and what
+-- the processor has stored since, for that is all that the processor may still find there; and of the five entries that
+-- lead to those pages, whether they are what they were at some time.
 
-from Microkernel.ByItself use is_own, its_home
+from Microkernel.ByItself use Places, is_own
 from Microkernel.Stub.Evaluate use Mem
+from Microkernel.Stub.Places use Allows, Fair, any, exactly, inside_places, is_place_byte, word_of
 use Microkernel.Stub.Remembers
-from Microkernel.Stub.Remembers use Each, Fetched, Remembers, Says
+from Microkernel.Stub.Remembers use Each, Fetched, Says
+from Microkernel.Stub.Tables use HasTables, moves_tables, word
 from Microkernel.Stub.Works use stored
-from X86.Base.Address use Bytes, PAddr
+from Prim use omega, tt
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Bytes, Contents, Contents-read, PAddr
 from X86.Base.Bits use Bits
+use X86.Base.Table
 from X86.Init use DecidableEq
 from X86.Machine.Memory use Agent, Fence, MemEvent
 from X86.Machine.Processor use ProcessorEvent
 from X86.Std.List use ◌∈◌
 from std.Bool use Bool, true
 from std.Logic use inr, ◌⊎◌
-from std.Path use ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
-pub data Past : Type 0 where
-  unknown : Past
-  since : (start : Mem) (written : Bytes) → Past
+-- Of the pages
+pub data Pages : Type 0 where
+  unknown : Pages
+  since : (places : Places) (start : Mem) (written : Bytes) → Pages
+
+-- Of the entries. Once the processor has forgotten what it had of them, they are `settled`: they are what they were
+-- then. Once it has also dropped what it fetched early, they are `shut`: no old copy is left either.
+pub data Entries : Type 0 where
+  changing : Entries
+  settled : (start : Mem) → Entries
+  shut : (start : Mem) → Entries
+
+pub record Past : Type 0 where
+  pub pages : Pages
+  pub entries : Entries
 
 -- What a byte may have been
-abbrev pub May : Past → Says
-May Past.unknown x b = Unit
-May (Past.since start written) x b = is_own x ≡ true → (b ≡ start x) ⊎ ((x, b) ∈ written)
+abbrev pub MayPage : Pages → Says
+MayPage Pages.unknown x b = Unit
+MayPage (Pages.since places start written) x b = is_own places x ≡ true → (b ≡ start x) ⊎ ((x, b) ∈ written)
 
 -- What was stored
-abbrev pub Put : Past → Says
-Put Past.unknown x b = Unit
-Put (Past.since start written) x b = is_own x ≡ true → (x, b) ∈ written
+abbrev pub PutPage : Pages → Says
+PutPage Pages.unknown x b = Unit
+PutPage (Pages.since places start written) x b = is_own places x ≡ true → (x, b) ∈ written
 
-pub put_may : (past : Past) (x : PAddr) (b : Bits 8) → Put past x b → May past x b
-put_may Past.unknown x b put = tt
-put_may (Past.since start written) x b put = λ own. inr (put own)
+abbrev pub Still : Mem → Says
+Still start x b = is_place_byte x ≡ true → b ≡ start x
+
+abbrev pub InEntry : Entries → Says
+InEntry Entries.changing x b = Fair x b
+InEntry (Entries.settled start) x b = Fair x b × Still start x b
+InEntry (Entries.shut start) x b = Fair x b × Still start x b
+
+abbrev pub MayEntry : Entries → Says
+MayEntry (Entries.shut start) x b = Still start x b
+MayEntry _ x b = Unit
+
+abbrev pub PutEntry : Entries → Says
+PutEntry Entries.changing x b = Fair x b
+PutEntry _ x b = is_place_byte x ≡ true → ⊥
+
+-- What memory may have, what was fetched early may have, and what may wait to be stored
+abbrev pub In : Past → Says
+In past x b = MayPage past.pages x b × InEntry past.entries x b
+
+abbrev pub May : Past → Says
+May past x b = MayPage past.pages x b × MayEntry past.entries x b
+
+abbrev pub Put : Past → Says
+Put past x b = PutPage past.pages x b × PutEntry past.entries x b
+
+pub put_in : (past : Past) (x : PAddr) (b : Bits 8) → Put past x b → In past x b
+put_in past x b (page, entry) = (of_page past.pages page, of_entry past.entries entry)
+  where
+    of_page : (pages : Pages) → PutPage pages x b → MayPage pages x b
+    of_page Pages.unknown put = tt
+    of_page (Pages.since places start written) put = λ own. inr (put own)
+
+    of_entry : (entries : Entries) → PutEntry entries x b → InEntry entries x b
+    of_entry Entries.changing put = put
+    of_entry (Entries.settled start) put = (λ place. absurd (put place), λ place. absurd (put place))
+    of_entry (Entries.shut start) put = (λ place. absurd (put place), λ place. absurd (put place))
+
+pub in_may : (past : Past) (x : PAddr) (b : Bits 8) → In past x b → May past x b
+in_may past x b (page, entry) = (page, of_entry past.entries entry)
+  where
+    of_entry : (entries : Entries) → InEntry entries x b → MayEntry entries x b
+    of_entry Entries.changing _ = tt
+    of_entry (Entries.settled start) _ = tt
+    of_entry (Entries.shut start) (_, still) = still
+
+pub in_fair : (past : Past) (x : PAddr) (b : Bits 8) → In past x b → Fair x b
+in_fair past x b (_, entry) = of_entry past.entries entry
+  where
+    of_entry : (entries : Entries) → InEntry entries x b → Fair x b
+    of_entry Entries.changing fair = fair
+    of_entry (Entries.settled start) (fair, _) = fair
+    of_entry (Entries.shut start) (fair, _) = fair
+
+-- What the entries may hold
+abbrev pub may_of : Entries → Allows
+may_of Entries.changing = any
+may_of (Entries.settled start) = exactly start
+may_of (Entries.shut start) = exactly start
+
+word_is : (contents : Contents) (a : PAddr) → word contents a ≡ word_of (Table.get contents) a
+unfolding Contents-read
+word_is contents a = refl
+
+still_word : (start m : Mem)
+    → ((x : PAddr) → Still start x (m x))
+    → (k : ℕ) → k < 5 → word_of m (0x10_3200 + 8 * k) ≡ word_of start (0x10_3200 + 8 * k)
+still_word start m still k small =
+    let at = λ (a : PAddr) (low : 0x10_3200 ≤ a) (high : a < 0x10_3228). still a (inside_places a low high) in
+    rw (at _ omega omega, at _ omega omega, at _ omega omega, at _ omega omega, at _ omega omega,
+        at _ omega omega, at _ omega omega, at _ omega omega)
+      refl
+
+pub knows_tables : (entries : Entries) {contents : Contents}
+    → HasTables any contents
+    → ((x : PAddr) → InEntry entries x (Table.get contents x))
+    → HasTables (may_of entries) contents
+knows_tables Entries.changing tables _ = tables
+knows_tables (Entries.settled start) {contents} tables inside =
+    moves_tables contents contents (λ _ _ _. refl) tables (λ x. (inside x).0) λ k small.
+      word_is contents _ ∙ still_word start (Table.get contents) (λ x. (inside x).1) k small
+knows_tables (Entries.shut start) {contents} tables inside =
+    moves_tables contents contents (λ _ _ _. refl) tables (λ x. (inside x).0) λ k small.
+      word_is contents _ ∙ still_word start (Table.get contents) (λ x. (inside x).1) k small
 
 -- `past'` says no more than `past`, and allows what `e` stores.
 pub record Loosens (past past' : Past) (e : ProcessorEvent) : Type 0 where
+  pub inside : (x : PAddr) (b : Bits 8) → In past x b → In past' x b
   pub may : (x : PAddr) (b : Bits 8) → May past x b → May past' x b
   pub put : (x : PAddr) (b : Bits 8) → Put past x b → Put past' x b
   pub new : Each (Put past') (stored e)
 
 -- The processor drops what it fetched early. All that is left is `m`.
-pub record Renews (past' : Past) (empty : Bool) (m : Mem) (e : ProcessorEvent) : Type 0 where
+pub record Renews (past past' : Past) (empty : Bool) (m : Mem) (e : ProcessorEvent) : Type 0 where
   pub drops : e ≡ ProcessorEvent.memory (MemEvent.fence Fence.discardPrefetch)
   pub is_empty : empty ≡ true
-  pub now : (x : PAddr) → May past' x (m x)
+  pub now : ((x : PAddr) → In past x (m x)) → (x : PAddr) → In past' x (m x)
+
+-- Nothing waits to be stored, and the processor knows no more of the entries than what they are in `m`.
+pub record Settles (past past' : Past) (empty : Bool) (m : Mem) (e : ProcessorEvent) : Type 0 where
+  pub is_quiet : e ≡ ProcessorEvent.tau
+  pub is_empty : empty ≡ true
+  pub now : ((x : PAddr) → In past x (m x)) → (x : PAddr) → In past' x (m x)
+  pub may : (x : PAddr) (b : Bits 8) → May past x b → May past' x b
 
 pub data Follows (past past' : Past) (empty : Bool) (m : Mem) (e : ProcessorEvent) : Type 0 where
   loosens : (it : Loosens past past' e) → Follows past past' empty m e
-  renews : (it : Renews past' empty m e) → Follows past past' empty m e
+  renews : (it : Renews past past' empty m e) → Follows past past' empty m e
+  settles : (it : Settles past past' empty m e) → Follows past past' empty m e
 
-pub forgets : {past : Past} {empty : Bool} {m : Mem} {e : ProcessorEvent} → Follows past Past.unknown empty m e
-forgets = Follows.loosens (record { may = λ _ _ _. tt; put = λ _ _ _. tt; new = λ _ _. tt })
+-- What was known of the pages no longer is.
+abbrev pub blurred : Past → Past
+blurred past = record past { pages = Pages.unknown }
+
+pub blurs : {past : Past} {empty : Bool} {m : Mem} {e : ProcessorEvent}
+    → Each (PutEntry past.entries) (stored e)
+    → Follows past (blurred past) empty m e
+blurs new = Follows.loosens (record {
+  inside = λ _ _ was. (tt, was.1);
+  may = λ _ _ was. (tt, was.1);
+  put = λ _ _ was. (tt, was.1);
+  new = λ y held. (tt, new y held);
+})
 
 mod _ {π : Type 0} ⦃eq : DecidableEq π⦄ (me : Agent π) (past : Past) where
   -- What the processor finds when it fetches code
   abbrev pub Finds : ProcessorEvent → Type 0
-  Finds (ProcessorEvent.memory (MemEvent.fetch loc bytes)) = Fetched me (May past) (Put past) loc bytes
+  Finds (ProcessorEvent.memory (MemEvent.fetch loc bytes)) = Fetched me (In past) (May past) (Put past) loc bytes
   Finds _ = Unit

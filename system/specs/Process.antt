@@ -1,16 +1,18 @@
 -- A process, in terms of the kernel's own data.
 
+from PopcornModel.Machine use Gift
 from PopcornModel.System use back_from, given, halves, lend
-from PopcornModel.Tables use Table, add, contents, look, pick, set
+from PopcornModel.Tables use Table, add, contents, look, set
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.system.specs.Channel use Waiting, is_open, passed_in, without_receiver, without_sender
 use Rattle.system.specs.Passing as Passing
 from PopcornModel.Programs use rights_to
 from Rattle.system.specs.Rights use Device, Rights, after_split
+use Rattle.system.specs.Table as Tables
 from Rattle.system.specs.Table use cleared, is_chosen
 from Rattle.system.types use
     channel-End as End, channel-Side as Side, passing-Received as Received, passing-Sent as Sent,
-    process-Budget as Budget, process-Ending as Ending, process-Estate as Estate
+    process-Budget as Budget, process-Ending as Ending, process-Guard as Guard
 from native.Bool use leb
 from native.List use replicate
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
@@ -24,6 +26,7 @@ pub record Process : Type 0 where
   pub rights : Rights
   pub children : Table ℕ
   pub budget : Budget
+  pub guard : Guard
   pub is_running : Bool
   pub ending : Ending
   -- These are closed before it has another turn.
@@ -42,12 +45,23 @@ if_any none = []
 if_any (some it) = [ it ]
 
 -- One that has ended has no handles any more: they are all to be closed.
-abbrev pub standing : Table End → Rights → Table ℕ → Budget → Bool → Ending → Table ℕ → Option End → Process
-standing handles rights children budget is_running ending left last = record {
+abbrev pub standing :
+    Table End
+    → Rights
+    → Table ℕ
+    → Budget
+    → Bool
+    → Guard
+    → Ending
+    → Table ℕ
+    → Option End
+    → Process
+standing handles rights children budget is_running guard ending left last = record {
   handles = cond is_running handles (cleared handles);
   rights = rights;
   children = children;
   budget = budget;
+  guard = guard;
   is_running = is_running;
   ending = ending;
   closing = senders_of (contents left) ++ (if_any last ++ cond is_running [] (contents handles));
@@ -59,6 +73,7 @@ first budget devices = record {
   rights = rights_to devices;
   children = replicate 16 none;
   budget = budget;
+  guard = Guard.Free;
   is_running = true;
   ending = Ending.Crashed;
   closing = [];
@@ -136,40 +151,58 @@ with_split old right size =
     let after = after_split old.rights (halves right size (look right old.rights) old.rights) in
     (after.0, record old { rights = after.1 })
 
-abbrev pub can_afford : Process → Estate → Bool
-can_afford old estate =
-    leb estate.budget.pages old.budget.pages && leb (estate.budget.slots + 1) old.budget.slots
+abbrev pub can_afford : Process → Budget → Bool
+can_afford old budget =
+    leb budget.pages old.budget.pages && leb (budget.slots + 1) old.budget.slots
 
-abbrev pub child_of : Process → Estate → Process
-child_of old estate = record {
-  handles = pick (is_chosen estate.handles) old.handles;
-  rights = given (is_chosen estate.rights) old.rights;
-  children = replicate 16 none;
-  budget = estate.budget;
+-- It has nothing but its budget, and stands still.
+abbrev pub child_of : Process → Budget → Process
+child_of old budget = record {
+  handles = cleared old.handles;
+  rights = cleared old.rights;
+  children = cleared old.children;
+  budget = budget;
+  guard = Guard.Held;
   is_running = true;
   ending = Ending.Crashed;
   closing = [];
 }
 
-abbrev pub left_after : Process → Estate → (place : ℕ) → Table ℕ → Process
-left_after old estate place children = record old {
-  handles = pick (λ place. not (is_chosen estate.handles place)) old.handles;
-  rights = lend place (is_chosen estate.rights) old.rights;
+abbrev pub left_after : Process → Budget → Table ℕ → Process
+left_after old budget children = record old {
   children = children;
   budget = record {
-    pages = old.budget.pages - estate.budget.pages;
-    slots = old.budget.slots - (estate.budget.slots + 1);
+    pages = old.budget.pages - budget.pages;
+    slots = old.budget.slots - (budget.slots + 1);
   };
 }
 
-abbrev pub spawned_with : Process → Estate → Option (ℕ × Table ℕ) → Option (ℕ × Process) × Process
+abbrev pub spawned_with : Process → Budget → Option (ℕ × Table ℕ) → Option (ℕ × Process) × Process
 spawned_with old _ none = (none, old)
-spawned_with old estate (some (place, children)) =
-    (some (place, child_of old estate), left_after old estate place children)
+spawned_with old budget (some (place, children)) =
+    (some (place, child_of old budget), left_after old budget children)
 
-abbrev pub spawned : Process → Estate → (child : ℕ) → Option (ℕ × Process) × Process
-spawned old estate child =
-    cond (can_afford old estate) (spawned_with old estate (add child old.children)) (none, old)
+abbrev pub spawned : Process → Budget → (child : ℕ) → Option (ℕ × Process) × Process
+spawned old budget child =
+    cond (can_afford old budget) (spawned_with old budget (add child old.children)) (none, old)
+
+abbrev pub held : Process → Process
+held old = record old { guard = Guard.Held }
+
+-- The child at this place gets all this from the first, and goes on.
+abbrev pub started :
+    Process → (place : ℕ) → (is_watched : Bool) → Gift → (child : Process) → Process × Process
+started old place is_watched gift child =
+    let handles = Tables.given (is_chosen gift.handles) old.handles child.handles in
+    (record old {
+        handles = handles.0;
+        rights = lend place (is_chosen gift.rights) old.rights child.rights;
+      },
+      record child {
+        handles = handles.1;
+        rights = given (is_chosen gift.rights) old.rights child.rights;
+        guard = cond is_watched Guard.Watched Guard.Free;
+      })
 
 abbrev pub is_empty : {A : Type 0} → List A → Bool
 is_empty [] = true
@@ -208,6 +241,7 @@ ended old pages ending = record {
   rights = old.rights;
   children = old.children;
   budget = record { pages = old.budget.pages + pages; slots = old.budget.slots };
+  guard = old.guard;
   is_running = false;
   ending = ending;
   closing = contents old.handles;

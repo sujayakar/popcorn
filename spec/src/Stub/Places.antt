@@ -1,0 +1,211 @@
+-- The five entries of the page tables that lead to ring 3's memory. The kernel stores to them before a process
+-- runs, so for a while the processor may find an old entry or a new one, or even some bytes of each. Every byte
+-- that is stored there obeys a rule, though, and whatever obeys it leads to nothing worse than a page.
+
+from Prim use omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+from X86.Init use ◌#◌
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Bytes use Bits-toNat_lane
+use X86.Std.BitVec
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub bytes_of : Bits 64 → List (Bits 8)
+bytes_of v =
+    [ Bits.lane v 8 0, Bits.lane v 8 1, Bits.lane v 8 2, Bits.lane v 8 3, Bits.lane v 8 4,
+      Bits.lane v 8 5, Bits.lane v 8 6, Bits.lane v 8 7 ]
+
+pub word_back : (v : Bits 64) → Bits.ofBytes 64 (bytes_of v) ≡ v
+unfolding Bits.ofBytes Bits.ofList BitVec.toNat BitVec.ofNat
+word_back v =
+    BitVec.ext _ _
+      (omega (BitVec.toNat_lt v, Bits-toNat_lane v 0 omega, Bits-toNat_lane v 1 omega, Bits-toNat_lane v 2 omega,
+        Bits-toNat_lane v 3 omega, Bits-toNat_lane v 4 omega, Bits-toNat_lane v 5 omega, Bits-toNat_lane v 6 omega,
+          Bits-toNat_lane v 7 omega))
+
+-- An entry for a page of 2 MiB, by number. Without its low bits, it leads nowhere.
+abbrev pub place_word : (on : Bool) (page : ℕ) → Bits 64
+place_word on page = (2 ^ 21 * page + cond on 0xe7 0) # 64
+
+-- Where an entry leads
+abbrev pub leads : Bits 64 → Option ℕ
+leads w = cond (eqb (toNat w % 256) 0) none (some (toNat w / 2 ^ 21))
+
+-- What each of the five may hold
+abbrev pub Allows : Type 1
+Allows = ℕ → Bits 64 → Type 0
+
+-- Anything, as long as the kernel is changing them.
+abbrev pub any : Allows
+any _ _ = Unit
+
+-- An entry that leads nowhere worse than below 128 MiB
+pub record IsPlace (w : Bits 64) : Type 0 where
+  pub on : Bool
+  pub page : ℕ
+  pub small : page < 64
+  pub same : w ≡ place_word on page
+  pub to : leads w ≡ cond on (some page) none
+
+-- ## The rule for each byte
+
+abbrev pub is_place_byte : PAddr → Bool
+is_place_byte a = leb 0x10_3200 a && ltb a 0x10_3228
+
+pub not_a_place : (a : PAddr) → (0x10_3200 ≤ a → a < 0x10_3228 → ⊥) → is_place_byte a ≡ false
+not_a_place a away = go (is_place_byte a) refl
+  where
+    go : (b : Bool) → is_place_byte a ≡ b → is_place_byte a ≡ false
+    go false e = e
+    go true e = absurd (away grind grind)
+
+abbrev pub fair_at : (offset byte : ℕ) → Bool
+fair_at offset byte =
+    cond (eqb offset 0) (eqb byte 0 || eqb byte 0xe7)
+      (cond (eqb offset 2) (eqb (byte % 32) 0) (cond (eqb offset 3) (ltb byte 8) (eqb byte 0)))
+
+abbrev pub is_fair : PAddr → Byte → Bool
+is_fair a b = fair_at ((a - 0x10_3200) % 8) (toNat b)
+
+abbrev pub Fair : PAddr → Byte → Type 0
+Fair a b = is_place_byte a ≡ true → is_fair a b ≡ true
+
+-- Eight bytes that obey it
+pub record AreFair (b0 b1 b2 b3 b4 b5 b6 b7 : Byte) : Type 0 where
+  pub first : (toNat b0 ≡ 0) ⊎ (toNat b0 ≡ 0xe7)
+  pub second : toNat b1 ≡ 0
+  pub third : toNat b2 % 32 ≡ 0
+  pub fourth : toNat b3 < 8
+  pub others : (toNat b4 ≡ 0) × (toNat b5 ≡ 0) × (toNat b6 ≡ 0) × (toNat b7 ≡ 0)
+
+fair_value : {b0 b1 b2 b3 b4 b5 b6 b7 : Byte}
+    → AreFair b0 b1 b2 b3 b4 b5 b6 b7
+    → toNat (Bits.ofBytes 64 [ b0, b1, b2, b3, b4, b5, b6, b7 ])
+      ≡ 2 ^ 21 * (toNat b2 / 32 + 8 * toNat b3) + toNat b0
+unfolding Bits.ofBytes Bits.ofList X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+fair_value {b0} {b2} {b3} fair =
+    omega (fair.first, fair.second, fair.third, fair.fourth, fair.others, X86.Std.BitVec.toNat_lt b2,
+      X86.Std.BitVec.toNat_lt b0)
+
+one_entry : (w : Bits 64) (on : Bool) (page : ℕ)
+    → page < 64
+    → toNat w ≡ 2 ^ 21 * page + cond on 0xe7 0
+    → IsPlace w
+one_entry w on page small is = record {
+  on = on;
+  page = page;
+  small = small;
+  same = X86.Std.BitVec.ext _ _ (
+      is ∙ sym (X86.Std.BitVec.toNat_ofNat 64 (2 ^ 21 * page + cond on 0xe7 0) ∙ whole on));
+  to = to on is;
+}
+  where
+    whole : (on : Bool) → (2 ^ 21 * page + cond on 0xe7 0) % 2 ^ 64 ≡ 2 ^ 21 * page + cond on 0xe7 0
+    whole true = omega small
+    whole false = omega small
+
+    to : (on : Bool) → toNat w ≡ 2 ^ 21 * page + cond on 0xe7 0 → leads w ≡ cond on (some page) none
+    to true is =
+        let low : (2 ^ 21 * page + 0xe7) % 256 ≡ 0xe7 = omega in
+        let high : (2 ^ 21 * page + 0xe7) / 2 ^ 21 ≡ page = omega in
+        rw (is, low, high) refl
+    to false is =
+        let low : (2 ^ 21 * page + 0) % 256 ≡ 0 = omega in
+        rw (is, low) refl
+
+-- **Whatever obeys the rule is an entry for a page, or leads nowhere.**
+pub fair_place : {b0 b1 b2 b3 b4 b5 b6 b7 : Byte}
+    → AreFair b0 b1 b2 b3 b4 b5 b6 b7
+    → IsPlace (Bits.ofBytes 64 [ b0, b1, b2, b3, b4, b5, b6, b7 ])
+fair_place {b0} {b2} {b3} fair =
+    let small : toNat b2 / 32 + 8 * toNat b3 < 64 =
+      omega (X86.Std.BitVec.toNat_lt b2, fair.fourth) in
+    elim fair.first [
+      | inl off ↦
+          one_entry _ false _ small
+            (fair_value fair ∙ ap (2 ^ 21 * (toNat b2 / 32 + 8 * toNat b3) +◌) off)
+      | inr on ↦
+          one_entry _ true _ small
+            (fair_value fair ∙ ap (2 ^ 21 * (toNat b2 / 32 + 8 * toNat b3) +◌) on)
+    ]
+
+pub leads_there : (on : Bool) (page : ℕ) → page < 64 → leads (place_word on page) ≡ cond on (some page) none
+unfolding one_entry
+leads_there on page small =
+    (one_entry (place_word on page) on page small
+      (X86.Std.BitVec.toNat_ofNat 64 (2 ^ 21 * page + cond on 0xe7 0) ∙ whole on)).to
+  where
+    whole : (on : Bool) → (2 ^ 21 * page + cond on 0xe7 0) % 2 ^ 64 ≡ 2 ^ 21 * page + cond on 0xe7 0
+    whole true = omega small
+    whole false = omega small
+
+record Low (v : Bits 64) (page : ℕ) : Type 0 where
+  low : ℕ
+  is : toNat v ≡ 2 ^ 21 * page + low
+  small : low < 0xe8
+
+-- ## From the rule for addresses
+
+rule : (a : PAddr) (offset : ℕ) {b : Byte}
+    → is_place_byte a ≡ true
+    → (a - 0x10_3200) % 8 ≡ offset
+    → Fair a b
+    → fair_at offset (toNat b) ≡ true
+rule a offset {b} inside at fair = subst (λ n. fair_at n (toNat b) ≡ true) at (fair inside)
+
+pub inside_places : (a : PAddr) → 0x10_3200 ≤ a → a < 0x10_3228 → is_place_byte a ≡ true
+inside_places a low high =
+    rw ((leb-eq-true_iff 0x10_3200 a).1 low, (ltb-eq-true_iff a 0x10_3228).1 high) refl
+
+pub all_fair : (k : ℕ) (m : PAddr → Byte)
+    → k < 5
+    → ((a : PAddr) → Fair a (m a))
+    → let a = 0x10_3200 + 8 * k in
+      AreFair (m a) (m (suc a)) (m (suc (suc a))) (m (suc (suc (suc a))))
+        (m (suc (suc (suc (suc a))))) (m (suc (suc (suc (suc (suc a))))))
+        (m (suc (suc (suc (suc (suc (suc a))))))) (m (suc (suc (suc (suc (suc (suc (suc a))))))))
+all_fair k m small fair =
+    record {
+      first = either (toNat (m (0x10_3200 + 8 * k))) (at _ 0 omega omega);
+      second = (eqb-eq-true_iff _ 0).0 (at _ 1 omega omega);
+      third = (eqb-eq-true_iff _ 0).0 (at _ 2 omega omega);
+      fourth = (ltb-eq-true_iff _ 8).0 (at _ 3 omega omega);
+      others =
+          ((eqb-eq-true_iff _ 0).0 (at _ 4 omega omega), (eqb-eq-true_iff _ 0).0 (at _ 5 omega omega),
+            (eqb-eq-true_iff _ 0).0 (at _ 6 omega omega), (eqb-eq-true_iff _ 0).0 (at _ 7 omega omega));
+    }
+  where
+    at : (n i : ℕ) → n ≡ 0x10_3200 + 8 * k + i → i < 8 → fair_at i (toNat (m n)) ≡ true
+    at n i e l = rule n i (inside_places n omega omega) omega (fair n)
+
+    either : (n : ℕ) → (eqb n 0 || eqb n 0xe7) ≡ true → (n ≡ 0) ⊎ (n ≡ 0xe7)
+    either n h =
+        by_cases (eqb n 0) (λ e. inl ((eqb-eq-true_iff n 0).0 e))
+          λ e. inr ((eqb-eq-true_iff n 0xe7).0 (subst (λ b. (b || eqb n 0xe7) ≡ true) e h))
+
+-- The eight bytes from `a` on
+abbrev pub word_of : (PAddr → Byte) → PAddr → Bits 64
+word_of m a = Bits.ofBytes 64 [ m a, m (suc a), m (suc (suc a)), m (suc (suc (suc a))),
+    m (suc (suc (suc (suc a)))), m (suc (suc (suc (suc (suc a))))),
+    m (suc (suc (suc (suc (suc (suc a)))))), m (suc (suc (suc (suc (suc (suc (suc a)))))))]
+
+-- They are what they were when memory was this.
+abbrev pub exactly : (PAddr → Byte) → Allows
+exactly start k w = w ≡ word_of start (0x10_3200 + 8 * k)
+
+pub places_fair : (k : ℕ) (m : PAddr → Byte)
+    → k < 5
+    → ((a : PAddr) → Fair a (m a))
+    → let a = 0x10_3200 + 8 * k in
+      IsPlace (Bits.ofBytes 64 [ m a, m (suc a), m (suc (suc a)), m (suc (suc (suc a))),
+          m (suc (suc (suc (suc a)))), m (suc (suc (suc (suc (suc a))))),
+          m (suc (suc (suc (suc (suc (suc a)))))), m (suc (suc (suc (suc (suc (suc (suc a)))))))])
+places_fair k m small fair = fair_place (all_fair k m small fair)

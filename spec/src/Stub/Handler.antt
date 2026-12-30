@@ -1,6 +1,8 @@
 -- What the handler of a trap does, by evaluation: it saves the process's registers and gives the
 -- kernel its own ones back.
 
+from Alone.Registers use control
+from Alone.Registers use protection
 from Microkernel.Stub.Careful use Care
 from Microkernel.Stub.Evaluate use Claims, Mem, at, claim, holds, lefts, overlay, rights, same_at, shown
 from Microkernel.Stub.Arrives use fixed
@@ -17,8 +19,9 @@ use X86.Config.Feature
 from X86.Init use ◌#◌, ◌<<<◌, ◌>>>◌, ◌|||◌
 use X86.Proofs.Unfold
 use X86.State.Mxcsr
+use X86.State.X87
 from X86.State.Apic use Apic
-from X86.State.Control use Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known
+from X86.State.Control use Cr3-ofBits, Efer-known
 from X86.State.Regs use Gpr, HiddenRegs-initial, Regs, eqGpr
 use X86.State.Segment
 from X86.State.Segment use CodeSize, Segment, SegmentKind, ring0
@@ -36,13 +39,13 @@ from std.Path use refl, ◌≡◌
 -- ## Registers
 
 -- What holds while it runs, at `rip` and with the stack at `rsp`
-abbrev pub handling : (cr0 rip rsp : ℕ) → Regs → Regs
-handling cr0 rip rsp r = record r {
+abbrev pub handling : (rip rsp : ℕ) → Regs → Regs
+handling rip rsp r = record r {
   rip = rip # 64;
   gpr = Table.set r.gpr Gpr.rsp (rsp # 64);
-  cr0 = Cr0-ofBits (cr0 # 64);
+  cr0 = protection r.cr0.ts;
   cr3 = Cr3-ofBits (0x101000 # 64);
-  cr4 = Cr4-ofBits (0x40620 # 64);
+  cr4 = control r.cr4.osxsave;
   efer = Efer-known (0x500 # 64);
   pat = 0x7040600070406 # 64;
   gdtr = record { base = 0x100108 # 64; limit = 0x37 # 16 };
@@ -67,6 +70,10 @@ handling cr0 rip rsp r = record r {
     monitored = r.monitored;
   };
 }
+
+-- The same once it has cr0 and cr4 as the kernel has them
+abbrev pub regained : (rip rsp : ℕ) → Regs → Regs
+regained rip rsp r = record (handling rip rsp r) { cr0 = protection false; cr4 = control true }
 
 abbrev pub has : (g : Gpr) → Bits 64 → Regs → Apic → Claims → Claims
 has g v x a rest = claim (record x { rip = Table.get x.gpr g }, a) (record x { rip = v }, a) rest
@@ -130,23 +137,24 @@ saving r x = record r { rip = 0x100a26 # 64; gpr = x.gpr }
 -- What they push. Some exceptions come with an error code, and there the processor has pushed that.
 abbrev pub pushed : (n vector : ℕ) → Bytes
 pushed n vector =
-    cond (eqb n 3) (Loc-place (word_at 0x630080) ((0 # 64) >>> (8 * 0))) []
-    ++ Loc-place (word_at 0x630078) ((vector # 64) >>> (8 * 0))
+    cond (eqb n 3) (Loc-place (word_at 0x600080) ((0 # 64) >>> (8 * 0))) []
+    ++ Loc-place (word_at 0x600078) ((vector # 64) >>> (8 * 0))
 
 abbrev pub first : (n entry stack vector : ℕ) (place : PAddr) → Piece
 first n entry stack vector place = record {
   n = n;
-  start = λ bits r. virtuals bits (handling 0x8001003b entry stack r);
+  start = λ bits r. virtuals bits (handling entry stack r);
   on = same_cpu;
   last = λ r m a x m'.
       claim (saving r x, a) (x, a)
-        (has Gpr.rsp (0x630078 # 64) x a
+        (has Gpr.rsp (0x600078 # 64) x a
           (others r x a (same_at place (overlay (pushed n vector) (image m)) m' x a holds)));
 }
 
--- What holds after the comparison that the handler starts with
-abbrev pub compared : (cr0 rip rsp : ℕ) → Regs → Regs
-compared cr0 rip rsp x = record (handling cr0 rip rsp x) {
+-- What holds once it may use the vector registers, with the flags from the comparison that it starts with
+abbrev pub compared : (rip rsp : ℕ) → Regs → Regs
+compared rip rsp x = record (handling rip rsp x) {
+  cr0 = protection false;
   flags = record {
     cf = false;
     pf = true;
@@ -161,8 +169,9 @@ compared cr0 rip rsp x = record (handling cr0 rip rsp x) {
 -- All of the process's registers but rax
 abbrev pub saved : Regs → Regs → Regs
 saved r x = record r {
-  rip = 0x100d37 # 64;
+  rip = 0x100d3d # 64;
   gpr = x.gpr;
+  cr0 = protection false;
   flags = record {
     cf = false;
     pf = true;
@@ -179,86 +188,103 @@ cell_of p g r = Loc-place (word_at p) (Bits.zext 64 (Table.get r.gpr g) >>> (8 *
 
 abbrev pub own_registers : Regs → Bytes
 own_registers r =
-    cell_of 0x630000 Gpr.r15 r
-    ++ (cell_of 0x630008 Gpr.r14 r
-        ++ (cell_of 0x630010 Gpr.r13 r
-            ++ (cell_of 0x630018 Gpr.r12 r
-                ++ (cell_of 0x630020 Gpr.r11 r
-                    ++ (cell_of 0x630028 Gpr.r10 r
-                        ++ (cell_of 0x630030 Gpr.r9 r
-                            ++ (cell_of 0x630038 Gpr.r8 r
-                                ++ (cell_of 0x630040 Gpr.rbp r
-                                    ++ (cell_of 0x630048 Gpr.rdi r
-                                        ++ (cell_of 0x630050 Gpr.rsi r
-                                            ++ (cell_of 0x630058 Gpr.rdx r
-                                                ++ (cell_of 0x630060 Gpr.rcx r
-                                                    ++ (cell_of 0x630068 Gpr.rbx r)))))))))))))
+    cell_of 0x600000 Gpr.r15 r
+    ++ (cell_of 0x600008 Gpr.r14 r
+        ++ (cell_of 0x600010 Gpr.r13 r
+            ++ (cell_of 0x600018 Gpr.r12 r
+                ++ (cell_of 0x600020 Gpr.r11 r
+                    ++ (cell_of 0x600028 Gpr.r10 r
+                        ++ (cell_of 0x600030 Gpr.r9 r
+                            ++ (cell_of 0x600038 Gpr.r8 r
+                                ++ (cell_of 0x600040 Gpr.rbp r
+                                    ++ (cell_of 0x600048 Gpr.rdi r
+                                        ++ (cell_of 0x600050 Gpr.rsi r
+                                            ++ (cell_of 0x600058 Gpr.rdx r
+                                                ++ (cell_of 0x600060 Gpr.rcx r
+                                                    ++ (cell_of 0x600068 Gpr.rbx r)))))))))))))
 
 abbrev pub second : (place : PAddr) → Piece
 second place = record {
-  n = 16;
-  start = λ bits r. virtuals bits (handling 0x8001003b 0x100a26 0x630078 r);
+  n = 17;
+  start = λ bits r. virtuals bits (handling 0x100a26 0x600078 r);
   on = same_cpu;
   last = λ r m a x m'.
       claim (record (saved r x) { gpr = r.gpr }, a) (x, a)
-        (has Gpr.rsp (0x630078 # 64) x a
+        (has Gpr.rsp (0x600078 # 64) x a
           (same_at place (overlay (own_registers r) (image m)) m' x a holds));
 }
 
 -- The `xchg` that saves rax waits until all that is in memory, and from here on nothing is stored.
 abbrev pub waited : Regs → Regs → Regs
-waited r x = record r { rip = 0x100d3f # 64; gpr = x.gpr }
+waited r x = record r { rip = 0x100d4e # 64; gpr = x.gpr }
 
 abbrev pub swapped : Regs → Bytes
-swapped r = Loc-place (word_at 0x630070) (Bits.zext 64 (Bits.zext 64 (Table.get r.gpr Gpr.rax)))
+swapped r = Loc-place (word_at 0x600070) (Bits.zext 64 (Bits.zext 64 (Table.get r.gpr Gpr.rax)))
 
 abbrev pub waits : (place : PAddr) → Piece
 waits place = record {
   n = 1;
-  start = λ bits r. virtuals bits (compared 0x8001003b 0x100d37 0x630078 r);
+  start = λ bits r. virtuals bits (compared 0x100d46 0x600078 r);
   on = same_cpu;
   last = λ r m a x m'.
       claim (waited r x, a) (x, a)
-        (has Gpr.rsp (0x630078 # 64) x a
+        (has Gpr.rsp (0x600078 # 64) x a
           (same_at place (overlay (swapped r) (image m)) m' x a holds));
 }
 
 -- What the kernel's own code needs
 abbrev pub prepared : Regs → Regs → Regs
 prepared r x = record r {
-  rip = 0x100d4d # 64;
+  rip = 0x100d64 # 64;
   gpr = x.gpr;
-  cr0 = Cr0-ofBits (0x80010033 # 64);
+  x87 = record X87.initial { reg = r.x87.reg };
   mxcsr = Mxcsr.ofBits (0x1f80 # 32);
+}
+
+-- The kernel lets itself use XSAVE again, which a process may not. The instruction may leave any flags.
+abbrev pub widened : Regs → Regs → Regs
+widened r x = record r {
+  rip = 0x100d56 # 64;
+  gpr = x.gpr;
+  flags = x.flags;
+  cr4 = control true;
+}
+
+abbrev pub widens : Piece
+widens = record {
+  n = 2;
+  start = λ bits r. virtuals bits (compared 0x100d4e 0x600078 r);
+  on = same_cpu;
+  last = λ r _ a x _. claim (widened r x, a) (x, a) (has Gpr.rsp (0x600078 # 64) x a holds);
 }
 
 abbrev pub prepares : Piece
 prepares = record {
   n = 3;
-  start = λ bits r. virtuals bits (compared 0x8001003b 0x100d3f 0x630078 r);
+  start = λ bits r. virtuals bits (regained 0x100d56 0x600078 r);
   on = λ bits. given Feature.misalignedSse (at bits 2);
   last = λ r _ a x _. claim (prepared r x, a) (x, a) (has Gpr.rsp (0x1000e8 # 64) x a holds);
 }
 
 -- The flags
 abbrev pub cleared : Regs → Regs → Regs
-cleared r x = record (unflagged r) { rip = 0x100d4e # 64; gpr = x.gpr }
+cleared r x = record (unflagged r) { rip = 0x100d65 # 64; gpr = x.gpr }
 
 abbrev pub third : Piece
 third = record {
   n = 1;
-  start = λ bits r. virtuals bits (record (handling 0x80010033 0x100d4d 0x1000e8 r) {
+  start = λ bits r. virtuals bits (record (regained 0x100d64 0x1000e8 r) {
     flags = record {
-      cf = false;
-      pf = true;
-      af = false;
-      zf = true;
-      sf = false;
-      of = false;
-      df = at bits 2;
+      cf = at bits 2;
+      pf = at bits 3;
+      af = at bits 4;
+      zf = at bits 5;
+      sf = at bits 6;
+      of = at bits 7;
+      df = at bits 8;
     };
-    systemFlags.ac = at bits 3;
-    systemFlags.id = at bits 4;
+    systemFlags.ac = at bits 9;
+    systemFlags.id = at bits 10;
   });
   on = same_cpu;
   last = λ r _ a x _. claim (cleared r x, a) (x, a) (has Gpr.rsp (0x1000f0 # 64) x a holds);
@@ -270,7 +296,7 @@ flat = loaded (SegmentKind.dataSegment true true false) 16 0x8001
 
 abbrev pub segmented : Regs → Regs → Regs
 segmented r x = record r {
-  rip = 0x100d66 # 64;
+  rip = 0x100d7d # 64;
   gpr = x.gpr;
   ds = flat;
   es = flat;
@@ -282,17 +308,17 @@ segmented r x = record r {
 abbrev pub fourth : Piece
 fourth = record {
   n = 9;
-  start = λ bits r. virtuals bits (handling 0x80010033 0x100d4e 0x1000f0 r);
+  start = λ bits r. virtuals bits (regained 0x100d65 0x1000f0 r);
   on = λ bits. given Feature.nullSelectorClearsBase (at bits 2);
   last = λ r _ a x _. claim (segmented r x, a) (x, a) holds;
 }
 
 -- The registers that a function must keep
 abbrev pub reloading : Regs → Regs
-reloading r = record (handling 0x80010033 0x100d66 0 r) { gpr = r.gpr; ss = flat }
+reloading r = record (regained 0x100d7d 0 r) { gpr = r.gpr; ss = flat }
 
 abbrev pub reloaded : Regs → Regs → Regs
-reloaded r x = record r { rip = 0x100da6 # 64; gpr = x.gpr }
+reloaded r x = record r { rip = 0x100dbd # 64; gpr = x.gpr }
 
 abbrev pub words : Mem → Regs → Apic → Claims
 words m x a = has Gpr.rcx (word 0 m) x a (
@@ -313,82 +339,82 @@ fifth = record {
 
 -- ## By evaluation
 
-pub first_0 : (place : PAddr) → Evaluates 2 (first 3 0x100820 0x630088 0 place)
+pub first_0 : (place : PAddr) → Evaluates 2 (first 3 0x100820 0x600088 0 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_0 place cpu r m a o = refl
 
-pub first_5 : (place : PAddr) → Evaluates 2 (first 3 0x100870 0x630088 5 place)
+pub first_5 : (place : PAddr) → Evaluates 2 (first 3 0x100870 0x600088 5 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_5 place cpu r m a o = refl
 
-pub first_6 : (place : PAddr) → Evaluates 2 (first 3 0x100880 0x630088 6 place)
+pub first_6 : (place : PAddr) → Evaluates 2 (first 3 0x100880 0x600088 6 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_6 place cpu r m a o = refl
 
-pub first_7 : (place : PAddr) → Evaluates 2 (first 3 0x100890 0x630088 7 place)
+pub first_7 : (place : PAddr) → Evaluates 2 (first 3 0x100890 0x600088 7 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_7 place cpu r m a o = refl
 
-pub first_8 : (place : PAddr) → Evaluates 2 (first 2 0x1008a0 0x630080 8 place)
+pub first_8 : (place : PAddr) → Evaluates 2 (first 2 0x1008a0 0x600080 8 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_8 place cpu r m a o = refl
 
-pub first_10 : (place : PAddr) → Evaluates 2 (first 2 0x1008c0 0x630080 10 place)
+pub first_10 : (place : PAddr) → Evaluates 2 (first 2 0x1008c0 0x600080 10 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_10 place cpu r m a o = refl
 
-pub first_11 : (place : PAddr) → Evaluates 2 (first 2 0x1008d0 0x630080 11 place)
+pub first_11 : (place : PAddr) → Evaluates 2 (first 2 0x1008d0 0x600080 11 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_11 place cpu r m a o = refl
 
-pub first_12 : (place : PAddr) → Evaluates 2 (first 2 0x1008e0 0x630080 12 place)
+pub first_12 : (place : PAddr) → Evaluates 2 (first 2 0x1008e0 0x600080 12 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_12 place cpu r m a o = refl
 
-pub first_13 : (place : PAddr) → Evaluates 2 (first 2 0x1008f0 0x630080 13 place)
+pub first_13 : (place : PAddr) → Evaluates 2 (first 2 0x1008f0 0x600080 13 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block8
     Microkernel.Stub.Code.block10 lefts rights
 first_13 place cpu r m a o = refl
 
-pub first_14 : (place : PAddr) → Evaluates 2 (first 2 0x100900 0x630080 14 place)
+pub first_14 : (place : PAddr) → Evaluates 2 (first 2 0x100900 0x600080 14 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9
     Microkernel.Stub.Code.block10 lefts rights
 first_14 place cpu r m a o = refl
 
-pub first_16 : (place : PAddr) → Evaluates 2 (first 3 0x100920 0x630088 16 place)
+pub first_16 : (place : PAddr) → Evaluates 2 (first 3 0x100920 0x600088 16 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9
     Microkernel.Stub.Code.block10 lefts rights
 first_16 place cpu r m a o = refl
 
-pub first_17 : (place : PAddr) → Evaluates 2 (first 2 0x100930 0x630080 17 place)
+pub first_17 : (place : PAddr) → Evaluates 2 (first 2 0x100930 0x600080 17 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9
     Microkernel.Stub.Code.block10 lefts rights
 first_17 place cpu r m a o = refl
 
-pub first_19 : (place : PAddr) → Evaluates 2 (first 3 0x100950 0x630088 19 place)
+pub first_19 : (place : PAddr) → Evaluates 2 (first 3 0x100950 0x600088 19 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9
     Microkernel.Stub.Code.block10 lefts rights
 first_19 place cpu r m a o = refl
 
-pub first_20 : (place : PAddr) → Evaluates 2 (first 3 0x100960 0x630088 20 place)
+pub first_20 : (place : PAddr) → Evaluates 2 (first 3 0x100960 0x600088 20 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9
     Microkernel.Stub.Code.block10 lefts rights
 first_20 place cpu r m a o = refl
 
-pub first_21 : (place : PAddr) → Evaluates 2 (first 2 0x100970 0x630080 21 place)
+pub first_21 : (place : PAddr) → Evaluates 2 (first 2 0x100970 0x600080 21 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block9
     Microkernel.Stub.Code.block10 lefts rights
 first_21 place cpu r m a o = refl
 
-pub first_32 : (place : PAddr) → Evaluates 2 (first 3 0x100a20 0x630088 32 place)
+pub first_32 : (place : PAddr) → Evaluates 2 (first 3 0x100a20 0x600088 32 place)
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block10 lefts
     rights
 first_32 place cpu r m a o = refl
@@ -405,13 +431,19 @@ unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Co
     rights
 waits_works place cpu r m a o = refl
 
+pub widens_works : Stages.Evaluates Care.storeless everywhere 2 widens
+unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
+    Microkernel.Stub.Code.block10 Microkernel.Stub.Code.block12 Microkernel.Stub.Code.block13 lefts
+    rights
+widens_works cpu r m a o = refl
+
 pub prepares_works : Stages.Evaluates Care.storeless everywhere 3 prepares
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
     Microkernel.Stub.Code.block10 Microkernel.Stub.Code.block12 Microkernel.Stub.Code.block13 lefts
     rights
 prepares_works cpu r m a o = refl
 
-pub third_works : Stages.Evaluates Care.storeless everywhere 5 third
+pub third_works : Stages.Evaluates Care.storeless everywhere 11 third
 unfolding X86.Proofs.Unfold.all Microkernel.Stub.Code.blocks Microkernel.Stub.Code.block0
     Microkernel.Stub.Code.block13 lefts rights
 third_works cpu r m a o = refl

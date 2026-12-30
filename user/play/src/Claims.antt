@@ -3,23 +3,25 @@
 
 from PopcornModel.Machine use is_chosen
 from PopcornModel.Names use Name
-from PopcornModel.Promises use HoldsOpen, PassesOpen, When
+from PopcornModel.Promises use HoldsOpen, Known, PassesOpen, Wards, When, known_body, known_with, with_ward
 use PopcornModel.System as Model
-from PopcornModel.System use End, Message, Right, Side, all_to, back_from, halves, lend, port_in, sender_of, writes_in
+from PopcornModel.System use
+    Body, End, Guard, Message, Right, Side, all_to, back_from, halves, lend, port_in, sender_of, writes_in, written_in
 from PopcornModel.Programs use running
-from PopcornModel.X86 use Page, at_most
-from PopcornModel.Tables use Table, add, look, pick, set
-from PopcornUser.Game use MayTell, Game, Start, is_there
+from PopcornModel.X86 use at_most, spot_of, writes_on
+use PopcornModel.Tables as Tables
+from PopcornModel.Tables use Table, add, look, passed, set
+from PopcornUser.Game use MayTell, Game, Start, is_there, starts_as
 from PopcornUserCalls.Goal use bytes_of, letter_of, word
 from PopcornUserCalls.Rows use
-    close_name, connect_name, fill_name, find_named, load_name, pour_name, read_name, receive_name, send_name,
-    spawn_name, split_name, stop_name, wait_name, write_name
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+    allocate_name, close_name, connect_name, fill_name, find_named, page_size, pour_name, put_name, read_name, receive_name,
+    send_name, spawn_name, split_name, start_name, stop_name, wait_name, write_name
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from RattleDenotation.Platform use Exchange, SystemRequest
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from native.List use get_or, length, replicate, take
-from std.Bool use Bool, false, not, true
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
@@ -30,10 +32,10 @@ pub record Holds : Type 0 where
   pub handles : Table End
   pub children : Table ℕ
   pub rights : Table Right
-  -- The code that it has put together for its next child
-  pub loaded : Table Page
   -- How many channels and processes it has made
   pub made : ℕ
+  -- Each child that it hasn't started yet, by its number
+  pub wards : Wards running
 
 abbrev pub at_first : Start → Holds
 at_first start =
@@ -41,8 +43,21 @@ at_first start =
       handles = start.handles;
       children = replicate 16 none;
       rights = start.rights;
-      loaded = replicate 32 none;
       made = 0;
+      wards = λ _. none;
+    }
+
+-- A child that it has just made
+abbrev pub new_one : Known running
+new_one =
+    record {
+      registers = running.at_start;
+      memory = [ none, none, none, none, none ];
+      handles = replicate 16 none;
+      rights = replicate 16 none;
+      children = replicate 16 none;
+      made = 0;
+      guard = Guard.halted;
     }
 
 abbrev pub sending : Name → End
@@ -51,14 +66,31 @@ sending channel = record { side = Side.sending; channel = channel }
 abbrev pub receiving : Name → End
 receiving channel = record { side = Side.receiving; channel = channel }
 
+-- What a new child gets with such a gift, and what its maker still has then.
 abbrev pub given : (handles : ℕ) → Table End → Table End
-given handles = pick (is_chosen (handles % 2 ^ 16))
+given handles mine = passed (is_chosen (handles % 2 ^ 16)) mine (replicate 16 none)
 
 abbrev pub kept : (handles : ℕ) → Table End → Table End
-kept handles = pick λ place. not (is_chosen (handles % 2 ^ 16) place)
+kept handles mine = Tables.kept (is_chosen (handles % 2 ^ 16)) mine (replicate 16 none)
 
 abbrev pub granted : (rights : ℕ) → Table Right → Table Right
-granted rights = Model.given (is_chosen (rights % 2 ^ 16))
+granted rights mine = Model.given (is_chosen (rights % 2 ^ 16)) mine (replicate 16 none)
+
+abbrev pub lending : (child rights : ℕ) → Table Right → Table Right
+lending child rights mine = lend child (is_chosen (rights % 2 ^ 16)) mine (replicate 16 none)
+
+-- What the child is once it has started
+abbrev pub with_gift : (handles rights : ℕ) → Holds → Known running → Known running
+with_gift handles rights now it =
+    record it {
+      handles = passed (is_chosen (handles % 2 ^ 16)) now.handles it.handles;
+      rights = Model.given (is_chosen (rights % 2 ^ 16)) now.rights it.rights;
+      guard = Guard.unwatched;
+    }
+
+-- What so many words of these bytes say to write
+abbrev pub script_on : (bytes : List ℕ) (count : ℕ) → List (ℕ × ℕ)
+script_on bytes count = writes_on (λ i. get_or bytes i 0) 0 (at_most 512 count)
 
 -- What a call writes that is given these words
 abbrev pub first_bytes : (count : ℕ) (words : List ℕ) → List ℕ
@@ -114,21 +146,40 @@ mod _ (game : Game) (self : Name) where
         × (add (sending (now.made ∷ self)) now.handles ≡ some (number % 16, some_handles))
         × (add (receiving (now.made ∷ self)) some_handles ≡ some (number / 16, handles))
         × (next ≡ record now { handles = handles; made = now.made + 1 })),
-    (spawn_name, λ argument _ _ number now next.
+    (spawn_name, λ _ _ _ number now next.
         (children : Table ℕ) × (add now.made now.children ≡ some (number, children))
-        × (next ≡ record {
-          handles = kept (argument 0) now.handles;
+        × (next ≡ record now {
           children = children;
-          rights = lend number (is_chosen (argument 2 % 2 ^ 16)) now.rights;
-          loaded = pick (λ _. false) now.loaded;
           made = now.made + 1;
+          wards = with_ward now.made (some new_one) now.wards;
         })),
-    (load_name, λ argument sent _ _ now next.
-        (bytes : List ℕ) × (sent ≡ [ bytes ])
-        × (next ≡ record now { loaded = set (argument 0) (some (running.page_of bytes)) now.loaded })),
+    (allocate_name, λ argument _ _ _ now next.
+        (number : ℕ) × (it : Known running) × (look (argument 0 - 1) now.children ≡ some number)
+        × (now.wards number ≡ some it)
+        × (next ≡ record now {
+          wards =
+              with_ward number (some (record it { memory = set (argument 1) (some running.blank) it.memory }))
+                now.wards;
+        })),
+    (put_name, λ argument sent _ _ now next.
+        (number : ℕ) × (it : Known running) × (bytes : List ℕ) × (body : Body running)
+        × (look (argument 0) now.children ≡ some number) × (now.wards number ≡ some it) × (sent ≡ [ bytes ])
+        × (written_in running (known_body it) (spot_of (argument 1) page_size) (some bytes) ≡ some body)
+        × (next ≡ record now { wards = with_ward number (some (known_with it body)) now.wards })),
+    (start_name, λ argument _ _ _ now next.
+        (number : ℕ) × (it : Known running) × (look (argument 0) now.children ≡ some number)
+        × (now.wards number ≡ some it)
+        × (next ≡ record now {
+          handles = Tables.kept (is_chosen (argument 2 % 2 ^ 16)) now.handles it.handles;
+          rights = lend (argument 0) (is_chosen (argument 3 % 2 ^ 16)) now.rights it.rights;
+          wards = with_ward number none now.wards;
+        })),
+    (stop_name, λ argument _ _ _ now next.
+        (number : ℕ) × (look (argument 0) now.children ≡ some number)
+        × (next ≡ record now { wards = with_ward number none now.wards })),
     -- These bytes are from a device, and the game says what it supposes of them.
     (fill_name, λ _ _ received _ now next.
-        (bytes : List ℕ) × (received ≡ [ bytes ]) × (length bytes ≡ 4096) × game.Says bytes × (next ≡ now)),
+        (bytes : List ℕ) × (received ≡ [ bytes ]) × (length bytes ≡ page_size) × game.Says bytes × (next ≡ now)),
     (wait_name, λ argument _ _ number now next.
         (child : ℕ) × (look (argument 0) now.children ≡ some child) × HasEnded child number
         × (next ≡ record now {
@@ -187,10 +238,14 @@ mod _ (game : Game) (self : Name) where
       → MayBeOn channel (record { words = words; passed = some other })
 
   -- One that is to be proved has to be as the game says. Any other may have only open channels, and only free ports.
-  abbrev pub MayStart : Option Start → (code : Table Page) → Table End → Table Right → Type 0
-  MayStart none _ handles rights = HoldsOpen game.is_open game.is_free handles rights
-  MayStart (some start) code handles rights =
-      (code ≡ game.code start.program) × (handles ≡ start.handles) × (rights ≡ start.rights)
+  abbrev pub MayStart : Option Start → Known running → Type 0
+  MayStart none it = HoldsOpen game.is_open game.is_free it.handles it.rights
+  MayStart (some start) it = it ≡ starts_as game start
+
+  -- That child is there, and hasn't started yet.
+  abbrev pub IsWard : (place : ℕ) → Holds → Type 0
+  IsWard place now =
+      (number : ℕ) → look place now.children ≡ some number → (it : Known running) × (now.wards number ≡ some it)
 
   abbrev Rule : Type 1
   Rule = (argument : ℕ → ℕ) (sent : List (List ℕ)) (now : Holds) → Type 0
@@ -201,9 +256,13 @@ mod _ (game : Game) (self : Name) where
         (channel : Name)
         → look (argument 0) now.handles ≡ some (sending channel)
         → MaySend (argument 1) [ argument 2, argument 3, argument 4, argument 5 ] channel now),
-    (spawn_name, λ argument _ now.
-        MayStart (game.plan (now.made ∷ self)) now.loaded (given (argument 0) now.handles)
-          (granted (argument 2) now.rights)),
+    (allocate_name, λ argument _. IsWard (argument 0 - 1)),
+    (put_name, λ argument _. IsWard (argument 0)),
+    (start_name, λ argument _ now.
+        (number : ℕ)
+        → look (argument 0) now.children ≡ some number
+        → (it : Known running) × (now.wards number ≡ some it)
+          × MayStart (game.plan (number ∷ self)) (with_gift (argument 2) (argument 3) now it)),
     (write_name, λ argument _ now.
         (port : ℕ)
         → port_in (look (argument 0) now.rights) (argument 1) ≡ some port
@@ -211,8 +270,7 @@ mod _ (game : Game) (self : Name) where
     (pour_name, λ argument sent now.
         (bytes : List ℕ) (writes : List (ℕ × ℕ))
         → sent ≡ [ bytes ]
-        → writes_in (look (argument 0) now.rights) (running.writes_of (running.page_of bytes) (at_most 512 (argument 2)))
-            ≡ some writes
+        → writes_in (look (argument 0) now.rights) (script_on bytes (argument 2)) ≡ some writes
         → MayTell game writes),
   ]
 
